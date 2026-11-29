@@ -12,7 +12,7 @@ PLUGINS_DIR = os.path.join(ROOT, "plugins")
 INDEX_PATH = os.path.join(PLUGINS_DIR, "index.json")
 ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{1,47}$")
 TOOL_RE = re.compile(r"^[a-z][a-z0-9_]{2,47}$")
-ALLOWED_RUNNERS = {"http", "wol", "mqtt", "station", "shell"}
+ALLOWED_RUNNERS = {"native", "station", "http", "wol", "mqtt", "shell"}
 
 
 def sha256_bytes(data: bytes) -> str:
@@ -80,18 +80,16 @@ def validate_plugin(folder_name: str, mf_path: str) -> dict:
         "id": pid,
         "name": mf["name"],
         "version": mf["version"],
-        "author": mf.get("author", "Community"),
-        "category": mf.get("category", "Утилиты"),
-        "icon": mf.get("icon", "🧩"),
+        "author": mf.get("author", "OpenStation"),
+        "category": mf.get("category", "Система"),
+        "icon": mf.get("icon", "/sprites/plugin.svg"),
+        "uiMode": mf.get("uiMode", "generic"),
+        "builtin": bool(mf.get("builtin", False)),
         "description": mf["description"],
-        "homepage": mf.get("homepage", f"https://github.com/Olegu621/OPENSTATION/tree/main/plugins/{pid}"),
-        "manifestUrl": f"https://raw.githubusercontent.com/Olegu621/OPENSTATION/main/plugins/{pid}/plugin.json",
         "manifestSha256": sha256_bytes(raw),
         "tools": tool_names,
         "hasSettings": bool(mf.get("settingsSchema")),
         "actionsCount": len(actions),
-        "hasVoiceCommands": bool(mf.get("voiceCommands")),
-        "hasSchedule": bool(mf.get("schedule")),
     }
 
 
@@ -104,7 +102,7 @@ def build_index() -> dict:
             if os.path.isdir(pdir) and os.path.isfile(mf_path):
                 entries.append(validate_plugin(name, mf_path))
     return {
-        "schemaVersion": 1,
+        "schemaVersion": 2,
         "plugins": entries,
     }
 

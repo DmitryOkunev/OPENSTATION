@@ -1,9 +1,18 @@
 (function () {
   const $ = (id) => document.getElementById(id);
+  const safeMediaUrl = (u) => {
+    if (typeof u !== "string") return "";
+    const t = u.trim();
+    return /^(https?:\/\/|\/)/i.test(t) ? t : "";
+  };
   let state = null;
   let ws = null;
   let wsReconnectTimer = null;
+  let httpPollTimer = null;
+  let wsWatchdogTimer = null;
+  let lastWsMsgAt = 0;
   let saveTimer = null;
+  const dirtySections = new Set();
   let volTimer = null;
   let ampVolTimer = null;
   let ampVolPendingUntil = 0;
@@ -80,10 +89,34 @@
     });
   });
 
-  function showToast(msg, isErr = false) {
+  function createSpriteImg(name, cls = "sp-ico") {
+    const img = document.createElement("img");
+    img.className = cls;
+    img.alt = "";
+    img.setAttribute("aria-hidden", "true");
+    img.src = (typeof name === "string" && name.startsWith("/")) ? name : `/sprites/${name}.svg`;
+    return img;
+  }
+  function setSpriteText(el, spriteName, text, cls = "sp-ico") {
+    if (!el) return;
+    const nodes = [];
+    if (spriteName) {
+      nodes.push(createSpriteImg(spriteName, cls));
+      if (text) nodes.push(document.createTextNode(" " + text));
+    } else if (text) {
+      nodes.push(document.createTextNode(text));
+    }
+    el.replaceChildren(...nodes);
+  }
+  window.osCreateSpriteImg = createSpriteImg;
+  window.osSetSpriteText = setSpriteText;
+
+  window.showToast = showToast;
+  function showToast(msg, isErr = false, spriteName = "") {
     const t = $("toast");
     if (!t) return;
-    t.textContent = msg;
+    if (spriteName) setSpriteText(t, spriteName, msg);
+    else t.textContent = msg;
     t.className = "toast show" + (isErr ? " err" : "");
     clearTimeout(toastTimer);
     toastTimer = setTimeout(() => { t.classList.remove("show"); }, 2600);
@@ -152,17 +185,23 @@
     return data || {};
   }
 
-  function scheduleConfigPush() {
+  function scheduleConfigPush(section = null) {
+    if (section) dirtySections.add(section);
     clearTimeout(saveTimer);
     saveTimer = setTimeout(() => pushConfig(false), 120);
   }
 
   async function pushConfig(notify = false) {
     saveTimer = null;
+    const onlyDirty = !notify && dirtySections.size > 0;
+    const want = (sec) => !onlyDirty || dirtySections.has(sec);
+    if (!onlyDirty) dirtySections.clear();
+    const sentSections = Array.from(dirtySections);
+    dirtySections.clear();
     const payload = {};
-    if ($("devHost")) payload.deviceHostname = $("devHost").value.trim() || "station-max";
+    if (want("device") && $("devHost")) payload.deviceHostname = $("devHost").value.trim() || "station-max";
 
-    if ($("ringColor")) {
+    if (want("ledRing") && $("ringColor")) {
       const lr = {
         mode: document.querySelector("#ringModes .seg.active")?.dataset.mode || "rainbow",
         color: $("ringColor").value,
@@ -176,7 +215,7 @@
       payload.ledRing = lr;
     }
 
-    if ($("scrMode")) {
+    if (want("ledScreen") && $("scrMode")) {
       const ls = {
         mode: $("scrMode").value,
         text: $("scrText")?.value || "",
@@ -191,23 +230,24 @@
       payload.ledScreen = ls;
     }
 
-    if ($("eqPreset")) {
+    if (want("audio") && $("eqPreset")) {
       payload.audio = {
         outputRoute: document.querySelector("#audioRoutes .seg.active")?.dataset.route || "auto",
         eqPreset: $("eqPreset").value,
         bassBoost: parseInt($("bassBoost")?.value || "20", 10),
         eqBands: currentEqBands,
-        micSensitivity: parseInt($("micSensitivity")?.value || "85", 10)
+        micSensitivity: parseInt($("micSensitivity")?.value || "85", 10),
+        startupVolume: Math.max(0, Math.min(100, parseInt($("startupVolume")?.value ?? "2", 10) || 0))
       };
     }
 
-    if ($("locCity")) {
+    if (want("location") && $("locCity")) {
       payload.location = {
         city: $("locCity").value.trim()
       };
     }
 
-    if ($("actShort") || $("rotaryInvert")) {
+    if (want("input") && ($("actShort") || $("rotaryInvert"))) {
       const inp = {};
       if ($("rotaryInvert")) inp.rotaryInvert = $("rotaryInvert").checked;
       if ($("rotaryStep")) inp.rotaryStep = parseInt($("rotaryStep").value, 10) || 1;
@@ -221,7 +261,7 @@
       payload.input = inp;
     }
 
-    if ($("astEnabled")) {
+    if (want("assistant") && $("astEnabled")) {
       const ast = {
         enabled: $("astEnabled").checked,
         name: ($("astName")?.value.trim()) || "Алиса",
@@ -235,12 +275,12 @@
       if (newGeminiKey) ast.geminiApiKey = newGeminiKey;
       if ($("astMode")) ast.mode = $("astMode").value;
       if ($("astQuickCommands")) ast.quickCommands = $("astQuickCommands").checked;
-      ast.geminiModel = "gemini-3.8-live";
-      if ($("astModel")) $("astModel").value = "gemini-3.8-live";
+      ast.geminiModel = ($("astModel")?.value.trim()) || state?.config?.assistant?.geminiModel || "gemini-3.8-live";
       if ($("astProxyHost")) ast.geminiProxyHost = $("astProxyHost").value.trim();
       if ($("astFollowUp")) ast.followUpSec = Number.isFinite(parseInt($("astFollowUp").value, 10)) ? parseInt($("astFollowUp").value, 10) : 4;
       if ($("astMaxSess")) ast.maxSessionSec = parseInt($("astMaxSess").value, 10) || 120;
       if ($("astEchoGuard")) ast.echoGuard = $("astEchoGuard").checked;
+      if ($("astFreeBargeIn")) ast.freeBargeIn = $("astFreeBargeIn").checked;
       if ($("astQuietWhisper")) ast.quietWhisperReply = $("astQuietWhisper").checked;
       if ($("astSearch")) ast.googleSearch = $("astSearch").checked;
       if ($("astAgentMode")) ast.agentMode = $("astAgentMode").checked;
@@ -248,7 +288,7 @@
       payload.assistant = ast;
     }
 
-    if ($("wyoEn")) {
+    if (want("wyoming") && $("wyoEn")) {
       payload.wyoming = {
         enabled: $("wyoEn").checked,
         deviceName: $("wyoName")?.value.trim() || "Station Max",
@@ -257,7 +297,7 @@
       };
     }
 
-    if ($("mqttEn")) {
+    if (want("mqtt") && $("mqttEn")) {
       payload.mqtt = {
         enabled: $("mqttEn").checked,
         host: $("mqttHost")?.value.trim() || "",
@@ -269,7 +309,7 @@
       if (newMqttPassword) payload.mqtt.password = newMqttPassword;
     }
 
-    if ($("otaAutoCheck") || $("otaSyncBootanim")) {
+    if (want("ota") && ($("otaAutoCheck") || $("otaSyncBootanim"))) {
       const ota = {};
       if ($("otaAutoCheck")) ota.autoCheck = $("otaAutoCheck").checked;
       if ($("otaSyncBootanim")) ota.syncBootanimation = $("otaSyncBootanim").checked;
@@ -278,15 +318,18 @@
       payload.ota = ota;
     }
 
-    if ($("wifiAdbEnabled")) {
+    if (want("network") && $("wifiAdbEnabled")) {
       payload.network = { wifiAdbEnabled: $("wifiAdbEnabled").checked };
     }
+
+    if (!Object.keys(payload).length) return;
 
     try {
       const next = await api("/api/config", "POST", payload);
       applyTelemetry(next, false);
       if (notify) showToast("Настройки сохранены");
     } catch (e) {
+      sentSections.forEach((s) => dirtySections.add(s));
       showToast("Ошибка сохранения: " + e.message, true);
     }
   }
@@ -378,14 +421,14 @@
     if (qb) {
       if (m.playing && m.title) {
         const shortT = m.title.length > 22 ? m.title.slice(0, 21) + "…" : m.title;
-        qb.textContent = `♪ ${shortT}`;
+        setSpriteText(qb, "note", shortT);
         qb.classList.add("btn-accent");
       } else if (m.paused && m.title) {
         const shortT = m.title.length > 20 ? m.title.slice(0, 19) + "…" : m.title;
-        qb.textContent = `⏸ ${shortT}`;
+        setSpriteText(qb, "pause", shortT);
         qb.classList.remove("btn-accent");
       } else {
-        qb.textContent = "🌊 Моя волна";
+        setSpriteText(qb, "wave", "Моя волна");
         qb.classList.remove("btn-accent");
       }
     }
@@ -396,16 +439,16 @@
       const acctStr = m.hasAuth ? `@${m.userLogin || "OK"}${m.hasPlus ? " · Плюс" : ""}` : "без входа";
       const trackStr = m.title ? `${m.artist || "?"} — ${m.title}` : "Нет активного трека";
       if (errClean) {
-        ban.textContent = `⚠ ${errClean} (${acctStr})`;
+        setSpriteText(ban, "warn", `${errClean} (${acctStr})`);
         ban.className = "status-banner warn";
       } else if (m.buffering) {
-        ban.textContent = `⏳ Загрузка: ${trackStr}`;
+        setSpriteText(ban, "hourglass", `Загрузка: ${trackStr}`);
         ban.className = "status-banner warn";
       } else if (m.playing) {
-        ban.textContent = `▶ ${m.sourceLabel || "Моя волна"}: ${trackStr} · ${acctStr}`;
+        setSpriteText(ban, "play", `${m.sourceLabel || "Моя волна"}: ${trackStr} · ${acctStr}`);
         ban.className = "status-banner ok";
       } else if (m.paused && m.title) {
-        ban.textContent = `⏸ Пауза: ${trackStr} · ${acctStr}`;
+        setSpriteText(ban, "pause", `Пауза: ${trackStr} · ${acctStr}`);
         ban.className = "status-banner";
       } else {
         ban.textContent = `Готово (${acctStr}) · Нажмите «Моя волна» или введите запрос`;
@@ -417,8 +460,9 @@
     const ta = $("playerTrackArtist");
     if (ta) ta.textContent = m.artist || (m.sourceLabel || "Яндекс Музыка");
     const cov = $("playerCoverImg");
-    if (cov && m.coverUrl) {
-      cov.src = m.coverUrl;
+    const safeCov = safeMediaUrl(m.coverUrl);
+    if (cov && safeCov) {
+      cov.src = safeCov;
     }
     const pi = $("playerPlayIcon");
     if (pi) {
@@ -435,9 +479,9 @@
 
     document.querySelectorAll('[data-mini="title"]').forEach((e) => { e.textContent = m.title || "Моя волна"; });
     document.querySelectorAll('[data-mini="artist"]').forEach((e) => { e.textContent = m.artist || (m.sourceLabel || "Яндекс Музыка"); });
-    if (m.coverUrl) {
+    if (safeCov) {
       document.querySelectorAll('[data-mini="cover"]').forEach((e) => {
-        if (e.src !== m.coverUrl) e.src = m.coverUrl;
+        if (e.src !== safeCov) e.src = safeCov;
       });
     }
     const playPath = m.playing ? "M6 5h4v14H6zM14 5h4v14h-4z" : "M7 4l13 8-13 8z";
@@ -535,7 +579,7 @@
     const ban = $("wifiAdbStatusBanner");
     if (ban) {
       if (busy) {
-        ban.textContent = "⏳ Выполняется настройка службы Wi-Fi ADB...";
+        setSpriteText(ban, "hourglass", "Выполняется настройка службы Wi-Fi ADB...");
         ban.className = "status-banner warn";
       } else if (!enabled) {
         ban.textContent = "Wi-Fi ADB выключен (отладка работает только по USB)";
@@ -544,11 +588,11 @@
         const pwNote = wa.wifiPowerSaveState === "off"
           ? " · Wi-Fi энергосбережение: выкл"
           : (wa.wifiPowerSaveState === "on" ? " · Wi-Fi энергосбережение: вкл" : "");
-        ban.textContent = `✓ Готов: ${cmd}${pwNote}`;
+        setSpriteText(ban, "check", `Готов: ${cmd}${pwNote}`);
         ban.className = "status-banner ok";
       } else {
         const r = wa.lastRepairReason ? ` (${wa.lastRepairReason})` : "";
-        ban.textContent = `⏳ Запуск порта :${port}${r}...`;
+        setSpriteText(ban, "hourglass", `Запуск порта :${port}${r}...`);
         ban.className = "status-banner warn";
       }
     }
@@ -570,7 +614,7 @@
 
   function applyOtaState(ota, fwVer) {
     ota = ota || {};
-    const instVer = ota.installedVersion || fwVer || "1.5.0";
+    const instVer = ota.installedVersion || fwVer || "1.6.45";
     if ($("otaVersionBadge")) {
       $("otaVersionBadge").textContent = `v${instVer}`;
     }
@@ -578,7 +622,7 @@
     if (hdrBtn) {
       if (ota.updateAvailable && ota.latestVersion) {
         hdrBtn.style.display = "inline-flex";
-        hdrBtn.textContent = `⬇ v${ota.latestVersion}`;
+        setSpriteText(hdrBtn, "download", `v${ota.latestVersion}`);
       } else {
         hdrBtn.style.display = "none";
       }
@@ -591,19 +635,19 @@
         : [];
       const changedList = changedRu.length ? ` (${changedRu.join(", ")})` : "";
       if (st === "checking") {
-        ban.textContent = `⏳ ${ota.progressText || "Проверка обновлений..."}`;
+        setSpriteText(ban, "hourglass", ota.progressText || "Проверка обновлений...");
         ban.className = "status-banner warn";
       } else if (st === "downloading" || st === "verifying" || st === "installing" || st === "restarting") {
-        ban.textContent = `⬇ ${ota.progressText || "Обновление прошивки..."}`;
+        setSpriteText(ban, "download", ota.progressText || "Обновление прошивки...");
         ban.className = "status-banner live";
       } else if (st === "available" || ota.updateAvailable) {
-        ban.textContent = `✨ Доступно обновление v${ota.latestVersion || "?"}${changedList}`;
+        setSpriteText(ban, "sparkle", `Доступно обновление v${ota.latestVersion || "?"}${changedList}`);
         ban.className = "status-banner warn";
       } else if (st === "up_to_date") {
-        ban.textContent = `✓ ${ota.progressText || ("Установлена последняя версия v" + instVer)}`;
+        setSpriteText(ban, "check", ota.progressText || ("Установлена последняя версия v" + instVer));
         ban.className = "status-banner ok";
       } else if (st === "error") {
-        ban.textContent = `✗ ${ota.error || ota.progressText || "Ошибка обновления"}`;
+        setSpriteText(ban, "cross", ota.error || ota.progressText || "Ошибка обновления");
         ban.className = "status-banner err";
       } else {
         ban.textContent = `Установлена версия v${instVer}`;
@@ -632,7 +676,7 @@
     if ($("btnOtaInstall")) {
       $("btnOtaInstall").disabled = !!ota.busy;
       $("btnOtaInstall").style.display = (ota.updateAvailable && !ota.busy) ? "inline-flex" : "none";
-      if (ota.latestVersion) $("btnOtaInstall").textContent = `⬇ Установить v${ota.latestVersion}`;
+      if (ota.latestVersion) setSpriteText($("btnOtaInstall"), "download", `Установить v${ota.latestVersion}`);
     }
     if ($("btnOtaReinstall")) {
       $("btnOtaReinstall").disabled = !!ota.busy;
@@ -677,7 +721,7 @@
     if ($("aliceCardTitle")) $("aliceCardTitle").textContent = `Голосовой ассистент «${clean}»`;
     if ($("astSettingsTitle")) $("astSettingsTitle").textContent = `Настройки ассистента «${clean}»`;
     if ($("btnAliceTrigger")) $("btnAliceTrigger").textContent = `Разбудить (${clean})`;
-    if ($("btnWizTestSay")) $("btnWizTestSay").textContent = `🎤 Разбудить (${clean})`;
+    if ($("btnWizTestSay")) setSpriteText($("btnWizTestSay"), "mic", `Разбудить (${clean})`);
     if ($("aliceTextPrompt")) $("aliceTextPrompt").placeholder = `Написать «${clean}» текстом (ответит голосом)...`;
     if ($("aliceEmptyHint")) $("aliceEmptyHint").textContent = `Скажите «${phraseName}...» или нажмите «Разбудить (${clean})».`;
     if ($("wizWakeLabel")) {
@@ -833,22 +877,22 @@
       const btDisc = !!(bt.discoverable);
       if (btDisc) {
         const rem = bt.discoverableRemainingSec ?? 0;
-        $("btnQuickBt").textContent = rem > 0 ? `ᛒ BT: Виден (${rem}с)` : "ᛒ BT: Виден";
+        setSpriteText($("btnQuickBt"), "bluetooth", rem > 0 ? `BT: Виден (${rem}с)` : "BT: Виден");
         $("btnQuickBt").className = "btn btn-sm btn-accent active";
       } else if (btOn) {
-        $("btnQuickBt").textContent = "ᛒ BT: ВКЛ";
+        setSpriteText($("btnQuickBt"), "bluetooth", "BT: ВКЛ");
         $("btnQuickBt").className = "btn btn-sm btn-accent";
       } else {
-        $("btnQuickBt").textContent = "ᛒ BT: ВЫКЛ";
+        setSpriteText($("btnQuickBt"), "bluetooth", "BT: ВЫКЛ");
         $("btnQuickBt").className = "btn btn-sm";
       }
     }
     if ($("btnRemoteBtToggle")) {
       const btOn = !!(bt.enabled);
       const btDisc = !!(bt.discoverable);
-      $("btnRemoteBtToggle").textContent = btDisc
-        ? "ᛒ BT-колонка: Видна"
-        : (btOn ? "ᛒ BT-колонка: ВКЛ" : "ᛒ BT-колонка: ВЫКЛ");
+      setSpriteText($("btnRemoteBtToggle"), "bluetooth", btDisc
+        ? "BT-колонка: Видна"
+        : (btOn ? "BT-колонка: ВКЛ" : "BT-колонка: ВЫКЛ"));
       $("btnRemoteBtToggle").className = "btn btn-sm" + (btOn ? " btn-accent" : "");
     }
 
@@ -868,7 +912,8 @@
       $("metricNoiseFloor").textContent = `${Math.round(noiseFloor)} RMS`;
     }
     if ($("metricVad")) {
-      $("metricVad").textContent = vadActive ? "🗣 Слышу голос" : "Тишина";
+      if (vadActive) setSpriteText($("metricVad"), "mic", "Слышу голос");
+      else $("metricVad").textContent = "Тишина";
       $("metricVad").style.color = vadActive ? "#10b981" : "#94a3b8";
     }
     if ($("vuMeterFill")) {
@@ -883,16 +928,50 @@
     }
     if ($("micDiagHint")) {
       const mixer = au.mixer || {};
+      const diag = au.diag || {};
       const capErr = eng.captureError || "";
       const playErr = eng.playbackError || "";
-      const noCard = mixer.cardReady === false || eng.pcmCardPresent === false || capErr === "no_pcm_device";
+      const capDetail = eng.captureErrorDetail || eng.aaudioCaptureError || "";
+      const playDetail = eng.playbackErrorDetail || eng.aaudioPlaybackError || "";
+      const cardsSummary = diag.cardsSummary || mixer.cardsSummary || eng.cardsSummary || "";
+      const hwMissing =
+        mixer.hwCardPresent === false ||
+        mixer.cardReady === false ||
+        eng.pcmCardPresent === false ||
+        capErr === "no_pcm_device" ||
+        playErr === "no_pcm_device";
+      const onlyLoopback =
+        hwMissing &&
+        /loopback/i.test(cardsSummary) &&
+        !/augesound|meson/i.test(cardsSummary);
       let diagMsg = "";
-      if (noCard) {
-        diagMsg = "Нет звуковой карты AML-AUGESOUND (/dev/snd/pcmC0* отсутствует): проверьте ревизию misc/DTB (YNDX-0008 rev1/2 TI vs SY6045S rev3/4/5) или шлейф/питание платы микрофонов и усилителей.";
-      } else if (eng.backend === "alsa_unavailable" && capErr === "device_busy") {
-        diagMsg = "Микрофон занят зависшей аудиослужбой Android (EBUSY). Выполняется автовосстановление audio-hal/audioserver...";
-      } else if (playErr) {
-        diagMsg = `Ошибка аудиовыхода (${playErr}): AAudio и резервный ALSA-выход недоступны.`;
+      if (onlyLoopback) {
+        const dtNow = diag.dtId || "неизвестно";
+        const revNow = diag.hwRevision || "?";
+        const i2cNow = diag.i2cAudio || "кодеки не обнаружены";
+        const bak = diag.backupDtId ? `, в бэкапе misc: ${diag.backupDtId}` : "";
+        diagMsg = `Звуковая карта AML-AUGESOUND не найдена — в ALSA активна только заглушка Loopback (${cardsSummary}). Проверьте ревизию misc/DTB (сейчас DTB: ${dtNow}, rev=${revNow}${bak}; I2C: ${i2cNow}; ранние YNDX-0008 на чипах TI vs SY6045S rev3/4/5) или шлейф/питание платы звука.`;
+        if (playDetail || capDetail) diagMsg += ` [${capDetail || playDetail}]`;
+      } else if (hwMissing) {
+        const dtNow = diag.dtId ? ` · DTB: ${diag.dtId}` : "";
+        const cs = cardsSummary ? ` · карты ALSA: ${cardsSummary}` : "";
+        const i2cNow = diag.i2cAudio ? ` · I2C: ${diag.i2cAudio}` : "";
+        diagMsg = `Нет звуковой карты AML-AUGESOUND (/dev/snd/pcmC* отсутствует${dtNow}${cs}${i2cNow}): проверьте ревизию misc/DTB (YNDX-0008 rev1/2 TI vs SY6045S rev3/4/5) или шлейф/питание платы микрофонов и усилителей.`;
+      } else {
+        const parts = [];
+        if (eng.backend === "alsa_unavailable" && capErr) {
+          if (capErr === "device_busy") {
+            parts.push("Микрофон занят зависшей аудиослужбой Android (EBUSY). Выполняется автовосстановление audio-hal/audioserver...");
+          } else if (capErr === "permission_denied") {
+            parts.push(`Нет прав на захват микрофона (${capErr}): ${capDetail || "проверьте SELinux/доступ к /dev/snd"}`);
+          } else {
+            parts.push(`Ошибка микрофона (${capErr}): ${capDetail || "AAudio и резервный ALSA-вход недоступны."}`);
+          }
+        }
+        if (playErr) {
+          parts.push(`Ошибка аудиовыхода (${playErr}): ${playDetail || "AAudio и резервный ALSA-выход недоступны."}`);
+        }
+        diagMsg = parts.join(" | ");
       }
       $("micDiagHint").textContent = diagMsg;
       $("micDiagHint").style.display = diagMsg ? "" : "none";
@@ -929,7 +1008,7 @@
 
     if (otaPendingRestart && !d.ota?.busy && d.ota?.state !== "restarting") {
       otaPendingRestart = false;
-      showToast("Прошивка OpenStation Max v" + (d.firmwareVersion || "1.6.3") + " активна!");
+      showToast("Прошивка OpenStation Max v" + (d.firmwareVersion || "1.6.45") + " активна!");
       if (d.postOtaWizardPending && $("wizardModal")?.style.display !== "flex") {
         openWizard(1);
       }
@@ -1004,8 +1083,9 @@
       }
       if ($("micSensitivity")) {
         $("micSensitivity").value = cfg.audio?.micSensitivity ?? 85;
-        if ($("lblMicMicSens") || $("lblMicSens")) ($("lblMicSens") || $("lblMicMicSens")).textContent = $("micSensitivity").value + "%";
+        if ($("lblMicSens")) $("lblMicSens").textContent = $("micSensitivity").value + "%";
       }
+      if ($("startupVolume")) $("startupVolume").value = cfg.audio?.startupVolume ?? 2;
       if (Array.isArray(cfg.audio?.eqBands) && cfg.audio.eqBands.length >= 10) {
         currentEqBands = cfg.audio.eqBands.slice(0, 10);
         updateEqSliders();
@@ -1042,7 +1122,7 @@
           $("astApiKey").value = "";
           $("astApiKey").placeholder = cfg.assistant.geminiApiKeySet ? "Ключ уже сохранён; пустое поле оставляет его без изменений" : "Вставьте Gemini API key";
         }
-        if ($("astModel")) $("astModel").value = "gemini-3.8-live";
+        if ($("astModel")) $("astModel").value = cfg.assistant.geminiModel || "gemini-3.8-live";
         if ($("astProxyHost")) {
           $("astProxyHost").value =
             cfg.assistant.geminiProxyHost !== undefined ? cfg.assistant.geminiProxyHost : "smart-auto";
@@ -1055,6 +1135,7 @@
         if ($("astChime")) $("astChime").checked = cfg.assistant.chimeEnabled !== false;
         if ($("astSearch")) $("astSearch").checked = cfg.assistant.googleSearch === true;
         if ($("astEchoGuard")) $("astEchoGuard").checked = cfg.assistant.echoGuard !== false;
+        if ($("astFreeBargeIn")) $("astFreeBargeIn").checked = cfg.assistant.freeBargeIn === true;
         if ($("astQuietWhisper")) $("astQuietWhisper").checked = cfg.assistant.quietWhisperReply === true;
         if ($("astAgentMode")) $("astAgentMode").checked = cfg.assistant.agentMode !== false;
         if ($("astFollowUp")) $("astFollowUp").value = cfg.assistant.followUpSec ?? 4;
@@ -1127,19 +1208,31 @@
     }
   }
 
+  function sectionForControlId(id) {
+    if (id.startsWith("ring")) return "ledRing";
+    if (id.startsWith("scr") || id === "clockStyle" || id === "visualizerStyle" || id === "autoMusicVisualizer") return "ledScreen";
+    if (id === "eqPreset" || id === "bassBoost" || id === "micSensitivity" || id === "startupVolume") return "audio";
+    if (id === "locCity") return "location";
+    if (id.startsWith("act") || id.startsWith("remote") || id.startsWith("rotary")) return "input";
+    if (id.startsWith("ast")) return "assistant";
+    if (id.startsWith("wyo")) return "wyoming";
+    if (id.startsWith("ota")) return "ota";
+    return null;
+  }
+
   // Bind ring mode & route buttons
   document.querySelectorAll("#ringModes .seg").forEach((b) => {
     b.addEventListener("click", () => {
       document.querySelectorAll("#ringModes .seg").forEach((x) => x.classList.remove("active"));
       b.classList.add("active");
-      scheduleConfigPush();
+      scheduleConfigPush("ledRing");
     });
   });
   document.querySelectorAll("#audioRoutes .seg").forEach((b) => {
     b.addEventListener("click", () => {
       document.querySelectorAll("#audioRoutes .seg").forEach((x) => x.classList.remove("active"));
       b.classList.add("active");
-      scheduleConfigPush();
+      scheduleConfigPush("audio");
     });
   });
 
@@ -1156,7 +1249,7 @@
     if (!el) return;
     el.addEventListener("input", () => {
       if ($(lbl)) $(lbl).textContent = el.value;
-      scheduleConfigPush();
+      scheduleConfigPush(sectionForControlId(id));
     });
   });
 
@@ -1383,7 +1476,8 @@
       text.textContent = note;
       const btnDel = document.createElement("button");
       btnDel.className = "memory-note-del";
-      btnDel.innerHTML = "✕";
+      btnDel.setAttribute("aria-label", "Удалить");
+      btnDel.replaceChildren(createSpriteImg("close", "sp-ico sp-ico-btn"));
       btnDel.title = "Удалить";
       btnDel.addEventListener("click", () => {
         currentMemoryNotes.splice(idx, 1);
@@ -1438,9 +1532,9 @@
           const el = $("weatherTestResult");
           if (res && res.ok) {
             const cur = res.current || {};
-            const desc = `🌡 ${cur.tempC ?? cur.tempNum ?? "?"}°C, ${cur.condition || "Ясно"} (${res.city || ""})`;
-            if (el) el.textContent = desc;
-            showToast(desc);
+            const desc = `${cur.tempC ?? cur.tempNum ?? "?"}°C, ${cur.condition || "Ясно"} (${res.city || ""})`;
+            if (el) setSpriteText(el, "thermometer", desc);
+            showToast(desc, false, "thermometer");
           } else {
             if (el) el.textContent = "Погода недоступна";
             showToast("Погода недоступна", true);
@@ -1455,7 +1549,7 @@
       $("micSensitivity").addEventListener("input", () => {
         const val = parseInt($("micSensitivity").value, 10) || 85;
         if ($("lblMicSens")) $("lblMicSens").textContent = `${val}%`;
-        scheduleConfigPush();
+        scheduleConfigPush("audio");
       });
     }
   }
@@ -1463,14 +1557,14 @@
   [
     "ringColor", "ringSecColor", "ringAutoBrightness",
     "scrMode", "scrText", "scrColor", "scrAutoBri", "clockStyle", "visualizerStyle", "autoMusicVisualizer",
-    "eqPreset", "actShort", "actLong", "remoteShort", "remoteLong", "remoteDouble",
+    "eqPreset", "startupVolume", "actShort", "actLong", "remoteShort", "remoteLong", "remoteDouble",
     "remoteLeftLong", "remoteRightLong", "remoteBackLong", "remotePlayDouble",
     "rotaryInvert", "rotaryStep", "locCity",
     "wyoEn", "wyoAlways", "astEnabled", "astMode", "astVoice", "astModel",
-    "astPrompt", "astWakeEn", "astChime", "astQuickCommands", "astSearch", "astEchoGuard", "astQuietWhisper",
+    "astPrompt", "astWakeEn", "astChime", "astQuickCommands", "astSearch", "astEchoGuard", "astFreeBargeIn", "astQuietWhisper",
     "astFollowUp", "astMaxSess", "otaAutoCheck", "otaSyncBootanim", "otaRepo", "otaBranch"
   ].forEach((id) => {
-    if ($(id)) $(id).addEventListener("change", scheduleConfigPush);
+    if ($(id)) $(id).addEventListener("change", () => scheduleConfigPush(sectionForControlId(id)));
   });
 
   init10BandEq();
@@ -2086,11 +2180,13 @@
       if (progFill) progFill.style.width = ok ? "100%" : "0%";
       if (statusBox) {
         statusBox.className = "status-banner " + (ok ? "ok" : "err");
-        statusBox.textContent = ok
-          ? `✓ Приложение ${file.name} установлено${resp.output ? ": " + resp.output.trim() : ""}`
-          : `Ошибка установки: ${resp.output || resp.error || "HTTP " + xhr.status}`;
+        if (ok) {
+          setSpriteText(statusBox, "check", `Приложение ${file.name} установлено${resp.output ? ": " + resp.output.trim() : ""}`);
+        } else {
+          statusBox.textContent = `Ошибка установки: ${resp.output || resp.error || "HTTP " + xhr.status}`;
+        }
       }
-      showToast(ok ? `✓ ${file.name} установлено!` : "Не удалось установить APK", !ok);
+      showToast(ok ? `${file.name} установлено!` : "Не удалось установить APK", !ok, ok ? "check" : "cross");
       if (ok) loadApps();
     };
 
@@ -2181,9 +2277,32 @@
     });
   }
 
+  function stopHttpFallbackPoll() {
+    clearInterval(httpPollTimer);
+    httpPollTimer = null;
+  }
+
+  function startHttpFallbackPoll() {
+    if (httpPollTimer) return;
+    httpPollTimer = setInterval(async () => {
+      if (document.hidden) return;
+      if (ws && ws.readyState === 1 && (Date.now() - lastWsMsgAt) < 12000) {
+        stopHttpFallbackPoll();
+        return;
+      }
+      try {
+        const s = await api("/api/status");
+        setConn(true);
+        applyTelemetry(s, state === null);
+      } catch {}
+    }, 3500);
+  }
+
   function connectWs() {
     clearTimeout(wsReconnectTimer);
     wsReconnectTimer = null;
+    clearInterval(wsWatchdogTimer);
+    wsWatchdogTimer = null;
     if (ws) {
       ws.onopen = null;
       ws.onclose = null;
@@ -2197,16 +2316,30 @@
     const proto = location.protocol === "https:" ? "wss://" : "ws://";
     ws = new WebSocket(proto + location.host + "/ws");
     ws.binaryType = "arraybuffer";
+    ws.onopen = () => {
+      lastWsMsgAt = Date.now();
+      stopHttpFallbackPoll();
+    };
     ws.onerror = () => {
       try { ws?.close(); } catch {}
     };
     ws.onclose = () => {
       setConn(false);
+      startHttpFallbackPoll();
+      clearInterval(wsWatchdogTimer);
+      wsWatchdogTimer = null;
       if (!wsReconnectTimer) {
         wsReconnectTimer = setTimeout(connectWs, 2000);
       }
     };
+    wsWatchdogTimer = setInterval(() => {
+      if (!document.hidden && ws && ws.readyState === 1 && lastWsMsgAt > 0 && (Date.now() - lastWsMsgAt) > 35000) {
+        try { ws.close(); } catch {}
+      }
+    }, 10000);
     ws.onmessage = (ev) => {
+      lastWsMsgAt = Date.now();
+      stopHttpFallbackPoll();
       if (typeof ev.data === "string") {
         try {
           const msg = JSON.parse(ev.data);
@@ -2222,7 +2355,7 @@
             applyOtaState(msg.data, state?.firmwareVersion);
             if (msg.data?.state === "up_to_date" && msg.data?.progressPct === 100 && !msg.data?.updateAvailable && otaPendingRestart) {
               otaPendingRestart = false;
-              showToast("Прошивка обновлена до v" + (msg.data.installedVersion || "1.6.3"));
+              showToast("Прошивка обновлена до v" + (msg.data.installedVersion || "1.6.45"));
               if (state?.postOtaWizardPending && $("wizardModal")?.style.display !== "flex") {
                 openWizard(1);
               }
@@ -2251,7 +2384,7 @@
 
   async function runGeminiLiveTest(keyVal, modelVal, proxyVal, targetEl) {
     if (targetEl) {
-      targetEl.textContent = "⏳ Проверка связи с Gemini Live...";
+      setSpriteText(targetEl, "hourglass", "Проверка связи с Gemini Live...");
       if (targetEl.classList.contains("status-banner")) targetEl.className = "status-banner warn";
     }
     try {
@@ -2261,19 +2394,19 @@
         geminiProxyHost: proxyVal ?? "smart-auto"
       });
       if (r.ok) {
-        const msg = `✓ Связь работает (${r.latencyMs} мс)`;
+        const msg = `Связь работает (${r.latencyMs} мс)`;
         if (targetEl) {
-          targetEl.textContent = msg;
+          setSpriteText(targetEl, "check", msg);
           if (targetEl.classList.contains("status-banner")) targetEl.className = "status-banner ok";
         }
-        showToast(msg);
+        showToast(msg, false, "check");
       } else {
-        const err = `✗ Ошибка связи${r.code ? " (" + r.code + ")" : ""}: ${r.error || "нет ответа"}`;
+        const err = `Ошибка связи${r.code ? " (" + r.code + ")" : ""}: ${r.error || "нет ответа"}`;
         if (targetEl) {
-          targetEl.textContent = err;
+          setSpriteText(targetEl, "cross", err);
           if (targetEl.classList.contains("status-banner")) targetEl.className = "status-banner err";
         }
-        showToast(err, true);
+        showToast(err, true, "cross");
       }
       return r;
     } catch (e) {
@@ -2332,7 +2465,7 @@
   const wizWaveBars = new Float32Array(22);
   let wizAuroraMix = [56, 189, 248, 16, 185, 129];
 
-  function hexToRgb(hex) {
+  function hexToRgbTuple(hex) {
     const m = /^#?([0-9a-f]{6})$/i.exec((hex || "").trim());
     if (!m) return [0, 212, 255];
     const v = parseInt(m[1], 16);
@@ -2553,7 +2686,7 @@
     const cx = w / 2, cy = h / 2;
     const ringR = Math.min(w, h) * 0.36;
     const mode = $("wizRingMode")?.value || state?.config?.ledRing?.mode || "music";
-    const rgb = hexToRgb($("wizRingColor")?.value || state?.config?.ledRing?.color || "#00d4ff");
+    const rgb = hexToRgbTuple($("wizRingColor")?.value || state?.config?.ledRing?.color || "#00d4ff");
     const px = Array.isArray(state?.hardware?.ringPixels) ? state.hardware.ringPixels : [];
     const hasHw = px.length === 24 && px.some((p) => (p[0] + p[1] + p[2]) > 18);
 
@@ -2700,7 +2833,7 @@
     const ast = d.assistant || {};
     const ww = ast.wakeWord || {};
     const m = d.music || {};
-    const fw = d.firmwareVersion || "1.6.3";
+    const fw = d.firmwareVersion || "1.6.45";
 
     if ($("wizFwBadge")) {
       $("wizFwBadge").textContent = `v${fw}`;
@@ -2712,7 +2845,7 @@
       $("wizOtaBadge").textContent = `OTA v${postVer}`;
       $("wizOtaBanner").style.display = postOta ? "block" : "none";
       if (postOta) {
-        $("wizOtaBanner").textContent = `✨ Обновление до OpenStation Max v${postVer} успешно установлено! Просмотрите новые возможности: активный ADB Агент, обновлённая Алиса и 24-LED визуализация.`;
+        setSpriteText($("wizOtaBanner"), "sparkle", `Обновление до OpenStation Max v${postVer} успешно установлено! Просмотрите новые возможности: активный ADB Агент, обновлённая Алиса и 24-LED визуализация.`);
       }
     }
     if ($("sysAutoInfo")) {
@@ -2785,27 +2918,32 @@
     }
     if ($("wizNetBanner")) {
       const dnsLabel = dnsMode === "hostname" && dnsHost ? `DNS: ${dnsHost}` : dnsMode === "off" ? "Защищённый DNS: выкл." : "DNS: авто";
-      $("wizNetBanner").textContent = `✓ Автономный режим · IP: ${d.ip || "local"} · ${dnsLabel}`;
+      setSpriteText($("wizNetBanner"), "check", `Автономный режим · IP: ${d.ip || "local"} · ${dnsLabel}`);
     }
 
     const ota = d.ota || {};
     if ($("wizOtaLiveText")) {
       let otaMsg = `Текущая версия: v${fw} · Нажмите «Проверить обновления».`;
       let otaCls = "status-banner";
+      let otaSprite = "";
       if (ota.busy) {
-        otaMsg = `⏳ ${ota.progressText || "Загрузка обновления..."} (${ota.progressPct || 0}%)`;
+        otaMsg = `${ota.progressText || "Загрузка обновления..."} (${ota.progressPct || 0}%)`;
         otaCls = "status-banner warn";
+        otaSprite = "hourglass";
       } else if (ota.updateAvailable && ota.latestVersion) {
-        otaMsg = `⬇ Доступна новая версия v${ota.latestVersion}${ota.changelog ? ": " + ota.changelog : ""}`;
+        otaMsg = `Доступна новая версия v${ota.latestVersion}${ota.changelog ? ": " + ota.changelog : ""}`;
         otaCls = "status-banner live";
+        otaSprite = "download";
       } else if (ota.error) {
-        otaMsg = `⚠ ${ota.error}`;
+        otaMsg = `${ota.error}`;
         otaCls = "status-banner warn";
+        otaSprite = "warn";
       } else if (ota.state === "up_to_date") {
-        otaMsg = `✓ Установлена актуальная версия OpenStation Max v${fw}`;
+        otaMsg = `Установлена актуальная версия OpenStation Max v${fw}`;
         otaCls = "status-banner ok";
+        otaSprite = "check";
       }
-      $("wizOtaLiveText").textContent = otaMsg;
+      setSpriteText($("wizOtaLiveText"), otaSprite, otaMsg);
       $("wizOtaLiveText").className = otaCls;
     }
     if ($("btnWizOtaInstall")) {
@@ -2817,7 +2955,7 @@
 
     if ($("wizMusicBanner")) {
       if (m.hasAuth) {
-        $("wizMusicBanner").textContent = `✓ Яндекс Музыка: @${m.userLogin || "OK"}${m.hasPlus ? " · Плюс" : ""}`;
+        setSpriteText($("wizMusicBanner"), "check", `Яндекс Музыка: @${m.userLogin || "OK"}${m.hasPlus ? " · Плюс" : ""}`);
         $("wizMusicBanner").className = "status-banner ok";
       } else {
         $("wizMusicBanner").textContent = "Аккаунт Яндекс Музыки не подключён — выполните вход по QR-коду на экране станции (ТВ).";
@@ -2843,11 +2981,11 @@
         { ok: agentOn, txt: agentOn ? "Агент ADB активен по стоку" : "Агент ADB выключен (опц.)" },
         { ok: !!m.hasAuth, txt: m.hasAuth ? `Яндекс Музыка: @${m.userLogin || "OK"}` : "Яндекс Музыка: без входа (опц.)" }
       ];
-      // textContent: userLogin comes from the music account and must not be parsed as HTML
+      // textContent via setSpriteText: userLogin comes from the music account and must not be parsed as HTML
       $("wizChecklist").replaceChildren(...checks.map((c) => {
         const el = document.createElement("div");
         el.className = `wiz-check-item ${c.ok ? "ok" : "warn"}`;
-        el.textContent = `${c.ok ? "✓" : "•"} ${c.txt}`;
+        setSpriteText(el, c.ok ? "check" : "dot_idle", c.txt);
         return el;
       }));
     }
@@ -3249,7 +3387,7 @@
     });
   }
   async function triggerOtaInstall(force) {
-    const ver = state?.ota?.latestVersion || state?.firmwareVersion || "1.5.0";
+    const ver = state?.ota?.latestVersion || state?.firmwareVersion || "1.6.45";
     const msg = force
       ? `Скачать и переустановить OpenStation Max v${ver}? Все ваши ключи и настройки сохранятся.`
       : `Установить обновление OpenStation Max v${ver}? Все ваши ключи и настройки сохранятся.`;
@@ -3457,7 +3595,7 @@
       const del = document.createElement("button");
       del.className = "icon-btn";
       del.setAttribute("aria-label", `Удалить будильник ${a.time}`);
-      del.textContent = "✕";
+      del.replaceChildren(createSpriteImg("close", "sp-ico sp-ico-btn"));
       del.addEventListener("click", () => saveAlarms(alarmsCache.filter((_, i) => i !== idx), "Будильник удалён"));
       row(a.enabled ? "" : "off", a.time || "--:--",
         `Будильник · ${daysLabel(a.days)} · ${SOUND_RU[a.sound] || "Моя волна"}${a.label ? " · " + a.label : ""}`, [sw, del]);
@@ -3948,513 +4086,3 @@
   init();
 })();
 
-/* ===================== PLUGIN MARKETPLACE CONTROLLER ===================== */
-(() => {
-  const $ = (id) => document.getElementById(id);
-  const tabEl = $("tab-plugins");
-  if (!tabEl) return;
-
-  let dataState = null;
-  let activeCat = "all";
-  let searchQuery = "";
-  let currentModalPluginId = "";
-
-  const esc = (s) => String(s ?? "")
-    .replace(/&/g, "&amp;")
-    .replace(/</g, "&lt;")
-    .replace(/>/g, "&gt;")
-    .replace(/"/g, "&quot;");
-
-  async function reqJson(url, method = "GET", body = null) {
-    const opts = { method, headers: {} };
-    if (body !== null) {
-      opts.headers["Content-Type"] = "application/json";
-      opts.body = JSON.stringify(body);
-    }
-    const r = await fetch(url, opts);
-    let j = null;
-    try { j = await r.json(); } catch {}
-    if (!r.ok || (j && j.ok === false)) {
-      throw new Error((j && (j.error || j.message)) || ("HTTP " + r.status));
-    }
-    return j || {};
-  }
-
-  function toast(msg, isErr = false) {
-    const t = $("toast");
-    if (!t) return;
-    t.textContent = msg;
-    t.className = "toast show" + (isErr ? " err" : "");
-    setTimeout(() => t.classList.remove("show"), 2600);
-  }
-
-  function matchesFilter(item, isInstalledSection) {
-    if (activeCat === "installed" && !item.installed) return false;
-    if (activeCat !== "all" && activeCat !== "installed" && (item.category || "Утилиты") !== activeCat) return false;
-    if (searchQuery) {
-      const hay = [item.id, item.name, item.author, item.category, item.description, ...(item.tools || [])]
-        .join(" ").toLowerCase();
-      if (!hay.includes(searchQuery)) return false;
-    }
-    if (isInstalledSection && !item.installed) return false;
-    return true;
-  }
-
-  function buildCard(item, installedMap) {
-    const inst = item.installed ? (installedMap.get(item.id) || item) : null;
-    const enabled = Boolean(inst && inst.enabled);
-    const card = document.createElement("div");
-    card.className = "pl-card" + (enabled ? " enabled" : "");
-
-    const tools = (inst?.tools || item.tools || []).slice(0, 3);
-    const verLabel = inst
-      ? ("v" + (inst.version || item.version || "1.0.0") + (item.updateAvailable ? (" → v" + item.version) : ""))
-      : ("v" + (item.version || "1.0.0"));
-
-    card.innerHTML = `
-      <div>
-        <div class="pl-card-head">
-          <div class="pl-card-id">
-            <div class="pl-ico">${esc(item.icon || "🧩")}</div>
-            <div style="min-width:0;">
-              <div class="pl-name">${esc(item.name || item.id)}</div>
-              <div class="pl-meta">${esc(item.author || "Community")} · ${esc(item.category || "Утилиты")} · ${esc(verLabel)}</div>
-            </div>
-          </div>
-          ${inst ? `
-            <label class="pl-switch" title="${enabled ? "Выключить" : "Включить"}">
-              <input type="checkbox" class="js-pl-toggle" ${enabled ? "checked" : ""} />
-              <span class="pl-slider"></span>
-            </label>
-          ` : ""}
-        </div>
-        <p class="pl-desc" style="margin-top:10px;">${esc(item.description || "")}</p>
-        <div class="pl-tags" style="margin-top:10px;">
-          ${inst ? `<span class="pl-tag">${enabled ? "Включён" : "Выключен"}</span>` : `<span class="pl-tag">Доступен</span>`}
-          ${tools.map((t) => `<span class="pl-tag tool">${esc(t)}</span>`).join("")}
-          ${inst && inst.lastError ? `<span class="pl-tag err" title="${esc(inst.lastError)}">Ошибка</span>` : ""}
-        </div>
-      </div>
-      <div class="pl-card-foot">
-        <div class="btn-row" style="margin-top:0; gap:6px; width:100%; justify-content:flex-end;">
-          ${!inst ? `<button class="btn btn-sm btn-accent js-pl-install" type="button">Установить</button>` : ""}
-          ${inst && item.updateAvailable ? `<button class="btn btn-sm btn-accent js-pl-update" type="button">Обновить</button>` : ""}
-          ${inst ? `<button class="btn btn-sm js-pl-open" type="button">⚙ Настроить / Запуск</button>` : ""}
-        </div>
-      </div>
-    `;
-
-    card.querySelector(".js-pl-install")?.addEventListener("click", async (e) => {
-      e.target.disabled = true;
-      try {
-        await reqJson("/api/plugins/install", "POST", { id: item.id });
-        toast("Плагин «" + (item.name || item.id) + "» установлен и включён");
-        await refresh(false);
-      } catch (err) {
-        toast(err.message, true);
-      } finally {
-        e.target.disabled = false;
-      }
-    });
-
-    card.querySelector(".js-pl-update")?.addEventListener("click", async (e) => {
-      e.target.disabled = true;
-      try {
-        await reqJson("/api/plugins/install", "POST", { id: item.id });
-        toast("Плагин обновлён");
-        await refresh(false);
-      } catch (err) {
-        toast(err.message, true);
-      } finally {
-        e.target.disabled = false;
-      }
-    });
-
-    card.querySelector(".js-pl-toggle")?.addEventListener("change", async (e) => {
-      const nextState = e.target.checked;
-      e.target.disabled = true;
-      try {
-        await reqJson("/api/plugins/toggle", "POST", { id: item.id, enabled: nextState });
-        toast((item.name || item.id) + (nextState ? ": включён" : ": выключен"));
-        await refresh(false);
-      } catch (err) {
-        e.target.checked = !nextState;
-        toast(err.message, true);
-      } finally {
-        e.target.disabled = false;
-      }
-    });
-
-    card.querySelector(".js-pl-open")?.addEventListener("click", () => openDetailModal(inst));
-    return card;
-  }
-
-  function render() {
-    if (!dataState) return;
-    const installedList = Array.isArray(dataState.installed) ? dataState.installed : [];
-    const catalogList = Array.isArray(dataState.catalog) ? dataState.catalog : [];
-    const installedMap = new Map(installedList.map((p) => [p.id, p]));
-
-    if ($("plStatsLine")) {
-      $("plStatsLine").textContent =
-        `Установлено: ${dataState.installedCount || 0} · Включено: ${dataState.enabledCount || 0} · В каталоге: ${dataState.catalogCount || 0}`;
-    }
-
-    const banner = $("pluginCatalogBanner");
-    if (banner) {
-      if (dataState.catalogError) {
-        banner.style.display = "block";
-        banner.className = "status-banner warn";
-        banner.textContent = "Каталог GitHub временно недоступен (" + dataState.catalogError + "). Используйте локальный кэш или установку по URL / JSON.";
-      } else {
-        banner.style.display = "none";
-      }
-    }
-
-    const instSec = $("pluginInstalledSection");
-    const instGrid = $("pluginInstalledGrid");
-    if (instSec && instGrid) {
-      instGrid.replaceChildren();
-      const filteredInst = installedList.filter((p) => matchesFilter(p, true));
-      instSec.style.display = filteredInst.length ? "block" : "none";
-      filteredInst.forEach((p) => instGrid.appendChild(buildCard(p, installedMap)));
-    }
-
-    const catGrid = $("pluginCatalogGrid");
-    if (catGrid) {
-      catGrid.replaceChildren();
-      const filteredCat = catalogList.filter((p) => matchesFilter(p, false));
-      if (!filteredCat.length) {
-        const empty = document.createElement("div");
-        empty.className = "card";
-        empty.innerHTML = `<p class="hint" style="margin:0;">Нет плагинов по выбранному фильтру. Нажмите «↻ Обновить каталог» или установите плагин по URL / JSON.</p>`;
-        catGrid.appendChild(empty);
-      } else {
-        filteredCat.forEach((p) => catGrid.appendChild(buildCard(p, installedMap)));
-      }
-    }
-
-    if (currentModalPluginId && $("pluginDetailModal")?.style.display === "flex") {
-      const updated = installedMap.get(currentModalPluginId);
-      if (updated) bindDetailModal(updated);
-    }
-  }
-
-  function bindDetailModal(pl) {
-    currentModalPluginId = pl.id;
-    $("plModalTitle").textContent = (pl.icon ? pl.icon + " " : "") + (pl.name || pl.id);
-    $("plModalBadge").textContent = "v" + (pl.version || "1.0.0");
-    $("plModalSub").textContent = `ID: ${pl.id} · Автор: ${pl.author || "Community"} · Категория: ${pl.category || "Утилиты"}`;
-    $("plModalDesc").textContent = pl.description || "";
-    $("plModalEnabledSwitch").checked = Boolean(pl.enabled);
-
-    const toolsRow = $("plModalToolsRow");
-    toolsRow.replaceChildren();
-    (pl.tools || []).forEach((t) => {
-      const span = document.createElement("span");
-      span.className = "pl-tag tool";
-      span.textContent = "Голос: " + t;
-      toolsRow.appendChild(span);
-    });
-
-    const settingsBox = $("plModalSettingsBox");
-    settingsBox.replaceChildren();
-    const schema = Array.isArray(pl.settingsSchema) ? pl.settingsSchema : [];
-    const curSettings = pl.settings || {};
-    $("btnPlSaveSettings").style.display = schema.length ? "inline-flex" : "none";
-    if (schema.length) {
-      const h = document.createElement("h4");
-      h.style.margin = "0 0 8px";
-      h.textContent = "Настройки";
-      settingsBox.appendChild(h);
-      schema.forEach((f) => {
-        const row = document.createElement("div");
-        row.className = f.type === "bool" ? "form-row toggle-row" : "form-row";
-        const lbl = document.createElement("label");
-        lbl.textContent = f.label || f.key;
-        row.appendChild(lbl);
-
-        const val = curSettings[f.key] ?? f.default ?? "";
-        let inp;
-        if (f.type === "select" && Array.isArray(f.options)) {
-          inp = document.createElement("select");
-          f.options.forEach((opt) => {
-            const o = document.createElement("option");
-            o.value = opt;
-            o.textContent = opt;
-            if (String(val) === String(opt)) o.selected = true;
-            inp.appendChild(o);
-          });
-        } else if (f.type === "bool") {
-          inp = document.createElement("input");
-          inp.type = "checkbox";
-          inp.checked = Boolean(val);
-        } else {
-          inp = document.createElement("input");
-          inp.type = f.type === "secret" ? "password" : (f.type === "number" ? "number" : "text");
-          inp.value = f.type === "secret" ? "" : String(val);
-          inp.placeholder = f.type === "secret" && val ? "Сохранён (оставьте пустым чтобы не менять)" : (f.placeholder || "");
-        }
-        inp.dataset.plSettingKey = f.key;
-        inp.dataset.plSettingType = f.type || "string";
-        row.appendChild(inp);
-        if (f.help) {
-          const hp = document.createElement("div");
-          hp.className = "hint";
-          hp.textContent = f.help;
-          row.appendChild(hp);
-        }
-        settingsBox.appendChild(row);
-      });
-    }
-
-    const actBox = $("plModalActionsBox");
-    actBox.replaceChildren();
-    const actions = Array.isArray(pl.actions) ? pl.actions : [];
-    if (actions.length) {
-      const h = document.createElement("h4");
-      h.style.margin = "0 0 8px";
-      h.textContent = "Действия и проверка";
-      actBox.appendChild(h);
-      actions.forEach((a) => {
-        const wrap = document.createElement("div");
-        wrap.className = "btn-row";
-        wrap.style.marginTop = "6px";
-        const argInputs = [];
-        (a.inputs || []).forEach((ai) => {
-          const inp = document.createElement("input");
-          inp.type = "text";
-          inp.placeholder = ai.label || ai.key;
-          inp.value = ai.default || "";
-          inp.style.flex = "1 1 160px";
-          inp.dataset.actArg = ai.key;
-          wrap.appendChild(inp);
-          argInputs.push(inp);
-        });
-        const btn = document.createElement("button");
-        btn.type = "button";
-        btn.className = "btn btn-sm btn-accent";
-        btn.textContent = a.label || a.id;
-        btn.addEventListener("click", async () => {
-          btn.disabled = true;
-          const resEl = $("plModalResult");
-          resEl.style.display = "block";
-          resEl.textContent = "Выполняю...";
-          try {
-            const args = {};
-            argInputs.forEach((el) => { args[el.dataset.actArg] = el.value; });
-            const out = await reqJson("/api/plugins/run", "POST", { id: pl.id, actionId: a.id, args });
-            resEl.textContent = JSON.stringify(out, null, 2);
-          } catch (err) {
-            resEl.textContent = "Ошибка: " + err.message;
-          } finally {
-            btn.disabled = false;
-          }
-        });
-        wrap.appendChild(btn);
-        actBox.appendChild(wrap);
-      });
-    }
-  }
-
-  function openDetailModal(pl) {
-    if (!pl) return;
-    $("plModalResult").style.display = "none";
-    $("plModalResult").textContent = "";
-    bindDetailModal(pl);
-    $("pluginDetailModal").style.display = "flex";
-  }
-
-  async function refresh(force = false) {
-    try {
-      dataState = await reqJson("/api/plugins" + (force ? "?refresh=1" : ""));
-      render();
-    } catch (err) {
-      toast("Ошибка загрузки плагинов: " + err.message, true);
-    }
-  }
-
-  $("btnPluginsRefresh")?.addEventListener("click", async () => {
-    await refresh(true);
-    toast("Каталог плагинов обновлён");
-  });
-
-  $("pluginSearchInput")?.addEventListener("input", (e) => {
-    searchQuery = e.target.value.trim().toLowerCase();
-    render();
-  });
-
-  $("pluginFilterChips")?.addEventListener("click", (e) => {
-    const btn = e.target.closest("[data-plcat]");
-    if (!btn) return;
-    activeCat = btn.dataset.plcat;
-    $("pluginFilterChips").querySelectorAll(".seg").forEach((b) => b.classList.toggle("active", b === btn));
-    render();
-  });
-
-  $("btnPlDetailClose")?.addEventListener("click", () => { $("pluginDetailModal").style.display = "none"; });
-  $("btnPlDetailCloseFoot")?.addEventListener("click", () => { $("pluginDetailModal").style.display = "none"; });
-
-  $("plModalEnabledSwitch")?.addEventListener("change", async (e) => {
-    if (!currentModalPluginId) return;
-    const nextState = e.target.checked;
-    try {
-      await reqJson("/api/plugins/toggle", "POST", { id: currentModalPluginId, enabled: nextState });
-      toast(nextState ? "Плагин включён" : "Плагин выключен");
-      await refresh(false);
-    } catch (err) {
-      e.target.checked = !nextState;
-      toast(err.message, true);
-    }
-  });
-
-  $("btnPlSaveSettings")?.addEventListener("click", async () => {
-    if (!currentModalPluginId) return;
-    const settings = {};
-    $("plModalSettingsBox").querySelectorAll("[data-pl-setting-key]").forEach((el) => {
-      const k = el.dataset.plSettingKey;
-      const t = el.dataset.plSettingType;
-      if (t === "bool") settings[k] = el.checked;
-      else if (t === "number") settings[k] = Number(el.value || 0);
-      else settings[k] = el.value;
-    });
-    try {
-      await reqJson("/api/plugins/settings", "POST", { id: currentModalPluginId, settings });
-      toast("Настройки плагина сохранены");
-      await refresh(false);
-    } catch (err) {
-      toast(err.message, true);
-    }
-  });
-
-  $("btnPlUninstall")?.addEventListener("click", async () => {
-    if (!currentModalPluginId) return;
-    if (!confirm("Удалить плагин " + currentModalPluginId + "?")) return;
-    try {
-      await reqJson("/api/plugins/uninstall", "POST", { id: currentModalPluginId });
-      $("pluginDetailModal").style.display = "none";
-      toast("Плагин удалён");
-      await refresh(false);
-    } catch (err) {
-      toast(err.message, true);
-    }
-  });
-
-  function openPublishModal(mode = "install") {
-    $("plPubBanner").style.display = "none";
-    $("pluginPublishModal").style.display = "flex";
-    const isPub = mode === "publish";
-    $("plPubInstallPane").style.display = isPub ? "none" : "block";
-    $("plPubCreatePane").style.display = isPub ? "block" : "none";
-    $("plPubModeTabs").querySelectorAll(".seg").forEach((b) => b.classList.toggle("active", b.dataset.plpub === mode));
-  }
-
-  $("btnPluginCustomOpen")?.addEventListener("click", () => openPublishModal("install"));
-  $("btnPluginSubmitOpen")?.addEventListener("click", () => openPublishModal("publish"));
-  $("btnPlPubClose")?.addEventListener("click", () => { $("pluginPublishModal").style.display = "none"; });
-  $("btnPlPubCloseFoot")?.addEventListener("click", () => { $("pluginPublishModal").style.display = "none"; });
-  $("plPubModeTabs")?.addEventListener("click", (e) => {
-    const b = e.target.closest("[data-plpub]");
-    if (b) openPublishModal(b.dataset.plpub);
-  });
-
-  $("btnPlInstallUrl")?.addEventListener("click", async () => {
-    const url = ($("plCustomUrlInput")?.value || "").trim();
-    if (!url) return toast("Введите URL файла plugin.json", true);
-    try {
-      const r = await reqJson("/api/plugins/install", "POST", { url });
-      toast("Установлен плагин: " + (r.id || url));
-      $("pluginPublishModal").style.display = "none";
-      await refresh(false);
-    } catch (err) {
-      toast(err.message, true);
-    }
-  });
-
-  $("btnPlInstallJson")?.addEventListener("click", async () => {
-    const raw = ($("plCustomJsonInput")?.value || "").trim();
-    if (!raw) return toast("Вставьте JSON манифест", true);
-    let manifest;
-    try { manifest = JSON.parse(raw); } catch { return toast("Некорректный JSON", true); }
-    try {
-      const r = await reqJson("/api/plugins/install", "POST", { manifest });
-      toast("Установлен плагин: " + (r.id || "ok"));
-      $("pluginPublishModal").style.display = "none";
-      await refresh(false);
-    } catch (err) {
-      toast(err.message, true);
-    }
-  });
-
-  function buildGeneratedManifest() {
-    const id = ($("plGenId")?.value || "my-plugin").trim().toLowerCase().replace(/[^a-z0-9_-]/g, "-");
-    const name = ($("plGenName")?.value || "Мой плагин").trim();
-    const author = ($("plGenAuthor")?.value || "Community").trim();
-    const category = $("plGenCat")?.value || "Утилиты";
-    const tool = ($("plGenTool")?.value || "plugin_custom_hook").trim().toLowerCase().replace(/[^a-z0-9_]/g, "_");
-    const url = ($("plGenUrl")?.value || "https://httpbin.org/get?q={{args.query}}").trim();
-    const desc = ($("plGenDesc")?.value || "Пользовательский плагин для OpenStation Max").trim();
-    return {
-      schemaVersion: 1,
-      id,
-      name,
-      version: "1.0.0",
-      author,
-      category,
-      icon: "🧩",
-      description: desc,
-      homepage: "https://github.com/Olegu621/OPENSTATION/tree/main/plugins/" + id,
-      tools: [
-        {
-          name: tool,
-          description: desc,
-          parameters: { query: { type: "STRING", description: "Запрос или параметр" } },
-          required: [],
-          runner: { type: "http", method: "GET", url, timeoutMs: 7000 }
-        }
-      ],
-      actions: [
-        { id: "run", label: "Проверить", runner: { type: "http", method: "GET", url, timeoutMs: 7000 } }
-      ]
-    };
-  }
-
-  $("btnPlGenBuild")?.addEventListener("click", () => {
-    const txt = JSON.stringify(buildGeneratedManifest(), null, 2);
-    $("plGenOutput").value = txt;
-    const gh = $("btnPlGenGithubIssue");
-    if (gh) {
-      const mf = buildGeneratedManifest();
-      const body = "### Данные плагина\n- **ID:** `" + mf.id + "`\n- **Категория:** " + mf.category +
-        "\n- **Описание:** " + mf.description + "\n\n```json\n" + txt + "\n```\n";
-      gh.href = "https://github.com/Olegu621/OPENSTATION/issues/new?title=" +
-        encodeURIComponent("[Plugin] " + mf.name) + "&body=" + encodeURIComponent(body);
-    }
-  });
-
-  $("btnPlGenTestInstall")?.addEventListener("click", async () => {
-    const mf = buildGeneratedManifest();
-    $("plGenOutput").value = JSON.stringify(mf, null, 2);
-    try {
-      await reqJson("/api/plugins/install", "POST", { manifest: mf });
-      toast("Плагин «" + mf.name + "» установлен локально для теста");
-      await refresh(false);
-    } catch (err) {
-      toast(err.message, true);
-    }
-  });
-
-  $("btnPlGenDownload")?.addEventListener("click", () => {
-    const txt = $("plGenOutput")?.value || JSON.stringify(buildGeneratedManifest(), null, 2);
-    $("plGenOutput").value = txt;
-    const blob = new Blob([txt + "\n"], { type: "application/json" });
-    const a = document.createElement("a");
-    a.href = URL.createObjectURL(blob);
-    a.download = "plugin.json";
-    a.click();
-    setTimeout(() => URL.revokeObjectURL(a.href), 1000);
-  });
-
-  window.osPlugins = { refresh };
-  if (tabEl.classList.contains("active")) refresh(true);
-})();

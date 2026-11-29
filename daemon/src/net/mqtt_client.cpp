@@ -128,7 +128,7 @@ bool MqttClient::connect_broker(const MqttConfig& c) {
         return false;
     }
 
-    int fd = socket(res->ai_family, res->ai_socktype, res->ai_protocol);
+    int fd = socket(res->ai_family, res->ai_socktype | SOCK_CLOEXEC, res->ai_protocol);
     if (fd < 0) {
         freeaddrinfo(res);
         return false;

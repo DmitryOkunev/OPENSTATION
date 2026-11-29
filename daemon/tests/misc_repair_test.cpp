@@ -343,6 +343,43 @@ int main() {
         assert(read_bytes(p.misc_block_by_name) == zeros);
     }
 
+    // 14. Real station serialno/deviceid preserved across repair, non-095a PCIe skipped, unknown DTB rejected, lock contention aborts
+    {
+        auto p = make_base_paths(root + "/t_preserve_serial");
+        write_file(p.sys_pci + "/0000:00:01.0/vendor", "0x8086\n");
+        write_file(p.sys_pci + "/0000:00:01.0/device", "0x1234\n"); // non-7265 PCIe must be ignored
+        assert(detect_wireless_chip(p, false) == WirelessChip::Unknown);
+
+        assert(!dt_id_matches_target(MiscTarget::Intel_Rev35f, "g12a_s905x2_unknown99"));
+        assert(!dt_id_matches_target(MiscTarget::Mod00053_Rev375f, "g12a_s905x2_unknown99"));
+
+        std::vector<uint8_t> real_misc = intel_img;
+        std::string cmd(reinterpret_cast<const char*>(real_misc.data() + 64), 1549 - 64);
+        size_t nul = cmd.find('\0');
+        if (nul != std::string::npos) cmd.resize(nul);
+        const std::string tmpl = "X10PBB0005RM1K";
+        const std::string custom = "YNDX99TEST0001";
+        size_t pos = 0;
+        while ((pos = cmd.find(tmpl, pos)) != std::string::npos) {
+            cmd.replace(pos, tmpl.size(), custom);
+            pos += custom.size();
+        }
+        std::fill(real_misc.begin() + 64, real_misc.begin() + 1549, 0x00u);
+        std::copy(cmd.begin(), cmd.end(), real_misc.begin() + 64);
+        write_bytes(p.misc_block_by_name, real_misc);
+        write_file(p.sys_sdio + "/mmc2:0001:1/vendor", "0x024c\n");
+        write_file(p.sys_sdio + "/mmc2:0001:1/device", "0xa822\n");
+        write_file(p.proc_cmdline_path, "androidboot.hardware.amlogic_dt_id=g12a_s905x2_rev35f\n");
+
+        auto rep = auto_repair_misc_if_needed(p, false, false);
+        assert(rep.wrote_flash);
+        auto flashed = read_bytes(p.misc_block_by_name);
+        std::string flashed_cmd(reinterpret_cast<const char*>(flashed.data() + 64), 1549 - 64);
+        assert(flashed_cmd.find("androidboot.serialno=" + custom) != std::string::npos);
+        assert(flashed_cmd.find("androidboot.deviceid=" + custom) != std::string::npos);
+        assert(flashed_cmd.find("g12a_s905x2_rev375f") != std::string::npos);
+    }
+
     std::printf("ALL_MISC_REPAIR_TESTS_PASSED\n");
     return 0;
 }

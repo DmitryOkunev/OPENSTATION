@@ -1,7 +1,7 @@
 {
   "schema": 1,
-  "catalogVersion": "2026.11.1",
-  "generatedAt": "2026-11-13T00:33:13Z",
+  "catalogVersion": "2026.11.2",
+  "generatedAt": "2026-11-28T19:00:00Z",
   "apps": [
     {
       "id": "portal_connect",
@@ -180,6 +180,22 @@
       "accentColor": "#38BDF8"
     },
     {
+      "id": "hdrezka",
+      "name": "HDRezka",
+      "package": "com.raccoon.hdrezkav2",
+      "versionName": "0.4.3",
+      "versionCode": 1,
+      "category": "Кинотеатры",
+      "description": "Неофициальный клиент HDRezka с каталогом фильмов и сериалов, выбором качества, историей и поддержкой Android TV.",
+      "changelog": "Версия v0.4.3 с поддержкой Android TV.",
+      "iconUrl": "https://raw.githubusercontent.com/Olegu621/openstation-market-apps/main/icons/com.raccoon.hdrezkav2_1.png",
+      "downloadUrl": "https://github.com/Olegu621/openstation-market-apps/releases/download/apps-v1/hdrezka-com.raccoon.hdrezkav2-v0.4.3-c1.apk",
+      "sha256": "dd8b712a22ff37bec80459af27ae4d5814f100563228ed847838d8bec1b84755",
+      "sizeBytes": 15334825,
+      "minSdk": 24,
+      "accentColor": "#FF6A00"
+    },
+    {
       "id": "kinopub",
       "name": "Kinopub",
       "package": "com.kinopub",
@@ -258,6 +274,22 @@
       "sizeBytes": 7951732,
       "minSdk": 23,
       "accentColor": "#FB7185"
+    },
+    {
+      "id": "narezka_tv",
+      "name": "NArezka TV",
+      "package": "dev.narezkatv.app",
+      "versionName": "0.6.10",
+      "versionCode": 23,
+      "category": "Кинотеатры",
+      "description": "Лёгкий нативный Android TV клиент HDRezka под пульт ДУ: выбор зеркал, продолжение просмотра, озвучки и Watch Next.",
+      "changelog": "Версия v0.6.10 для Android TV и приставок.",
+      "iconUrl": "https://raw.githubusercontent.com/Olegu621/openstation-market-apps/main/icons/dev.narezkatv.app_23.png",
+      "downloadUrl": "https://github.com/Olegu621/openstation-market-apps/releases/download/apps-v1/narezka_tv-dev.narezkatv.app-v0.6.10-c23.apk",
+      "sha256": "e8e0bc19e20d73c9f7cbca3fceed901e582760637711de601f7ee07cd1515c64",
+      "sizeBytes": 5044618,
+      "minSdk": 24,
+      "accentColor": "#EF4444"
     },
     {
       "id": "num",

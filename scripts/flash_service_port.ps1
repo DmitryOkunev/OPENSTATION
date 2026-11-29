@@ -244,6 +244,8 @@ function Resolve-RomReleaseZipDownload {
 
     $dlUrl = $null
     $fileName = $ExpectedFileName
+    $resolvedSha256 = $null
+    $resolvedSize = $null
     $apiHeaders = @{ "User-Agent" = "OpenStationMax-Flasher" }
 
     try {
@@ -253,6 +255,12 @@ function Resolve-RomReleaseZipDownload {
                 if ($asset.name -like "OpenStationMax-ROM-*.zip") {
                     $dlUrl = [string]$asset.browser_download_url
                     $fileName = [string]$asset.name
+                    if ($asset.PSObject.Properties.Name -contains "digest" -and [string]$asset.digest -match '^sha256:([0-9a-fA-F]{64})$') {
+                        $resolvedSha256 = $Matches[1].ToLowerInvariant()
+                    }
+                    if ($asset.PSObject.Properties.Name -contains "size" -and $asset.size) {
+                        $resolvedSize = [int64]$asset.size
+                    }
                     break
                 }
             }
@@ -261,8 +269,11 @@ function Resolve-RomReleaseZipDownload {
     } catch {}
 
     if (-not $dlUrl) {
-        if (-not $fileName) { $fileName = "OpenStationMax-ROM-v1.2.0.zip" }
+        if (-not $fileName) { $fileName = "OpenStationMax-ROM-v1.6.47.zip" }
         $dlUrl = "https://github.com/$Repo/releases/latest/download/$fileName"
+    }
+    if (-not $resolvedSha256 -and $ExpectedSha256 -and ($fileName -eq $ExpectedFileName)) {
+        $resolvedSha256 = $ExpectedSha256.ToLowerInvariant()
     }
 
     $finalPath = Join-Path $DestDir $fileName
@@ -298,12 +309,20 @@ function Resolve-RomReleaseZipDownload {
         throw "Не удалось скачать архив прошивки ($dlUrl): $($_.Exception.Message). Поместите OpenStationMax-ROM-*.zip в папку dist\ или соберите образы командой .\scripts\build_service_images.ps1"
     }
 
-    if ($ExpectedSha256 -and ($fileName -eq $ExpectedFileName)) {
+    if ($resolvedSize -and ((Get-Item $partPath).Length -ne $resolvedSize)) {
+        $gotSz = (Get-Item $partPath).Length
+        Remove-Item -Force $partPath -ErrorAction SilentlyContinue
+        throw "Размер скачанного архива $fileName не совпал ($gotSz != $resolvedSize)."
+    }
+    if ($resolvedSha256) {
         $got = (Get-FileHash -Path $partPath -Algorithm SHA256).Hash.ToLowerInvariant()
-        if ($got -ne $ExpectedSha256.ToLowerInvariant()) {
+        if ($got -ne $resolvedSha256) {
             Remove-Item -Force $partPath -ErrorAction SilentlyContinue
-            throw "SHA-256 скачанного архива $fileName не совпал! Ожидалось $ExpectedSha256, получено $got."
+            throw "SHA-256 скачанного архива $fileName не совпал! Ожидалось $resolvedSha256, получено $got."
         }
+        Write-Host ("  OK SHA-256 ({0}): {1}..." -f $fileName, $got.Substring(0, 16)) -ForegroundColor DarkGreen
+    } else {
+        Write-Host "  [!] Внешний SHA-256 релизного ZIP не передан API; проверка содержимого продолжится по rom_manifest.json." -ForegroundColor DarkYellow
     }
     Move-Item -Force $partPath $finalPath
     return $finalPath
@@ -556,8 +575,55 @@ if ($Revision -eq "00053") {
     Write-Host "  -> Ревизия не выбрана ($Revision): раздел misc не перезаписывается (автоопределение при первом запуске)." -ForegroundColor Cyan
 }
 
+function Expand-BasePartitionsWithPython {
+    param([string]$ZipPath, [string]$TargetDir, [string]$PythonExe)
+    Write-Host ("Распаковка базовых разделов (boot/dtbo/odm/product) из {0}..." -f (Split-Path -Leaf $ZipPath)) -ForegroundColor Gray
+    New-Item -ItemType Directory -Force -Path $TargetDir | Out-Null
+    $pyBase = @'
+import hashlib, json, os, sys, zipfile
+zp, out_dir = sys.argv[1], sys.argv[2]
+with zipfile.ZipFile(zp, "r") as zf:
+    mf = json.loads(zf.read("base_manifest.json").decode("utf-8"))
+    parts = mf.get("partitions") or {}
+    for key in ("boot", "dtbo", "odm", "product"):
+        entry = parts[key]
+        fn = entry["fileName"]
+        exp_sz = int(entry["size"])
+        exp_sha = str(entry["sha256"]).lower()
+        data = zf.read(fn)
+        if len(data) != exp_sz or hashlib.sha256(data).hexdigest().lower() != exp_sha:
+            raise RuntimeError(f"Контрольная сумма {fn} не совпала")
+        with open(os.path.join(out_dir, fn), "wb") as f:
+            f.write(data)
+print("BASE_OK")
+'@
+    $pyFile = Join-Path $TargetDir ".unzip_base.py"
+    [System.IO.File]::WriteAllText($pyFile, $pyBase, [System.Text.UTF8Encoding]::new($false))
+    try {
+        $out = (& $PythonExe $pyFile $ZipPath $TargetDir | Out-String)
+        if ($LASTEXITCODE -ne 0 -or $out -notmatch "BASE_OK") {
+            throw "Ошибка распаковки/проверки base-partitions: $out"
+        }
+    } finally {
+        Remove-Item -Force $pyFile -ErrorAction SilentlyContinue
+    }
+}
+
 Invoke-UpdateExe @("bulkcmd", "mmc dev 1") "Выбор eMMC (mmc dev 1)"
 Invoke-UpdateExe @("bulkcmd", "store disprotect key") "Снятие защиты разделов (store disprotect key)"
+$baseZipPath = Join-Path $ServiceFlashDir "OpenStationMax-base-1.99-partitions.zip"
+if (Test-Path $baseZipPath) {
+    $baseStageDir = Join-Path $env:TEMP ("OpenStationBase_" + [guid]::NewGuid().ToString("N"))
+    try {
+        Expand-BasePartitionsWithPython -ZipPath $baseZipPath -TargetDir $baseStageDir -PythonExe $PythonExe
+        Invoke-UpdateExe @("mwrite", (Join-Path $baseStageDir "boot.img"), "store", "boot", "normal") "Запись базового boot"
+        Invoke-UpdateExe @("mwrite", (Join-Path $baseStageDir "dtbo.img"), "store", "dtbo", "normal") "Запись базового dtbo"
+        Invoke-UpdateExe @("mwrite", (Join-Path $baseStageDir "odm.img"), "store", "odm", "normal") "Запись базового odm"
+        Invoke-UpdateExe @("mwrite", (Join-Path $baseStageDir "product.img"), "store", "product", "normal") "Запись базового product"
+    } finally {
+        Remove-Item -Recurse -Force $baseStageDir -ErrorAction SilentlyContinue
+    }
+}
 Invoke-UpdateExe @("mwrite", $vbmetaPath, "store", "vbmeta", "normal") "Запись vbmeta (2 МБ)"
 Invoke-UpdateExe @("mwrite", $vendorPath, "store", "vendor", "normal") "Запись vendor (512 МБ)"
 Invoke-UpdateExe @("mwrite", $systemPath, "store", "system", "normal") "Запись system (~1.44 ГБ, подождите 1-2 минуты)"

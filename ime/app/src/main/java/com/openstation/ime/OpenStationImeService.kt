@@ -71,6 +71,7 @@ class OpenStationImeService : InputMethodService() {
 
     override fun onDestroy() {
         running = false
+        mainHandler.removeCallbacksAndMessages(null)
         try { udpSocket?.close() } catch (_: Exception) {}
         super.onDestroy()
     }
@@ -285,15 +286,39 @@ class OpenStationImeService : InputMethodService() {
         return super.onKeyUp(keyCode, event)
     }
 
-    private fun rebuildKeys(focusKeyTag: String? = null) {
-        val container = keysContainer ?: return
-        container.removeAllViews()
-        gridButtons.clear()
+    private fun formatKeyLabel(k: String): String = when {
+        k == "Пробел" -> "Пробел"
+        k == "RU/EN" -> if (mode == LayoutMode.RU) "ENG" else "РУС"
+        shifted && k.length == 1 -> k.uppercase()
+        else -> k
+    }
+
+    private fun refreshShiftVisuals() {
         langBadge?.text = when (mode) {
             LayoutMode.RU -> if (shifted) "РУС (ЗАГЛ) • Web UTF-8 активен" else "РУС • Web UTF-8 активен"
             LayoutMode.EN -> if (shifted) "ENG (CAPS) • Web UTF-8 активен" else "ENG • Web UTF-8 активен"
             LayoutMode.SYM -> "СИМВОЛЫ"
         }
+        val rows = currentRows()
+        for (ri in rows.indices) {
+            val row = rows[ri]
+            val btns = gridButtons.getOrNull(ri) ?: continue
+            for (ci in row.indices) {
+                val btn = btns.getOrNull(ci) ?: continue
+                val k = row[ci]
+                if (k.length == 1) {
+                    val nextLabel = formatKeyLabel(k)
+                    if (btn.text?.toString() != nextLabel) btn.text = nextLabel
+                }
+            }
+        }
+    }
+
+    private fun rebuildKeys(focusKeyTag: String? = null) {
+        val container = keysContainer ?: return
+        container.removeAllViews()
+        gridButtons.clear()
+        refreshShiftVisuals()
 
         val rows = currentRows()
 
@@ -311,12 +336,7 @@ class OpenStationImeService : InputMethodService() {
             }
             for (ci in row.indices) {
                 val k = row[ci]
-                val label = when {
-                    k == "Пробел" -> "Пробел"
-                    k == "RU/EN" -> if (mode == LayoutMode.RU) "ENG" else "РУС"
-                    shifted && k.length == 1 -> k.uppercase()
-                    else -> k
-                }
+                val label = formatKeyLabel(k)
                 val weight = when (k) {
                     "Пробел" -> 3.6f
                     "RU/EN", "123", "АБВ", "ABC", "⏎" -> 1.5f
@@ -359,7 +379,7 @@ class OpenStationImeService : InputMethodService() {
         when (k) {
             "⇧" -> {
                 shifted = !shifted
-                rebuildKeys("⇧")
+                refreshShiftVisuals()
             }
             "RU/EN" -> {
                 mode = if (mode == LayoutMode.RU) LayoutMode.EN else LayoutMode.RU
@@ -395,7 +415,7 @@ class OpenStationImeService : InputMethodService() {
                 ic?.commitText(out, 1)
                 if (shifted) {
                     shifted = false
-                    rebuildKeys(k)
+                    refreshShiftVisuals()
                 }
             }
         }

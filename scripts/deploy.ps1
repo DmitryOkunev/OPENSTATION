@@ -554,28 +554,53 @@ if ($UseFirmware) {
 }
 
 if ($UsePrebuilt -and -not $UseFirmware) {
-    Write-Host "[1/7] Скачивание готовых бинарников из GitHub Releases ($ReleaseRepo)..." -ForegroundColor Yellow
+    Write-Host "[1/7] Скачивание готовых бинарников из GitHub Releases ($ReleaseRepo) с проверкой SHA-256..." -ForegroundColor Yellow
     [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
     New-Item -ItemType Directory -Force -Path (Split-Path -Parent $DaemonBin) | Out-Null
     New-Item -ItemType Directory -Force -Path (Split-Path -Parent $ImeApk) | Out-Null
     New-Item -ItemType Directory -Force -Path (Split-Path -Parent $LauncherApk) | Out-Null
     New-Item -ItemType Directory -Force -Path (Split-Path -Parent $BootAnimZip) | Out-Null
-    $baseRelUrl = "https://github.com/$ReleaseRepo/releases/latest/download"
-    $dlSpecs = @(
-        @{ Url = "$baseRelUrl/openstationd"; Out = $DaemonBin },
-        @{ Url = "$baseRelUrl/OpenStationIME-debug.apk"; Out = $ImeApk },
-        @{ Url = "$baseRelUrl/OpenStationLauncher-debug.apk"; Out = $LauncherApk }
-    )
-    foreach ($ds in $dlSpecs) {
-        Write-Host "  -> $($ds.Url)" -ForegroundColor Gray
-        Invoke-WebRequest -Uri $ds.Url -OutFile $ds.Out -UseBasicParsing
+
+    $manifestUrl = "https://raw.githubusercontent.com/$ReleaseRepo/main/firmware/manifest.json"
+    $remoteManifest = Invoke-RestMethod -Uri $manifestUrl -UseBasicParsing -TimeoutSec 20
+    if (-not $remoteManifest -or -not $remoteManifest.files) {
+        throw "Не удалось получить корректный firmware/manifest.json ($manifestUrl)"
     }
-    try {
-        $rawBaUrl = "https://raw.githubusercontent.com/$ReleaseRepo/main/firmware/bootanimation.zip"
-        Write-Host "  -> $rawBaUrl" -ForegroundColor Gray
-        Invoke-WebRequest -Uri $rawBaUrl -OutFile $BootAnimZip -UseBasicParsing
-    } catch {
-        Write-Host "  (заставка bootanimation.zip на сервере недоступна — шаг заставки пропущен)" -ForegroundColor DarkYellow
+    $verTag = if ($remoteManifest.version) { "v$($remoteManifest.version)" } else { "" }
+    $dlMap = @(
+        @{ Key = "daemon"; Out = $DaemonBin; Required = $true },
+        @{ Key = "bootlogod"; Out = $BootLogodBin; Required = $false },
+        @{ Key = "ime"; Out = $ImeApk; Required = $true },
+        @{ Key = "launcher"; Out = $LauncherApk; Required = $true },
+        @{ Key = "bootanimation"; Out = $BootAnimZip; Required = $false }
+    )
+    foreach ($item in $dlMap) {
+        $entry = $remoteManifest.files.PSObject.Properties[$item.Key].Value
+        if (-not $entry) {
+            if ($item.Required) { throw "В manifest.json отсутствует обязательный компонент '$($item.Key)'" }
+            continue
+        }
+        $dlUrl = if ($entry.url) { [string]$entry.url } elseif ($verTag) { "https://github.com/$ReleaseRepo/releases/download/$verTag/$($entry.fileName)" } else { "https://github.com/$ReleaseRepo/releases/latest/download/$($entry.fileName)" }
+        $tmpOut = "$($item.Out).part"
+        try {
+            Write-Host "  -> $dlUrl" -ForegroundColor Gray
+            Invoke-WebRequest -Uri $dlUrl -OutFile $tmpOut -UseBasicParsing -TimeoutSec 120
+            $fi = Get-Item $tmpOut
+            if ($entry.size -and ([int64]$fi.Length -ne [int64]$entry.size)) {
+                throw "Размер $($entry.fileName) не совпал ($($fi.Length) != $($entry.size))"
+            }
+            $gotSha = (Get-FileHash -Path $tmpOut -Algorithm SHA256).Hash.ToLowerInvariant()
+            $expSha = ([string]$entry.sha256).ToLowerInvariant()
+            if ($expSha -and $gotSha -ne $expSha) {
+                throw "SHA-256 не совпал для $($entry.fileName): $gotSha != $expSha"
+            }
+            Move-Item -Force $tmpOut $item.Out
+            Write-Host ("  OK {0} (sha256:{1}...)" -f $entry.fileName, $gotSha.Substring(0, 12)) -ForegroundColor DarkGreen
+        } catch {
+            Remove-Item -Force $tmpOut -ErrorAction SilentlyContinue
+            if ($item.Required) { throw }
+            Write-Host "  (пропущен $($item.Key): $($_.Exception.Message))" -ForegroundColor DarkYellow
+        }
     }
     $SkipBuild = $true
 }
@@ -1845,7 +1870,7 @@ if (-not $manifestPushed) {
     $genMf = [ordered]@{
         name         = "OpenStation Max"
         device       = "yandexstation_2"
-        version      = "1.6.45"
+        version      = "1.6.47"
         autonomous   = $true
         buildTimeUtc = [DateTime]::UtcNow.ToString("yyyy-MM-ddTHH:mm:ssZ")
         files        = $genFiles
@@ -1942,7 +1967,7 @@ if ($checkText -match 'inet\s+(\d+\.\d+\.\d+\.\d+)/') {
 
 Write-Host ""
 Write-Host "========================================================================" -ForegroundColor Green
-Write-Host "  OpenStation Max v1.6.45 УСПЕШНО ПРОШИТА!" -ForegroundColor Green
+Write-Host "  OpenStation Max v1.6.47 УСПЕШНО ПРОШИТА!" -ForegroundColor Green
 Write-Host "  Веб-пульт и Мастер: http://${stationIp}:8080/#wizard" -ForegroundColor Cyan
 Write-Host "  mDNS в локальной сети: http://station-max.local:8080" -ForegroundColor Cyan
 Write-Host "  Wi-Fi ADB: adb connect ${stationIp}:5555" -ForegroundColor Cyan

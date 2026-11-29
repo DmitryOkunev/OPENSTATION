@@ -386,8 +386,14 @@ try {
     fi
 
     NEED_SEED_BIN=0
-    if [ ! -x "$OS_DATA/openstationd" ]; then
-      NEED_SEED_BIN=1
+    if [ ! -x "$OS_DATA/openstationd" ] || [ ! -s "$OS_DATA/openstationd" ]; then
+      if [ -x "$OS_DATA/openstationd.prev" ] && [ -s "$OS_DATA/openstationd.prev" ]; then
+        cp -f "$OS_DATA/openstationd.prev" "$OS_DATA/openstationd.new"
+        chmod 755 "$OS_DATA/openstationd.new"
+        mv -f "$OS_DATA/openstationd.new" "$OS_DATA/openstationd"
+      else
+        NEED_SEED_BIN=1
+      fi
     elif [ -n "$DATA_VER" ] && ver_gt "$ROM_VER" "$DATA_VER"; then
       NEED_SEED_BIN=1
     fi

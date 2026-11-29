@@ -82,7 +82,27 @@ class BleRemoteManager(private val context: Context) {
     @Volatile private var hidProxy: BluetoothProfile? = null
     private var hidProxyRequested = false
     private val connectedAddresses = ConcurrentHashMap.newKeySet<String>()
+    private val activeGatts = LinkedHashSet<BluetoothGatt>()
     private var hidReceiverRegistered = false
+
+    private fun closeGatt(gatt: BluetoothGatt?) {
+        if (gatt == null) return
+        synchronized(activeGatts) { activeGatts.remove(gatt) }
+        try { gatt.disconnect() } catch (_: Throwable) {}
+        try { gatt.close() } catch (_: Throwable) {}
+    }
+
+    private fun closeAllGatts() {
+        val snapshot = synchronized(activeGatts) {
+            val copy = activeGatts.toList()
+            activeGatts.clear()
+            copy
+        }
+        snapshot.forEach { g ->
+            try { g.disconnect() } catch (_: Throwable) {}
+            try { g.close() } catch (_: Throwable) {}
+        }
+    }
 
     private val hidReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
@@ -998,7 +1018,7 @@ class BleRemoteManager(private val context: Context) {
             var gattRef: BluetoothGatt? = null
             val guard = Runnable {
                 if (finished.compareAndSet(false, true)) {
-                    try { gattRef?.disconnect(); gattRef?.close() } catch (_: Throwable) {}
+                    closeGatt(gattRef)
                     onDone(false, if (buzz) "Пульт не вышел на связь по BLE (нажмите любую кнопку на пульте или проверьте батарейки)" else "Таймаут подключения GATT")
                 }
             }
@@ -1012,7 +1032,7 @@ class BleRemoteManager(private val context: Context) {
                     } else if (newState == BluetoothProfile.STATE_DISCONNECTED && !finished.get()) {
                         if (finished.compareAndSet(false, true)) {
                             handler.removeCallbacks(guard)
-                            try { gatt.close() } catch (_: Throwable) {}
+                            closeGatt(gatt)
                             onDone(false, "Соединение с пультом прервалось (status=$status)")
                         }
                     }
@@ -1022,7 +1042,7 @@ class BleRemoteManager(private val context: Context) {
                     if (status != BluetoothGatt.GATT_SUCCESS) {
                         if (finished.compareAndSet(false, true)) {
                             handler.removeCallbacks(guard)
-                            try { gatt.close() } catch (_: Throwable) {}
+                            closeGatt(gatt)
                             onDone(false, "Ошибка GATT discoverServices ($status)")
                         }
                         return
@@ -1030,10 +1050,10 @@ class BleRemoteManager(private val context: Context) {
 
                     val batChar = gatt.getService(UUID_BATTERY_SERVICE)?.getCharacteristic(UUID_BATTERY_LEVEL)
                     if (!buzz) {
-                        if (batChar != null) gatt.readCharacteristic(batChar)
+                        val readStarted = batChar != null && gatt.readCharacteristic(batChar)
                         if (finished.compareAndSet(false, true)) {
                             handler.removeCallbacks(guard)
-                            handler.postDelayed({ try { gatt.disconnect(); gatt.close() } catch (_: Throwable) {} }, 600L)
+                            handler.postDelayed({ closeGatt(gatt) }, if (readStarted) 1500L else 300L)
                             onDone(true, "Пульт ${safeDeviceName(device).ifBlank { "Yandex Remote" }} подключён!")
                         }
                         return
@@ -1067,16 +1087,14 @@ class BleRemoteManager(private val context: Context) {
                         if (alertChar.writeType == BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE) {
                             if (finished.compareAndSet(false, true)) {
                                 handler.removeCallbacks(guard)
-                                handler.postDelayed({
-                                    try { gatt.disconnect(); gatt.close() } catch (_: Throwable) {}
-                                }, 1800L)
+                                handler.postDelayed({ closeGatt(gatt) }, 1800L)
                                 onDone(ok, if (ok) "Сигнал зуммера отправлен на пульт!" else "Не удалось записать команду зуммера")
                             }
                         }
                     } else {
                         if (finished.compareAndSet(false, true)) {
                             handler.removeCallbacks(guard)
-                            handler.postDelayed({ try { gatt.disconnect(); gatt.close() } catch (_: Throwable) {} }, 900L)
+                            handler.postDelayed({ closeGatt(gatt) }, 900L)
                             onDone(true, "Связь с пультом активна (без аппаратного зуммера 0x1802 на этой ревизии пульта)")
                         }
                     }
@@ -1092,6 +1110,9 @@ class BleRemoteManager(private val context: Context) {
                         val b = characteristic.value?.firstOrNull()?.toInt()?.and(0xFF) ?: -1
                         if (b in 0..100) lastBatteryPct = b
                     }
+                    if (!buzz && finished.get()) {
+                        handler.post { closeGatt(gatt) }
+                    }
                 }
 
                 @Suppress("DEPRECATION")
@@ -1103,14 +1124,16 @@ class BleRemoteManager(private val context: Context) {
                     if (buzz && finished.compareAndSet(false, true)) {
                         handler.removeCallbacks(guard)
                         val ok = (status == BluetoothGatt.GATT_SUCCESS)
-                        handler.postDelayed({ try { gatt.disconnect(); gatt.close() } catch (_: Throwable) {} }, 1500L)
+                        handler.postDelayed({ closeGatt(gatt) }, 1500L)
                         onDone(ok, if (ok) "Пульт пищит! (Сигнал отправлен)" else "Ошибка команды зуммера ($status)")
                     }
                 }
             }
 
             gattRef = try {
-                device.connectGatt(context, false, gattCb, BluetoothDevice.TRANSPORT_LE)
+                device.connectGatt(context, false, gattCb, BluetoothDevice.TRANSPORT_LE)?.also { g ->
+                    synchronized(activeGatts) { activeGatts.add(g) }
+                }
             } catch (t: Throwable) {
                 if (finished.compareAndSet(false, true)) {
                     handler.removeCallbacks(guard)
@@ -1148,12 +1171,19 @@ class BleRemoteManager(private val context: Context) {
     }
 
     fun release() {
-        handler.post {
-            scanOpSeq.incrementAndGet()
-            connectSeq.incrementAndGet()
-            hidConnecting.set(false)
+        scanOpSeq.incrementAndGet()
+        connectSeq.incrementAndGet()
+        hidConnecting.set(false)
+        handler.removeCallbacksAndMessages(null)
+        val cleanup = {
+            closeAllGatts()
             stopScan()
             unregisterBondReceiver()
+        }
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            cleanup()
+        } else {
+            handler.post(cleanup)
         }
     }
 }

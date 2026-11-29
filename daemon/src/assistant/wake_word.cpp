@@ -129,7 +129,14 @@ WakeWordEngine::~WakeWordEngine() {
 }
 
 bool WakeWordEngine::start(const WakeWordSettings& settings, WakeCallback cb, QuickCallback quick_cb) {
-    stop();
+    std::lock_guard<std::mutex> llk(lifecycle_mu_);
+    running_.store(false);
+    q_cv_.notify_all();
+    if (worker_.joinable()) {
+        worker_.join();
+    }
+    ready_.store(false);
+    vad_speech_active_.store(false);
     {
         std::lock_guard<std::mutex> lk(cfg_mu_);
         settings_ = settings;
@@ -147,6 +154,7 @@ bool WakeWordEngine::start(const WakeWordSettings& settings, WakeCallback cb, Qu
 }
 
 void WakeWordEngine::stop() {
+    std::lock_guard<std::mutex> llk(lifecycle_mu_);
     running_.store(false);
     q_cv_.notify_all();
     if (worker_.joinable()) {
@@ -157,10 +165,25 @@ void WakeWordEngine::stop() {
 }
 
 void WakeWordEngine::restart(const WakeWordSettings& settings) {
+    std::lock_guard<std::mutex> llk(lifecycle_mu_);
     WakeCallback cb = cb_;
     QuickCallback quick_cb = quick_cb_;
-    stop();
-    start(settings, std::move(cb), std::move(quick_cb));
+    running_.store(false);
+    q_cv_.notify_all();
+    if (worker_.joinable()) {
+        worker_.join();
+    }
+    ready_.store(false);
+    vad_speech_active_.store(false);
+    {
+        std::lock_guard<std::mutex> lk(cfg_mu_);
+        settings_ = settings;
+        settings_dirty_ = false;
+    }
+    cb_ = std::move(cb);
+    quick_cb_ = std::move(quick_cb);
+    running_.store(true);
+    worker_ = std::thread(&WakeWordEngine::worker_loop, this);
 }
 
 void WakeWordEngine::update_settings(const WakeWordSettings& settings) {
@@ -469,15 +492,18 @@ void WakeWordEngine::worker_loop() {
     Clock::time_point last_playback_audio{}, pending_deadline{};
     std::vector<std::string> playback_wakes;
     std::string pending_wake;
+    bool pending_was_during_reply = false;
     const std::array<float, 5120> playback_lead{};
     auto reset_playback_state = [&] {
         if (kws && playback_stream) g_sherpa.resetKwsStream(kws, playback_stream);
         last_playback_audio = {};
         playback_wakes.clear();
         pending_wake.clear();
+        pending_was_during_reply = false;
     };
-    auto emit_wake = [&](const std::string& hit, Clock::time_point now) {
-        if (during_reply_ && std::find(playback_wakes.begin(), playback_wakes.end(), hit) != playback_wakes.end()) {
+    auto emit_wake = [&](const std::string& hit, Clock::time_point now, bool was_during_reply = false) {
+        if ((during_reply_ || was_during_reply) &&
+            std::find(playback_wakes.begin(), playback_wakes.end(), hit) != playback_wakes.end()) {
             LOGI("WakeWord", "Ignored wake word from speaker playback");
             return;
         }
@@ -589,7 +615,8 @@ void WakeWordEngine::worker_loop() {
         }
 
         if (!pending_wake.empty() && Clock::now() >= pending_deadline) {
-            emit_wake(std::exchange(pending_wake, {}), Clock::now());
+            const bool was_reply = std::exchange(pending_was_during_reply, false);
+            emit_wake(std::exchange(pending_wake, {}), Clock::now(), was_reply);
             if (paused_) continue;
         }
         if (batch.empty()) continue;
@@ -748,6 +775,7 @@ void WakeWordEngine::worker_loop() {
                                 // Let the digital reference catch up before accepting the mic result.
                                 if (pending_wake.empty()) {
                                     pending_wake = std::move(hit);
+                                    pending_was_during_reply = during_reply_;
                                     pending_deadline = now + std::chrono::milliseconds(110);
                                 }
                             } else {

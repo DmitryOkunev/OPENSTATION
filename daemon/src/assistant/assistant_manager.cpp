@@ -313,10 +313,9 @@ bool AssistantManager::start(const AssistantConfig& cfg, AssistantCallbacks cb) 
         if (!c.enabled || c.mode != "gemini" || !c.wake_word_enabled) return;
 
         const auto st = state_.load();
-        if (st == AssistantState::Speaking) {
-            if (steady_now_ms() - last_speech_ms_.load() <= 800) {
-                start_session_internal(TriggerSource::WakeWord, "", kw, session_seq_.load());
-            }
+        const bool reply_active = (st == AssistantState::Speaking || st == AssistantState::Thinking);
+        if (should_allow_wake_interrupt(reply_active, last_vqe_input_.load(std::memory_order_relaxed))) {
+            start_session_internal(TriggerSource::WakeWord, "", kw, session_seq_.load());
         } else if (st == AssistantState::Idle || st == AssistantState::Error) {
             start_session_internal(TriggerSource::WakeWord, "", kw);
         }
@@ -376,7 +375,11 @@ void AssistantManager::start_quick_command_worker() {
         }
         if (!running_) return;
         std::string error;
-        local_asr_ready_ = local_asr_.initialize(error);
+        for (int attempt = 0; attempt < 3 && running_; ++attempt) {
+            local_asr_ready_ = local_asr_.initialize(error);
+            if (local_asr_ready_) break;
+            std::this_thread::sleep_for(std::chrono::seconds(2));
+        }
         if (!local_asr_ready_) {
             LOGW("Assistant", "Quick command recognizer unavailable: %s", error.c_str());
             return;
@@ -496,10 +499,15 @@ void AssistantManager::feed_audio_16k(const int16_t* samples, size_t count, floa
         return;
     }
 
-    const bool playback_active = cb_.is_playback_or_tail_active && cb_.is_playback_or_tail_active();
+    const AssistantState st = state_.load();
+    const bool reply_active = (st == AssistantState::Speaking || st == AssistantState::Thinking);
+    const bool playback_active = is_playback_or_reply_guard_active(
+        cb_.is_playback_or_tail_active && cb_.is_playback_or_tail_active(),
+        reply_active);
     const int64_t now_ms = steady_now_ms();
     last_mic_rms_.store(rms);
     last_noise_rms_.store(noise_rms, std::memory_order_relaxed);
+    last_vqe_input_.store(vqe_input, std::memory_order_relaxed);
     if (rms >= dialogue_activity_threshold(noise_rms)) {
         last_speech_ms_.store(now_ms);
     }
@@ -518,9 +526,8 @@ void AssistantManager::feed_audio_16k(const int16_t* samples, size_t count, floa
         }
     }
 
-    const AssistantState st = state_.load();
     const bool idle = st == AssistantState::Idle || st == AssistantState::Error;
-    const bool vqe_reply = (st == AssistantState::Speaking && vqe_input);
+    const bool vqe_reply = should_allow_wake_interrupt(reply_active, vqe_input);
     const bool wake_during_reply = vqe_reply && c.wake_word_enabled;
     if (idle || vqe_reply) {
         if (idle && (now_ms < wake_suppress_until_ms_.load() || playback_active)) return;
@@ -605,30 +612,21 @@ void AssistantManager::feed_audio_16k(const int16_t* samples, size_t count, floa
     bool trigger_barge_now = false;
     {
         std::lock_guard<std::mutex> blk(barge_mu_);
-        const auto res = barge_in_.feed(rms, noise_rms, playback_active, vqe_input, c.echo_guard);
+        const auto res = barge_in_.feed(rms, noise_rms, playback_active, vqe_input, c.echo_guard, c.free_barge_in);
         if (res == BargeInGate::Result::Drop) {
             return;
         }
         trigger_barge_now = (res == BargeInGate::Result::TriggerBargeIn);
     }
 
-    std::vector<int16_t> barge_pre;
     if (trigger_barge_now) {
         LOGI("Assistant", "Voice barge-in detected (rms=%.0f, noise=%.0f) -> interrupting reply", rms, noise_rms);
         if (cb_.clear_playback) cb_.clear_playback();
-        set_state(AssistantState::Listening);
         {
-            std::lock_guard<std::mutex> plk(pre_mu_);
-            if (pre_count_ > 0 && !pre_ring_.empty()) {
-                const size_t take = std::min<size_t>(pre_count_, 3520U);
-                barge_pre.reserve(take);
-                size_t cap = pre_ring_.size();
-                size_t start_idx = (pre_head_ + cap - take) % cap;
-                for (size_t i = 0; i < take; ++i) {
-                    barge_pre.push_back(pre_ring_[(start_idx + i) % cap]);
-                }
-            }
+            std::lock_guard<std::mutex> lk(tx_mu_);
+            tx_pcm_.clear();
         }
+        set_state(AssistantState::Listening);
     }
 
     std::lock_guard<std::mutex> lk(tx_mu_);
@@ -636,14 +634,10 @@ void AssistantManager::feed_audio_16k(const int16_t* samples, size_t count, floa
     // first live microphone callback discards the beginning of the request.
     size_t cap = (st == AssistantState::Connecting || tx_pcm_.size() > kMaxLivePcmSamples)
                      ? kMaxConnectingPcmSamples : kMaxLivePcmSamples;
-    const size_t add_len = barge_pre.size() + count;
-    if (tx_pcm_.size() + add_len > cap) {
-        size_t overflow = tx_pcm_.size() + add_len - cap;
+    if (tx_pcm_.size() + count > cap) {
+        size_t overflow = tx_pcm_.size() + count - cap;
         if (overflow >= tx_pcm_.size()) tx_pcm_.clear();
         else tx_pcm_.erase(tx_pcm_.begin(), tx_pcm_.begin() + static_cast<ptrdiff_t>(overflow));
-    }
-    if (!barge_pre.empty()) {
-        tx_pcm_.insert(tx_pcm_.end(), barge_pre.begin(), barge_pre.end());
     }
     tx_pcm_.insert(tx_pcm_.end(), samples, samples + count);
     if (tx_pcm_.size() >= kTxChunkSamples) {
@@ -683,7 +677,13 @@ bool AssistantManager::trigger_wake_session(const std::string& keyword) {
     std::string phrase = keyword.empty() ? "stock" : keyword;
     if (phrase == "stock") phrase = "\xD0\xB0\xD0\xBB\xD0\xB8\xD1\x81\xD0\xB0";
     else if (phrase == "yandex") phrase = "\xD1\x8F\xD0\xBD\xD0\xB4\xD0\xB5\xD0\xBA\xD1\x81";
-    return start_session_internal(TriggerSource::WakeWord, "", phrase);
+    const auto st = state_.load();
+    const bool reply_active = (st == AssistantState::Speaking || st == AssistantState::Thinking);
+    const uint64_t interrupt_sid =
+        should_allow_wake_interrupt(reply_active, last_vqe_input_.load(std::memory_order_relaxed))
+            ? session_seq_.load()
+            : 0;
+    return start_session_internal(TriggerSource::WakeWord, "", phrase, interrupt_sid);
 }
 
 bool AssistantManager::begin_remote_turn() {
@@ -1599,7 +1599,11 @@ json::Value AssistantManager::build_setup_json(const AssistantConfig& c, bool an
     ric["activityHandling"] = Value::make_str("START_OF_ACTIVITY_INTERRUPTS");
 
     Value setup_obj = Value::make_obj();
-    setup_obj["model"] = Value::make_str("models/gemini-3.8-live");
+    {
+        std::string model_name = c.gemini_model.empty() ? "gemini-3.8-live" : c.gemini_model;
+        if (model_name.rfind("models/", 0) != 0) model_name = "models/" + model_name;
+        setup_obj["model"] = Value::make_str(model_name);
+    }
     setup_obj["generationConfig"] = std::move(gen_cfg);
     setup_obj["systemInstruction"] = std::move(sys_inst);
     if (!announcement) setup_obj["tools"] = std::move(tools);
@@ -1685,6 +1689,8 @@ void AssistantManager::session_worker(uint64_t sid,
     bool go_away_received = false;
     QuietSpeech quiet_speech;
     bool reply_started = false;
+    int64_t model_audio_ms = 0; // last audio chunk from the model in this session
+    int64_t turn_closed_ms = 0; // when the client closed the user's turn; 0 while open
 
     auto session_start_tp = std::chrono::steady_clock::now();
     auto setup_deadline_tp = session_start_tp + std::chrono::seconds(10);
@@ -1694,7 +1700,6 @@ void AssistantManager::session_worker(uint64_t sid,
     int64_t initial_speech_ms = last_speech_ms_.load();
     bool audio_sent_since_end = false;
     int64_t last_audio_end_ms = steady_now_ms() - (src == TriggerSource::WakeWord ? std::max(0, cfg_snap.pre_roll_ms) : 0);
-    int64_t last_transcript_ms = 0;
 
     auto send_client_text = [&](const std::string& t) -> bool {
         using json::Value;
@@ -1860,7 +1865,6 @@ void AssistantManager::session_worker(uint64_t sid,
         initial_speech_ms = last_speech_ms_.load();
         audio_sent_since_end = false;
         last_audio_end_ms = steady_now_ms() - (src == TriggerSource::WakeWord ? std::max(0, cfg_snap.pre_roll_ms) : 0);
-        last_transcript_ms = 0;
 
         auto handle_server_json = [&](const std::string& raw) -> bool {
             json::Value msg;
@@ -2040,6 +2044,7 @@ void AssistantManager::session_worker(uint64_t sid,
                     quiet_reply_active_.store(false);
                     quiet_speech = {};
                     reply_started = false;
+                    turn_closed_ms = 0;
                     audio_sent_since_end = false;
                     last_audio_end_ms = steady_now_ms();
                     listen_idle_since = std::chrono::steady_clock::now();
@@ -2053,7 +2058,6 @@ void AssistantManager::session_worker(uint64_t sid,
                         if (!delta.empty()) {
                             silent_turn = false;
                             had_interaction = true;
-                            last_transcript_ms = steady_now_ms();
                             listen_idle_since = std::chrono::steady_clock::now();
                             listen_unconfirmed_since = listen_idle_since;
                             {
@@ -2083,7 +2087,13 @@ void AssistantManager::session_worker(uint64_t sid,
                                         if (!reply_started) {
                                             quiet_reply_active_.store(cfg_snap.quiet_whisper_reply && quiet_speech.detected());
                                             reply_started = true;
+                                            if (cfg_snap.echo_guard) {
+                                                std::lock_guard<std::mutex> tlk(tx_mu_);
+                                                tx_pcm_.clear();
+                                            }
                                         }
+                                        model_audio_ms = steady_now_ms();
+                                        turn_closed_ms = 0;
                                         set_state(AssistantState::Speaking);
                                         if (quiet_reply_active_) {
                                             // Change only this response, before it reaches the speaker and echo reference.
@@ -2144,6 +2154,7 @@ void AssistantManager::session_worker(uint64_t sid,
                 if (turn_done_now) {
                     flush_live_user();
                     flush_live_model();
+                    turn_closed_ms = 0;
                     model_turn_done = true;
                     awaiting_playback_drain = !silent_turn;
                     silent_turn = false;
@@ -2229,7 +2240,8 @@ void AssistantManager::session_worker(uint64_t sid,
                 }
                 break; // Timeout
             }
-            if (fatal_error || retry_alternate || retry_without_search || switch_voice_now || session_done || session_abort_.load() || !ws.is_connected()) break;
+            if (fatal_error || retry_alternate || retry_without_search || switch_voice_now ||
+                switch_persona_now || session_done || session_abort_.load() || !ws.is_connected()) break;
 
             auto now = std::chrono::steady_clock::now();
 
@@ -2273,7 +2285,17 @@ void AssistantManager::session_worker(uint64_t sid,
 
             // 3. Send buffered 16 kHz PCM audio (chunked in ~100 ms frames)
             bool speaking_now = (cb_.is_playback_or_tail_active && cb_.is_playback_or_tail_active());
-            if (!announcement && !(src == TriggerSource::Text && !had_interaction)) {
+            // After the client closes the turn, hold the mic back until the model starts
+            // answering (or completes/interrupts the turn): extra noise and a second
+            // audioStreamEnd in that gap would cut off the just-started generation. Real
+            // user speech newer than the close still goes through immediately.
+            const bool waiting_reply = turn_closed_ms > 0 && model_audio_ms < turn_closed_ms &&
+                                      last_voice_ms_.load() <= turn_closed_ms;
+            if (waiting_reply) {
+                std::lock_guard<std::mutex> lk(tx_mu_);
+                tx_pcm_.clear();
+            }
+            if (!announcement && !(src == TriggerSource::Text && !had_interaction) && !waiting_reply) {
                 std::vector<int16_t> pcm_batch;
                 {
                     std::lock_guard<std::mutex> lk(tx_mu_);
@@ -2306,16 +2328,20 @@ void AssistantManager::session_worker(uint64_t sid,
                 }
                 if (src != TriggerSource::Remote && !remote_turn_.load()) {
                     const int64_t now_ms = steady_now_ms();
-                    const int64_t activity_ms = std::max(last_voice_ms_.load(), last_transcript_ms);
+                    // Base audioStreamEnd strictly on local acoustic voice end rather than
+                    // delayed inputTranscription RTT so client turn closure always leads server VAD.
+                    const int64_t activity_ms = last_voice_ms_.load();
                     if (should_send_audio_stream_end(audio_sent_since_end,
                                                      state_.load() == AssistantState::Listening,
                                                      speaking_now,
                                                      activity_ms,
                                                      last_audio_end_ms,
+                                                     model_audio_ms,
                                                      now_ms,
                                                      cfg_snap.vad_silence_ms)) {
                         if (send_audio_stream_end()) {
                             last_audio_end_ms = now_ms;
+                            turn_closed_ms = now_ms;
                             audio_sent_since_end = false;
                         } else {
                             set_error("Ошибка закрытия аудиопотока Gemini Live", src != TriggerSource::Text);
@@ -2360,6 +2386,19 @@ void AssistantManager::session_worker(uint64_t sid,
                     }
                     listen_idle_since = now;
                     listen_unconfirmed_since = now;
+                    {
+                        std::lock_guard<std::mutex> blk(barge_mu_);
+                        barge_in_.reset();
+                    }
+                    {
+                        std::lock_guard<std::mutex> plk(pre_mu_);
+                        pre_head_ = 0;
+                        pre_count_ = 0;
+                    }
+                    {
+                        std::lock_guard<std::mutex> tlk(tx_mu_);
+                        tx_pcm_.clear();
+                    }
                     initial_speech_ms = last_speech_ms_.load();
                     set_state(AssistantState::Listening);
                 } else {
@@ -2506,7 +2545,7 @@ json::Value AssistantManager::get_status_json() {
     obj["mode"] = Value::make_str(c.mode);
     obj["quickCommandsReady"] = Value::make_bool(c.enabled && c.quick_commands && c.mode == "gemini" &&
         wake_word_.is_ready() && local_asr_ready_);
-    obj["model"] = Value::make_str("gemini-3.8-live");
+    obj["model"] = Value::make_str(c.gemini_model.empty() ? "gemini-3.8-live" : c.gemini_model);
     obj["voiceName"] = Value::make_str(c.voice_name);
     obj["proxyHost"] = Value::make_str(c.gemini_proxy_host);
     obj["proxyActive"] = Value::make_bool(use_proxy_host_.load() && !c.gemini_proxy_host.empty());

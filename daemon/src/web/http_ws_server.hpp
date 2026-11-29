@@ -16,14 +16,18 @@ struct HttpRequest {
     std::string path;
     std::string query;
     std::string body;
+    std::string body_file;
     std::string host;
     std::string origin;
     std::string content_type;
+    std::string if_none_match;
 };
 
 struct HttpResponse {
     int status = 200;
     std::string content_type = "application/json; charset=utf-8";
+    std::string cache_control = "no-store";
+    std::string etag;
     std::vector<uint8_t> body;
 
     static HttpResponse json(const std::string& s, int code = 200) {

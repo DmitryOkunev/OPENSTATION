@@ -205,6 +205,7 @@ void DaemonConfig::sanitize_and_validate() {
     audio.pdm_gain = std::clamp(audio.pdm_gain, 0, 8);
     audio.pdm_filter = std::clamp(audio.pdm_filter, 0, 4);
     audio.mic_sensitivity = std::clamp(audio.mic_sensitivity, 10, 100);
+    audio.startup_volume = std::clamp(audio.startup_volume, 0, 100);
     if (!is_one_of(audio.capture_mode, {"aaudio", "alsa_16ch"})) {
         audio.capture_mode = "aaudio";
     }
@@ -251,8 +252,11 @@ void DaemonConfig::sanitize_and_validate() {
            (assistant.gemini_api_key.back() == '\n' || assistant.gemini_api_key.back() == '\r' || assistant.gemini_api_key.back() == ' ')) {
         assistant.gemini_api_key.pop_back();
     }
-    // gemini-3.8-live is the only supported Live model for station audio pipeline stability.
-    assistant.gemini_model = "gemini-3.8-live";
+    // Default to gemini-3.8-live if unset, while preserving explicit overrides.
+    if (assistant.gemini_model.empty()) {
+        assistant.gemini_model = "gemini-3.8-live";
+    }
+    utf8_truncate(assistant.gemini_model, 96);
     {
         std::string clean_proxy;
         clean_proxy.reserve(assistant.gemini_proxy_host.size());
@@ -414,6 +418,7 @@ json::Value DaemonConfig::to_json() const {
     au["aecEnable"] = Value::make_bool(audio.aec_enable);
     au["nsEnable"] = Value::make_bool(audio.ns_enable);
     au["micSensitivity"] = Value::make_int(audio.mic_sensitivity);
+    au["startupVolume"] = Value::make_int(audio.startup_volume);
     au["micMuted"] = Value::make_bool(audio.mic_muted);
     au["captureMode"] = Value::make_str(audio.capture_mode);
     au["primaryMicChannel"] = Value::make_int(audio.primary_mic_channel);
@@ -464,6 +469,7 @@ json::Value DaemonConfig::to_json() const {
     ast["googleSearch"] = Value::make_bool(assistant.google_search);
     ast["agentMode"] = Value::make_bool(assistant.agent_mode);
     ast["echoGuard"] = Value::make_bool(assistant.echo_guard);
+    ast["freeBargeIn"] = Value::make_bool(assistant.free_barge_in);
     ast["quietWhisperReply"] = Value::make_bool(assistant.quiet_whisper_reply);
     ast["preRollMs"] = Value::make_int(assistant.pre_roll_ms);
     ast["followUpSec"] = Value::make_int(assistant.follow_up_sec);
@@ -609,6 +615,7 @@ void DaemonConfig::from_json(const json::Value& v) {
             audio.mic_sensitivity = x->as_int();
             has_mic_sens = true;
         }
+        if (auto* x = au->get("startupVolume"); x && x->is_num()) audio.startup_volume = x->as_int();
         if (auto* x = au->get("micMuted"); x && x->is_bool()) audio.mic_muted = x->as_bool();
         if (auto* x = au->get("captureMode"); x && x->is_str()) audio.capture_mode = x->as_str();
         if (auto* x = au->get("primaryMicChannel"); x && x->is_num()) {
@@ -653,8 +660,7 @@ void DaemonConfig::from_json(const json::Value& v) {
         if (auto* x = ast->get("wakePhrase"); x && x->is_str()) assistant.wake_phrase = x->as_str();
         // Empty = preserve stored secret because status JSON masks secrets.
         if (auto* x = ast->get("geminiApiKey"); x && x->is_str() && !x->as_str().empty()) assistant.gemini_api_key = x->as_str();
-        // Locked to gemini-3.8-live regardless of stale client configs.
-        assistant.gemini_model = "gemini-3.8-live";
+        if (auto* x = ast->get("geminiModel"); x && x->is_str() && !x->as_str().empty()) assistant.gemini_model = x->as_str();
         if (auto* x = ast->get("geminiProxyHost"); x && x->is_str()) assistant.gemini_proxy_host = x->as_str();
         if (auto* x = ast->get("voiceName"); x && x->is_str()) assistant.voice_name = x->as_str();
         if (auto* x = ast->get("systemPrompt"); x && x->is_str()) assistant.system_prompt = x->as_str();
@@ -667,6 +673,7 @@ void DaemonConfig::from_json(const json::Value& v) {
         if (auto* x = ast->get("googleSearch"); x && x->is_bool()) assistant.google_search = x->as_bool();
         if (auto* x = ast->get("agentMode"); x && x->is_bool()) assistant.agent_mode = x->as_bool();
         if (auto* x = ast->get("echoGuard"); x && x->is_bool()) assistant.echo_guard = x->as_bool();
+        if (auto* x = ast->get("freeBargeIn"); x && x->is_bool()) assistant.free_barge_in = x->as_bool();
         if (auto* x = ast->get("quietWhisperReply"); x && x->is_bool()) assistant.quiet_whisper_reply = x->as_bool();
         if (auto* x = ast->get("preRollMs"); x && x->is_num()) assistant.pre_roll_ms = x->as_int();
         if (auto* x = ast->get("followUpSec"); x && x->is_num()) assistant.follow_up_sec = x->as_int();

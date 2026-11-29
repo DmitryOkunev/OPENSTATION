@@ -19,8 +19,8 @@ using System.Windows.Media;
 [assembly: AssemblyTitle("OpenStation Max Installer")]
 [assembly: AssemblyDescription("One-Click Installer powered by yasta_flasher engine")]
 [assembly: AssemblyProduct("OpenStation Max")]
-[assembly: AssemblyVersion("1.6.43.0")]
-[assembly: AssemblyFileVersion("1.6.43.0")]
+[assembly: AssemblyVersion("1.6.47.0")]
+[assembly: AssemblyFileVersion("1.6.47.0")]
 
 namespace OpenStationFlasher
 {
@@ -73,8 +73,29 @@ namespace OpenStationFlasher
 
     public class MainWindow : Window
     {
-        private const string FW_VERSION = "v1.6.43";
+        private static readonly string FW_VERSION = ResolveFirmwareVersion();
         private const string INSTALLER_VERSION = "1.4.0";
+
+        private static string ResolveFirmwareVersion()
+        {
+            try
+            {
+                string dir = AppDomain.CurrentDomain.BaseDirectory;
+                for (int i = 0; i < 4 && !string.IsNullOrEmpty(dir); i++)
+                {
+                    string mf = Path.Combine(dir, "firmware", "manifest.json");
+                    if (File.Exists(mf))
+                    {
+                        string txt = File.ReadAllText(mf, Encoding.UTF8);
+                        var m = Regex.Match(txt, "\"version\"\\s*:\\s*\"([^\"]+)\"");
+                        if (m.Success) return "v" + m.Groups[1].Value.Trim().TrimStart('v', 'V');
+                    }
+                    dir = Path.GetDirectoryName(dir);
+                }
+            }
+            catch { }
+            return "v1.6.47";
+        }
         private const string GITHUB_LATEST_API = "https://api.github.com/repos/Olegu621/OPENSTATION/releases/latest";
 
         private bool _isBusy = false;
@@ -1114,17 +1135,39 @@ namespace OpenStationFlasher
                 throw new Exception("Не найден пакет инструментов OpenStationMax-FlasherTools.zip в релизе GitHub. Скачайте полный релиз или клонируйте репозиторий.");
 
             string url = m.Groups[1].Value;
+            string expectedSha256 = "";
+            var dm = Regex.Match(json, "\"name\"\\s*:\\s*\"[^\"]*OpenStationMax-FlasherTools[^\"]*\\.zip\"[^}]*?\"digest\"\\s*:\\s*\"sha256:([0-9a-fA-F]{64})\"", RegexOptions.IgnoreCase);
+            if (dm.Success) expectedSha256 = dm.Groups[1].Value.ToLowerInvariant();
+
             Directory.CreateDirectory(_toolsRoot);
             string zipPath = Path.Combine(_toolsRoot, "tools.zip");
             DownloadFile(url, zipPath);
 
+            if (!string.IsNullOrEmpty(expectedSha256))
+            {
+                string gotSha;
+                using (var sha = System.Security.Cryptography.SHA256.Create())
+                using (var fs = File.OpenRead(zipPath))
+                {
+                    gotSha = BitConverter.ToString(sha.ComputeHash(fs)).Replace("-", "").ToLowerInvariant();
+                }
+                if (!string.Equals(gotSha, expectedSha256, StringComparison.OrdinalIgnoreCase))
+                {
+                    try { File.Delete(zipPath); } catch { }
+                    throw new Exception("SHA-256 архива утилит прошивки не совпал.");
+                }
+            }
+
             AppendLog("Распаковка инструментов в " + _toolsRoot + "...");
+            string toolsRootFull = Path.GetFullPath(_toolsRoot).TrimEnd('\\') + "\\";
             using (var archive = ZipFile.OpenRead(zipPath))
             {
                 foreach (var entry in archive.Entries)
                 {
                     if (string.IsNullOrEmpty(entry.Name)) continue;
-                    string dest = Path.Combine(_toolsRoot, entry.FullName.Replace('/', '\\'));
+                    string dest = Path.GetFullPath(Path.Combine(_toolsRoot, entry.FullName.Replace('/', '\\')));
+                    if (!dest.StartsWith(toolsRootFull, StringComparison.OrdinalIgnoreCase))
+                        throw new InvalidDataException("Небезопасный путь в архиве инструментов: " + entry.FullName);
                     Directory.CreateDirectory(Path.GetDirectoryName(dest));
                     entry.ExtractToFile(dest, true);
                 }

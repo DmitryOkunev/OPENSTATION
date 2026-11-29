@@ -505,18 +505,26 @@ void FramebufferHw::trigger_flash(uint8_t r, uint8_t g, uint8_t b, int duration_
     cv_.notify_all();
 }
 
-void FramebufferHw::trigger_screen_text(const std::string& text, uint8_t r, uint8_t g, uint8_t b, int duration_ms) {
+int FramebufferHw::trigger_screen_text(const std::string& text, uint8_t r, uint8_t g, uint8_t b, int duration_ms) {
+    static constexpr int kScreenW = 25;
     {
         std::lock_guard<std::mutex> lk(mu_);
         scr_override_text_ = text;
         scr_override_color_ = Rgb{r, g, b};
         scr_override_one_shot_ = false;
         scr_override_speed_ = 22.0;
+        // A scrolling banner must outlive one full pass (text width + screen width),
+        // otherwise its tail is cut off: 4.5 s at 22 px/s only fits ~16 characters.
+        if (measure_text_pixel_width(text) > kScreenW) {
+            duration_ms = std::max(duration_ms, compute_full_scroll_duration_ms(text, scr_override_speed_, kScreenW));
+        }
+        duration_ms = std::clamp(duration_ms, 300, 180000);
         scr_override_start_ = std::chrono::steady_clock::now();
-        scr_text_until_ = scr_override_start_ + std::chrono::milliseconds(std::clamp(duration_ms, 300, 180000));
+        scr_text_until_ = scr_override_start_ + std::chrono::milliseconds(duration_ms);
         ++wake_seq_;
     }
     cv_.notify_all();
+    return duration_ms;
 }
 
 void FramebufferHw::trigger_bluetooth_visual(const std::string& bt_state, int duration_ms) {
@@ -617,7 +625,7 @@ bool FramebufferHw::open_fb_by_name(const char* preferred_name, const char* fall
         return false;
     }
 
-    int fd = open(dev_path.c_str(), O_RDWR);
+    int fd = open(dev_path.c_str(), O_RDWR | O_CLOEXEC);
     if (fd < 0) return false;
 
     struct fb_var_screeninfo vinfo {};
@@ -676,10 +684,22 @@ void FramebufferHw::flush_fb(FbDevice& dev) {
         std::memcmp(dev.buf.data(), dev.prev_buf.data(), dev.buf.size()) == 0) {
         return;
     }
-    ssize_t wr = pwrite(dev.fd, dev.buf.data(), dev.buf.size(), 0);
-    if (wr < 0 || wr != static_cast<ssize_t>(dev.buf.size())) {
-        LOGW("Framebuffer", "Write error on %s (wr=%zd, exp=%zu): %s -> auto-recovering",
-             dev.dev_path.c_str(), wr, dev.buf.size(), strerror(errno));
+    size_t total_written = 0;
+    while (total_written < dev.buf.size()) {
+        ssize_t wr = pwrite(dev.fd,
+                            dev.buf.data() + total_written,
+                            dev.buf.size() - total_written,
+                            static_cast<off_t>(total_written));
+        if (wr < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        if (wr == 0) break;
+        total_written += static_cast<size_t>(wr);
+    }
+    if (total_written != dev.buf.size()) {
+        LOGW("Framebuffer", "Write error on %s (wr=%zu, exp=%zu): %s -> auto-recovering",
+             dev.dev_path.c_str(), total_written, dev.buf.size(), strerror(errno));
         if (&dev == &fb5_) {
             std::lock_guard<std::mutex> lk(mu_);
             close_fb(fb5_);
@@ -687,6 +707,7 @@ void FramebufferHw::flush_fb(FbDevice& dev) {
             last_fb5_bl_ = -1;
             update_needs_spectrum_locked();
         } else if (&dev == &fb4_) {
+            std::lock_guard<std::mutex> lk(mu_);
             close_fb(fb4_);
             fb4_present_.store(false);
             last_fb4_bl_ = -1;
@@ -702,7 +723,7 @@ void FramebufferHw::flush_fb(FbDevice& dev) {
 
 void FramebufferHw::write_backlight(const std::string& bl_path, int value, int max_val) {
     std::string p = bl_path + "/brightness";
-    int fd = open(p.c_str(), O_WRONLY);
+    int fd = open(p.c_str(), O_WRONLY | O_CLOEXEC);
     if (fd < 0) return;
     max_val = std::max(1, max_val);
     int clamped = std::clamp(value, 0, max_val);
@@ -2256,7 +2277,6 @@ void FramebufferHw::render_screen(double t_sec, const LedScreenConfig& cfg) {
     } else if (music_vis_active) {
         render_visualizer(cfg.visualizer_style, col);
     } else if (cfg.mode == "clock") {
-        tzset();
         std::time_t tt = std::time(nullptr);
         std::tm tm_now{};
         localtime_r(&tt, &tm_now);
@@ -2482,6 +2502,12 @@ void FramebufferHw::render_screen(double t_sec, const LedScreenConfig& cfg) {
         alpha = u * u * (3.0f - 2.0f * u);
     }
     float inv_alpha = 1.0f - alpha;
+    if (scr_prev_frame_.size() != npix) {
+        scr_prev_frame_.assign(npix, FloatRgb{});
+    }
+    if (scr_curr_frame_.size() != npix) {
+        scr_curr_frame_.assign(npix, FloatRgb{});
+    }
     std::fill(fb5_.buf.begin(), fb5_.buf.end(), 0);
     for (uint32_t y = 0; y < H; ++y) {
         for (uint32_t x = 0; x < W; ++x) {
@@ -2528,6 +2554,8 @@ void FramebufferHw::worker_loop() {
                 }
                 fb5_present_.store(false);
                 scr_prev_frame_.clear();
+                scr_curr_frame_.clear();
+                scr_trail_buf_.clear();
                 last_scene_key_.clear();
             }
             last_fb5_probe_tp = now - std::chrono::seconds(5);
@@ -2542,6 +2570,8 @@ void FramebufferHw::worker_loop() {
                 fb5_present_.store(false);
                 fb5_recoveries_.fetch_add(1);
                 scr_prev_frame_.clear();
+                scr_curr_frame_.clear();
+                scr_trail_buf_.clear();
                 last_scene_key_.clear();
             } else {
                 ioctl(fb5_.fd, FBIOBLANK, 0);
@@ -2577,6 +2607,8 @@ void FramebufferHw::worker_loop() {
                     last_fb5_bl_ = -1;
                     last_fb5_ok_tp_ = now;
                     scr_prev_frame_.clear();
+                    scr_curr_frame_.clear();
+                    scr_trail_buf_.clear();
                     last_scene_key_.clear();
                     fb5_present_.store(true);
                     update_needs_spectrum_locked();

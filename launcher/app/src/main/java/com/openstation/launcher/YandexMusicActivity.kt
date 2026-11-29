@@ -206,7 +206,8 @@ class YandexMusicActivity : Activity() {
     }
 
     override fun onDestroy() {
-        providerWorker.shutdown()
+        handler.removeCallbacksAndMessages(null)
+        providerWorker.shutdownNow()
         spotifyView?.let { view ->
             providerContent.removeView(view)
             view.destroy()
@@ -368,7 +369,13 @@ class YandexMusicActivity : Activity() {
 
         // Wallpaper Backdrop + subtle dark acoustic scrim
         val ivBg = ImageView(this).apply {
-            setImageResource(R.drawable.wall_alpine_twilight)
+            LiquidGlassKit.ensureInitialized(this@YandexMusicActivity)
+            val wall = LiquidGlassKit.sharpWallpaper
+            if (wall != null && !wall.isRecycled) {
+                setImageBitmap(wall)
+            } else {
+                setImageResource(R.drawable.wall_alpine_twilight)
+            }
             scaleType = ImageView.ScaleType.CENTER_CROP
             layoutParams = FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
@@ -1245,11 +1252,13 @@ class YandexMusicActivity : Activity() {
     private fun renderSnapshot(s: YmPlayerSnapshot) {
         lastSnapshot = s
 
-        tvAcctBadge.text = when {
+        when {
             s.account.loggedIn && s.account.login.isNotBlank() ->
-                "● @${s.account.login}" + if (s.account.hasPlus) " · Плюс" else ""
-            s.account.loggedIn -> "● Аккаунт подключён"
-            else -> "○ Войти"
+                SpriteIcons.setBadge(tvAcctBadge, R.drawable.ic_sp_dot_ok, "@${s.account.login}" + if (s.account.hasPlus) " · Плюс" else "", 10, 6)
+            s.account.loggedIn ->
+                SpriteIcons.setBadge(tvAcctBadge, R.drawable.ic_sp_dot_ok, "Аккаунт подключён", 10, 6)
+            else ->
+                SpriteIcons.setBadge(tvAcctBadge, R.drawable.ic_sp_dot_idle, "Войти", 10, 6)
         }
         tvAcctBadge.isSelected = s.account.loggedIn
 
@@ -1585,11 +1594,11 @@ class YandexMusicActivity : Activity() {
             textSize = 11.5f
             setPadding(0, 0, dp(8), 0)
         }
-        val btnZoomOut = TextView(this).apply {
-            text = "🔍-"
-            setTextColor(Color.WHITE)
-            textSize = 12f
-            setPadding(dp(8), dp(4), dp(8), dp(4))
+        val btnZoomOut = android.widget.ImageButton(this).apply {
+            setImageResource(R.drawable.ic_sp_zoom_out)
+            scaleType = ImageView.ScaleType.FIT_CENTER
+            contentDescription = "Уменьшить масштаб"
+            setPadding(dp(8), dp(5), dp(8), dp(5))
             setBackgroundResource(R.drawable.bg_pill)
             setOnClickListener {
                 wv.evaluateJavascript(
@@ -1598,11 +1607,11 @@ class YandexMusicActivity : Activity() {
                 )
             }
         }
-        val btnZoomIn = TextView(this).apply {
-            text = "🔍+"
-            setTextColor(Color.WHITE)
-            textSize = 12f
-            setPadding(dp(8), dp(4), dp(8), dp(4))
+        val btnZoomIn = android.widget.ImageButton(this).apply {
+            setImageResource(R.drawable.ic_sp_zoom_in)
+            scaleType = ImageView.ScaleType.FIT_CENTER
+            contentDescription = "Увеличить масштаб"
+            setPadding(dp(8), dp(5), dp(8), dp(5))
             setBackgroundResource(R.drawable.bg_pill)
             setOnClickListener {
                 wv.evaluateJavascript(

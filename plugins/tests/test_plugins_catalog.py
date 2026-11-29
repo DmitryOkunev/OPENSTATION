@@ -1,18 +1,34 @@
 import json
 import os
-import sys
 import unittest
+import sys
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 sys.path.insert(0, os.path.join(ROOT, "scripts"))
 
 import build_plugins_index as bpi  # noqa: E402
 
+LEGACY_REMOVED_IDS = {
+    "cinema-ambilight",
+    "crypto-rates",
+    "telegram-notifier",
+    "webhook-automations",
+    "wol-pc",
+}
+
 
 class PluginsCatalogTests(unittest.TestCase):
-    def test_index_matches_all_plugin_manifests_and_hashes(self):
+    def test_index_matches_manifests_and_contains_only_dsp(self):
         expected = bpi.build_index()
-        self.assertGreaterEqual(len(expected["plugins"]), 5)
+        ids = [p["id"] for p in expected["plugins"]]
+        self.assertEqual(ids, ["dsp"])
+        self.assertTrue(expected["plugins"][0]["builtin"])
+        self.assertEqual(expected["plugins"][0]["uiMode"], "dsp")
+        self.assertEqual(expected["schemaVersion"], 2)
+
+        for legacy_id in LEGACY_REMOVED_IDS:
+            self.assertFalse(os.path.exists(os.path.join(bpi.PLUGINS_DIR, legacy_id)))
+
         with open(bpi.INDEX_PATH, "r", encoding="utf-8") as f:
             actual = json.load(f)
         self.assertEqual(actual, expected)

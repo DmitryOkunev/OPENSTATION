@@ -1,0 +1,460 @@
+#include "hw/hardvol_policy.hpp"
+
+#include "system/station_helpers.hpp"
+#include "utils/logger.hpp"
+
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <sys/stat.h>
+#include <sys/system_properties.h>
+#include <thread>
+#include <vector>
+
+namespace openstation {
+
+MiscRepairUiState g_misc_repair_state;
+
+void repair_wireless_hardware_if_needed() {
+    auto path_exists = [](const char* p) {
+        struct stat st {};
+        return ::stat(p, &st) == 0;
+    };
+    auto svc_state = [](const char* name) {
+        char buf[PROP_VALUE_MAX] = {0};
+        __system_property_get(name, buf);
+        std::string s(buf);
+        while (!s.empty() && (s.back() == '\n' || s.back() == '\r' || s.back() == ' ')) s.pop_back();
+        return s;
+    };
+
+    const auto chip = hw::detect_wireless_chip(hw::MiscPaths{}, /*try_wifi_power=*/true);
+    if (chip == hw::WirelessChip::Unknown) return;
+
+    const bool had_wlan0 = path_exists("/sys/class/net/wlan0");
+    const bool had_hci0 = path_exists("/sys/class/bluetooth/hci0");
+    const bool had_tty_bt0 = path_exists("/dev/ttyBT0");
+    const bool had_tty_s1 = path_exists("/dev/ttyS1");
+    const bool had_btlinux = (svc_state("init.svc.btlinux-1.0") == "running");
+    const bool had_vendor_bt = (svc_state("init.svc.vendor.bluetooth-1-0") == "running");
+
+    if (chip == hw::WirelessChip::Intel) {
+        if (had_wlan0 && had_hci0 && had_btlinux && !had_vendor_bt) return;
+
+        LOGW("Hardware", "Repairing Intel wireless stack (wlan0=%d hci0=%d btlinux=%d vendor_bt=%d)",
+             had_wlan0 ? 1 : 0, had_hci0 ? 1 : 0, had_btlinux ? 1 : 0, had_vendor_bt ? 1 : 0);
+
+        const char* repair_sh =
+            "if [ \"$(getprop init.svc.vendor.bluetooth-1-0 | tr -d '\\r\\n')\" = \"running\" ]; then stop vendor.bluetooth-1-0 2>/dev/null || true; fi; "
+            "for g in 482 493; do "
+            "  [ -d /sys/class/gpio/gpio$g ] || echo $g > /sys/class/gpio/export 2>/dev/null || true; "
+            "  [ -w /sys/class/gpio/gpio$g/direction ] && echo high > /sys/class/gpio/gpio$g/direction 2>/dev/null || true; "
+            "done; "
+            "for m in /vendor/lib/modules/btintel.ko /vendor/lib/modules/btusb.ko "
+            "  /vendor/lib/backported_iwlwifi/compat.ko /vendor/lib/backported_iwlwifi/cfg80211.ko "
+            "  /vendor/lib/backported_iwlwifi/mac80211.ko /vendor/lib/backported_iwlwifi/iwlwifi.ko "
+            "  /vendor/lib/backported_iwlwifi/iwlmvm.ko; do "
+            "  b=$(basename \"$m\" .ko); "
+            "  [ -f \"$m\" ] && ! grep -q \"^${b} \" /proc/modules 2>/dev/null && insmod \"$m\" 2>/dev/null || true; "
+            "done; "
+            "i=0; while [ $i -lt 20 ] && { [ ! -e /sys/class/bluetooth/hci0 ] || [ ! -d /sys/class/net/wlan0 ]; }; do i=$((i+1)); sleep 0.1; done; "
+            "if [ \"$(getprop init.svc.btlinux-1.0 | tr -d '\\r\\n')\" != \"running\" ]; then start btlinux-1.0 2>/dev/null || true; fi";
+
+        int status = std::system(repair_sh);
+        (void)status;
+
+        if (!had_wlan0 && path_exists("/sys/class/net/wlan0")) {
+            std::system("/system/bin/svc wifi disable >/dev/null 2>&1; sleep 0.6; /system/bin/svc wifi enable >/dev/null 2>&1");
+            LOGI("Hardware", "Intel wlan0 restored and Wi-Fi service refreshed");
+        }
+        if ((!had_btlinux || had_vendor_bt || !had_hci0) && path_exists("/sys/class/bluetooth/hci0")) {
+            std::system("/system/bin/svc bluetooth disable >/dev/null 2>&1; sleep 0.6; /system/bin/svc bluetooth enable >/dev/null 2>&1");
+            LOGI("Hardware", "Intel BT HAL (btlinux-1.0) restored and Bluetooth service refreshed");
+        }
+        return;
+    }
+
+    if (chip == hw::WirelessChip::Realtek) {
+        if (had_wlan0 && !had_btlinux && had_vendor_bt && had_tty_s1) return;
+
+        LOGW("Hardware", "Repairing Realtek RTL8822ES wireless stack (wlan0=%d ttyS1=%d btlinux=%d vendor_bt=%d)",
+             had_wlan0 ? 1 : 0, had_tty_s1 ? 1 : 0, had_btlinux ? 1 : 0, had_vendor_bt ? 1 : 0);
+
+        const char* repair_sh =
+            "if [ \"$(getprop init.svc.btlinux-1.0 | tr -d '\\r\\n')\" = \"running\" ]; then stop btlinux-1.0 2>/dev/null || true; fi; "
+            "[ -x /vendor/bin/wifi_power ] && /vendor/bin/wifi_power 1 >/dev/null 2>&1 || true; "
+            "for m in /vendor/lib/modules/cfg80211.ko /vendor/lib/modules/mac80211.ko /vendor/lib/modules/88x2es.ko; do "
+            "  b=$(basename \"$m\" .ko); "
+            "  [ -f \"$m\" ] && ! grep -q \"^${b} \" /proc/modules 2>/dev/null && insmod \"$m\" 2>/dev/null || true; "
+            "done; "
+            "i=0; while [ $i -lt 15 ] && [ ! -d /sys/class/net/wlan0 ]; do i=$((i+1)); sleep 0.1; done; "
+            "[ -e /dev/ttyS1 ] && chown bluetooth:bluetooth /dev/ttyS1 2>/dev/null && chmod 0660 /dev/ttyS1 2>/dev/null || true; "
+            "if [ \"$(getprop init.svc.vendor.bluetooth-1-0 | tr -d '\\r\\n')\" != \"running\" ]; then start vendor.bluetooth-1-0 2>/dev/null || true; fi";
+
+        int status = std::system(repair_sh);
+        (void)status;
+
+        if (!had_wlan0 && path_exists("/sys/class/net/wlan0")) {
+            std::system("/system/bin/svc wifi disable >/dev/null 2>&1; sleep 0.6; /system/bin/svc wifi enable >/dev/null 2>&1");
+            LOGI("Hardware", "Realtek wlan0 restored and Wi-Fi service refreshed");
+        }
+        if ((had_btlinux || !had_vendor_bt) && path_exists("/dev/ttyS1")) {
+            std::system("/system/bin/svc bluetooth disable >/dev/null 2>&1; sleep 0.6; /system/bin/svc bluetooth enable >/dev/null 2>&1");
+            LOGI("Hardware", "Realtek BT HAL (vendor.bluetooth-1-0) restored and Bluetooth service refreshed");
+        }
+        return;
+    }
+
+    if (chip == hw::WirelessChip::Unisoc) {
+        if (had_wlan0 && had_tty_bt0 && !had_btlinux && had_vendor_bt) return;
+
+        LOGW("Hardware", "Repairing Unisoc UWE5621 wireless stack (wlan0=%d ttyBT0=%d btlinux=%d vendor_bt=%d)",
+             had_wlan0 ? 1 : 0, had_tty_bt0 ? 1 : 0, had_btlinux ? 1 : 0, had_vendor_bt ? 1 : 0);
+
+        const char* repair_sh =
+            "if [ \"$(getprop init.svc.btlinux-1.0 | tr -d '\\r\\n')\" = \"running\" ]; then stop btlinux-1.0 2>/dev/null || true; fi; "
+            "[ -x /vendor/bin/wifi_power ] && /vendor/bin/wifi_power 1 >/dev/null 2>&1 || true; "
+            "for m in /vendor/lib/modules/cfg80211.ko /vendor/lib/modules/mac80211.ko "
+            "  /vendor/lib/modules/uwe5621_bsp_sdio.ko /vendor/lib/modules/sprdwl_ng.ko /vendor/lib/modules/sprdbt_tty.ko; do "
+            "  b=$(basename \"$m\" .ko); "
+            "  [ -f \"$m\" ] && ! grep -q \"^${b} \" /proc/modules 2>/dev/null && insmod \"$m\" 2>/dev/null || true; "
+            "done; "
+            "i=0; while [ $i -lt 15 ] && { [ ! -d /sys/class/net/wlan0 ] || [ ! -e /dev/ttyBT0 ]; }; do i=$((i+1)); sleep 0.1; done; "
+            "chown bluetooth:bluetooth /dev/ttyBT0 /dev/ttyBT1 /sys/class/rfkill/rfkill1/state /sys/class/rfkill/rfkill1/type /proc/bluetooth/sleep/btwrite 2>/dev/null || true; "
+            "if [ \"$(getprop init.svc.vendor.bluetooth-1-0 | tr -d '\\r\\n')\" != \"running\" ]; then start vendor.bluetooth-1-0 2>/dev/null || true; fi";
+
+        int status = std::system(repair_sh);
+        (void)status;
+
+        if (!had_wlan0 && path_exists("/sys/class/net/wlan0")) {
+            std::system("/system/bin/svc wifi disable >/dev/null 2>&1; sleep 0.6; /system/bin/svc wifi enable >/dev/null 2>&1");
+            LOGI("Hardware", "Unisoc wlan0 restored and Wi-Fi service refreshed");
+        }
+        if ((had_btlinux || !had_tty_bt0 || !had_vendor_bt) && path_exists("/dev/ttyBT0")) {
+            std::system("/system/bin/svc bluetooth disable >/dev/null 2>&1; sleep 0.6; /system/bin/svc bluetooth enable >/dev/null 2>&1");
+            LOGI("Hardware", "Unisoc BT HAL (vendor.bluetooth-1-0) restored and Bluetooth service refreshed");
+        }
+    }
+}
+
+hw::MiscRepairReport refresh_misc_repair_status(bool allow_power_up) {
+    auto rep = hw::diagnose_misc_status(hw::MiscPaths{}, allow_power_up);
+    std::lock_guard<std::mutex> lk(g_misc_repair_state.mu);
+    if (!g_misc_repair_state.flashing) {
+        g_misc_repair_state.report = rep;
+        g_misc_repair_state.initialized = true;
+    }
+    return g_misc_repair_state.report;
+}
+
+json::Value build_misc_repair_json(int64_t uptime_sec) {
+    using json::Value;
+    hw::MiscRepairReport rep;
+    bool init = false;
+    bool dismissed = false;
+    bool flashing = false;
+    std::string flash_status;
+    std::string flash_error;
+    {
+        std::lock_guard<std::mutex> lk(g_misc_repair_state.mu);
+        rep = g_misc_repair_state.report;
+        init = g_misc_repair_state.initialized;
+        dismissed = g_misc_repair_state.dismissed;
+        flashing = g_misc_repair_state.flashing;
+        flash_status = g_misc_repair_state.flash_status;
+        flash_error = g_misc_repair_state.flash_error;
+    }
+    const bool show_popup =
+        init && rep.needs_repair && !dismissed && !flashing &&
+        (flash_status != "flashed_rebooting") &&
+        (uptime_sec >= 12) &&
+        (rep.chip == hw::WirelessChip::Unknown ||
+         rep.reboot_suppressed_by_guard ||
+         !rep.wifi_ok || !rep.bt_ok || !rep.dt_matches);
+    Value mr = Value::make_obj();
+    mr["initialized"] = Value::make_bool(init);
+    mr["wifiOk"] = Value::make_bool(rep.wifi_ok);
+    mr["btOk"] = Value::make_bool(rep.bt_ok);
+    mr["dtMatches"] = Value::make_bool(rep.dt_matches);
+    mr["needsRepair"] = Value::make_bool(rep.needs_repair);
+    mr["showPopup"] = Value::make_bool(show_popup);
+    mr["dismissed"] = Value::make_bool(dismissed);
+    mr["flashing"] = Value::make_bool(flashing);
+    mr["chip"] = Value::make_str(hw::chip_name(rep.chip));
+    mr["currentDtId"] = Value::make_str(rep.current_dt_id);
+    mr["targetDtId"] = Value::make_str(rep.target_dt_id);
+    mr["currentRevision"] = Value::make_str(rep.current_revision);
+    mr["recommendedRevision"] = Value::make_str(rep.recommended_revision);
+    mr["currentMiscRevision"] = Value::make_str(rep.current_misc_revision);
+    mr["blockDevice"] = Value::make_str(rep.block_device);
+    mr["flashStatus"] = Value::make_str(flash_status);
+    mr["flashError"] = Value::make_str(flash_error);
+    mr["detail"] = Value::make_str(rep.detail);
+    return mr;
+}
+
+void startup_misc_and_wireless_hardware() {
+    for (int wait_i = 0; wait_i < 90 && !g_stop.load(); ++wait_i) {
+        const bool ota_busy = file_exists_plain("/data/local/openstation/ota_apply.sh");
+        char boot[PROP_VALUE_MAX] {};
+        __system_property_get("sys.boot_completed", boot);
+        if (!ota_busy && strcmp(boot, "1") == 0) {
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(500));
+    }
+    for (int settle_i = 0; settle_i < 10 && !g_stop.load(); ++settle_i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(500));
+    }
+    if (g_stop.load()) return;
+
+    refresh_misc_repair_status(/*allow_power_up=*/true);
+    repair_wireless_hardware_if_needed();
+    auto rep = refresh_misc_repair_status(/*allow_power_up=*/false);
+    if (!rep.needs_repair) {
+        return;
+    }
+
+    LOGW("Hardware",
+         "Wireless hardware check flagged mismatch/failure (wifi=%d bt=%d dt_match=%d chip=%s cur_dt=%s rec_rev=%s); auto-flash disabled, awaiting UI/manual action if needed",
+         rep.wifi_ok ? 1 : 0, rep.bt_ok ? 1 : 0, rep.dt_matches ? 1 : 0,
+         hw::chip_name(rep.chip), rep.current_dt_id.c_str(), rep.recommended_revision.c_str());
+}
+
+bool ensure_hardvol_passthrough_active(AlsaMixer& mixer) {
+    long woo_chk = 0;
+    if (!mixer.get_int("Woofer Master Playback Volume", woo_chk)) {
+        return false;
+    }
+
+    const char* kXmlPath = "/vendor/etc/hardvol_sy.xml";
+    std::string cur;
+    if (FILE* f = fopen(kXmlPath, "rb")) {
+        char buf[1024];
+        size_t n = 0;
+        while ((n = fread(buf, 1, sizeof(buf), f)) > 0) {
+            cur.append(buf, n);
+            if (cur.size() >= 64 * 1024) break;
+        }
+        fclose(f);
+    } else {
+        return false;
+    }
+
+    if (cur.find("OPENSTATION_PASSTHROUGH") != std::string::npos) {
+        return false;
+    }
+
+    LOGI("Audio", "Migrating %s to OPENSTATION_PASSTHROUGH so audio-hal never overwrites SY6045S curve...", kXmlPath);
+    const std::string cmd = R"SH(
+mkdir -p /data/local/openstation/backup
+if [ -f /vendor/etc/hardvol_sy.xml ] && ! grep -q "OPENSTATION_" /vendor/etc/hardvol_sy.xml 2>/dev/null; then
+    if [ ! -f /data/local/openstation/backup/hardvol_sy.xml ] || grep -q "OPENSTATION_" /data/local/openstation/backup/hardvol_sy.xml 2>/dev/null; then
+        cp -f /vendor/etc/hardvol_sy.xml /data/local/openstation/backup/hardvol_sy.xml 2>/dev/null || true
+        chmod 644 /data/local/openstation/backup/hardvol_sy.xml 2>/dev/null || true
+    fi
+fi
+cat <<'EOF' > /data/local/openstation/hardvol_passthrough.xml
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- OPENSTATION_PASSTHROUGH: OpenStation Max daemon drives SY6045S/ES8156 curve + trims -->
+<hardvol>
+</hardvol>
+EOF
+chmod 644 /data/local/openstation/hardvol_passthrough.xml 2>/dev/null || true
+
+applied=0
+if mount -o rw,remount /vendor 2>/dev/null || mount -o remount,rw /vendor 2>/dev/null; then
+    if cp -f /data/local/openstation/hardvol_passthrough.xml /vendor/etc/hardvol_sy.xml.tmp 2>/dev/null; then
+        chown 0:0 /vendor/etc/hardvol_sy.xml.tmp 2>/dev/null || true
+        chmod 644 /vendor/etc/hardvol_sy.xml.tmp 2>/dev/null || true
+        mv -f /vendor/etc/hardvol_sy.xml.tmp /vendor/etc/hardvol_sy.xml 2>/dev/null || true
+        chcon u:object_r:vendor_configs_file:s0 /vendor/etc/hardvol_sy.xml 2>/dev/null || true
+        restorecon /vendor/etc/hardvol_sy.xml 2>/dev/null || true
+        sync
+    fi
+    mount -o ro,remount /vendor 2>/dev/null || mount -o remount,ro /vendor 2>/dev/null || true
+    grep -q "OPENSTATION_PASSTHROUGH" /vendor/etc/hardvol_sy.xml 2>/dev/null && applied=1
+fi
+
+if [ "$applied" -eq 0 ]; then
+    mount -o bind /data/local/openstation/hardvol_passthrough.xml /vendor/etc/hardvol_sy.xml 2>/dev/null || true
+    grep -q "OPENSTATION_PASSTHROUGH" /vendor/etc/hardvol_sy.xml 2>/dev/null && applied=2
+fi
+
+if [ "$applied" -ne 0 ]; then
+    h_st=$(getprop init.svc.vendor.audio-hal-2-0 2>/dev/null | tr -d '\r\n')
+    a_st=$(getprop init.svc.audioserver 2>/dev/null | tr -d '\r\n')
+    if [ -n "$h_st" ] || [ -n "$a_st" ]; then
+        stop vendor.audio-hal-2-0 2>/dev/null || true
+        stop audioserver 2>/dev/null || true
+        sleep 1
+        start vendor.audio-hal-2-0 2>/dev/null || true
+        start audioserver 2>/dev/null || true
+        i=0
+        while [ $i -lt 15 ]; do
+            h=$(getprop init.svc.vendor.audio-hal-2-0 2>/dev/null | tr -d '\r\n')
+            a=$(getprop init.svc.audioserver 2>/dev/null | tr -d '\r\n')
+            [ "$h" = "running" ] && [ "$a" = "running" ] && break
+            i=$((i+1))
+            sleep 1
+        done
+    fi
+    echo "PASSTHROUGH_OK:$applied"
+else
+    echo "PASSTHROUGH_FAIL"
+fi
+)SH";
+    ShellResult sr = run_shell_with_timeout(cmd, 25, 2048);
+    if (sr.output.find("PASSTHROUGH_OK:") != std::string::npos) {
+        LOGI("Audio", "hardvol passthrough active (%s)", sr.output.c_str());
+        return true;
+    }
+    LOGW("Audio", "hardvol passthrough migration failed (rc=%d, out=%s)", sr.exit_code, sr.output.c_str());
+    return false;
+}
+
+int interpolate_piecewise(int pct, const int pts[][2], size_t n) {
+    if (pct <= pts[0][0]) return pts[0][1];
+    if (pct >= pts[n - 1][0]) return pts[n - 1][1];
+    for (size_t i = 0; i + 1 < n; ++i) {
+        int x0 = pts[i][0], y0 = pts[i][1];
+        int x1 = pts[i + 1][0], y1 = pts[i + 1][1];
+        if (pct >= x0 && pct <= x1) {
+            int dx = x1 - x0;
+            if (dx <= 0) return y1;
+            double t = static_cast<double>(pct - x0) / static_cast<double>(dx);
+            return static_cast<int>(std::lround(y0 + t * (y1 - y0)));
+        }
+    }
+    return pts[n - 1][1];
+}
+
+int curve_base_speaker_reg(int pct) {
+    static constexpr int kCurve[][2] = {
+        {0, 3}, {1, 112}, {2, 118}, {5, 131}, {10, 146},
+        {20, 166}, {35, 188}, {50, 208}, {70, 229}, {85, 243}, {100, 255}
+    };
+    return interpolate_piecewise(std::clamp(pct, 0, 100), kCurve, sizeof(kCurve) / sizeof(kCurve[0]));
+}
+
+int curve_base_headphone_reg(int pct) {
+    static constexpr int kCurve[][2] = {
+        {0, 0}, {1, 60}, {5, 78}, {10, 94}, {20, 112},
+        {35, 132}, {50, 150}, {70, 170}, {85, 182}, {100, 193}
+    };
+    return interpolate_piecewise(std::clamp(pct, 0, 100), kCurve, sizeof(kCurve) / sizeof(kCurve[0]));
+}
+
+void compute_amp_curve(int pct, const AudioConfig& acfg, int& out_woo, int& out_twe, int& out_hp) {
+    int p = std::clamp(pct, 0, 100);
+    if (p <= 0) {
+        out_woo = 3;
+        out_twe = 3;
+        out_hp = 0;
+        return;
+    }
+    int base_spk = curve_base_speaker_reg(p);
+    int base_hp = curve_base_headphone_reg(p);
+    out_woo = std::clamp(base_spk + std::clamp(acfg.woofer_trim, -40, 40), 3, 255);
+    out_twe = std::clamp(base_spk + std::clamp(acfg.tweeters_trim, -40, 40), 3, 255);
+    out_hp = std::clamp(base_hp + std::clamp(acfg.headphone_trim, -40, 40), 1, 255);
+}
+
+bool read_android_setting_from_xml(const std::string& xml, const std::string& key, int& out_val) {
+    if (xml.empty()) return false;
+    std::string pat1 = "name=\"" + key + "\"";
+    std::string pat2 = "name='" + key + "'";
+    size_t pos = xml.find(pat1);
+    if (pos == std::string::npos) pos = xml.find(pat2);
+    if (pos == std::string::npos) return false;
+    size_t tag_start = xml.rfind('<', pos);
+    size_t tag_end = xml.find('>', pos);
+    if (tag_start == std::string::npos || tag_end == std::string::npos || tag_end <= tag_start) return false;
+    std::string tag = xml.substr(tag_start, tag_end - tag_start + 1);
+    size_t vp = tag.find("value=\"");
+    char quote = '"';
+    if (vp == std::string::npos) {
+        vp = tag.find("value='");
+        quote = '\'';
+    }
+    if (vp == std::string::npos) return false;
+    vp += 7;
+    size_t ve = tag.find(quote, vp);
+    if (ve == std::string::npos || ve == vp) return false;
+    std::string raw = tag.substr(vp, ve - vp);
+    char* endp = nullptr;
+    long v = std::strtol(raw.c_str(), &endp, 10);
+    if (!endp || *endp != '\0') return false;
+    out_val = static_cast<int>(v);
+    return true;
+}
+
+void probe_android_stream_music(const std::string& route, bool hp_plugged, int& out_pct, int& out_max) {
+    int max_steps = 15;
+    char prop_steps[PROP_VALUE_MAX] = {};
+    if (__system_property_get("ro.config.media_vol_steps", prop_steps) > 0) {
+        int v = std::atoi(prop_steps);
+        if (v >= 1 && v <= 200) max_steps = v;
+    }
+    out_max = max_steps;
+    out_pct = 10;
+
+    std::vector<const char*> keys;
+    // `volume_music` is where Android actually persists STREAM_MUSIC on this
+    // device (its output is not indexed as "speaker"), while per-device keys
+    // like volume_music_speaker can hold a stale value and must not win.
+    if (route == "hdmi") {
+        keys = {"volume_music_hdmi", "volume_music", "volume_music_speaker"};
+    } else if (route == "headphones" || (route == "auto" && hp_plugged)) {
+        keys = {"volume_music_headset", "volume_music_headphone", "volume_music", "volume_music_speaker"};
+    } else {
+        keys = {"volume_music", "volume_music_speaker", "volume_music_headset"};
+    }
+
+    char boot_prop[PROP_VALUE_MAX] = {};
+    bool boot_done = (__system_property_get("sys.boot_completed", boot_prop) > 0 && strcmp(boot_prop, "1") == 0);
+    if (boot_done) {
+        for (const char* k : keys) {
+            std::string cmd = std::string("/system/bin/settings get system ") + k + " 2>/dev/null";
+            ShellResult sr = run_shell_with_timeout(cmd, 2, 128);
+            std::string val = trim_ws_copy(sr.output);
+            if (!sr.timed_out && sr.exit_code == 0 && !val.empty() && val != "null") {
+                char* endp = nullptr;
+                long cur = std::strtol(val.c_str(), &endp, 10);
+                if (endp && *endp == '\0' && cur >= 0) {
+                    out_pct = (cur <= 0)
+                                  ? 0
+                                  : std::clamp(static_cast<int>(std::lround(cur * 100.0 / out_max)), 1, 100);
+                    return;
+                }
+            }
+        }
+    }
+
+    std::string xml;
+    if (FILE* f = fopen("/data/system/users/0/settings_system.xml", "rb")) {
+        char buf[4096];
+        size_t n = 0;
+        while ((n = fread(buf, 1, sizeof(buf), f)) > 0) {
+            xml.append(buf, n);
+            if (xml.size() >= 256 * 1024) break;
+        }
+        fclose(f);
+    }
+    if (!xml.empty()) {
+        for (const char* k : keys) {
+            int cur = -1;
+            if (read_android_setting_from_xml(xml, k, cur) && cur >= 0) {
+                out_pct = (cur <= 0)
+                              ? 0
+                              : std::clamp(static_cast<int>(std::lround(cur * 100.0 / out_max)), 1, 100);
+                return;
+            }
+        }
+    }
+}
+
+} // namespace openstation

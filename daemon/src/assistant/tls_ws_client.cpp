@@ -175,14 +175,20 @@ int connect_tcp_nonblock(const std::string& host,
     }
 
     int last_err = ETIMEDOUT;
+    auto connect_deadline = std::chrono::steady_clock::now() +
+                            std::chrono::milliseconds(std::clamp(timeout_ms, 500, 30000));
     for (struct addrinfo* p : order) {
         if (abort_req.load()) {
             freeaddrinfo(res);
             err_out = "aborted";
             return -1;
         }
+        int left_ms = static_cast<int>(std::chrono::duration_cast<std::chrono::milliseconds>(
+            connect_deadline - std::chrono::steady_clock::now()).count());
+        if (left_ms <= 0) break;
+
         std::string ip_str = sockaddr_to_str(p->ai_addr);
-        int fd = socket(p->ai_family, p->ai_socktype, p->ai_protocol);
+        int fd = socket(p->ai_family, p->ai_socktype | SOCK_CLOEXEC, p->ai_protocol);
         if (fd < 0) {
             last_err = errno;
             continue;
@@ -203,7 +209,7 @@ int connect_tcp_nonblock(const std::string& host,
             continue;
         }
 
-        int per_addr_ms = std::min(timeout_ms, 4000);
+        int per_addr_ms = std::min(left_ms, 3500);
         int pr = wait_fd_poll(fd, POLLOUT, per_addr_ms, abort_req);
         if (pr > 0) {
             int so_err = 0;
@@ -286,6 +292,15 @@ int TlsWsClient::bio_recv(void* ctx, unsigned char* buf, size_t len) {
 }
 
 void TlsWsClient::cleanup_tls() {
+    int fd = -1;
+    {
+        std::lock_guard<std::mutex> flk(sock_fd_mu_);
+        fd = sock_fd_.exchange(-1);
+        if (fd >= 0) {
+            ::shutdown(fd, SHUT_RDWR);
+            ::close(fd);
+        }
+    }
     if (tls_inited_) {
         mbedtls_ssl_free(&ssl_);
         mbedtls_ssl_config_free(&conf_);
@@ -293,10 +308,6 @@ void TlsWsClient::cleanup_tls() {
         mbedtls_ctr_drbg_free(&ctr_drbg_);
         mbedtls_entropy_free(&entropy_);
         tls_inited_ = false;
-    }
-    int fd = sock_fd_.exchange(-1);
-    if (fd >= 0) {
-        ::close(fd);
     }
     rx_buf_.clear();
     frag_acc_.clear();
@@ -306,6 +317,7 @@ void TlsWsClient::cleanup_tls() {
 
 void TlsWsClient::request_abort() {
     abort_req_.store(true);
+    std::lock_guard<std::mutex> flk(sock_fd_mu_);
     int fd = sock_fd_.load();
     if (fd >= 0) {
         ::shutdown(fd, SHUT_RDWR);
@@ -347,7 +359,10 @@ bool TlsWsClient::connect(const std::string& host,
     }
     LOGI("TlsWs", "TCP connected %s:%d -> %s (target=%s)",
          host.c_str(), port, connected_ip.c_str(), tcp_target.c_str());
-    sock_fd_.store(fd);
+    {
+        std::lock_guard<std::mutex> flk(sock_fd_mu_);
+        sock_fd_.store(fd);
+    }
 
     mbedtls_ssl_init(&ssl_);
     mbedtls_ssl_config_init(&conf_);
@@ -611,9 +626,10 @@ bool TlsWsClient::tls_write_all(const uint8_t* data, size_t len, int timeout_ms)
 int TlsWsClient::tls_read_some(uint8_t* dst, size_t cap, int timeout_ms, int& out_err) {
     out_err = 0;
     auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(std::max(0, timeout_ms));
+    short wait_ev = POLLIN;
     while (!abort_req_.load()) {
         // Check if MbedTLS already has decrypted application bytes ready without touching the socket
-        if (mbedtls_ssl_get_bytes_avail(&ssl_) == 0) {
+        if (wait_ev != POLLIN || mbedtls_ssl_get_bytes_avail(&ssl_) == 0) {
             int fd = sock_fd_.load();
             if (fd < 0) {
                 out_err = MBEDTLS_ERR_NET_RECV_FAILED;
@@ -626,7 +642,7 @@ int TlsWsClient::tls_read_some(uint8_t* dst, size_t cap, int timeout_ms, int& ou
             else if (rem <= 0) {
                 return 0; // timeout
             }
-            int pr = wait_fd_poll(fd, POLLIN, rem, abort_req_);
+            int pr = wait_fd_poll(fd, wait_ev, rem, abort_req_);
             if (pr == 0) return 0; // timeout
             if (pr < 0) {
                 out_err = MBEDTLS_ERR_NET_RECV_FAILED;
@@ -640,8 +656,10 @@ int TlsWsClient::tls_read_some(uint8_t* dst, size_t cap, int timeout_ms, int& ou
         }
         if (rc == MBEDTLS_ERR_SSL_WANT_READ || rc == MBEDTLS_ERR_SSL_WANT_WRITE) {
             if (timeout_ms == 0) return 0;
+            wait_ev = (rc == MBEDTLS_ERR_SSL_WANT_WRITE) ? POLLOUT : POLLIN;
             continue;
         }
+        wait_ev = POLLIN;
         if (rc == MBEDTLS_ERR_SSL_PEER_CLOSE_NOTIFY || rc == 0) {
             out_err = rc;
             return -2; // clean close
@@ -692,7 +710,9 @@ bool TlsWsClient::send_text(const std::string& text) {
 }
 
 bool TlsWsClient::send_pong(const std::string& payload) {
-    return send_ws_frame(0x0A, reinterpret_cast<const uint8_t*>(payload.data()), payload.size());
+    // RFC 6455 control frames must carry at most 125 bytes of application data
+    size_t len = std::min<size_t>(payload.size(), 125);
+    return send_ws_frame(0x0A, reinterpret_cast<const uint8_t*>(payload.data()), len);
 }
 
 void TlsWsClient::send_close(uint16_t code) {
@@ -811,7 +831,11 @@ WsRecvStatus TlsWsClient::recv_frame(WsFrame& out, int timeout_ms, std::string& 
         if (try_pop_ws_frame(complete, out, proto_err)) {
             if (complete) {
                 if (out.opcode == 0x09) {
-                    send_pong(out.payload);
+                    if (!send_pong(out.payload)) {
+                        connected_.store(false);
+                        err_out = "failed to send WebSocket pong";
+                        return WsRecvStatus::Error;
+                    }
                     continue;
                 }
                 if (out.opcode == 0x0A) {

@@ -66,21 +66,34 @@
     byId("spDuration").textContent = time(duration);
   }
 
+  function safeHttpUrl(url) {
+    if (typeof url !== "string") return "";
+    const trimmed = url.trim();
+    return /^https?:\/\//i.test(trimmed) ? trimmed : "";
+  }
+
   function renderPlayback(track) {
     if (playing?.id !== track?.id || playing?.positionMs !== track?.positionMs ||
         playing?.playing !== track?.playing) playbackReadAt = Date.now();
     playing = track;
     byId("spTitle").textContent = track?.title || "Музыка на станции";
     byId("spArtist").textContent = track?.detail || "Выберите трек из каталога или включите музыку через Spotify Connect.";
+    const coverUrl = safeHttpUrl(track?.cover);
     const image = byId("spCover");
-    if (track?.cover && image.getAttribute("src") !== track.cover) image.src = track.cover;
-    image.hidden = !track?.cover;
+    if (coverUrl && image.getAttribute("src") !== coverUrl) image.src = coverUrl;
+    image.hidden = !coverUrl;
+    const linkUrl = safeHttpUrl(track?.link);
     const link = byId("spTrackLink");
-    if (track?.link) link.href = track.link;
-    link.hidden = !track?.link;
+    if (linkUrl) link.href = linkUrl;
+    link.hidden = !linkUrl;
     byId("spTransport").hidden = !track;
     byId("spSave").hidden = track?.kind !== "track";
-    byId("spSave").textContent = lastSavedId && lastSavedId === track?.id ? "♥" : "♡";
+    const saveImg = document.createElement("img");
+    saveImg.className = "sp-ico sp-ico-btn";
+    saveImg.alt = "";
+    saveImg.setAttribute("aria-hidden", "true");
+    saveImg.src = lastSavedId && lastSavedId === track?.id ? "/sprites/heart_fill.svg" : "/sprites/heart.svg";
+    byId("spSave").replaceChildren(saveImg);
     byId("spPlayPause").textContent = track?.playing ? "Пауза" : "Играть";
     renderClock();
   }
@@ -236,9 +249,10 @@
       button.className = "sp-item";
       button.type = "button";
       button.disabled = isTrack && item.playable === false;
-      const cover = document.createElement(item.cover ? "img" : "span");
-      if (item.cover) {
-        cover.src = item.cover;
+      const safeCover = safeHttpUrl(item.cover);
+      const cover = document.createElement(safeCover ? "img" : "span");
+      if (safeCover) {
+        cover.src = safeCover;
         cover.loading = "lazy";
         cover.alt = "";
       } else {
@@ -256,10 +270,17 @@
       button.addEventListener("click", () => isTrack ? play(item) : openContext(item));
       const link = document.createElement("a");
       link.className = "sp-open";
-      link.href = item.link;
+      const safeLink = safeHttpUrl(item.link);
+      if (safeLink) link.href = safeLink;
+      else link.hidden = true;
       link.target = "_blank";
       link.rel = "noopener noreferrer";
-      link.textContent = "↗";
+      const extImg = document.createElement("img");
+      extImg.className = "sp-ico";
+      extImg.alt = "";
+      extImg.setAttribute("aria-hidden", "true");
+      extImg.src = "/sprites/ext.svg";
+      link.replaceChildren(extImg);
       link.title = "Открыть в Spotify";
       link.setAttribute("aria-label", "Открыть в Spotify: " + item.title);
       row.append(button, link);
@@ -320,7 +341,9 @@
   byId("spAccountToggle").addEventListener("click", () => setAccount(byId("spAccount").hidden));
   byId("spBegin").addEventListener("click", () => action(async () => {
     const { url } = await spotify("login", { clientId: byId("spClient").value.trim() });
-    byId("spLoginLink").href = url;
+    const safeAuthUrl = safeHttpUrl(url);
+    if (!safeAuthUrl) throw new Error("Некорректный URL авторизации Spotify.");
+    byId("spLoginLink").href = safeAuthUrl;
     byId("spFinish").hidden = false;
     byId("spLoginLink").focus();
   }));

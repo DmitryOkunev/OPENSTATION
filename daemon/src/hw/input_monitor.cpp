@@ -48,7 +48,7 @@ void InputMonitor::scan_devices() {
         }
         if (already_open) continue;
 
-        int fd = open(path.c_str(), O_RDONLY | O_NONBLOCK);
+        int fd = open(path.c_str(), O_RDONLY | O_NONBLOCK | O_CLOEXEC);
         if (fd < 0) continue;
 
         char name[128] = {0};
@@ -107,6 +107,7 @@ void InputMonitor::scan_devices() {
 }
 
 bool InputMonitor::start(Callback cb) {
+    if (running_.load()) stop();
     cb_ = std::move(cb);
     scan_devices();
     running_.store(true);
@@ -244,13 +245,17 @@ void InputMonitor::poll_loop() {
                 } else if (fds_[i].role == DevRole::RemoteControl && ev.type == EV_KEY) {
                     auto ev_now = clock::now();
                     if (is_remote_assistant_key(fds_[i].name, ev.code)) {
+                        const bool was_down = fds_[i].assistant_press.pressed();
+                        if (ev.value == 0 && was_down) {
+                            fds_[i].assistant_press.event(ev.value, ev_now);
+                            if (cb_) cb_(HwEventType::RemoteAssistantRelease);
+                        }
                         if (remote_assistant_double_.load()) {
                             const auto g = fds_[i].assistant_gesture.event(ev.value, ev_now, true, 800, 340);
                             if (g == RemoteGesture::Short && cb_) cb_(HwEventType::RemoteAssistant);
                             else if (g == RemoteGesture::Double && cb_) cb_(HwEventType::RemoteAssistantDouble);
                             else if (g == RemoteGesture::Long && cb_) cb_(HwEventType::RemoteAssistantLong);
-                        } else {
-                            const bool was_down = fds_[i].assistant_press.pressed();
+                        } else if (!(ev.value == 0 && was_down)) {
                             const auto gesture = fds_[i].assistant_press.event(ev.value, ev_now);
                             if (ev.value == 1 && !was_down && cb_) {
                                 LOGI("InputMonitor", "Remote assistant key down");
@@ -258,10 +263,6 @@ void InputMonitor::poll_loop() {
                             }
                             if (gesture == RemoteAssistantGesture::Short && cb_) cb_(HwEventType::RemoteAssistant);
                             if (gesture == RemoteAssistantGesture::Long && cb_) cb_(HwEventType::RemoteAssistantLong);
-                            if (ev.value == 0 && was_down && cb_) {
-                                LOGI("InputMonitor", "Remote assistant key up");
-                                cb_(HwEventType::RemoteAssistantRelease);
-                            }
                         }
                     } else if (ev.code == KEY_LEFT) {
                         if (fds_[i].left_gesture.event(ev.value, ev_now, false, 650) == RemoteGesture::Long && cb_) {

@@ -102,6 +102,7 @@ class StationAudioService : Service() {
     private var udpSocket: DatagramSocket? = null
     private var specUdpSocket: DatagramSocket? = null
     private var dynProc: DynamicsProcessing? = null
+    private var dynHasFullDsp: Boolean = false
     private var legacyEq: Equalizer? = null
     private var legacyBass: BassBoost? = null
     private var visualizer: Visualizer? = null
@@ -331,6 +332,26 @@ class StationAudioService : Service() {
                 DynamicsProcessing.VARIANT_FAVOR_FREQUENCY_RESOLUTION,
                 2,
                 true, bandFreqs.size,
+                true, DspEffectMapper.DEFAULT_MBC_CUTOFFS.size,
+                true, DspEffectMapper.DEFAULT_POST_EQ_FREQS.size,
+                true
+            ).build()
+            val dp = DynamicsProcessing(0, 0, cfg)
+            dp.enabled = true
+            dynProc = dp
+            dynHasFullDsp = true
+            eqBackend = "DynamicsProcessing(API28+MBC)"
+            Log.i(TAG, "Initialized global multi-stage DynamicsProcessing (PreEq+MBC+PostEq+Limiter) on session 0")
+            return
+        } catch (t: Throwable) {
+            Log.w(TAG, "Full multi-stage DynamicsProcessing unavailable (${t.message}), trying PreEq+Limiter")
+        }
+
+        try {
+            val cfg = DynamicsProcessing.Config.Builder(
+                DynamicsProcessing.VARIANT_FAVOR_FREQUENCY_RESOLUTION,
+                2,
+                true, bandFreqs.size,
                 false, 0,
                 false, 0,
                 true
@@ -338,8 +359,9 @@ class StationAudioService : Service() {
             val dp = DynamicsProcessing(0, 0, cfg)
             dp.enabled = true
             dynProc = dp
+            dynHasFullDsp = false
             eqBackend = "DynamicsProcessing(API28)"
-            Log.i(TAG, "Initialized global DynamicsProcessing on session 0")
+            Log.i(TAG, "Initialized global DynamicsProcessing (PreEq+Limiter) on session 0")
             return
         } catch (t: Throwable) {
             Log.w(TAG, "DynamicsProcessing session 0 unavailable (${t.message}), trying Equalizer+BassBoost")
@@ -388,10 +410,10 @@ class StationAudioService : Service() {
 
         try {
             dynProc?.let { dp ->
+                val effectiveBands = DspEffectMapper.resolvePreEqWithBassBoost(gainsDb, bassBoostPct)
                 val eq = DynamicsProcessing.Eq(true, true, bandFreqs.size)
                 for (i in bandFreqs.indices) {
-                    val g = if (i < gainsDb.size) gainsDb[i] else 0f
-                    eq.setBand(i, DynamicsProcessing.EqBand(true, bandFreqs[i], g))
+                    eq.setBand(i, DynamicsProcessing.EqBand(true, bandFreqs[i], effectiveBands[i]))
                 }
                 dp.setPreEqAllChannelsTo(eq)
                 return
@@ -469,6 +491,9 @@ class StationAudioService : Service() {
                     applyEq(preset, customBands, bb)
                     Log.i(TAG, "Applied EQ via daemon -> $preset, bassBoost=$bb")
                 }
+                "dsp" -> {
+                    applyDspCommand(obj)
+                }
                 "style_sync" -> {
                     val clk = obj.optString("clockStyle", "")
                     val vis = obj.optString("visualizerStyle", "")
@@ -493,6 +518,9 @@ class StationAudioService : Service() {
                 "launch" -> {
                     val pkg = obj.optString("package")
                     if (pkg.isNotEmpty()) launchPackage(pkg)
+                }
+                "launch_market" -> {
+                    openMarketActivity()
                 }
                 "cec" -> {
                     val act = obj.optString("action")
@@ -741,6 +769,19 @@ class StationAudioService : Service() {
         }
     }
 
+    private fun openMarketActivity() {
+        handler.post {
+            try {
+                val i = Intent(this, MarketActivity::class.java).apply {
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+                }
+                startActivity(i)
+            } catch (t: Throwable) {
+                Log.w(TAG, "Cannot launch MarketActivity: ${t.message}")
+            }
+        }
+    }
+
     private fun openYandexMusicActivity(tab: String = "", openLogin: Boolean = false) {
         try {
             val i = Intent(this, YandexMusicActivity::class.java).apply {
@@ -896,6 +937,44 @@ class StationAudioService : Service() {
             }
             conn.disconnect()
         } catch (_: Throwable) {}
+
+        try {
+            val pConn = (URL("http://127.0.0.1:8080/api/plugins").openConnection() as HttpURLConnection).apply {
+                connectTimeout = 600
+                readTimeout = 600
+            }
+            if (pConn.responseCode == 200) {
+                val pTxt = pConn.inputStream.bufferedReader().use { it.readText() }
+                val arr = JSONObject(pTxt).optJSONArray("plugins")
+                if (arr != null) {
+                    for (i in 0 until arr.length()) {
+                        val pl = arr.optJSONObject(i) ?: continue
+                        if (pl.optString("id") == "dsp") {
+                            val payload = pl.optJSONObject("runtime")?.optJSONObject("androidPayload")
+                            if (payload != null) applyDspCommand(payload)
+                            break
+                        }
+                    }
+                }
+            }
+            pConn.disconnect()
+        } catch (_: Throwable) {}
+    }
+
+    private fun applyDspCommand(obj: JSONObject) {
+        val cmd = DspEffectMapper.parseDspCommand(obj)
+        try {
+            dynProc?.let { dp ->
+                DspEffectMapper.applyToDynamicsProcessing(dp, cmd, dynHasFullDsp)
+                Log.i(
+                    TAG,
+                    "Applied DSP plugin: enabled=${cmd.enabled}, preset=${cmd.preset}, " +
+                        "mbc=${cmd.mbcEnabled}, full=$dynHasFullDsp, limiter=${cmd.limiter.thresholdDb}dB"
+                )
+            }
+        } catch (t: Throwable) {
+            Log.w(TAG, "DSP apply error: ${t.message}")
+        }
     }
 
     private fun pushVolumeStateToDaemon(showOsd: Boolean): Boolean {
@@ -949,6 +1028,14 @@ class StationAudioService : Service() {
     }
 
     private fun launchPackage(pkg: String) {
+        if (StationAppsPolicy.isMarketPackage(pkg)) {
+            openMarketActivity()
+            return
+        }
+        if (pkg == StationAppsPolicy.PKG_VIRTUAL_MUSIC_API || pkg == StationAppsPolicy.PKG_YANDEX_MUSIC) {
+            openYandexMusicActivity()
+            return
+        }
         try {
             val intent = packageManager.appLaunchIntent(pkg)
             if (intent != null) {

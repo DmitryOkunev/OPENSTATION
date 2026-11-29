@@ -72,6 +72,7 @@ private:
 
     std::mutex send_mu_;
     std::mutex state_mu_;
+    std::mutex sock_fd_mu_;
 
     mbedtls_ssl_context ssl_{};
     mbedtls_ssl_config conf_{};

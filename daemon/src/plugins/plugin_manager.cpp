@@ -5,11 +5,13 @@
 #include <arpa/inet.h>
 #include <array>
 #include <cctype>
-#include <cerrno>
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <ctime>
 #include <dirent.h>
-#include <fcntl.h>
+#include <errno.h>
 #include <netinet/in.h>
 #include <poll.h>
 #include <signal.h>
@@ -17,72 +19,69 @@
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <sys/wait.h>
-#include <thread>
 #include <unistd.h>
 
 namespace openstation {
-
 namespace {
-
-constexpr const char* kDefaultSubmitUrl =
-    "https://github.com/Olegu621/OPENSTATION/blob/main/plugins/SCHEMA.md";
 
 bool ensure_dir_p(const std::string& path) {
     if (path.empty()) return false;
     std::string cur;
-    for (size_t i = 0; i < path.size(); ++i) {
-        cur.push_back(path[i]);
-        if (path[i] == '/' || i + 1 == path.size()) {
-            if (cur == "/") continue;
+    if (path[0] == '/') cur = "/";
+    size_t i = (path[0] == '/') ? 1 : 0;
+    while (i <= path.size()) {
+        size_t next = path.find('/', i);
+        std::string part = (next == std::string::npos) ? path.substr(i) : path.substr(i, next - i);
+        if (!part.empty()) {
+            if (!cur.empty() && cur.back() != '/') cur.push_back('/');
+            cur += part;
             if (::mkdir(cur.c_str(), 0755) != 0 && errno != EEXIST) {
                 return false;
             }
         }
+        if (next == std::string::npos) break;
+        i = next + 1;
     }
     return true;
 }
 
 bool read_text_file(const std::string& path, std::string& out, size_t max_bytes = 1024 * 1024) {
     out.clear();
-    int fd = ::open(path.c_str(), O_RDONLY);
-    if (fd < 0) return false;
+    FILE* f = std::fopen(path.c_str(), "rb");
+    if (!f) return false;
     char buf[4096];
     while (out.size() < max_bytes) {
-        const size_t want = std::min(sizeof(buf), max_bytes - out.size());
-        const ssize_t n = ::read(fd, buf, want);
-        if (n < 0) {
-            if (errno == EINTR) continue;
-            ::close(fd);
-            return false;
-        }
+        size_t to_read = std::min(sizeof(buf), max_bytes - out.size());
+        size_t n = std::fread(buf, 1, to_read, f);
         if (n == 0) break;
-        out.append(buf, static_cast<size_t>(n));
+        out.append(buf, n);
     }
-    ::close(fd);
+    std::fclose(f);
     return true;
 }
 
 bool write_text_atomic(const std::string& path, const std::string& content, mode_t mode = 0644) {
     const auto slash = path.find_last_of('/');
     if (slash != std::string::npos) {
-        if (!ensure_dir_p(path.substr(0, slash))) return false;
+        ensure_dir_p(path.substr(0, slash));
     }
     const std::string tmp = path + ".tmp";
-    int fd = ::open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC, mode);
-    if (fd < 0) return false;
+    FILE* f = std::fopen(tmp.c_str(), "wb");
+    if (!f) return false;
     size_t off = 0;
     while (off < content.size()) {
-        const ssize_t n = ::write(fd, content.data() + off, content.size() - off);
-        if (n < 0) {
-            if (errno == EINTR) continue;
-            ::close(fd);
+        size_t n = std::fwrite(content.data() + off, 1, content.size() - off, f);
+        if (n == 0) {
+            std::fclose(f);
             ::unlink(tmp.c_str());
             return false;
         }
-        off += static_cast<size_t>(n);
+        off += n;
     }
-    ::fsync(fd);
-    ::close(fd);
+    ::fflush(f);
+    ::fsync(::fileno(f));
+    std::fclose(f);
+    ::chmod(tmp.c_str(), mode);
     if (::rename(tmp.c_str(), path.c_str()) != 0) {
         ::unlink(tmp.c_str());
         return false;
@@ -91,13 +90,14 @@ bool write_text_atomic(const std::string& path, const std::string& content, mode
 }
 
 void remove_tree(const std::string& path) {
-    struct stat st {};
+    struct stat st{};
     if (::lstat(path.c_str(), &st) != 0) return;
     if (!S_ISDIR(st.st_mode)) {
         ::unlink(path.c_str());
         return;
     }
-    if (DIR* d = ::opendir(path.c_str())) {
+    DIR* d = ::opendir(path.c_str());
+    if (d) {
         struct dirent* ent = nullptr;
         while ((ent = ::readdir(d)) != nullptr) {
             if (std::strcmp(ent->d_name, ".") == 0 || std::strcmp(ent->d_name, "..") == 0) continue;
@@ -136,22 +136,6 @@ std::string json_escape_raw(const std::string& s) {
     return esc;
 }
 
-std::string url_join(const std::string& base, const std::string& rel) {
-    if (base.empty()) return rel;
-    if (rel.rfind("http://", 0) == 0 || rel.rfind("https://", 0) == 0) return rel;
-    if (base.back() == '/') return base + rel;
-    return base + "/" + rel;
-}
-
-std::string parent_url(const std::string& u) {
-    const auto q = u.find('?');
-    const std::string clean = (q == std::string::npos) ? u : u.substr(0, q);
-    const auto slash = clean.find_last_of('/');
-    if (slash == std::string::npos) return "";
-    return clean.substr(0, slash + 1);
-}
-
-// Standalone compact SHA-256 so tests work without linking external crypto
 struct MiniSha256 {
     uint32_t h[8]{
         0x6a09e667u, 0xbb67ae85u, 0x3c6ef372u, 0xa54ff53au,
@@ -350,7 +334,9 @@ json::Value run_shell_capture(const std::string& cmd,
                               const std::string& plugin_dir,
                               const json::Value& args,
                               const std::map<std::string, json::Value>& settings,
-                              int timeout_sec) {
+                              int timeout_sec,
+                              const std::atomic<bool>* abort_req = nullptr,
+                              const std::atomic<bool>* stopping_req = nullptr) {
     using json::Value;
     Value out = Value::make_obj();
     int pipefd[2]{-1, -1};
@@ -374,10 +360,14 @@ json::Value run_shell_capture(const std::string& cmd,
         return out;
     }
     if (pid == 0) {
+        ::setpgid(0, 0);
         ::close(pipefd[0]);
         ::dup2(pipefd[1], STDOUT_FILENO);
         ::dup2(pipefd[1], STDERR_FILENO);
         if (pipefd[1] > STDERR_FILENO) ::close(pipefd[1]);
+        for (int fd = 3; fd < 1024; ++fd) {
+            ::close(fd);
+        }
         ::setenv("OPENSTATION_PLUGIN_ID", plugin_id.c_str(), 1);
         ::setenv("OPENSTATION_PLUGIN_DIR", plugin_dir.c_str(), 1);
         ::setenv("OPENSTATION_ARGS_JSON", args_str.c_str(), 1);
@@ -396,12 +386,17 @@ json::Value run_shell_capture(const std::string& cmd,
     const auto deadline_ms = std::clamp(timeout_sec, 1, 25) * 1000;
     const auto t0 = std::chrono::steady_clock::now();
     bool timed_out = false;
+    bool aborted = false;
 
     while (true) {
         const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
                                  std::chrono::steady_clock::now() - t0).count();
-        if (elapsed >= deadline_ms) {
-            timed_out = true;
+        const bool want_abort = (abort_req && abort_req->load()) ||
+                                (stopping_req && stopping_req->load());
+        if (elapsed >= deadline_ms || want_abort) {
+            timed_out = (elapsed >= deadline_ms);
+            aborted = want_abort && !timed_out;
+            ::kill(-pid, SIGKILL);
             ::kill(pid, SIGKILL);
             break;
         }
@@ -420,11 +415,12 @@ json::Value run_shell_capture(const std::string& cmd,
     ::close(pipefd[0]);
 
     int status = 0;
-    ::waitpid(pid, &status, 0);
+    while (::waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
     const int exit_code = WIFEXITED(status) ? WEXITSTATUS(status) : -1;
-    out["ok"] = Value::make_bool(!timed_out && exit_code == 0);
+    out["ok"] = Value::make_bool(!timed_out && !aborted && exit_code == 0);
     out["exitCode"] = Value::make_int(exit_code);
     out["timedOut"] = Value::make_bool(timed_out);
+    if (aborted) out["aborted"] = Value::make_bool(true);
     std::string trimmed = trim_copy(output);
     out["output"] = Value::make_str(trimmed);
     Value parsed;
@@ -433,6 +429,8 @@ json::Value run_shell_capture(const std::string& cmd,
     }
     if (timed_out) {
         out["error"] = Value::make_str("Command timed out");
+    } else if (aborted) {
+        out["error"] = Value::make_str("Command aborted");
     } else if (exit_code != 0) {
         out["error"] = Value::make_str("Command failed with exit code " + std::to_string(exit_code));
     }
@@ -473,6 +471,14 @@ bool PluginManager::is_valid_tool_name(const std::string& name) {
         return false;
     }
     return true;
+}
+
+bool PluginManager::is_legacy_removed_plugin_id(const std::string& id) {
+    return id == "cinema-ambilight" ||
+           id == "crypto-rates" ||
+           id == "telegram-notifier" ||
+           id == "webhook-automations" ||
+           id == "wol-pc";
 }
 
 std::string PluginManager::sha256_hex(const uint8_t* data, size_t len) {
@@ -542,30 +548,139 @@ std::string PluginManager::render_template(const std::string& tmpl,
     return out;
 }
 
-bool PluginManager::init(const std::string& base_dir, PluginCallbacks cb) {
+bool PluginManager::register_native_plugin(std::shared_ptr<INativePlugin> plugin) {
+    if (!plugin) return false;
+    const std::string pid = plugin->id();
+    if (!is_valid_plugin_id(pid)) return false;
     std::lock_guard<std::mutex> lk(mu_);
-    cb_ = std::move(cb);
-    base_dir_ = base_dir;
-    while (base_dir_.size() > 1 && base_dir_.back() == '/') base_dir_.pop_back();
-    installed_dir_ = base_dir_ + "/installed";
-    state_path_ = base_dir_ + "/state.json";
-    catalog_cache_path_ = base_dir_ + "/catalog_cache.json";
+    for (const auto& existing : registered_natives_) {
+        if (existing->id() == pid) return false;
+    }
+    registered_natives_.push_back(std::move(plugin));
+    return true;
+}
 
-    if (!ensure_dir_p(installed_dir_)) return false;
-    load_state_locked();
+void PluginManager::prune_legacy_files_locked() {
+    ::unlink((base_dir_ + "/catalog_cache.json").c_str());
+    for (const char* legacy_id : {"cinema-ambilight", "crypto-rates", "telegram-notifier", "webhook-automations", "wol-pc"}) {
+        remove_tree(installed_dir_ + "/" + legacy_id);
+    }
+}
 
-    std::string cached;
-    if (read_text_file(catalog_cache_path_, cached) && !cached.empty()) {
-        json::Value j;
-        if (json::Parser::parse(cached, j) && j.is_obj()) {
-            if (const auto* arr = j.get("plugins"); arr && arr->is_arr()) {
-                catalog_items_ = *arr;
-                catalog_source_ = "cache";
-                if (const auto* ft = j.get("fetchedAt")) catalog_fetched_at_ = ft->as_i64(0);
+void PluginManager::reap_finished_hooks_locked() {
+    std::lock_guard<std::mutex> hlk(hook_threads_mu_);
+    for (auto it = hook_workers_.begin(); it != hook_workers_.end();) {
+        if (it->done && it->done->load()) {
+            if (it->th.joinable()) it->th.join();
+            it = hook_workers_.erase(it);
+        } else {
+            ++it;
+        }
+    }
+}
+
+bool PluginManager::init(const std::string& base_dir, PluginCallbacks cb) {
+    stopping_.store(false);
+    std::vector<std::pair<std::shared_ptr<INativePlugin>, std::pair<std::map<std::string, json::Value>, bool>>> to_init;
+
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        cb_ = std::move(cb);
+        base_dir_ = base_dir;
+        while (base_dir_.size() > 1 && base_dir_.back() == '/') base_dir_.pop_back();
+        installed_dir_ = base_dir_ + "/installed";
+        state_path_ = base_dir_ + "/state.json";
+
+        if (!ensure_dir_p(installed_dir_)) return false;
+        prune_legacy_files_locked();
+        load_state_locked();
+
+        const int64_t now_s = static_cast<int64_t>(std::time(nullptr));
+        bool dirty = false;
+
+        // Reconcile built-in native plugins cleanly with saved state.
+        for (const auto& nat : registered_natives_) {
+            const std::string pid = nat->id();
+            json::Value mf = nat->manifest_json();
+            auto defaults = default_settings_from_manifest(mf);
+
+            auto it = std::find_if(installed_.begin(), installed_.end(),
+                                   [&](const InstalledPluginRecord& r) { return r.id == pid; });
+            if (it == installed_.end()) {
+                InstalledPluginRecord rec;
+                rec.id = pid;
+                rec.source_url = "builtin://" + pid;
+                rec.builtin = true;
+                rec.enabled = nat->default_enabled();
+                rec.installed_at = now_s;
+                rec.updated_at = now_s;
+                rec.last_status = rec.enabled ? "ok" : "bypass";
+                rec.settings = std::move(defaults);
+                rec.manifest = std::move(mf);
+                installed_.push_back(rec);
+                dirty = true;
+                to_init.push_back({nat, {rec.settings, rec.enabled}});
+            } else {
+                for (const auto& kv : it->settings) {
+                    defaults[kv.first] = kv.second;
+                }
+                it->builtin = true;
+                it->source_url = "builtin://" + pid;
+                it->settings = std::move(defaults);
+                it->manifest = std::move(mf);
+                it->native = nat;
+                to_init.push_back({nat, {it->settings, it->enabled}});
+            }
+        }
+
+        // Attach native pointers & place builtins first.
+        for (auto& rec : installed_) {
+            if (!rec.native) {
+                for (const auto& nat : registered_natives_) {
+                    if (nat->id() == rec.id) {
+                        rec.native = nat;
+                        rec.builtin = true;
+                        break;
+                    }
+                }
+            }
+        }
+        std::stable_sort(installed_.begin(), installed_.end(),
+                         [](const InstalledPluginRecord& a, const InstalledPluginRecord& b) {
+                             return a.builtin && !b.builtin;
+                         });
+
+        if (dirty) save_state_locked();
+    }
+
+    for (auto& item : to_init) {
+        item.first->on_init(item.second.first, item.second.second);
+        std::lock_guard<std::mutex> lk(mu_);
+        for (auto& rec : installed_) {
+            if (rec.id == item.first->id()) {
+                rec.native = item.first;
+                break;
             }
         }
     }
+    save_state_locked();
     return true;
+}
+
+PluginManager::~PluginManager() {
+    stop();
+}
+
+void PluginManager::stop() {
+    stopping_.store(true);
+    std::vector<HookWorker> workers;
+    {
+        std::lock_guard<std::mutex> hlk(hook_threads_mu_);
+        workers.swap(hook_workers_);
+    }
+    for (auto& w : workers) {
+        if (w.th.joinable()) w.th.join();
+    }
 }
 
 void PluginManager::set_callbacks(PluginCallbacks cb) {
@@ -591,34 +706,59 @@ bool PluginManager::load_state_locked() {
     json::Value st;
     if (!json::Parser::parse(raw, st) || !st.is_obj()) return false;
     const auto* arr = st.get("installed");
-    if (!arr || !arr->is_arr()) return true;
+    const auto* parr = st.get("plugins");
+    const json::Value* list = (parr && parr->is_arr()) ? parr : arr;
+    if (!list || !list->is_arr()) return true;
 
-    for (const auto& item : arr->arr_val) {
+    bool pruned_any = false;
+    for (const auto& item : list->arr_val) {
         if (!item.is_obj()) continue;
         const auto* idv = item.get("id");
         if (!idv || !idv->is_str() || !is_valid_plugin_id(idv->as_str())) continue;
 
+        const std::string pid = idv->as_str();
+        if (is_legacy_removed_plugin_id(pid)) {
+            remove_tree(installed_dir_ + "/" + pid);
+            pruned_any = true;
+            continue;
+        }
+
         InstalledPluginRecord rec;
-        rec.id = idv->as_str();
+        rec.id = pid;
         if (const auto* v = item.get("sourceUrl")) rec.source_url = v->as_str();
+        if (const auto* v = item.get("builtin")) rec.builtin = v->as_bool(false);
         if (const auto* v = item.get("enabled")) rec.enabled = v->as_bool(false);
-        if (const auto* v = item.get("official")) rec.official = v->as_bool(false);
         if (const auto* v = item.get("installedAt")) rec.installed_at = v->as_i64(0);
         if (const auto* v = item.get("updatedAt")) rec.updated_at = v->as_i64(0);
         if (const auto* v = item.get("lastRunAt")) rec.last_run_at = v->as_i64(0);
         if (const auto* v = item.get("lastStatus")) rec.last_status = v->as_str();
         if (const auto* v = item.get("lastError")) rec.last_error = v->as_str();
 
-        std::string mf_raw;
-        const std::string mf_path = installed_dir_ + "/" + rec.id + "/plugin.json";
-        if (!read_text_file(mf_path, mf_raw) || !json::Parser::parse(mf_raw, rec.manifest) || !rec.manifest.is_obj()) {
-            continue;
+        // Native plugins supply their own manifest cleanly; custom plugins load installed/<id>/plugin.json.
+        std::shared_ptr<INativePlugin> nat;
+        for (const auto& n : registered_natives_) {
+            if (n->id() == pid) {
+                nat = n;
+                break;
+            }
         }
-        std::string err;
-        if (!validate_manifest(rec.manifest, err)) {
-            LOGW("Plugins", "Skipping invalid installed plugin %s: %s", rec.id.c_str(), err.c_str());
-            continue;
+        if (nat) {
+            rec.builtin = true;
+            rec.native = nat;
+            rec.manifest = nat->manifest_json();
+        } else {
+            std::string mf_raw;
+            const std::string mf_path = installed_dir_ + "/" + rec.id + "/plugin.json";
+            if (!read_text_file(mf_path, mf_raw) || !json::Parser::parse(mf_raw, rec.manifest) || !rec.manifest.is_obj()) {
+                continue;
+            }
+            std::string err;
+            if (!validate_manifest(rec.manifest, err)) {
+                LOGW("Plugins", "Skipping invalid local plugin %s: %s", rec.id.c_str(), err.c_str());
+                continue;
+            }
         }
+
         rec.settings = default_settings_from_manifest(rec.manifest);
         if (const auto* sv = item.get("settings"); sv && sv->is_obj()) {
             for (const auto& kv : sv->obj_val) {
@@ -627,6 +767,7 @@ bool PluginManager::load_state_locked() {
         }
         installed_.push_back(std::move(rec));
     }
+    if (pruned_any) save_state_locked();
     return true;
 }
 
@@ -637,8 +778,8 @@ bool PluginManager::save_state_locked() const {
         Value o = Value::make_obj();
         o["id"] = Value::make_str(rec.id);
         o["sourceUrl"] = Value::make_str(rec.source_url);
+        o["builtin"] = Value::make_bool(rec.builtin);
         o["enabled"] = Value::make_bool(rec.enabled);
-        o["official"] = Value::make_bool(rec.official);
         o["installedAt"] = Value::make_int(rec.installed_at);
         o["updatedAt"] = Value::make_int(rec.updated_at);
         o["lastRunAt"] = Value::make_int(rec.last_run_at);
@@ -650,8 +791,8 @@ bool PluginManager::save_state_locked() const {
         arr.push(std::move(o));
     }
     Value root = Value::make_obj();
-    root["schemaVersion"] = Value::make_int(1);
-    root["installed"] = std::move(arr);
+    root["schemaVersion"] = Value::make_int(2);
+    root["plugins"] = std::move(arr);
     return write_text_atomic(state_path_, root.dump(2) + "\n", 0600);
 }
 
@@ -711,251 +852,28 @@ bool PluginManager::validate_manifest(const json::Value& m, std::string& out_err
     return true;
 }
 
-bool PluginManager::set_catalog_json(const json::Value& index_obj, std::string& out_error) {
-    if (!index_obj.is_obj() || !index_obj.get("plugins") || !index_obj.get("plugins")->is_arr()) {
-        out_error = "Invalid catalog format: expected {\"plugins\": [...]}";
-        return false;
-    }
-    std::lock_guard<std::mutex> lk(mu_);
-    catalog_items_ = *index_obj.get("plugins");
-    catalog_fetched_at_ = static_cast<int64_t>(std::time(nullptr));
-    catalog_source_ = "manual";
-    catalog_error_.clear();
-
-    json::Value cache = index_obj;
-    cache["fetchedAt"] = json::Value::make_int(catalog_fetched_at_);
-    write_text_atomic(catalog_cache_path_, cache.dump(2) + "\n", 0644);
-    return true;
-}
-
-bool PluginManager::fetch_catalog(const std::string& repo,
-                                  const std::string& branch,
-                                  bool force_refresh,
-                                  std::string& out_error,
-                                  const std::atomic<bool>* abort_req) {
-    const int64_t now_s = static_cast<int64_t>(std::time(nullptr));
-    {
-        std::lock_guard<std::mutex> lk(mu_);
-        if (!force_refresh && catalog_items_.is_arr() && !catalog_items_.arr_val.empty() &&
-            catalog_fetched_at_ > 0 && (now_s - catalog_fetched_at_) < 300) {
-            return true;
-        }
-    }
-
-    const std::string r = repo.empty() ? "Olegu621/OPENSTATION" : repo;
-    const std::string b = branch.empty() ? "main" : branch;
-    HttpClientRequest req;
-    req.url = "https://raw.githubusercontent.com/" + r + "/" + b + "/plugins/index.json";
-    req.timeout_ms = 9000;
-    req.max_body_bytes = 512 * 1024;
-    req.abort_req = abort_req;
-    req.headers["Accept"] = "application/json";
-
-    HttpClientResponse resp = perform_http(req);
-    if (!resp.ok || resp.status_code < 200 || resp.status_code >= 300) {
-        out_error = !resp.error.empty() ? resp.error : ("HTTP " + std::to_string(resp.status_code));
-        std::lock_guard<std::mutex> lk(mu_);
-        catalog_error_ = out_error;
-        return false;
-    }
-
-    json::Value parsed;
-    if (!json::Parser::parse(resp.body, parsed) || !parsed.is_obj() ||
-        !parsed.get("plugins") || !parsed.get("plugins")->is_arr()) {
-        out_error = "Invalid plugins/index.json payload";
-        std::lock_guard<std::mutex> lk(mu_);
-        catalog_error_ = out_error;
-        return false;
-    }
-
-    {
-        std::lock_guard<std::mutex> lk(mu_);
-        catalog_items_ = *parsed.get("plugins");
-        catalog_fetched_at_ = static_cast<int64_t>(std::time(nullptr));
-        catalog_source_ = "github";
-        catalog_error_.clear();
-
-        json::Value cache = parsed;
-        cache["fetchedAt"] = json::Value::make_int(catalog_fetched_at_);
-        write_text_atomic(catalog_cache_path_, cache.dump(2) + "\n", 0644);
-    }
-    return true;
-}
-
-bool PluginManager::install_from_catalog(const std::string& plugin_id,
-                                         const std::string& repo,
-                                         const std::string& branch,
-                                         std::string& out_error,
-                                         const std::atomic<bool>* abort_req) {
-    if (!is_valid_plugin_id(plugin_id)) {
-        out_error = "Invalid plugin id";
-        return false;
-    }
-    std::string manifest_url;
-    std::string expected_sha;
-    bool found = false;
-    {
-        std::lock_guard<std::mutex> lk(mu_);
-        if (catalog_items_.is_arr()) {
-            for (const auto& item : catalog_items_.arr_val) {
-                if (!item.is_obj() || !item.get("id") || item.get("id")->as_str() != plugin_id) continue;
-                found = true;
-                if (const auto* mu = item.get("manifestUrl")) manifest_url = mu->as_str();
-                if (const auto* sh = item.get("manifestSha256")) expected_sha = lower_copy(trim_copy(sh->as_str()));
-                break;
-            }
-        }
-    }
-    if (!found) {
-        std::string ferr;
-        if (fetch_catalog(repo, branch, true, ferr, abort_req)) {
-            std::lock_guard<std::mutex> lk(mu_);
-            for (const auto& item : catalog_items_.arr_val) {
-                if (!item.is_obj() || !item.get("id") || item.get("id")->as_str() != plugin_id) continue;
-                found = true;
-                if (const auto* mu = item.get("manifestUrl")) manifest_url = mu->as_str();
-                if (const auto* sh = item.get("manifestSha256")) expected_sha = lower_copy(trim_copy(sh->as_str()));
-                break;
-            }
-        }
-    }
-    if (manifest_url.empty()) {
-        const std::string r = repo.empty() ? "Olegu621/OPENSTATION" : repo;
-        const std::string b = branch.empty() ? "main" : branch;
-        manifest_url = "https://raw.githubusercontent.com/" + r + "/" + b + "/plugins/" + plugin_id + "/plugin.json";
-    }
-
-    HttpClientRequest req;
-    req.url = manifest_url;
-    req.timeout_ms = 10000;
-    req.max_body_bytes = 256 * 1024;
-    req.abort_req = abort_req;
-    HttpClientResponse resp = perform_http(req);
-    if (!resp.ok || resp.status_code < 200 || resp.status_code >= 300) {
-        out_error = "Failed to download plugin manifest: " +
-                    (!resp.error.empty() ? resp.error : ("HTTP " + std::to_string(resp.status_code)));
-        return false;
-    }
-    if (!expected_sha.empty()) {
-        const std::string got_sha = sha256_hex_str(resp.body);
-        if (got_sha != expected_sha) {
-            out_error = "Manifest SHA-256 mismatch for plugin " + plugin_id;
-            return false;
-        }
-    }
-
-    json::Value mf;
-    if (!json::Parser::parse(resp.body, mf) || !mf.is_obj()) {
-        out_error = "Invalid plugin.json response";
-        return false;
-    }
-    if (!mf.get("id") || mf.get("id")->as_str() != plugin_id) {
-        out_error = "Downloaded manifest id does not match requested plugin";
-        return false;
-    }
-
-    std::map<std::string, std::string> downloaded_files;
-    const std::string base_url = parent_url(manifest_url);
-    if (const auto* files = mf.get("files"); files && files->is_arr()) {
-        for (const auto& f : files->arr_val) {
-            if (!f.is_obj() || !f.get("path")) continue;
-            const std::string rel = f.get("path")->as_str();
-            if (!is_valid_rel_path(rel)) {
-                out_error = "Unsafe file path in manifest: " + rel;
-                return false;
-            }
-            const std::string furl = f.get("url") && !f.get("url")->as_str().empty()
-                                         ? f.get("url")->as_str()
-                                         : url_join(base_url, rel);
-            HttpClientRequest freq;
-            freq.url = furl;
-            freq.timeout_ms = 10000;
-            freq.max_body_bytes = 512 * 1024;
-            freq.abort_req = abort_req;
-            HttpClientResponse fresp = perform_http(freq);
-            if (!fresp.ok || fresp.status_code < 200 || fresp.status_code >= 300) {
-                out_error = "Failed to download plugin file " + rel;
-                return false;
-            }
-            if (const auto* fsha = f.get("sha256"); fsha && !fsha->as_str().empty()) {
-                if (sha256_hex_str(fresp.body) != lower_copy(trim_copy(fsha->as_str()))) {
-                    out_error = "SHA-256 mismatch on plugin file: " + rel;
-                    return false;
-                }
-            }
-            downloaded_files[rel] = std::move(fresp.body);
-        }
-    }
-
-    return install_from_manifest(mf, manifest_url, downloaded_files, true, true, out_error);
-}
-
-bool PluginManager::install_from_url(const std::string& manifest_url,
-                                     std::string& out_error,
-                                     const std::atomic<bool>* abort_req) {
-    if (manifest_url.rfind("http://", 0) != 0 && manifest_url.rfind("https://", 0) != 0) {
-        out_error = "URL must start with http:// or https://";
-        return false;
-    }
-    HttpClientRequest req;
-    req.url = manifest_url;
-    req.timeout_ms = 10000;
-    req.max_body_bytes = 256 * 1024;
-    req.abort_req = abort_req;
-    HttpClientResponse resp = perform_http(req);
-    if (!resp.ok || resp.status_code < 200 || resp.status_code >= 300) {
-        out_error = "Failed to download manifest URL: " +
-                    (!resp.error.empty() ? resp.error : ("HTTP " + std::to_string(resp.status_code)));
-        return false;
-    }
-    json::Value mf;
-    if (!json::Parser::parse(resp.body, mf) || !mf.is_obj()) {
-        out_error = "Invalid plugin JSON at URL";
-        return false;
-    }
-    std::map<std::string, std::string> downloaded_files;
-    const std::string base_url = parent_url(manifest_url);
-    if (const auto* files = mf.get("files"); files && files->is_arr()) {
-        for (const auto& f : files->arr_val) {
-            if (!f.is_obj() || !f.get("path")) continue;
-            const std::string rel = f.get("path")->as_str();
-            if (!is_valid_rel_path(rel)) {
-                out_error = "Unsafe file path in manifest: " + rel;
-                return false;
-            }
-            const std::string furl = f.get("url") && !f.get("url")->as_str().empty()
-                                         ? f.get("url")->as_str()
-                                         : url_join(base_url, rel);
-            HttpClientRequest freq;
-            freq.url = furl;
-            freq.timeout_ms = 10000;
-            freq.max_body_bytes = 512 * 1024;
-            freq.abort_req = abort_req;
-            HttpClientResponse fresp = perform_http(freq);
-            if (!fresp.ok || fresp.status_code < 200 || fresp.status_code >= 300) {
-                out_error = "Failed to download plugin file " + rel;
-                return false;
-            }
-            if (const auto* fsha = f.get("sha256"); fsha && !fsha->as_str().empty()) {
-                if (sha256_hex_str(fresp.body) != lower_copy(trim_copy(fsha->as_str()))) {
-                    out_error = "SHA-256 mismatch on plugin file: " + rel;
-                    return false;
-                }
-            }
-            downloaded_files[rel] = std::move(fresp.body);
-        }
-    }
-    return install_from_manifest(mf, manifest_url, downloaded_files, false, true, out_error);
-}
-
 bool PluginManager::install_from_manifest(const json::Value& manifest_obj,
                                           const std::string& source_url,
                                           const std::map<std::string, std::string>& preloaded_files,
-                                          bool official,
                                           bool preserve_enabled,
                                           std::string& out_error) {
     if (!validate_manifest(manifest_obj, out_error)) return false;
     const std::string id = manifest_obj.get("id")->as_str();
+    if (is_legacy_removed_plugin_id(id)) {
+        out_error = "Legacy plugin '" + id + "' is discontinued in OpenStation v2";
+        return false;
+    }
+
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        for (const auto& nat : registered_natives_) {
+            if (nat->id() == id) {
+                out_error = "Built-in plugin '" + id + "' is managed by firmware";
+                return false;
+            }
+        }
+    }
+
     const std::string target_dir = installed_dir_ + "/" + id;
     if (!ensure_dir_p(target_dir)) {
         out_error = "Failed to create plugin directory";
@@ -992,16 +910,15 @@ bool PluginManager::install_from_manifest(const json::Value& manifest_obj,
             it->settings = std::move(defaults);
             it->manifest = manifest_obj;
             it->source_url = source_url.empty() ? it->source_url : source_url;
-            it->official = official;
             it->updated_at = now_s;
             if (!preserve_enabled) it->enabled = true;
             it->last_error.clear();
         } else {
             InstalledPluginRecord rec;
             rec.id = id;
-            rec.source_url = source_url;
-            rec.enabled = true; // ready immediately after explicit install
-            rec.official = official;
+            rec.source_url = source_url.empty() ? "local://custom" : source_url;
+            rec.builtin = false;
+            rec.enabled = true;
             rec.installed_at = now_s;
             rec.updated_at = now_s;
             rec.settings = std::move(defaults);
@@ -1029,6 +946,10 @@ bool PluginManager::uninstall(const std::string& plugin_id, std::string& out_err
             out_error = "Plugin not installed";
             return false;
         }
+        if (it->builtin) {
+            out_error = "Built-in system plugin cannot be uninstalled";
+            return false;
+        }
         installed_.erase(it);
         remove_tree(installed_dir_ + "/" + plugin_id);
         save_state_locked();
@@ -1039,6 +960,7 @@ bool PluginManager::uninstall(const std::string& plugin_id, std::string& out_err
 }
 
 bool PluginManager::set_enabled(const std::string& plugin_id, bool enabled, std::string& out_error) {
+    std::shared_ptr<INativePlugin> native_ptr;
     json::Value hook_runner;
     bool has_hook = false;
     json::Value manifest;
@@ -1056,27 +978,47 @@ bool PluginManager::set_enabled(const std::string& plugin_id, bool enabled, std:
         it->enabled = enabled;
         it->updated_at = static_cast<int64_t>(std::time(nullptr));
         it->last_error.clear();
-        save_state_locked();
+        it->last_status = enabled ? "ok" : "bypass";
+        native_ptr = it->native;
         manifest = it->manifest;
         settings = it->settings;
-        if (const auto* hooks = manifest.get("hooks"); hooks && hooks->is_obj()) {
-            const char* hk = enabled ? "onEnable" : "onDisable";
-            if (const auto* hr = hooks->get(hk); hr && hr->is_obj()) {
-                hook_runner = *hr;
-                has_hook = true;
+        if (!native_ptr) {
+            if (const auto* hooks = manifest.get("hooks"); hooks && hooks->is_obj()) {
+                const char* hk = enabled ? "onEnable" : "onDisable";
+                if (const auto* hr = hooks->get(hk); hr && hr->is_obj()) {
+                    hook_runner = *hr;
+                    has_hook = true;
+                }
             }
         }
+        save_state_locked();
         on_changed = cb_.on_plugins_changed;
     }
 
-    if (has_hook) {
-        std::thread([this, plugin_id, manifest, settings, hook_runner]() {
-            json::Value r = execute_runner(plugin_id, manifest, settings, hook_runner, json::Value::make_obj(), nullptr);
+    if (native_ptr) {
+        std::string nerr;
+        if (!native_ptr->on_set_enabled(enabled, nerr)) {
+            out_error = nerr;
+            record_run_status(plugin_id, false, nerr);
+        } else {
+            record_run_status(plugin_id, true, "");
+        }
+    } else if (has_hook && !stopping_.load()) {
+        reap_finished_hooks_locked();
+        auto done_flag = std::make_shared<std::atomic<bool>>(false);
+        std::lock_guard<std::mutex> hlk(hook_threads_mu_);
+        HookWorker w;
+        w.done = done_flag;
+        w.th = std::thread([this, plugin_id, manifest, settings, hook_runner, done_flag]() {
+            json::Value r = execute_runner(plugin_id, manifest, settings, hook_runner, json::Value::make_obj(), &stopping_);
             const bool ok = r.get("ok") ? r.get("ok")->as_bool(true) : true;
             const std::string err = (!ok && r.get("error")) ? r.get("error")->as_str() : "";
-            record_run_status(plugin_id, ok, err);
-        }).detach();
+            if (!stopping_.load()) record_run_status(plugin_id, ok, err);
+            done_flag->store(true);
+        });
+        hook_workers_.push_back(std::move(w));
     }
+
     if (on_changed) on_changed();
     return true;
 }
@@ -1088,6 +1030,8 @@ bool PluginManager::update_settings(const std::string& plugin_id,
         out_error = "Settings must be a JSON object";
         return false;
     }
+    std::shared_ptr<INativePlugin> native_ptr;
+    std::map<std::string, json::Value> updated_settings;
     std::function<void()> on_changed;
     {
         std::lock_guard<std::mutex> lk(mu_);
@@ -1101,15 +1045,40 @@ bool PluginManager::update_settings(const std::string& plugin_id,
             if (is_secret_setting(it->manifest, kv.first)) {
                 const std::string sv = kv.second.as_str();
                 if (sv.empty() || sv.rfind("••••", 0) == 0) {
-                    continue; // preserve existing secret unless explicitly overwritten
+                    continue;
                 }
             }
             it->settings[kv.first] = kv.second;
         }
         it->updated_at = static_cast<int64_t>(std::time(nullptr));
-        save_state_locked();
+        native_ptr = it->native;
+        updated_settings = it->settings;
+        if (!native_ptr) {
+            save_state_locked();
+        }
         on_changed = cb_.on_plugins_changed;
     }
+
+    if (native_ptr) {
+        std::string nerr;
+        if (!native_ptr->on_settings_changed(updated_settings, nerr)) {
+            out_error = nerr.empty() ? "Native plugin rejected settings" : nerr;
+            record_run_status(plugin_id, false, out_error);
+            return false;
+        }
+        std::lock_guard<std::mutex> lk(mu_);
+        for (auto& rec : installed_) {
+            if (rec.id == plugin_id) {
+                rec.settings = std::move(updated_settings);
+                rec.last_run_at = static_cast<int64_t>(std::time(nullptr));
+                rec.last_status = "ok";
+                rec.last_error.clear();
+                save_state_locked();
+                break;
+            }
+        }
+    }
+
     if (on_changed) on_changed();
     return true;
 }
@@ -1119,7 +1088,7 @@ void PluginManager::record_run_status(const std::string& plugin_id, bool ok, con
     for (auto& rec : installed_) {
         if (rec.id != plugin_id) continue;
         rec.last_run_at = static_cast<int64_t>(std::time(nullptr));
-        rec.last_status = ok ? "ok" : "error";
+        rec.last_status = ok ? (rec.enabled ? "ok" : "bypass") : "error";
         rec.last_error = ok ? "" : detail;
         save_state_locked();
         break;
@@ -1286,7 +1255,7 @@ json::Value PluginManager::execute_runner(const std::string& plugin_id,
             return res;
         }
         int timeout_sec = runner.get("timeoutSec") ? runner.get("timeoutSec")->as_int(10) : 10;
-        return run_shell_capture(cmd, plugin_id, installed_dir_ + "/" + plugin_id, args, settings, timeout_sec);
+        return run_shell_capture(cmd, plugin_id, installed_dir_ + "/" + plugin_id, args, settings, timeout_sec, abort_req, &stopping_);
     }
 
     (void)manifest;
@@ -1300,6 +1269,7 @@ json::Value PluginManager::run_action(const std::string& plugin_id,
                                       const json::Value& args_obj,
                                       const std::atomic<bool>* abort_req) {
     using json::Value;
+    std::shared_ptr<INativePlugin> native_ptr;
     json::Value manifest;
     std::map<std::string, json::Value> settings;
     json::Value runner;
@@ -1312,6 +1282,7 @@ json::Value PluginManager::run_action(const std::string& plugin_id,
             if (rec.id != plugin_id) continue;
             found = true;
             is_enabled = rec.enabled;
+            native_ptr = rec.native;
             manifest = rec.manifest;
             settings = rec.settings;
             if (const auto* acts = rec.manifest.get("actions"); acts && acts->is_arr()) {
@@ -1332,17 +1303,35 @@ json::Value PluginManager::run_action(const std::string& plugin_id,
         err["error"] = Value::make_str("Plugin not installed");
         return err;
     }
-    if (!is_enabled) {
+    if (!is_enabled && !(native_ptr && action_id == "verify_hw")) {
         err["ok"] = Value::make_bool(false);
         err["error"] = Value::make_str("Plugin is disabled");
         return err;
     }
+
+    Value res;
+    if (native_ptr) {
+        res = native_ptr->on_action(action_id, args_obj, settings);
+        const bool ok = res.get("ok") ? res.get("ok")->as_bool(true) : true;
+        std::lock_guard<std::mutex> lk(mu_);
+        for (auto& rec : installed_) {
+            if (rec.id != plugin_id) continue;
+            if (ok) rec.settings = settings;
+            rec.last_run_at = static_cast<int64_t>(std::time(nullptr));
+            rec.last_status = ok ? (rec.enabled ? "ok" : "bypass") : "error";
+            rec.last_error = (!ok && res.get("error")) ? res.get("error")->as_str() : "";
+            save_state_locked();
+            break;
+        }
+        return res;
+    }
+
     if (!runner.is_obj()) {
         err["ok"] = Value::make_bool(false);
         err["error"] = Value::make_str("Action not found");
         return err;
     }
-    Value res = execute_runner(plugin_id, manifest, settings, runner, args_obj, abort_req);
+    res = execute_runner(plugin_id, manifest, settings, runner, args_obj, abort_req);
     const bool ok = res.get("ok") ? res.get("ok")->as_bool(true) : true;
     const std::string err_str = (!ok && res.get("error")) ? res.get("error")->as_str() : "";
     record_run_status(plugin_id, ok, err_str);
@@ -1420,6 +1409,7 @@ json::Value PluginManager::execute_tool(const std::string& tool_name,
                                         const std::atomic<bool>* abort_req) {
     using json::Value;
     std::string plugin_id;
+    std::shared_ptr<INativePlugin> native_ptr;
     json::Value manifest;
     std::map<std::string, json::Value> settings;
     json::Value runner;
@@ -1433,6 +1423,7 @@ json::Value PluginManager::execute_tool(const std::string& tool_name,
             for (const auto& t : tools->arr_val) {
                 if (t.is_obj() && t.get("name") && t.get("name")->as_str() == tool_name && t.get("runner")) {
                     plugin_id = rec.id;
+                    native_ptr = rec.native;
                     manifest = rec.manifest;
                     settings = rec.settings;
                     runner = *t.get("runner");
@@ -1448,6 +1439,22 @@ json::Value PluginManager::execute_tool(const std::string& tool_name,
         err["ok"] = Value::make_bool(false);
         err["error"] = Value::make_str("unknown plugin tool");
         return err;
+    }
+
+    if (native_ptr) {
+        Value res = native_ptr->on_tool(tool_name, args, settings);
+        const bool ok = res.get("ok") ? res.get("ok")->as_bool(true) : true;
+        std::lock_guard<std::mutex> lk(mu_);
+        for (auto& rec : installed_) {
+            if (rec.id != plugin_id) continue;
+            if (ok) rec.settings = settings;
+            rec.last_run_at = static_cast<int64_t>(std::time(nullptr));
+            rec.last_status = ok ? "ok" : "error";
+            rec.last_error = (!ok && res.get("error")) ? res.get("error")->as_str() : "";
+            save_state_locked();
+            break;
+        }
+        return res;
     }
 
     Value res = execute_runner(plugin_id, manifest, settings, runner, args, abort_req);
@@ -1496,7 +1503,7 @@ void PluginManager::tick_schedules(const std::atomic<bool>* abort_req) {
     {
         std::lock_guard<std::mutex> lk(mu_);
         for (auto& rec : installed_) {
-            if (!rec.enabled) continue;
+            if (!rec.enabled || rec.native) continue;
             const auto* sch = rec.manifest.get("schedule");
             if (!sch || !sch->is_obj() || !sch->get("runner")) continue;
             const int interval = std::max(10, sch->get("intervalSec") ? sch->get("intervalSec")->as_int(0) : 0);
@@ -1522,6 +1529,111 @@ void PluginManager::tick_schedules(const std::atomic<bool>* abort_req) {
     }
 }
 
+void PluginManager::sync_runtime_all() {
+    std::vector<std::shared_ptr<INativePlugin>> natives;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        for (const auto& rec : installed_) {
+            if (rec.native) natives.push_back(rec.native);
+        }
+    }
+    for (const auto& n : natives) {
+        n->sync_runtime();
+    }
+}
+
+json::Value PluginManager::serialize_record_locked(const InstalledPluginRecord& rec) const {
+    using json::Value;
+    Value o = Value::make_obj();
+    o["id"] = Value::make_str(rec.id);
+    o["name"] = Value::make_str(rec.manifest.get("name") ? rec.manifest.get("name")->as_str() : rec.id);
+    o["version"] = Value::make_str(rec.manifest.get("version") ? rec.manifest.get("version")->as_str() : "2.0.0");
+    o["author"] = Value::make_str(rec.manifest.get("author") ? rec.manifest.get("author")->as_str() : "OpenStation");
+    o["category"] = Value::make_str(rec.manifest.get("category") ? rec.manifest.get("category")->as_str() : "Система");
+    o["icon"] = Value::make_str(rec.manifest.get("icon") ? rec.manifest.get("icon")->as_str() : "/sprites/plugin.svg");
+    o["uiMode"] = Value::make_str(rec.manifest.get("uiMode") ? rec.manifest.get("uiMode")->as_str() : "generic");
+    o["description"] = Value::make_str(rec.manifest.get("description") ? rec.manifest.get("description")->as_str() : "");
+    o["builtin"] = Value::make_bool(rec.builtin);
+    o["enabled"] = Value::make_bool(rec.enabled);
+    o["sourceUrl"] = Value::make_str(rec.source_url);
+    o["installedAt"] = Value::make_int(rec.installed_at);
+    o["updatedAt"] = Value::make_int(rec.updated_at);
+    o["lastRunAt"] = Value::make_int(rec.last_run_at);
+    o["lastStatus"] = Value::make_str(rec.last_status);
+    o["lastError"] = Value::make_str(rec.last_error);
+
+    if (const auto* ss = rec.manifest.get("settingsSchema"); ss && ss->is_arr()) {
+        o["settingsSchema"] = *ss;
+    } else {
+        o["settingsSchema"] = Value::make_arr();
+    }
+
+    Value pub_settings = Value::make_obj();
+    for (const auto& kv : rec.settings) {
+        if (is_secret_setting(rec.manifest, kv.first)) {
+            const std::string sv = kv.second.as_str();
+            pub_settings[kv.first] = Value::make_str(sv.empty() ? "" : "••••");
+        } else {
+            pub_settings[kv.first] = kv.second;
+        }
+    }
+    o["settings"] = std::move(pub_settings);
+
+    Value act_arr = Value::make_arr();
+    if (const auto* acts = rec.manifest.get("actions"); acts && acts->is_arr()) {
+        for (const auto& a : acts->arr_val) {
+            if (!a.is_obj() || !a.get("id")) continue;
+            Value ao = Value::make_obj();
+            ao["id"] = Value::make_str(a.get("id")->as_str());
+            ao["label"] = Value::make_str(a.get("label") ? a.get("label")->as_str() : ao["id"].as_str());
+            if (const auto* inputs = a.get("inputs"); inputs && inputs->is_arr()) {
+                ao["inputs"] = *inputs;
+            }
+            act_arr.push(std::move(ao));
+        }
+    }
+    o["actions"] = std::move(act_arr);
+
+    Value tool_names = Value::make_arr();
+    if (const auto* tools = rec.manifest.get("tools"); tools && tools->is_arr()) {
+        for (const auto& t : tools->arr_val) {
+            if (t.is_obj() && t.get("name")) tool_names.push(Value::make_str(t.get("name")->as_str()));
+        }
+    }
+    o["tools"] = std::move(tool_names);
+
+    if (rec.native) {
+        o["runtime"] = rec.native->get_runtime_json();
+    }
+    return o;
+}
+
+json::Value PluginManager::get_plugin_json(const std::string& plugin_id) const {
+    std::lock_guard<std::mutex> lk(mu_);
+    for (const auto& rec : installed_) {
+        if (rec.id == plugin_id) return serialize_record_locked(rec);
+    }
+    return json::Value::make_null();
+}
+
+json::Value PluginManager::get_plugins_json() const {
+    using json::Value;
+    std::lock_guard<std::mutex> lk(mu_);
+    Value arr = Value::make_arr();
+    int enabled_cnt = 0;
+    for (const auto& rec : installed_) {
+        if (rec.enabled) ++enabled_cnt;
+        arr.push(serialize_record_locked(rec));
+    }
+    Value root = Value::make_obj();
+    root["ok"] = Value::make_bool(true);
+    root["schemaVersion"] = Value::make_int(2);
+    root["installedCount"] = Value::make_int(static_cast<int64_t>(installed_.size()));
+    root["enabledCount"] = Value::make_int(enabled_cnt);
+    root["plugins"] = std::move(arr);
+    return root;
+}
+
 json::Value PluginManager::get_summary_json() const {
     using json::Value;
     std::lock_guard<std::mutex> lk(mu_);
@@ -1530,139 +1642,10 @@ json::Value PluginManager::get_summary_json() const {
         if (rec.enabled) ++enabled_cnt;
     }
     Value out = Value::make_obj();
+    out["schemaVersion"] = Value::make_int(2);
     out["installedCount"] = Value::make_int(static_cast<int64_t>(installed_.size()));
     out["enabledCount"] = Value::make_int(enabled_cnt);
-    out["catalogCount"] = Value::make_int(
-        catalog_items_.is_arr() ? static_cast<int64_t>(catalog_items_.arr_val.size()) : 0);
     return out;
-}
-
-json::Value PluginManager::get_marketplace_json(const std::string& repo, const std::string& branch) const {
-    using json::Value;
-    std::lock_guard<std::mutex> lk(mu_);
-    const std::string r = repo.empty() ? "Olegu621/OPENSTATION" : repo;
-    const std::string b = branch.empty() ? "main" : branch;
-
-    auto find_installed = [&](const std::string& id) -> const InstalledPluginRecord* {
-        for (const auto& rec : installed_) {
-            if (rec.id == id) return &rec;
-        }
-        return nullptr;
-    };
-
-    auto serialize_installed = [&](const InstalledPluginRecord& rec, const std::string& cat_ver) -> Value {
-        Value o = Value::make_obj();
-        o["id"] = Value::make_str(rec.id);
-        o["name"] = Value::make_str(rec.manifest.get("name") ? rec.manifest.get("name")->as_str() : rec.id);
-        o["version"] = Value::make_str(rec.manifest.get("version") ? rec.manifest.get("version")->as_str() : "1.0.0");
-        o["author"] = Value::make_str(rec.manifest.get("author") ? rec.manifest.get("author")->as_str() : "Community");
-        o["category"] = Value::make_str(rec.manifest.get("category") ? rec.manifest.get("category")->as_str() : "Утилиты");
-        o["icon"] = Value::make_str(rec.manifest.get("icon") ? rec.manifest.get("icon")->as_str() : "🧩");
-        o["description"] = Value::make_str(rec.manifest.get("description") ? rec.manifest.get("description")->as_str() : "");
-        o["homepage"] = Value::make_str(rec.manifest.get("homepage") ? rec.manifest.get("homepage")->as_str() : "");
-        o["installed"] = Value::make_bool(true);
-        o["enabled"] = Value::make_bool(rec.enabled);
-        o["official"] = Value::make_bool(rec.official);
-        o["sourceUrl"] = Value::make_str(rec.source_url);
-        o["installedAt"] = Value::make_int(rec.installed_at);
-        o["updatedAt"] = Value::make_int(rec.updated_at);
-        o["lastRunAt"] = Value::make_int(rec.last_run_at);
-        o["lastStatus"] = Value::make_str(rec.last_status);
-        o["lastError"] = Value::make_str(rec.last_error);
-        const std::string cur_v = o["version"].as_str();
-        o["updateAvailable"] = Value::make_bool(!cat_ver.empty() && cat_ver != cur_v);
-        if (!cat_ver.empty()) o["latestVersion"] = Value::make_str(cat_ver);
-
-        if (const auto* ss = rec.manifest.get("settingsSchema"); ss && ss->is_arr()) {
-            o["settingsSchema"] = *ss;
-        } else {
-            o["settingsSchema"] = Value::make_arr();
-        }
-
-        Value pub_settings = Value::make_obj();
-        for (const auto& kv : rec.settings) {
-            if (is_secret_setting(rec.manifest, kv.first)) {
-                const std::string sv = kv.second.as_str();
-                pub_settings[kv.first] = Value::make_str(sv.empty() ? "" : "••••");
-            } else {
-                pub_settings[kv.first] = kv.second;
-            }
-        }
-        o["settings"] = std::move(pub_settings);
-
-        Value act_arr = Value::make_arr();
-        if (const auto* acts = rec.manifest.get("actions"); acts && acts->is_arr()) {
-            for (const auto& a : acts->arr_val) {
-                if (!a.is_obj() || !a.get("id")) continue;
-                Value ao = Value::make_obj();
-                ao["id"] = Value::make_str(a.get("id")->as_str());
-                ao["label"] = Value::make_str(a.get("label") ? a.get("label")->as_str() : ao["id"].as_str());
-                if (const auto* inputs = a.get("inputs"); inputs && inputs->is_arr()) {
-                    ao["inputs"] = *inputs;
-                }
-                act_arr.push(std::move(ao));
-            }
-        }
-        o["actions"] = std::move(act_arr);
-
-        Value tool_names = Value::make_arr();
-        if (const auto* tools = rec.manifest.get("tools"); tools && tools->is_arr()) {
-            for (const auto& t : tools->arr_val) {
-                if (t.is_obj() && t.get("name")) tool_names.push(Value::make_str(t.get("name")->as_str()));
-            }
-        }
-        o["tools"] = std::move(tool_names);
-        return o;
-    };
-
-    Value installed_arr = Value::make_arr();
-    std::map<std::string, std::string> cat_versions;
-    if (catalog_items_.is_arr()) {
-        for (const auto& ci : catalog_items_.arr_val) {
-            if (ci.is_obj() && ci.get("id") && ci.get("version")) {
-                cat_versions[ci.get("id")->as_str()] = ci.get("version")->as_str();
-            }
-        }
-    }
-    int enabled_cnt = 0;
-    for (const auto& rec : installed_) {
-        if (rec.enabled) ++enabled_cnt;
-        installed_arr.push(serialize_installed(rec, cat_versions[rec.id]));
-    }
-
-    Value cat_arr = Value::make_arr();
-    if (catalog_items_.is_arr()) {
-        for (const auto& ci : catalog_items_.arr_val) {
-            if (!ci.is_obj() || !ci.get("id")) continue;
-            Value entry = ci;
-            const std::string cid = ci.get("id")->as_str();
-            const InstalledPluginRecord* rec = find_installed(cid);
-            entry["installed"] = Value::make_bool(rec != nullptr);
-            entry["enabled"] = Value::make_bool(rec != nullptr && rec->enabled);
-            if (rec) {
-                const std::string cur_v = rec->manifest.get("version") ? rec->manifest.get("version")->as_str() : "";
-                const std::string cat_v = ci.get("version") ? ci.get("version")->as_str() : "";
-                entry["installedVersion"] = Value::make_str(cur_v);
-                entry["updateAvailable"] = Value::make_bool(!cat_v.empty() && cat_v != cur_v);
-            }
-            cat_arr.push(std::move(entry));
-        }
-    }
-
-    Value root = Value::make_obj();
-    root["ok"] = Value::make_bool(true);
-    root["repo"] = Value::make_str(r);
-    root["branch"] = Value::make_str(b);
-    root["submitUrl"] = Value::make_str(kDefaultSubmitUrl);
-    root["catalogFetchedAt"] = Value::make_int(catalog_fetched_at_);
-    root["catalogSource"] = Value::make_str(catalog_source_);
-    root["catalogError"] = Value::make_str(catalog_error_);
-    root["installedCount"] = Value::make_int(static_cast<int64_t>(installed_.size()));
-    root["enabledCount"] = Value::make_int(enabled_cnt);
-    root["catalogCount"] = Value::make_int(static_cast<int64_t>(cat_arr.arr_val.size()));
-    root["installed"] = std::move(installed_arr);
-    root["catalog"] = std::move(cat_arr);
-    return root;
 }
 
 } // namespace openstation

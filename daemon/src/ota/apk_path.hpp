@@ -21,4 +21,10 @@ inline std::string base_apk_path_from_pm(const std::string& output) {
     }
     return first;
 }
+
+inline bool dumpsys_declares_component(const std::string& dumpsys_output,
+                                       const std::string& component_suffix) {
+    if (dumpsys_output.empty() || component_suffix.empty()) return false;
+    return dumpsys_output.find(component_suffix) != std::string::npos;
+}
 }

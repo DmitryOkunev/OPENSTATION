@@ -160,26 +160,65 @@ object LiquidGlassKit {
         return theme
     }
 
-    private fun getStagePhotoScaled(ctx: Context, w: Int, h: Int, resId: Int): Bitmap? {
-        stagePhotoCache?.let { cached ->
-            if (stagePhotoResId == resId && !cached.isRecycled && cached.width == w && cached.height == h) return cached
+    fun themeDrawableRes(themeId: String): Int = when (themeId) {
+        "abyssal_cyan" -> R.drawable.wall_arctic_ice
+        "nebula_violet" -> R.drawable.wall_deep_space
+        "liquid_mercury" -> R.drawable.wall_liquid_platinum
+        "solar_amber" -> R.drawable.wall_desert_dusk
+        "deep_emerald" -> R.drawable.wall_aurora_lagoon
+        else -> R.drawable.wall_alpine_twilight
+    }
+
+    internal fun computeInSampleSize(rawW: Int, rawH: Int, reqW: Int, reqH: Int): Int {
+        if (rawW <= 0 || rawH <= 0 || reqW <= 0 || reqH <= 0) return 1
+        var sample = 1
+        if (rawW > reqW && rawH > reqH) {
+            var halfW = rawW / 2
+            var halfH = rawH / 2
+            while (halfW >= reqW && halfH >= reqH) {
+                sample *= 2
+                halfW /= 2
+                halfH /= 2
+            }
         }
+        return sample
+    }
+
+    fun decodeSampledResource(ctx: Context, resId: Int, reqW: Int, reqH: Int): Bitmap? {
         return try {
-            val opts = BitmapFactory.Options().apply { inSampleSize = 2 }
+            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            BitmapFactory.decodeResource(ctx.resources, resId, bounds)
+            val opts = BitmapFactory.Options().apply {
+                inPreferredConfig = Bitmap.Config.ARGB_8888
+                inSampleSize = computeInSampleSize(bounds.outWidth, bounds.outHeight, reqW, reqH)
+            }
             val raw = BitmapFactory.decodeResource(ctx.resources, resId, opts) ?: return null
-            val scaled = Bitmap.createScaledBitmap(raw, w, h, true)
+            if (raw.width == reqW && raw.height == reqH) return raw
+            val scaled = Bitmap.createScaledBitmap(raw, reqW, reqH, true)
             if (scaled !== raw) raw.recycle()
-            stagePhotoCache = scaled
-            stagePhotoResId = resId
             scaled
         } catch (_: Throwable) {
             null
         }
     }
 
+    fun loadThumbnail(ctx: Context, themeId: String, widthPx: Int, heightPx: Int): Bitmap? =
+        decodeSampledResource(ctx, themeDrawableRes(themeId), widthPx.coerceAtLeast(32), heightPx.coerceAtLeast(18))
+
+    private fun getStagePhotoScaled(ctx: Context, w: Int, h: Int, resId: Int): Bitmap? {
+        stagePhotoCache?.let { cached ->
+            if (stagePhotoResId == resId && !cached.isRecycled && cached.width == w && cached.height == h) return cached
+        }
+        val scaled = decodeSampledResource(ctx, resId, w, h) ?: return null
+        stagePhotoCache = scaled
+        stagePhotoResId = resId
+        return scaled
+    }
+
     private fun renderThemePair(ctx: Context, theme: WallpaperTheme): Pair<Bitmap, Bitmap> {
-        val w = 960
-        val h = 540
+        val dm = ctx.resources.displayMetrics
+        val w = dm.widthPixels.coerceIn(1920, 3840)
+        val h = ((w * 9L) / 16L).toInt().coerceIn(1080, 2160)
         val sharp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
         val c = Canvas(sharp)
 
@@ -189,21 +228,17 @@ object LiquidGlassKit {
         val c3 = Color.parseColor(theme.highlightHex)
 
         c.drawColor(base)
-        val photoRes = when (theme.id) {
-            "abyssal_cyan", "deep_emerald" -> R.drawable.wall_aurora_lagoon
-            "solar_amber" -> R.drawable.wall_desert_dusk
-            else -> R.drawable.wall_alpine_twilight
-        }
+        val photoRes = themeDrawableRes(theme.id)
         getStagePhotoScaled(ctx, w, h, photoRes)?.let { photo ->
             c.drawBitmap(photo, 0f, 0f, Paint(Paint.FILTER_BITMAP_FLAG))
         }
 
-        // Silky OLED spatial studio ambient blooms (zero wireframe lines, zero brown photo wash)
+        // Subtle studio edge blooms + readable top-sky contrast without washing out 4K photography
         val p = Paint(Paint.ANTI_ALIAS_FLAG or Paint.DITHER_FLAG)
 
         p.shader = RadialGradient(
             w * 0.22f, h * 0.20f, w * 0.62f,
-            intArrayOf(withAlpha(c2, 68), withAlpha(c2, 20), Color.TRANSPARENT),
+            intArrayOf(withAlpha(c2, 34), withAlpha(c2, 10), Color.TRANSPARENT),
             floatArrayOf(0f, 0.48f, 1f),
             Shader.TileMode.CLAMP
         )
@@ -211,7 +246,7 @@ object LiquidGlassKit {
 
         p.shader = RadialGradient(
             w * 0.80f, h * 0.78f, w * 0.60f,
-            intArrayOf(withAlpha(c1, 62), withAlpha(c1, 18), Color.TRANSPARENT),
+            intArrayOf(withAlpha(c1, 30), withAlpha(c1, 8), Color.TRANSPARENT),
             floatArrayOf(0f, 0.48f, 1f),
             Shader.TileMode.CLAMP
         )
@@ -219,26 +254,26 @@ object LiquidGlassKit {
 
         p.shader = RadialGradient(
             w * 0.50f, h * 0.40f, w * 0.44f,
-            intArrayOf(withAlpha(c3, 30), withAlpha(c2, 10), Color.TRANSPARENT),
+            intArrayOf(withAlpha(c3, 14), withAlpha(c2, 5), Color.TRANSPARENT),
             floatArrayOf(0f, 0.46f, 1f),
             Shader.TileMode.CLAMP
         )
         c.drawCircle(w * 0.50f, h * 0.40f, w * 0.44f, p)
 
-        // Feather vignette for deep cinema OLED contrast
+        // Top readability scrim + feather OLED edge vignette
         p.shader = RadialGradient(
-            w * 0.5f, h * 0.46f, w * 0.74f,
-            intArrayOf(Color.TRANSPARENT, Color.parseColor("#44020408"), Color.parseColor("#AA020408")),
-            floatArrayOf(0.42f, 0.80f, 1f),
+            w * 0.5f, h * 0.46f, w * 0.76f,
+            intArrayOf(Color.TRANSPARENT, Color.parseColor("#32020408"), Color.parseColor("#90020408")),
+            floatArrayOf(0.45f, 0.82f, 1f),
             Shader.TileMode.CLAMP
         )
         c.drawRect(0f, 0f, w.toFloat(), h.toFloat(), p)
 
         // Downscaled pre-blurred version for ultra-smooth GPU glass refraction & modal scrims
-        val bw = 240
-        val bh = 135
+        val bw = 320
+        val bh = 180
         val small = Bitmap.createScaledBitmap(sharp, bw, bh, true)
-        fastBoxBlurInPlace(small, radius = 10, passes = 2)
+        fastBoxBlurInPlace(small, radius = 12, passes = 2)
         return sharp to small
     }
 

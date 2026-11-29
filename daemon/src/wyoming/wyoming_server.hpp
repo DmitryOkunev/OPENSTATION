@@ -5,7 +5,9 @@
 
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstdint>
+#include <deque>
 #include <functional>
 #include <mutex>
 #include <string>
@@ -46,6 +48,9 @@ private:
     bool send_event(int fd, const std::string& type, const json::Value& data,
                     const uint8_t* payload = nullptr, size_t payload_len = 0);
     bool send_raw(int fd, const void* buf, size_t len);
+    void enqueue_event(int expected_fd, const std::string& type, const json::Value& data,
+                       const uint8_t* payload = nullptr, size_t payload_len = 0);
+    void tx_loop();
 
     WyomingConfig cfg_;
     mutable std::mutex cfg_mu_;
@@ -64,12 +69,22 @@ private:
     std::string peer_addr_;
     std::string last_stt_text_;
 
+    std::chrono::steady_clock::time_point stream_started_tp_{};
     std::chrono::steady_clock::time_point stream_until_{};
     std::chrono::steady_clock::time_point last_voice_tp_{};
     bool audio_start_sent_ = false;
     int tts_rate_ = 22050;
     int tts_channels_ = 1;
 
+    struct QueuedFrame {
+        int fd = -1;
+        std::vector<uint8_t> bytes;
+        bool droppable = false;
+    };
+    std::mutex tx_mu_;
+    std::condition_variable tx_cv_;
+    std::deque<QueuedFrame> tx_q_;
+    std::thread tx_thread_;
     std::thread accept_thread_;
 };
 

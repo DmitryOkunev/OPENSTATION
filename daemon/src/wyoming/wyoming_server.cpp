@@ -29,7 +29,7 @@ bool WyomingServer::start(const WyomingConfig& cfg, TtsAudioCallback tts_cb, Sta
         return true;
     }
 
-    listen_fd_ = socket(AF_INET, SOCK_STREAM, 0);
+    listen_fd_ = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
     if (listen_fd_ < 0) {
         LOGE("Wyoming", "socket() failed: %s", strerror(errno));
         return false;
@@ -55,7 +55,12 @@ bool WyomingServer::start(const WyomingConfig& cfg, TtsAudioCallback tts_cb, Sta
         return false;
     }
 
+    {
+        std::lock_guard<std::mutex> tlk(tx_mu_);
+        tx_q_.clear();
+    }
     running_.store(true);
+    tx_thread_ = std::thread(&WyomingServer::tx_loop, this);
     accept_thread_ = std::thread(&WyomingServer::accept_loop, this);
     LOGI("Wyoming", "Listening for Home Assistant on port %d", cfg.port);
     return true;
@@ -65,38 +70,128 @@ void WyomingServer::stop() {
     running_.store(false);
     if (listen_fd_ >= 0) {
         shutdown(listen_fd_, SHUT_RDWR);
-        ::close(listen_fd_);
-        listen_fd_ = -1;
     }
     {
         std::lock_guard<std::mutex> lk(client_mu_);
-        // Only shut down: the accept thread still reads this fd and closes it on exit.
         if (client_fd_ >= 0) shutdown(client_fd_, SHUT_RDWR);
     }
+    tx_cv_.notify_all();
     if (accept_thread_.joinable()) accept_thread_.join();
+    if (tx_thread_.joinable()) tx_thread_.join();
+    {
+        std::lock_guard<std::mutex> tlk(tx_mu_);
+        tx_q_.clear();
+    }
+    if (listen_fd_ >= 0) {
+        ::close(listen_fd_);
+        listen_fd_ = -1;
+    }
 }
 
 void WyomingServer::update_config(const WyomingConfig& cfg) {
-    std::lock_guard<std::mutex> lk(cfg_mu_);
-    cfg_ = cfg;
+    bool restart_needed = false;
+    bool prev_enabled = false;
+    int prev_port = 0;
+    {
+        std::lock_guard<std::mutex> lk(cfg_mu_);
+        prev_enabled = cfg_.enabled;
+        prev_port = cfg_.port;
+        restart_needed = (cfg.enabled != prev_enabled) || (cfg.enabled && cfg.port != prev_port);
+        cfg_ = cfg;
+    }
+    if (restart_needed && (tts_cb_ || state_cb_)) {
+        auto tts = tts_cb_;
+        auto st = state_cb_;
+        stop();
+        start(cfg, std::move(tts), std::move(st));
+    }
+}
+
+void WyomingServer::enqueue_event(int expected_fd, const std::string& type, const json::Value& data,
+                                  const uint8_t* payload, size_t payload_len) {
+    if (expected_fd < 0) return;
+    std::string data_str = data.is_obj() ? data.dump(-1) : "{}";
+    json::Value hdr = json::Value::make_obj();
+    hdr["type"] = json::Value::make_str(type);
+    if (data_str != "{}") {
+        hdr["data_length"] = json::Value::make_int(static_cast<int64_t>(data_str.size()));
+    }
+    if (payload && payload_len > 0) {
+        hdr["payload_length"] = json::Value::make_int(static_cast<int64_t>(payload_len));
+    }
+    std::string line = hdr.dump(-1) + "\n";
+
+    QueuedFrame frame;
+    frame.fd = expected_fd;
+    frame.droppable = (type == "audio-chunk");
+    frame.bytes.reserve(line.size() + (data_str != "{}" ? data_str.size() : 0) + payload_len);
+    frame.bytes.insert(frame.bytes.end(), line.begin(), line.end());
+    if (data_str != "{}") {
+        frame.bytes.insert(frame.bytes.end(), data_str.begin(), data_str.end());
+    }
+    if (payload && payload_len > 0) {
+        frame.bytes.insert(frame.bytes.end(), payload, payload + payload_len);
+    }
+
+    {
+        std::lock_guard<std::mutex> tlk(tx_mu_);
+        constexpr size_t kMaxTxQueue = 64;
+        if (tx_q_.size() >= kMaxTxQueue) {
+            if (frame.droppable) return;
+            for (auto it = tx_q_.begin(); it != tx_q_.end(); ++it) {
+                if (it->droppable) {
+                    tx_q_.erase(it);
+                    break;
+                }
+            }
+            if (tx_q_.size() >= kMaxTxQueue) tx_q_.pop_front();
+        }
+        tx_q_.push_back(std::move(frame));
+    }
+    tx_cv_.notify_one();
+}
+
+void WyomingServer::tx_loop() {
+    while (running_.load()) {
+        QueuedFrame frame;
+        {
+            std::unique_lock<std::mutex> lk(tx_mu_);
+            tx_cv_.wait(lk, [this] { return !running_.load() || !tx_q_.empty(); });
+            if (!running_.load()) break;
+            frame = std::move(tx_q_.front());
+            tx_q_.pop_front();
+        }
+        int cur_fd = -1;
+        {
+            std::lock_guard<std::mutex> lk(client_mu_);
+            cur_fd = client_fd_;
+        }
+        if (frame.fd >= 0 && frame.fd == cur_fd) {
+            if (!send_raw(frame.fd, frame.bytes.data(), frame.bytes.size())) {
+                std::lock_guard<std::mutex> lk(tx_mu_);
+                tx_q_.clear();
+            }
+        }
+    }
 }
 
 void WyomingServer::trigger_button_session(int duration_ms) {
     auto now = std::chrono::steady_clock::now();
     {
         std::lock_guard<std::mutex> lk(client_mu_);
+        stream_started_tp_ = now;
         stream_until_ = now + std::chrono::milliseconds(duration_ms);
         last_voice_tp_ = now;
         if (client_fd_ >= 0 && remote_run_pipeline_.load() && !streaming_active_.load()) {
             json::Value pipe = json::Value::make_obj();
             pipe["start_stage"] = json::Value::make_str("asr");
             pipe["end_stage"] = json::Value::make_str("tts");
-            send_event(client_fd_, "run-pipeline", pipe);
+            enqueue_event(client_fd_, "run-pipeline", pipe);
             json::Value astart = json::Value::make_obj();
             astart["rate"] = json::Value::make_int(16000);
             astart["width"] = json::Value::make_int(2);
             astart["channels"] = json::Value::make_int(1);
-            send_event(client_fd_, "audio-start", astart);
+            enqueue_event(client_fd_, "audio-start", astart);
             audio_start_sent_ = true;
             streaming_active_.store(true);
         }
@@ -108,11 +203,12 @@ void WyomingServer::stop_session() {
     {
         std::lock_guard<std::mutex> lk(client_mu_);
         if (client_fd_ >= 0 && audio_start_sent_) {
-            send_event(client_fd_, "audio-stop", json::Value::make_obj());
+            enqueue_event(client_fd_, "audio-stop", json::Value::make_obj());
         }
         audio_start_sent_ = false;
         streaming_active_.store(false);
         stream_until_ = {};
+        stream_started_tp_ = {};
     }
     if (state_cb_) state_cb_("idle");
 }
@@ -139,11 +235,17 @@ void WyomingServer::feed_audio_16k(const int16_t* samples, size_t count, float r
             want_stream = true;
         } else if (now < stream_until_) {
             want_stream = true;
-            if (rms >= static_cast<float>(c.vad_threshold)) {
+            if (c.vad_threshold > 0 && rms >= static_cast<float>(c.vad_threshold)) {
                 last_voice_tp_ = now;
+                auto cap_tp = stream_started_tp_ + std::chrono::seconds(16);
+                auto ext_tp = now + std::chrono::milliseconds(1400);
+                if (ext_tp > stream_until_ && stream_until_ < cap_tp) {
+                    stream_until_ = std::min(cap_tp, ext_tp);
+                }
             }
         } else if (c.vad_threshold > 0 && rms >= static_cast<float>(c.vad_threshold)) {
             want_stream = true;
+            stream_started_tp_ = now;
             last_voice_tp_ = now;
             stream_until_ = now + std::chrono::milliseconds(2200);
         }
@@ -153,17 +255,17 @@ void WyomingServer::feed_audio_16k(const int16_t* samples, size_t count, float r
                 json::Value pipe = json::Value::make_obj();
                 if (c.always_stream) {
                     pipe["start_stage"] = json::Value::make_str("wake");
-                    if (c.always_stream) pipe["restart_on_end"] = json::Value::make_bool(true);
+                    pipe["restart_on_end"] = json::Value::make_bool(true);
                 } else {
                     pipe["start_stage"] = json::Value::make_str("asr");
                 }
                 pipe["end_stage"] = json::Value::make_str("tts");
-                send_event(client_fd_, "run-pipeline", pipe);
+                enqueue_event(client_fd_, "run-pipeline", pipe);
                 json::Value astart = json::Value::make_obj();
                 astart["rate"] = json::Value::make_int(16000);
                 astart["width"] = json::Value::make_int(2);
                 astart["channels"] = json::Value::make_int(1);
-                send_event(client_fd_, "audio-start", astart);
+                enqueue_event(client_fd_, "audio-start", astart);
                 audio_start_sent_ = true;
                 streaming_active_.store(true);
                 notify_state = "streaming";
@@ -172,10 +274,10 @@ void WyomingServer::feed_audio_16k(const int16_t* samples, size_t count, float r
             chunk["rate"] = json::Value::make_int(16000);
             chunk["width"] = json::Value::make_int(2);
             chunk["channels"] = json::Value::make_int(1);
-            send_event(client_fd_, "audio-chunk", chunk,
-                       reinterpret_cast<const uint8_t*>(samples), count * sizeof(int16_t));
+            enqueue_event(client_fd_, "audio-chunk", chunk,
+                          reinterpret_cast<const uint8_t*>(samples), count * sizeof(int16_t));
         } else if (audio_start_sent_) {
-            send_event(client_fd_, "audio-stop", json::Value::make_obj());
+            enqueue_event(client_fd_, "audio-stop", json::Value::make_obj());
             audio_start_sent_ = false;
             streaming_active_.store(false);
             notify_state = "thinking";
@@ -229,7 +331,15 @@ void WyomingServer::accept_loop() {
         }
         int nodelay = 1;
         setsockopt(cfd, IPPROTO_TCP, TCP_NODELAY, &nodelay, sizeof(nodelay));
-        // Sends happen on the mic capture thread; a stalled peer must not block it forever.
+        int ka = 1;
+        int ka_idle = 30;
+        int ka_intvl = 10;
+        int ka_cnt = 3;
+        setsockopt(cfd, SOL_SOCKET, SO_KEEPALIVE, &ka, sizeof(ka));
+        setsockopt(cfd, IPPROTO_TCP, TCP_KEEPIDLE, &ka_idle, sizeof(ka_idle));
+        setsockopt(cfd, IPPROTO_TCP, TCP_KEEPINTVL, &ka_intvl, sizeof(ka_intvl));
+        setsockopt(cfd, IPPROTO_TCP, TCP_KEEPCNT, &ka_cnt, sizeof(ka_cnt));
+        // Sends happen in tx_thread_; bounded send timeout reaps stalled peers cleanly.
         struct timeval stv {2, 0};
         setsockopt(cfd, SOL_SOCKET, SO_SNDTIMEO, &stv, sizeof(stv));
 
@@ -301,7 +411,7 @@ void WyomingServer::handle_client(int cfd) {
             data_obj = *hdr.get("data");
         }
         // Oversized sections can't be skipped safely; drop the client rather than desync the stream.
-        if (data_len >= 1048576 || payload_len >= 4194304) break;
+        if (data_len >= 1048576 || payload_len >= 1048576) break;
         if (data_len > 0) {
             std::string dstr(data_len, '\0');
             if (!read_exact(reinterpret_cast<uint8_t*>(&dstr[0]), data_len)) break;

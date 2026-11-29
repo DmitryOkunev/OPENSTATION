@@ -43,6 +43,9 @@ public:
     bool capture_enabled() const { return capture_enabled_.load(); }
 
     void set_ws_audio_sink(WsAudioCallback cb);
+    // Invoked once per playback chunk after start (used for first-sound startup volume ramp).
+    using FirstSoundCallback = std::function<void()>;
+    void set_first_sound_cb(FirstSoundCallback cb);
     void set_playback_reference_sink(WsAudioCallback cb) { playback_reference_cb_ = std::move(cb); }
     void set_spectrum_needed_cb(SpectrumNeededCallback cb);
     void push_external_spectrum(const std::array<float, 24>& bands);
@@ -57,7 +60,7 @@ public:
     void warm_up_output(int silence_ms = 70);
     void play_bt_chime(const std::string& kind);
     bool is_playing() const { return playing_active_.load(); }
-    bool is_playback_or_tail_active(int tail_ms = 350) const;
+    bool is_playback_or_tail_active(int tail_ms = 300) const;
     float playback_level() const { return playback_rms_.load(); }
     float processed_noise_level() const { return last_noise_floor_.load() * last_agc_gain_.load(); }
 
@@ -74,14 +77,17 @@ private:
     };
 
     void capture_loop();
-    bool run_alsa_capture_session(int retry_after_seconds, int* out_errno = nullptr);
+    bool run_alsa_capture_session(int retry_after_seconds,
+                                  int* out_errno = nullptr,
+                                  const std::string& aaudio_err = "");
     bool input_retry_allowed() const;
     void playback_loop();
     void emit_playback_metrics_and_ref(const int16_t* stereo_48k, size_t frames, bool need_spec,
                                        int& reference_sum, int& reference_samples,
                                        std::vector<int16_t>& mono16k,
                                        std::vector<int16_t>& playback_reference);
-    bool play_alsa_fallback(PlayChunk& chunk, bool& has_chunk, size_t& chunk_off, uint64_t active_epoch);
+    bool play_alsa_fallback(PlayChunk& chunk, bool& has_chunk, size_t& chunk_off, uint64_t active_epoch,
+                            const std::string& aaudio_err = "");
     void process_frame(const int16_t* interleaved, size_t frames, int ch_count, int sample_rate,
                        bool vqe_input);
 
@@ -96,6 +102,7 @@ private:
     std::mutex spec_needed_mu_;
     WsAudioCallback ws_audio_cb_;
     WsAudioCallback playback_reference_cb_;
+    FirstSoundCallback first_sound_cb_;
     std::mutex ws_cb_mu_;
 
     std::atomic<bool> running_{false};
@@ -112,7 +119,13 @@ private:
     std::atomic<int> hal_recoveries_{0};
     std::string capture_backend_ = "initializing";
     std::string capture_error_;
+    std::string capture_error_detail_;
     std::string playback_error_;
+    std::string playback_error_detail_;
+    std::string aaudio_capture_error_;
+    std::string aaudio_playback_error_;
+    std::string cards_summary_;
+    int hw_card_index_ = -1;
     bool pcm_card_present_ = true;
 
     std::thread cap_thread_;

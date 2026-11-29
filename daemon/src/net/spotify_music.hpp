@@ -30,6 +30,7 @@ private:
 
     const std::atomic<bool>& shutdown_;
     std::mutex mutex_;
+    std::mutex token_refresh_mu_;
     std::string provider_ = "yandex";
     std::string client_;
     std::string refresh_;

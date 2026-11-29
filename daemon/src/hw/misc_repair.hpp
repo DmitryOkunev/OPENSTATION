@@ -12,10 +12,16 @@
 #include <dirent.h>
 #include <fcntl.h>
 #include <functional>
+#include <memory>
 #include <string>
 #include <sys/stat.h>
 #include <unistd.h>
 #include <vector>
+
+#if defined(__linux__)
+#include <linux/fs.h>
+#include <sys/ioctl.h>
+#endif
 
 #if defined(__ANDROID__)
 #include <sys/system_properties.h>
@@ -54,6 +60,7 @@ struct MiscPaths {
     std::string dev_tty_bt0 = "/dev/ttyBT0";
     std::string dev_tty_s1 = "/dev/ttyS1";
     std::string misc_block_by_name = "/dev/block/platform/ffe07000.emmc/by-name/misc";
+    std::string misc_block_by_name_alt = "/dev/block/by-name/misc";
     std::string misc_block_fallback = "/dev/block/misc";
     std::string backup_path = "/data/local/openstation/misc_backup.img";
     std::string guard_state_path = "/data/local/openstation/.misc_autofix_state";
@@ -321,9 +328,10 @@ inline bool write_exact_at(int fd, off_t offset, const uint8_t* src, size_t len)
             if (errno == EINTR) continue;
             return false;
         }
+        if (n == 0) return false;
         put += static_cast<size_t>(n);
     }
-    ::fsync(fd);
+    if (::fsync(fd) != 0 && errno != EINVAL) return false;
     return true;
 }
 
@@ -356,10 +364,13 @@ inline WirelessChip scan_buses_once(const MiscPaths& paths) {
         struct dirent* ent = nullptr;
         while ((ent = ::readdir(d)) != nullptr) {
             if (ent->d_name[0] == '.') continue;
-            std::string vendor;
+            std::string vendor, device;
             const std::string base = paths.sys_pci + "/" + ent->d_name;
             if (!read_small_text(base + "/vendor", vendor, 64)) continue;
             if (lower_hex_token(vendor) == "8086") {
+                if (read_small_text(base + "/device", device, 64)) {
+                    if (lower_hex_token(device) != "095a") continue;
+                }
                 ::closedir(d);
                 return WirelessChip::Intel;
             }
@@ -442,8 +453,10 @@ inline std::string revision_for_dt_id(const std::string& dt_id) {
         return "00053";
     }
     if (dt_id.find("rev35f") != std::string::npos || dt_id.find("rev3f") != std::string::npos ||
-        dt_id.find("rev3") != std::string::npos || dt_id.find("dvt") != std::string::npos ||
-        dt_id.find("pvt") != std::string::npos) {
+        dt_id.find("rev30") != std::string::npos || dt_id.find("rev31") != std::string::npos ||
+        dt_id.find("rev32") != std::string::npos || dt_id.find("rev33") != std::string::npos ||
+        dt_id.find("rev34") != std::string::npos || dt_id.find("rev36") != std::string::npos ||
+        dt_id.find("dvt") != std::string::npos || dt_id.find("pvt") != std::string::npos) {
         return "0008_00052";
     }
     return "unknown";
@@ -602,25 +615,19 @@ inline bool is_bt_hardware_present(const MiscPaths& paths, WirelessChip chip, bo
 
 inline bool dt_id_matches_target(MiscTarget target, const std::string& dt_id) {
     if (dt_id.empty() || target == MiscTarget::None) return true;
-    const bool is_00053_dt =
-        (dt_id.find("rev375f") != std::string::npos) || (dt_id.find("rev376f") != std::string::npos);
-    const bool is_intel_dt =
-        !is_00053_dt &&
-        ((dt_id.find("rev35f") != std::string::npos) || (dt_id.find("rev3f") != std::string::npos) ||
-         (dt_id.find("rev3") != std::string::npos) || (dt_id.find("dvt") != std::string::npos) ||
-         (dt_id.find("pvt") != std::string::npos));
-
+    const std::string rev = revision_for_dt_id(dt_id);
     if (target == MiscTarget::Intel_Rev35f) {
-        return !is_00053_dt;
+        return rev == "0008_00052";
     }
     if (target == MiscTarget::Mod00053_Rev375f) {
-        return !is_intel_dt;
+        return rev == "00053";
     }
     return true;
 }
 
 inline std::string resolve_misc_block_device(const MiscPaths& paths) {
     if (detail::path_exists_plain(paths.misc_block_by_name)) return paths.misc_block_by_name;
+    if (detail::path_exists_plain(paths.misc_block_by_name_alt)) return paths.misc_block_by_name_alt;
     if (detail::path_exists_plain(paths.misc_block_fallback)) return paths.misc_block_fallback;
     return "";
 }
@@ -639,6 +646,10 @@ inline std::string identify_misc_revision_from_bytes(const uint8_t* data, size_t
  */
 inline MiscRepairReport diagnose_misc_status(const MiscPaths& paths = MiscPaths{}, bool allow_power_up = false) {
     MiscRepairReport report;
+    std::unique_ptr<detail::DirLockGuard> lock;
+    if (allow_power_up) {
+        lock = std::make_unique<detail::DirLockGuard>(paths.lock_dir_path);
+    }
     report.wifi_ok = detail::path_exists_plain(paths.sys_net + "/wlan0");
     report.current_dt_id = read_current_dt_id(paths);
     report.current_revision = revision_for_dt_id(report.current_dt_id);
@@ -689,6 +700,58 @@ inline MiscRepairReport diagnose_misc_status(const MiscPaths& paths = MiscPaths{
 
 namespace detail {
 
+inline std::string extract_cmdline_token(const uint8_t* buf, size_t max_len, const char* key) {
+    if (!buf || max_len <= 64 || !key) return "";
+    std::string area(reinterpret_cast<const char*>(buf + 64), max_len - 64);
+    size_t nul = area.find('\0');
+    if (nul != std::string::npos) area.resize(nul);
+    size_t pos = area.find(key);
+    if (pos == std::string::npos) return "";
+    size_t vstart = pos + std::strlen(key);
+    size_t vend = area.find_first_of(" \t\r\n\";", vstart);
+    if (vend == std::string::npos) vend = area.size();
+    std::string val = area.substr(vstart, vend - vstart);
+    if (val.size() < 6 || val.size() > 32) return "";
+    for (unsigned char c : val) {
+        if (!((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' || c == '-')) {
+            return "";
+        }
+    }
+    return val;
+}
+
+inline void preserve_device_identity_in_misc(const std::vector<uint8_t>& orig_buf, std::vector<uint8_t>& target_img) {
+    if (orig_buf.size() < 1549 || target_img.size() < 1549) return;
+    static constexpr const char* kTemplateSerial = "X10PBB0005RM1K";
+    std::string orig_sn = extract_cmdline_token(orig_buf.data(), 1549, "androidboot.serialno=");
+    std::string orig_did = extract_cmdline_token(orig_buf.data(), 1549, "androidboot.deviceid=");
+    if (orig_sn == kTemplateSerial) orig_sn.clear();
+    if (orig_did == kTemplateSerial) orig_did.clear();
+    if (orig_sn.empty() && orig_did.empty()) return;
+
+    std::string cmd(reinterpret_cast<const char*>(target_img.data() + 64), 1549 - 64);
+    size_t nul = cmd.find('\0');
+    if (nul != std::string::npos) cmd.resize(nul);
+
+    auto replace_tok = [&](const std::string& from, const std::string& to) {
+        size_t p = cmd.find(from);
+        if (p != std::string::npos) cmd.replace(p, from.size(), to);
+    };
+    if (!orig_sn.empty()) {
+        replace_tok(std::string("androidboot.serialno=") + kTemplateSerial, "androidboot.serialno=" + orig_sn);
+    }
+    if (!orig_did.empty()) {
+        replace_tok(std::string("androidboot.deviceid=") + kTemplateSerial, "androidboot.deviceid=" + orig_did);
+    } else if (!orig_sn.empty()) {
+        replace_tok(std::string("androidboot.deviceid=") + kTemplateSerial, "androidboot.deviceid=" + orig_sn);
+    }
+
+    if (cmd.size() + 1 <= (1549 - 64)) {
+        std::memset(target_img.data() + 64, 0, 1549 - 64);
+        std::memcpy(target_img.data() + 64, cmd.data(), cmd.size());
+    }
+}
+
 inline void write_verified_misc_image_internal(
     MiscTarget target,
     MiscRepairReport& report,
@@ -717,11 +780,24 @@ inline void write_verified_misc_image_internal(
         return;
     }
 
-    int fd = ::open(report.block_device.c_str(), O_RDWR);
+    int fd = ::open(report.block_device.c_str(), O_RDWR | O_CLOEXEC);
     if (fd < 0) {
         report.action = MiscRepairAction::Failed;
         report.detail = "Failed to open misc block device for read/write";
         return;
+    }
+
+    struct stat bst {};
+    if (::fstat(fd, &bst) == 0 && S_ISBLK(bst.st_mode)) {
+#if defined(__linux__) && defined(BLKGETSIZE64)
+        uint64_t blk_bytes = 0;
+        if (::ioctl(fd, BLKGETSIZE64, &blk_bytes) == 0 && blk_bytes < kMiscImageSize) {
+            ::close(fd);
+            report.action = MiscRepairAction::Failed;
+            report.detail = "misc block device is smaller than 1 MiB";
+            return;
+        }
+#endif
     }
 
     std::vector<uint8_t> current_buf(kMiscImageSize, 0x00u);
@@ -731,6 +807,9 @@ inline void write_verified_misc_image_internal(
         report.detail = "Failed to read existing misc block";
         return;
     }
+
+    // Keep unique station serialno/deviceid if present on real hardware, without altering synthetic images.
+    preserve_device_identity_in_misc(current_buf, target_img);
 
     if (std::memcmp(current_buf.data(), target_img.data(), kMiscImageSize) == 0) {
         report.flash_matched_target = true;
@@ -779,10 +858,11 @@ inline void write_verified_misc_image_internal(
     std::vector<uint8_t> verify_buf(kMiscImageSize, 0x00u);
     if (!read_exact_at(fd, 0, verify_buf.data(), verify_buf.size()) ||
         std::memcmp(verify_buf.data(), target_img.data(), kMiscImageSize) != 0) {
-        write_exact_at(fd, 0, current_buf.data(), current_buf.size());
+        const bool rb_ok = write_exact_at(fd, 0, current_buf.data(), current_buf.size());
         ::close(fd);
         report.action = MiscRepairAction::Failed;
-        report.detail = "misc write verification failed; rolled back";
+        report.detail = rb_ok ? "misc write verification failed; rolled back"
+                              : "misc write verification failed; rollback failed";
         return;
     }
     ::close(fd);
@@ -839,6 +919,12 @@ inline MiscRepairReport flash_verified_misc_target(
     const std::function<void()>& reboot_hook = nullptr) {
     MiscRepairReport report;
     detail::DirLockGuard lock(paths.lock_dir_path);
+    if (!paths.lock_dir_path.empty() && !lock.locked) {
+        report.target = explicit_target;
+        report.action = MiscRepairAction::Failed;
+        report.detail = "Another misc repair operation is already in progress";
+        return report;
+    }
 
     report.chip = detect_wireless_chip(paths, false);
     report.target = explicit_target;
@@ -872,6 +958,11 @@ inline MiscRepairReport auto_repair_misc_if_needed(
     const std::function<void()>& reboot_hook = nullptr) {
     MiscRepairReport report;
     detail::DirLockGuard lock(paths.lock_dir_path);
+    if (!paths.lock_dir_path.empty() && !lock.locked) {
+        report.action = MiscRepairAction::Failed;
+        report.detail = "Another misc repair operation is already in progress";
+        return report;
+    }
 
     report.chip = detect_wireless_chip(paths, true);
     report.target = target_for_chip(report.chip);

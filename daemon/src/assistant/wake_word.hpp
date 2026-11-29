@@ -68,6 +68,7 @@ private:
     std::mutex stat_mu_;
 
     std::mutex q_mu_;
+    std::mutex lifecycle_mu_;
     std::condition_variable q_cv_;
     std::vector<float> pcm_q_;
     std::vector<float> playback_q_;

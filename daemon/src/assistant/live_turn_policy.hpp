@@ -17,17 +17,32 @@ inline bool should_update_live_voice_ms(float rms, float noise_rms, bool playbac
     return rms >= dialogue_activity_threshold(noise_rms);
 }
 
+// Client-side end of speech. The server runs its own VAD with
+// silenceDurationMs == vad_silence_ms, so this end must lead it comfortably
+// across proxy RTT (~180-300 ms): an audioStreamEnd arriving after the server
+// already started the reply is taken as a new turn and cuts generation short.
+// model_audio_ms: when the model last produced audio; no end is sent unless the
+// user spoke after that, so room noise after a reply never opens a turn.
 inline bool should_send_audio_stream_end(bool audio_sent_since_end,
                                          bool listening_state,
                                          bool playback_active,
                                          int64_t activity_ms,
                                          int64_t last_audio_end_ms,
+                                         int64_t model_audio_ms,
                                          int64_t now_ms,
                                          int vad_silence_ms) {
     if (!audio_sent_since_end || !listening_state || playback_active) return false;
     if (activity_ms <= last_audio_end_ms) return false;
+    if (activity_ms <= model_audio_ms) return false;
     const int silence_ms = std::clamp(vad_silence_ms, 600, 2000);
-    return (now_ms - activity_ms) >= silence_ms;
+    return (now_ms - activity_ms) >= std::max(400, silence_ms - 500);
+}
+
+// Hold Echo Guard across both active audio playback/tail AND Thinking (e.g.
+// during synchronous tool calls) so ambient noise or background music never
+// streams into Gemini mid-turn and triggers START_OF_ACTIVITY_INTERRUPTS.
+inline bool is_playback_or_reply_guard_active(bool playback_or_tail_active, bool reply_active) {
+    return playback_or_tail_active || reply_active;
 }
 
 // Health & automatic Sherpa KWS fallback tracker for the chroot stock spotter.
@@ -70,13 +85,13 @@ struct StockSpotterHealth {
     }
 };
 
-// Hardware-AEC barge-in gate:
-// - If echo_guard is disabled: always passes mic audio.
-// - During playback without hardware VQE AEC: blocks mic to prevent feedback.
-// - During playback with VQE AEC: holds low residual echo back, then triggers an immediate
-//   barge-in edge + unlocks streaming once sustained user speech exceeds the AEC floor.
+// Hardware-AEC barge-in / Echo Guard gate:
+// - If echo_guard is disabled: always passes mic audio (headphones / open mic mode).
+// - When echo_guard is enabled (default): strictly blocks mic audio during playback and
+//   reply tail unless opt-in free_barge_in is enabled with sustained VQE speech well above
+//   residual speaker echo. Interruption by wake word ("Алиса") or button always remains active.
 struct BargeInGate {
-    static constexpr int kTriggerFrames = 5; // ~100 ms of sustained speech at 20 ms chunks
+    static constexpr int kTriggerFrames = 8; // ~160 ms of sustained speech at 20 ms chunks
     enum class Result { Drop, Pass, TriggerBargeIn };
 
     int speech_frames = 0;
@@ -91,7 +106,8 @@ struct BargeInGate {
                 float noise_rms,
                 bool playback_active,
                 bool vqe_input,
-                bool echo_guard) {
+                bool echo_guard,
+                bool free_barge_in = false) {
         if (!echo_guard) {
             reset();
             return Result::Pass;
@@ -100,15 +116,15 @@ struct BargeInGate {
             reset();
             return Result::Pass;
         }
-        if (!vqe_input) {
+        if (!free_barge_in || !vqe_input) {
             speech_frames = 0;
             return Result::Drop;
         }
         if (latched) {
             return Result::Pass;
         }
-        const float thresh = std::max(dialogue_activity_threshold(noise_rms) * 1.45f,
-                                      noise_rms + 260.0f);
+        const float thresh = std::max(dialogue_activity_threshold(noise_rms) * 2.2f,
+                                      noise_rms + 650.0f);
         if (rms >= thresh) {
             if (++speech_frames >= kTriggerFrames) {
                 latched = true;
@@ -189,6 +205,13 @@ inline bool should_allow_ai_mic_mute(bool requested_mute,
                contains_word_ascii(lo, "mute");
     };
     return has_explicit_mic(turn_user_text) || has_explicit_mic(last_user_text);
+}
+
+// Wake-word interruption during Speaking/Thinking runs on the VQE-cleaned
+// stream (with Sherpa playback-echo suppression) and must not be gated by
+// !playback_active on raw energy, while staying disabled without hardware VQE.
+inline bool should_allow_wake_interrupt(bool active_reply_state, bool vqe_input) {
+    return active_reply_state && vqe_input;
 }
 
 } // namespace openstation

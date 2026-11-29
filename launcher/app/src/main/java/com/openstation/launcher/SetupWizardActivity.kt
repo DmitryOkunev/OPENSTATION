@@ -27,6 +27,7 @@ import android.view.animation.DecelerateInterpolator
 import android.view.animation.OvershootInterpolator
 import android.widget.EditText
 import android.widget.FrameLayout
+import android.widget.HorizontalScrollView
 import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.TextView
@@ -135,7 +136,7 @@ class SetupWizardActivity : Activity() {
     // Cached state from daemon
     private var curIp = ""
     private var curWifiSsid = ""
-    private var curFwVersion = "1.6.3"
+    private var curFwVersion = "1.6.45"
     private var curAgentMode = true
     private var curDnsMode = ""
     private var curDnsHost = ""
@@ -326,7 +327,13 @@ class SetupWizardActivity : Activity() {
         rootFrame = FrameLayout(this)
 
         val ivBg = ImageView(this).apply {
-            setImageResource(R.drawable.wall_alpine_twilight)
+            LiquidGlassKit.ensureInitialized(this@SetupWizardActivity)
+            val wall = LiquidGlassKit.sharpWallpaper
+            if (wall != null && !wall.isRecycled) {
+                setImageBitmap(wall)
+            } else {
+                setImageResource(R.drawable.wall_alpine_twilight)
+            }
             scaleType = ImageView.ScaleType.CENTER_CROP
             alpha = 0.14f
             layoutParams = FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
@@ -366,7 +373,11 @@ class SetupWizardActivity : Activity() {
             typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
         })
         headerOtaBadge = TextView(this).apply {
-            text = if (postOtaVersion.isNotEmpty()) "🚀 OTA v$postOtaVersion" else "v$curFwVersion"
+            if (postOtaVersion.isNotEmpty()) {
+                SpriteIcons.setBadge(this, R.drawable.ic_sp_rocket, "OTA v$postOtaVersion", 13, 5, Color.parseColor("#0B0F17"))
+            } else {
+                text = "v$curFwVersion"
+            }
             setTextColor(Color.parseColor(if (postOtaVersion.isNotEmpty()) "#0B0F17" else "#6EE7B7"))
             textSize = 10f
             typeface = Typeface.DEFAULT_BOLD
@@ -446,12 +457,14 @@ class SetupWizardActivity : Activity() {
             setPadding(0, dp(10), 0, 0)
         }
 
-        btnPrev = makeActionPill("← Назад") {
+        btnPrev = makeActionPill("Назад") {
             if (currentStep > 1) {
                 prevStep = currentStep
                 currentStep--
                 updateStepUi(focusContent = true, animateTransition = true)
             }
+        }.apply {
+            SpriteIcons.setStart(this, R.drawable.ic_sp_arrow_left, 14, 5)
         }
 
         val footerMidCol = LinearLayout(this).apply {
@@ -488,7 +501,10 @@ class SetupWizardActivity : Activity() {
         footerMidCol.addView(track)
 
         btnNext = TextView(this).apply {
-            text = "Далее →"
+            text = "Далее"
+            val dRight = SpriteIcons.scaledDrawable(this@SetupWizardActivity, R.drawable.ic_sp_arrow_right, 14, Color.parseColor("#0B0F17"))
+            setCompoundDrawablesRelative(null, null, dRight, null)
+            compoundDrawablePadding = dp(5)
             setTextColor(Color.parseColor("#0B0F17"))
             textSize = 13.5f
             typeface = Typeface.DEFAULT_BOLD
@@ -522,7 +538,7 @@ class SetupWizardActivity : Activity() {
             }
             setOnClickListener { completeSetupAndClose() }
             addView(TextView(this@SetupWizardActivity).apply {
-                text = "✨ Начать работу"
+                SpriteIcons.setBadge(this, R.drawable.ic_sp_sparkle, "Начать работу", 15, 6, Color.parseColor("#0B0F17"))
                 setTextColor(Color.parseColor("#0B0F17"))
                 textSize = 14f
                 typeface = Typeface.DEFAULT_BOLD
@@ -567,7 +583,9 @@ class SetupWizardActivity : Activity() {
         remoteHeroView = WizardHeroGlyphView(this, WizardHeroGlyphView.Mode.REMOTE).apply {
             layoutParams = LinearLayout.LayoutParams(dp(188), dp(188)).apply { bottomMargin = dp(10) }
         }
-        tvRemoteStatus = makeStatusBadge("📡 Автопоиск пульта BLE...")
+        tvRemoteStatus = makeStatusBadge("Автопоиск пульта BLE...").apply {
+            SpriteIcons.setStart(this, R.drawable.ic_sp_antenna, 15, 6)
+        }
         heroCol.addView(remoteHeroView)
         heroCol.addView(tvRemoteStatus)
 
@@ -590,7 +608,7 @@ class SetupWizardActivity : Activity() {
             }
         }
         tvRemoteAutoPill = TextView(this).apply {
-            text = "📡 Идёт автопоиск BLE-пульта..."
+            SpriteIcons.setBadge(this, R.drawable.ic_sp_antenna, "Идёт автопоиск BLE-пульта...", 15, 6)
             setTextColor(Color.parseColor("#7DD3FC"))
             textSize = 12.5f
             typeface = Typeface.DEFAULT_BOLD
@@ -605,13 +623,16 @@ class SetupWizardActivity : Activity() {
             }
         }
         btnRow.addView(tvRemoteAutoPill)
-        btnRow.addView(makeActionPill("🔄 Искать пульт") {
+        btnRow.addView(makeActionPill("Искать пульт") {
             startRemoteAutoPair(forceScan = true)
         }.apply {
+            SpriteIcons.setStart(this, R.drawable.ic_refresh, 15, 6)
             (layoutParams as? LinearLayout.LayoutParams)?.marginEnd = dp(8)
         })
-        btnRow.addView(makeActionPill("🔔 Зуммер") {
+        btnRow.addView(makeActionPill("Зуммер") {
             triggerRemoteBuzz()
+        }.apply {
+            SpriteIcons.setStart(this, R.drawable.ic_sp_bell, 15, 6)
         })
         rightCol.addView(btnRow)
 
@@ -660,21 +681,29 @@ class SetupWizardActivity : Activity() {
                 bottomMargin = dp(16)
             }
         }
-        btnRow.addView(makeActionPill("📶 Выбрать сеть Wi-Fi", goldHighlight = true) {
+        btnRow.addView(makeActionPill("Выбрать сеть Wi-Fi", goldHighlight = true) {
             try {
                 startActivity(Intent(Settings.ACTION_WIFI_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
             } catch (t: Throwable) {
                 Toast.makeText(this, "Откройте настройки Wi-Fi вручную", Toast.LENGTH_SHORT).show()
             }
-        }.apply { (layoutParams as LinearLayout.LayoutParams).marginEnd = dp(10) })
+        }.apply {
+            SpriteIcons.setStart(this, R.drawable.ic_hw_wifi, 15, 6, Color.parseColor("#0B0F17"))
+            (layoutParams as LinearLayout.LayoutParams).marginEnd = dp(10)
+        })
 
-        btnWifiDnsToggle = makeActionPill("🛡 DNS: Авто") {
+        btnWifiDnsToggle = makeActionPill("DNS: Авто") {
             val useComss = curDnsMode != "hostname" || curDnsHost != "dns.comss.one"
             applyPrivateDns(if (useComss) "hostname" else "opportunistic", if (useComss) "dns.comss.one" else "")
-        }.apply { (layoutParams as LinearLayout.LayoutParams).marginEnd = dp(10) }
+        }.apply {
+            SpriteIcons.setStart(this, R.drawable.ic_sp_shield, 15, 6)
+            (layoutParams as LinearLayout.LayoutParams).marginEnd = dp(10)
+        }
         btnRow.addView(btnWifiDnsToggle)
-        btnRow.addView(makeActionPill("🔧 Чип Wi-Fi/BT") {
+        btnRow.addView(makeActionPill("Чип Wi-Fi/BT") {
             miscRepairHelper.showManual()
+        }.apply {
+            SpriteIcons.setStart(this, R.drawable.ic_sp_wrench, 15, 6)
         })
         rightCol.addView(btnRow)
 
@@ -739,16 +768,22 @@ class SetupWizardActivity : Activity() {
             orientation = LinearLayout.HORIZONTAL
             clipChildren = false
         }
-        btnOtaCheck = makeActionPill("🔄 Проверить обновления", goldHighlight = true) {
+        btnOtaCheck = makeActionPill("Проверить обновления", goldHighlight = true) {
             postAsync("http://127.0.0.1:8080/api/ota/check", "{}")
             Toast.makeText(this, "Проверяем обновления на GitHub...", Toast.LENGTH_SHORT).show()
             handler.postDelayed({ pollDaemonStatus() }, 450L)
-        }.apply { (layoutParams as LinearLayout.LayoutParams).marginEnd = dp(10) }
+        }.apply {
+            SpriteIcons.setStart(this, R.drawable.ic_refresh, 15, 6, Color.parseColor("#0B0F17"))
+            (layoutParams as LinearLayout.LayoutParams).marginEnd = dp(10)
+        }
 
-        btnOtaInstall = makeActionPill("⬇ Установить обновление", goldHighlight = true) {
+        btnOtaInstall = makeActionPill("Установить обновление", goldHighlight = true) {
             postAsync("http://127.0.0.1:8080/api/ota/install", """{"force":false}""")
             Toast.makeText(this, "Запускаем установку OTA...", Toast.LENGTH_SHORT).show()
-        }.apply { visibility = View.GONE }
+        }.apply {
+            SpriteIcons.setStart(this, R.drawable.ic_sp_download, 15, 6, Color.parseColor("#0B0F17"))
+            visibility = View.GONE
+        }
 
         btnRow.addView(btnOtaCheck)
         btnRow.addView(btnOtaInstall)
@@ -816,7 +851,9 @@ class SetupWizardActivity : Activity() {
             namePills[n] = p
             nameRow.addView(p)
         }
-        val customNamePill = makeChoicePill("✏ Своё") { openAssistantNameDialog() }
+        val customNamePill = makeChoicePill("Своё") { openAssistantNameDialog() }.apply {
+            SpriteIcons.setStart(this, R.drawable.ic_sp_edit, 13, 5)
+        }
         namePills["custom"] = customNamePill
         nameRow.addView(customNamePill)
         rightCol.addView(nameRow)
@@ -838,8 +875,13 @@ class SetupWizardActivity : Activity() {
         rightCol.addView(llStep4WakePhraseRow)
 
         rightCol.addView(makeSubLabel("Голос (Gemini Live)"))
+        val voiceScroll = HorizontalScrollView(this).apply {
+            isHorizontalScrollBarEnabled = false
+            clipChildren = false
+            clipToPadding = false
+        }
         val voiceRow = makeChoiceRow()
-        listOf("Aoede" to "Aoede (жен.)", "Kore" to "Kore (яркий)", "Puck" to "Puck (муж.)", "Charon" to "Charon (глуб.)").forEach { (id, lbl) ->
+        StationCapabilities.voices.forEach { (id, lbl) ->
             val p = makeChoicePill(lbl) {
                 curVoice = id
                 LiveOrbState.updateAssistantPersona(curAssistantName, id)
@@ -849,10 +891,16 @@ class SetupWizardActivity : Activity() {
             voicePills[id] = p
             voiceRow.addView(p)
         }
-        rightCol.addView(voiceRow)
+        voiceScroll.addView(voiceRow)
+        rightCol.addView(voiceScroll)
 
         tvPersonalityLabel = makeSubLabel("Характер общения")
         rightCol.addView(tvPersonalityLabel)
+        val promptScroll = HorizontalScrollView(this).apply {
+            isHorizontalScrollBarEnabled = false
+            clipChildren = false
+            clipToPadding = false
+        }
         val promptRow = makeChoiceRow()
         AssistantPersonalities.presets.forEach { (key, label, fullPrompt) ->
             val p = makeChoicePill(label) {
@@ -863,7 +911,8 @@ class SetupWizardActivity : Activity() {
             promptPills[key] = p
             promptRow.addView(p)
         }
-        rightCol.addView(promptRow)
+        promptScroll.addView(promptRow)
+        rightCol.addView(promptScroll)
 
         val actRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -872,24 +921,35 @@ class SetupWizardActivity : Activity() {
                 topMargin = dp(4)
             }
         }
-        actRow.addView(makeActionPill("🔑 Ключ", goldHighlight = true) {
+        actRow.addView(makeActionPill("Ключ", goldHighlight = true) {
             openGeminiKeyDialog()
-        }.apply { (layoutParams as LinearLayout.LayoutParams).marginEnd = dp(8) })
-        actRow.addView(makeActionPill("⚡ Проверить") {
+        }.apply {
+            SpriteIcons.setStart(this, R.drawable.ic_key, 15, 6, Color.parseColor("#0B0F17"))
+            (layoutParams as LinearLayout.LayoutParams).marginEnd = dp(8)
+        })
+        actRow.addView(makeActionPill("Проверить") {
             testGeminiLiveConnection()
-        }.apply { (layoutParams as LinearLayout.LayoutParams).marginEnd = dp(8) })
+        }.apply {
+            SpriteIcons.setStart(this, R.drawable.ic_sp_bolt, 15, 6)
+            (layoutParams as LinearLayout.LayoutParams).marginEnd = dp(8)
+        })
 
-        btnStep4WakeToggle = makeActionPill("🎙 Отклик: ВКЛ") {
+        btnStep4WakeToggle = makeActionPill("Отклик: ВКЛ") {
             curWakeEn = !curWakeEn
             pushConfigPatch(
                 JSONObject().put("assistant", JSONObject().put("wakeWordEnabled", curWakeEn)),
                 if (curWakeEn) "Отклик включён" else "Отклик выключен"
             )
             syncChoicesHighlight()
-        }.apply { (layoutParams as LinearLayout.LayoutParams).marginEnd = dp(8) }
+        }.apply {
+            SpriteIcons.setStart(this, R.drawable.ic_hw_mic_on, 15, 6)
+            (layoutParams as LinearLayout.LayoutParams).marginEnd = dp(8)
+        }
 
-        btnStep4AgentToggle = makeActionPill("🤖 Агент ADB: ВКЛ") {
+        btnStep4AgentToggle = makeActionPill("Агент ADB: ВКЛ") {
             toggleAgentMode()
+        }.apply {
+            SpriteIcons.setStart(this, R.drawable.ic_sp_robot, 15, 6)
         }
 
         actRow.addView(btnStep4WakeToggle)
@@ -944,16 +1004,21 @@ class SetupWizardActivity : Activity() {
             orientation = LinearLayout.HORIZONTAL
             clipChildren = false
         }
-        ymBtns.addView(makeActionPill("📺 Войти (QR на ТВ)", goldHighlight = true) {
+        ymBtns.addView(makeActionPill("Войти (QR на ТВ)", goldHighlight = true) {
             try {
                 startActivity(Intent(this, YandexMusicActivity::class.java).putExtra("tab", "auth"))
             } catch (t: Throwable) {
                 Toast.makeText(this, "Ошибка запуска: ${t.message}", Toast.LENGTH_SHORT).show()
             }
-        }.apply { (layoutParams as LinearLayout.LayoutParams).marginEnd = dp(8) })
-        ymBtns.addView(makeActionPill("🌊 Моя волна") {
+        }.apply {
+            SpriteIcons.setStart(this, R.drawable.ic_hw_tv, 15, 6, Color.parseColor("#0B0F17"))
+            (layoutParams as LinearLayout.LayoutParams).marginEnd = dp(8)
+        })
+        ymBtns.addView(makeActionPill("Моя волна") {
             StationAudioService.instance?.musicPlayer?.playMyWave("any", "", openUiOnAuthNeeded = true)
             Toast.makeText(this, "Запускаем Мою волну...", Toast.LENGTH_SHORT).show()
+        }.apply {
+            SpriteIcons.setStart(this, R.drawable.ic_wave, 15, 6)
         })
         leftCard.addView(ymBtns)
 
@@ -966,8 +1031,14 @@ class SetupWizardActivity : Activity() {
         rightCard.addView(makeScreenTitle("Звучание и Выход"))
 
         rightCard.addView(makeSubLabel("Куда выводить звук"))
+        val rScroll = HorizontalScrollView(this).apply {
+            isHorizontalScrollBarEnabled = false
+            clipChildren = false
+            clipToPadding = false
+        }
         val rRow = makeChoiceRow()
-        listOf("auto" to "Авто", "speakers" to "Динамики", "headphones" to "3.5 мм", "hdmi" to "HDMI (ТВ)").forEach { (id, lbl) ->
+        StationCapabilities.audioRoutes.forEach { id ->
+            val lbl = StationCapabilities.routeLabel(id)
             val p = makeChoicePill(lbl) {
                 curRoute = id
                 postAsync("http://127.0.0.1:8080/api/audio/route", JSONObject().put("route", id).toString())
@@ -977,11 +1048,18 @@ class SetupWizardActivity : Activity() {
             routePills[id] = p
             rRow.addView(p)
         }
-        rightCard.addView(rRow)
+        rScroll.addView(rRow)
+        rightCard.addView(rScroll)
 
         rightCard.addView(makeSubLabel("Профиль эквалайзера"))
+        val eqScroll = HorizontalScrollView(this).apply {
+            isHorizontalScrollBarEnabled = false
+            clipChildren = false
+            clipToPadding = false
+        }
         val eqRow = makeChoiceRow()
-        listOf("balanced" to "Баланс", "bass_boost" to "Глубокий бас", "vocal" to "Кино / Голос", "night" to "Ночной", "rock" to "Rock").forEach { (id, lbl) ->
+        StationCapabilities.eqPresets.forEach { id ->
+            val lbl = StationCapabilities.eqLabel(id)
             val p = makeChoicePill(lbl) {
                 curEq = id
                 try {
@@ -996,7 +1074,8 @@ class SetupWizardActivity : Activity() {
             eqPills[id] = p
             eqRow.addView(p)
         }
-        rightCard.addView(eqRow)
+        eqScroll.addView(eqRow)
+        rightCard.addView(eqScroll)
 
         root.addView(leftCard)
         root.addView(rightCard)
@@ -1124,17 +1203,25 @@ class SetupWizardActivity : Activity() {
                 topMargin = dp(6)
             }
         }
-        btnAutoBri = makeActionPill("☀ Автояркость: ВКЛ") {
+        btnAutoBri = makeActionPill("Автояркость: ВКЛ") {
             curAutoBri = !curAutoBri
             pushConfigPatch(JSONObject().put("ledRing", JSONObject().put("autoBrightness", curAutoBri)), "Автояркость обновлена")
             syncChoicesHighlight()
-        }.apply { (layoutParams as LinearLayout.LayoutParams).marginEnd = dp(8) }
-        val btnCec = makeActionPill("📺 Включить ТВ (CEC)") {
+        }.apply {
+            SpriteIcons.setStart(this, R.drawable.ic_sp_weather_sun, 15, 6)
+            (layoutParams as LinearLayout.LayoutParams).marginEnd = dp(8)
+        }
+        val btnCec = makeActionPill("Включить ТВ (CEC)") {
             postAsync("http://127.0.0.1:8080/api/remote/cec", """{"cmd":"wakeup"}""")
             Toast.makeText(this, "HDMI-CEC Wake отправлен ТВ", Toast.LENGTH_SHORT).show()
-        }.apply { (layoutParams as LinearLayout.LayoutParams).marginEnd = dp(8) }
-        val btnShow = makeActionPill("✨ Стартовое шоу") {
+        }.apply {
+            SpriteIcons.setStart(this, R.drawable.ic_hw_tv, 15, 6)
+            (layoutParams as LinearLayout.LayoutParams).marginEnd = dp(8)
+        }
+        val btnShow = makeActionPill("Стартовое шоу") {
             postAsync("http://127.0.0.1:8080/api/system/startup_show", "{}")
+        }.apply {
+            SpriteIcons.setStart(this, R.drawable.ic_sp_sparkle, 15, 6)
         }
         extraRow.addView(btnAutoBri)
         extraRow.addView(btnCec)
@@ -1213,12 +1300,12 @@ class SetupWizardActivity : Activity() {
             layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
         }
         listOf(
-            "🎙 «Алиса, включи мою волну»",
-            "🔄 «Алиса, перезагрузи демон»",
-            "🤖 Агент ADB активен по стоку"
-        ).forEachIndexed { idx, txt ->
+            R.drawable.ic_hw_mic_on to "«Алиса, включи мою волну»",
+            R.drawable.ic_refresh to "«Алиса, перезагрузи демон»",
+            R.drawable.ic_sp_robot to "Агент ADB активен по стоку"
+        ).forEachIndexed { idx, (icoRes, txt) ->
             tipsRow.addView(TextView(this).apply {
-                text = txt
+                SpriteIcons.setBadge(this, icoRes, txt, 14, 6)
                 setTextColor(Color.parseColor("#E2E8F0"))
                 textSize = 11.5f
                 gravity = Gravity.CENTER
@@ -1344,7 +1431,9 @@ class SetupWizardActivity : Activity() {
         }
         val presetName = listOf("Алиса", "Джарвис", "Пятница", "Макс")
             .firstOrNull { it.equals(curAssistantName, ignoreCase = true) }
-        namePills["custom"]?.text = if (presetName == null) "✏ $curAssistantName" else "✏ Своё"
+        namePills["custom"]?.let {
+            SpriteIcons.setBadge(it, R.drawable.ic_sp_edit, if (presetName == null) curAssistantName else "Своё", 13, 5)
+        }
         styleMap(namePills, presetName ?: "custom")
         val isAlisa = curAssistantName.equals("Алиса", ignoreCase = true) ||
             curAssistantName.equals("Alisa", ignoreCase = true)
@@ -1366,12 +1455,19 @@ class SetupWizardActivity : Activity() {
         styleMap(eqPills, curEq)
         styleMap(ringPills, curRingMode)
         styleMap(actionPills, curActShort)
-        btnAutoBri.text = if (curAutoBri) "☀ Автояркость: ВКЛ" else "☀ Автояркость: ВЫКЛ"
+        SpriteIcons.setBadge(btnAutoBri, R.drawable.ic_sp_weather_sun, if (curAutoBri) "Автояркость: ВКЛ" else "Автояркость: ВЫКЛ", 15, 6)
 
-        btnStep4WakeToggle.text = if (curWakeEn) "🎙 Отклик: ВКЛ" else "🎙 Отклик: ВЫКЛ"
+        SpriteIcons.setBadge(btnStep4WakeToggle, if (curWakeEn) R.drawable.ic_hw_mic_on else R.drawable.ic_hw_mic_off, if (curWakeEn) "Отклик: ВКЛ" else "Отклик: ВЫКЛ", 15, 6)
         btnStep4WakeToggle.setTextColor(Color.parseColor(if (curWakeEn) "#6EE7B7" else "#94A3B8"))
 
-        btnStep4AgentToggle.text = if (curAgentMode) "🤖 Агент ADB: ВКЛ" else "🤖 Агент ADB: ВЫКЛ"
+        SpriteIcons.setBadge(
+            btnStep4AgentToggle,
+            R.drawable.ic_sp_robot,
+            if (curAgentMode) "Агент ADB: ВКЛ" else "Агент ADB: ВЫКЛ",
+            15,
+            6,
+            tintColor = if (curAgentMode) Color.parseColor("#0B0F17") else null
+        )
         btnStep4AgentToggle.setBackgroundResource(if (curAgentMode) R.drawable.bg_pill_gold else R.drawable.bg_pill)
         btnStep4AgentToggle.setTextColor(Color.parseColor(if (curAgentMode) "#0B0F17" else "#94A3B8"))
 
@@ -1482,7 +1578,8 @@ class SetupWizardActivity : Activity() {
     }
 
     private fun testGeminiLiveConnection(overrideKey: String? = null) {
-        tvAliceStatus.text = "⏳ Проверка связи Gemini Live..."
+        tvAliceStatus.tag = "testing"
+        SpriteIcons.setBadge(tvAliceStatus, R.drawable.ic_sp_hourglass, "Проверка связи Gemini Live...", 14, 6)
         tvAliceStatus.setTextColor(Color.parseColor("#E8C686"))
         thread(isDaemon = true) {
             try {
@@ -1504,16 +1601,19 @@ class SetupWizardActivity : Activity() {
                 val err = j.optString("error", "")
                 handler.post {
                     if (ok) {
-                        tvAliceStatus.text = "✓ Связь работает (${ms} мс)"
+                        tvAliceStatus.tag = "test_ok"
+                        SpriteIcons.setBadge(tvAliceStatus, R.drawable.ic_sp_check, "Связь работает (${ms} мс)", 14, 6)
                         tvAliceStatus.setTextColor(Color.parseColor("#6EE7B7"))
                     } else {
-                        tvAliceStatus.text = "✗ Ошибка: ${err.ifBlank { "нет ответа" }}"
+                        tvAliceStatus.tag = "test_err"
+                        SpriteIcons.setBadge(tvAliceStatus, R.drawable.ic_sp_cross, "Ошибка: ${err.ifBlank { "нет ответа" }}", 14, 6)
                         tvAliceStatus.setTextColor(Color.parseColor("#FCA5A5"))
                     }
                 }
             } catch (t: Throwable) {
                 handler.post {
-                    tvAliceStatus.text = "✗ Ошибка теста: ${t.message}"
+                    tvAliceStatus.tag = "test_err"
+                    SpriteIcons.setBadge(tvAliceStatus, R.drawable.ic_sp_cross, "Ошибка теста: ${t.message}", 14, 6)
                     tvAliceStatus.setTextColor(Color.parseColor("#FCA5A5"))
                 }
             }
@@ -1569,16 +1669,17 @@ class SetupWizardActivity : Activity() {
             updateQrCodes("")
         }
         thread(isDaemon = true) {
+            var conn: HttpURLConnection? = null
             try {
-                val conn = (URL("http://127.0.0.1:8080/api/status").openConnection() as HttpURLConnection).apply {
+                conn = (URL("http://127.0.0.1:8080/api/status").openConnection() as HttpURLConnection).apply {
                     connectTimeout = 900
                     readTimeout = 900
                 }
                 if (conn.responseCode == 200) {
                     val txt = conn.inputStream.bufferedReader().use { it.readText() }
-                    conn.disconnect()
                     val root = JSONObject(txt)
-                    val fw = root.optString("firmwareVersion", "1.6.3")
+                    StationCapabilities.syncFromDaemonOnce()
+                    val fw = root.optString("firmwareVersion", "1.6.45")
                     val miscRepairObj = root.optJSONObject("miscRepair")
                     val postOtaPending = root.optBoolean("postOtaWizardPending", false)
                     val postOtaVer = root.optString("postOtaWizardVersion", "").trim()
@@ -1669,10 +1770,11 @@ class SetupWizardActivity : Activity() {
                         renderPolledStatus(postOtaPending)
                         miscRepairHelper.handleDaemonState(miscRepairObj)
                     }
-                } else {
-                    conn.disconnect()
                 }
-            } catch (_: Throwable) {}
+            } catch (_: Throwable) {
+            } finally {
+                try { conn?.disconnect() } catch (_: Throwable) {}
+            }
         }
     }
 
@@ -1682,14 +1784,14 @@ class SetupWizardActivity : Activity() {
 
         val otaBannerVer = postOtaVersion.ifEmpty { if (postOtaPending) curFwVersion else "" }
         if (otaBannerVer.isNotEmpty()) {
-            headerOtaBadge.text = "🚀 OTA v$otaBannerVer"
+            SpriteIcons.setBadge(headerOtaBadge, R.drawable.ic_sp_rocket, "OTA v$otaBannerVer", 13, 5, Color.parseColor("#0B0F17"))
             headerOtaBadge.setTextColor(Color.parseColor("#0B0F17"))
             headerOtaBadge.background = GradientDrawable().apply {
                 setColor(Color.parseColor("#E8C686"))
                 cornerRadius = dp(999).toFloat()
             }
         } else {
-            headerOtaBadge.text = "v$curFwVersion"
+            SpriteIcons.setBadge(headerOtaBadge, 0, "v$curFwVersion")
             headerOtaBadge.setTextColor(Color.parseColor("#6EE7B7"))
             headerOtaBadge.background = GradientDrawable().apply {
                 setColor(Color.parseColor("#2410B981"))
@@ -1706,14 +1808,14 @@ class SetupWizardActivity : Activity() {
         // Screen 2 Wi-Fi
         val netOk = SetupAddress.isUsableIpv4(curIp)
         wifiHeroView.connected = netOk
-        tvWifiStatus.text = when {
-            netOk && curWifiSsid.isNotBlank() -> "✓ $curWifiSsid · $curIp"
-            netOk -> "✓ В сети · $curIp"
-            else -> "Нет подключения к Wi-Fi"
+        when {
+            netOk && curWifiSsid.isNotBlank() -> SpriteIcons.setBadge(tvWifiStatus, R.drawable.ic_sp_check, "$curWifiSsid · $curIp", 14, 6)
+            netOk -> SpriteIcons.setBadge(tvWifiStatus, R.drawable.ic_sp_check, "В сети · $curIp", 14, 6)
+            else -> SpriteIcons.setBadge(tvWifiStatus, 0, "Нет подключения к Wi-Fi")
         }
         tvWifiStatus.setTextColor(Color.parseColor(if (netOk) "#6EE7B7" else "#FDE68A"))
         val comssOn = curDnsMode == "hostname" && curDnsHost.equals("dns.comss.one", ignoreCase = true)
-        btnWifiDnsToggle.text = if (comssOn) "🛡 DNS: comss.one" else "🛡 DNS: Авто"
+        SpriteIcons.setBadge(btnWifiDnsToggle, R.drawable.ic_sp_shield, if (comssOn) "DNS: comss.one" else "DNS: Авто", 15, 6)
         btnWifiDnsToggle.setTextColor(Color.parseColor(if (comssOn) "#6EE7B7" else "#E2E8F0"))
 
         // Screen 3 OTA
@@ -1726,32 +1828,38 @@ class SetupWizardActivity : Activity() {
         } else {
             "Шаг 3 · Обновление прошивки (OTA)"
         }
-        tvOtaStatus.text = when {
-            curOtaBusy -> "⏳ ${curOtaProgressText.ifBlank { "Загрузка обновления..." }} ($curOtaPct%)"
+        val (otaIco, otaMsg) = when {
+            curOtaBusy -> R.drawable.ic_sp_hourglass to "${curOtaProgressText.ifBlank { "Загрузка обновления..." }} ($curOtaPct%)"
             curOtaUpdateAvailable && curOtaLatest.isNotBlank() ->
-                "⬇ Доступна новая версия v$curOtaLatest\n${curOtaChangelog.ifBlank { "Улучшения стабильности и новые функции" }}"
-            curOtaError.isNotBlank() -> "⚠ $curOtaError"
+                R.drawable.ic_sp_download to "Доступна новая версия v$curOtaLatest\n${curOtaChangelog.ifBlank { "Улучшения стабильности и новые функции" }}"
+            curOtaError.isNotBlank() -> R.drawable.ic_sp_warn to curOtaError
             otaBannerVer.isNotEmpty() ->
-                "🚀 Установлена новая прошивка v$otaBannerVer!\nАгент ADB активен по стоку · Алиса перезагружает демон по голосу · Новый мастер настройки."
-            curOtaState == "up_to_date" -> "✓ Установлена последняя актуальная версия (v$curFwVersion)"
-            else -> "Текущая версия: v$curFwVersion · Нажмите «Проверить обновления»."
+                R.drawable.ic_sp_rocket to "Установлена новая прошивка v$otaBannerVer!\nАгент ADB активен по стоку · Алиса перезагружает демон по голосу · Новый мастер настройки."
+            curOtaState == "up_to_date" -> R.drawable.ic_sp_check to "Установлена последняя актуальная версия (v$curFwVersion)"
+            else -> 0 to "Текущая версия: v$curFwVersion · Нажмите «Проверить обновления»."
         }
+        SpriteIcons.setBadge(tvOtaStatus, otaIco, otaMsg, 15, 7)
         btnOtaInstall.visibility = if (curOtaUpdateAvailable && !curOtaBusy) View.VISIBLE else View.GONE
         btnOtaCheck.isEnabled = !curOtaBusy
         btnOtaCheck.alpha = if (curOtaBusy) 0.5f else 1f
 
         // Screen 4 Alice
-        if (!tvAliceStatus.text.startsWith("⏳") && !tvAliceStatus.text.startsWith("✗")) {
+        if (tvAliceStatus.tag != "testing" && tvAliceStatus.tag != "test_err") {
             val activeWakeLabel = if (
                 (curAssistantName.equals("Алиса", true) || curAssistantName.equals("Alisa", true)) &&
                 curWakeEngine == "stock" &&
                 curWakePhrase == "yandex"
             ) "Яндекс" else curAssistantName
-            tvAliceStatus.text = when {
-                !curHasKey -> "• Нужен ключ Gemini Live"
-                curKwsReady -> "✓ Готова · отклик «$activeWakeLabel»" +
-                    if (curStockFallback) " (резерв KWS)" else ""
-                else -> "✓ Ключ задан · кнопка Action"
+            when {
+                !curHasKey -> SpriteIcons.setBadge(tvAliceStatus, R.drawable.ic_sp_dot_idle, "Нужен ключ Gemini Live", 10, 6)
+                curKwsReady -> SpriteIcons.setBadge(
+                    tvAliceStatus,
+                    R.drawable.ic_sp_check,
+                    "Готова · отклик «$activeWakeLabel»" + if (curStockFallback) " (резерв KWS)" else "",
+                    14,
+                    6
+                )
+                else -> SpriteIcons.setBadge(tvAliceStatus, R.drawable.ic_sp_check, "Ключ задан · кнопка Action", 14, 6)
             }
             tvAliceStatus.setTextColor(Color.parseColor(if (curHasKey) "#6EE7B7" else "#FDE68A"))
         }
@@ -1761,10 +1869,10 @@ class SetupWizardActivity : Activity() {
         // Screen 5 Music
         if (curMusicLoggedIn) {
             val plusStr = if (curMusicPlus) " · Плюс" else ""
-            tvMusicStatus.text = "✓ Вход выполнен: @${curMusicUser.ifBlank { "OK" }}$plusStr"
+            SpriteIcons.setBadge(tvMusicStatus, R.drawable.ic_sp_check, "Вход выполнен: @${curMusicUser.ifBlank { "OK" }}$plusStr", 14, 6)
             tvMusicStatus.setTextColor(Color.parseColor("#6EE7B7"))
         } else {
-            tvMusicStatus.text = "Аккаунт не подключён — нажмите «Войти (QR на ТВ)»"
+            SpriteIcons.setBadge(tvMusicStatus, 0, "Аккаунт не подключён — нажмите «Войти (QR на ТВ)»")
             tvMusicStatus.setTextColor(Color.parseColor("#FDE68A"))
         }
 
@@ -1772,26 +1880,30 @@ class SetupWizardActivity : Activity() {
         updateSummaryTile(
             tvFinBadgeRemote,
             ok = remoteSt?.connected == true,
-            title = "🎮 Пульт",
-            sub = if (remoteSt?.connected == true) (remoteSt.name.ifBlank { "Yandex BLE" }) else "Через ТВ / Телефон"
+            title = "Пульт",
+            sub = if (remoteSt?.connected == true) (remoteSt.name.ifBlank { "Yandex BLE" }) else "Через ТВ / Телефон",
+            iconRes = R.drawable.ic_sp_gamepad
         )
         updateSummaryTile(
             tvFinBadgeNet,
             ok = netOk,
-            title = "📶 Wi-Fi и OTA",
-            sub = (if (netOk) curIp else "Без сети") + " · v$curFwVersion"
+            title = "Wi-Fi и OTA",
+            sub = (if (netOk) curIp else "Без сети") + " · v$curFwVersion",
+            iconRes = R.drawable.ic_hw_wifi
         )
         updateSummaryTile(
             tvFinBadgeAlice,
             ok = curHasKey,
-            title = "🎙 «$curAssistantName»",
-            sub = (if (curHasKey) curVoice else "Нужен ключ") + " · " + (if (curAgentMode) "Агент ВКЛ" else "Агент выкл")
+            title = "«$curAssistantName»",
+            sub = (if (curHasKey) curVoice else "Нужен ключ") + " · " + (if (curAgentMode) "Агент ВКЛ" else "Агент выкл"),
+            iconRes = R.drawable.ic_hw_mic_on
         )
         updateSummaryTile(
             tvFinBadgeMedia,
             ok = curMusicLoggedIn || curRingMode != "off",
-            title = "🎵 Музыка и Свет",
-            sub = (if (curMusicLoggedIn) "@$curMusicUser" else curRoute) + " · $curRingMode"
+            title = "Музыка и Свет",
+            sub = (if (curMusicLoggedIn) "@$curMusicUser" else curRoute) + " · $curRingMode",
+            iconRes = R.drawable.ic_sp_note
         )
 
         syncChoicesHighlight()
@@ -1924,8 +2036,15 @@ class SetupWizardActivity : Activity() {
         }
     }
 
-    private fun updateSummaryTile(tv: TextView, ok: Boolean, title: String, sub: String) {
-        tv.text = "${if (ok) "✓" else "•"} $title\n$sub"
+    private fun updateSummaryTile(tv: TextView, ok: Boolean, title: String, sub: String, iconRes: Int = 0) {
+        tv.text = SpriteIcons.makeInlineText(
+            this,
+            listOf(
+                (if (ok) R.drawable.ic_sp_check else R.drawable.ic_sp_dot_idle) to " ",
+                iconRes to (if (iconRes != 0) " $title\n$sub" else "$title\n$sub")
+            ),
+            13
+        )
         tv.setTextColor(Color.parseColor(if (ok) "#D1FAE5" else "#FDE68A"))
         tv.background = GradientDrawable().apply {
             setColor(Color.parseColor(if (ok) "#2010B981" else "#20F59E0B"))
@@ -2026,9 +2145,9 @@ class SetupWizardActivity : Activity() {
         }
         remoteAutoSearching = true
         remoteSearchDetail = "Ищем пульт по Bluetooth LE..."
-        tvRemoteStatus.text = "📡 $remoteSearchDetail"
+        SpriteIcons.setBadge(tvRemoteStatus, R.drawable.ic_sp_antenna, remoteSearchDetail, 15, 6)
         tvRemoteStatus.setTextColor(Color.parseColor("#38BDF8"))
-        tvRemoteAutoPill.text = "📡 Автопоиск BLE-пульта активен..."
+        SpriteIcons.setBadge(tvRemoteAutoPill, R.drawable.ic_sp_antenna, "Автопоиск BLE-пульта активен...", 15, 6)
         tvRemoteAutoPill.setTextColor(Color.parseColor("#7DD3FC"))
 
         mgr.startAutoScanAndPair(30000L, forceScan = forceScan) { st, detail ->
@@ -2039,23 +2158,23 @@ class SetupWizardActivity : Activity() {
                     else -> "#38BDF8"
                 }
                 remoteSearchDetail = detail
-                tvRemoteStatus.text = "🎮 $detail"
+                SpriteIcons.setBadge(tvRemoteStatus, R.drawable.ic_sp_gamepad, detail, 15, 6)
                 tvRemoteStatus.setTextColor(Color.parseColor(col))
                 if (st == "connected") {
                     remoteAutoSearching = false
                     handler.removeCallbacks(remoteRetryRunnable)
-                    tvRemoteAutoPill.text = "✓ Пульт подключён"
+                    SpriteIcons.setBadge(tvRemoteAutoPill, R.drawable.ic_sp_check, "Пульт подключён", 14, 6)
                     tvRemoteAutoPill.setTextColor(Color.parseColor("#6EE7B7"))
                 } else if (st == "not_found" || st == "error") {
                     remoteAutoSearching = false
                     if (!isFinishing && !isDestroyed && currentStep == 1) {
-                        tvRemoteAutoPill.text = "📡 Повторяю поиск BLE-пульта..."
+                        SpriteIcons.setBadge(tvRemoteAutoPill, R.drawable.ic_sp_antenna, "Повторяю поиск BLE-пульта...", 15, 6)
                         tvRemoteAutoPill.setTextColor(Color.parseColor("#FDE68A"))
                         handler.removeCallbacks(remoteRetryRunnable)
                         handler.postDelayed(remoteRetryRunnable, 1800L)
                     }
                 } else {
-                    tvRemoteAutoPill.text = "📡 Идёт сопряжение пульта..."
+                    SpriteIcons.setBadge(tvRemoteAutoPill, R.drawable.ic_sp_antenna, "Идёт сопряжение пульта...", 15, 6)
                     tvRemoteAutoPill.setTextColor(Color.parseColor("#38BDF8"))
                 }
             }
@@ -2071,7 +2190,7 @@ class SetupWizardActivity : Activity() {
         mgr.triggerBuzzer { ok, msg ->
             handler.post {
                 Toast.makeText(this, msg, Toast.LENGTH_LONG).show()
-                tvRemoteStatus.text = (if (ok) "🔔 " else "🎮 ") + msg
+                SpriteIcons.setBadge(tvRemoteStatus, if (ok) R.drawable.ic_sp_bell else R.drawable.ic_sp_gamepad, msg, 15, 6)
             }
         }
     }
@@ -2083,21 +2202,25 @@ class SetupWizardActivity : Activity() {
         if (st.connected) {
             remoteAutoSearching = false
             handler.removeCallbacks(remoteRetryRunnable)
-            tvRemoteStatus.text = "✓ Пульт ${st.name} подключён$bat"
+            SpriteIcons.setBadge(tvRemoteStatus, R.drawable.ic_sp_check, "Пульт ${st.name} подключён$bat", 14, 6)
             tvRemoteStatus.setTextColor(Color.parseColor("#6EE7B7"))
-            tvRemoteAutoPill.text = "✓ Пульт подключён$bat"
+            SpriteIcons.setBadge(tvRemoteAutoPill, R.drawable.ic_sp_check, "Пульт подключён$bat", 14, 6)
             tvRemoteAutoPill.setTextColor(Color.parseColor("#6EE7B7"))
             return
         }
         if (remoteAutoSearching && currentStep == 1) {
-            tvRemoteStatus.text = "📡 $remoteSearchDetail"
+            SpriteIcons.setBadge(tvRemoteStatus, R.drawable.ic_sp_antenna, remoteSearchDetail, 15, 6)
             tvRemoteStatus.setTextColor(Color.parseColor("#38BDF8"))
             return
         }
-        tvRemoteStatus.text = when {
-            st.bonded -> "Пульт ${st.name} в памяти$bat"
-            else -> "Ожидание пульта («Домой» + «−»)"
-        }
+        SpriteIcons.setBadge(
+            tvRemoteStatus,
+            0,
+            when {
+                st.bonded -> "Пульт ${st.name} в памяти$bat"
+                else -> "Ожидание пульта («Домой» + «−»)"
+            }
+        )
         tvRemoteStatus.setTextColor(Color.parseColor("#E8C686"))
     }
 
@@ -2130,5 +2253,15 @@ class SetupWizardActivity : Activity() {
         } catch (_: Throwable) {
             false
         }
+    }
+
+    override fun onDestroy() {
+        handler.removeCallbacksAndMessages(null)
+        try { progressAnim?.cancel() } catch (_: Throwable) {}
+        progressAnim = null
+        try { lastQrBitmap?.let { if (!it.isRecycled) it.recycle() } } catch (_: Throwable) {}
+        lastQrBitmap = null
+        try { StationAudioService.instance?.bleRemoteManager?.stopScan() } catch (_: Throwable) {}
+        super.onDestroy()
     }
 }

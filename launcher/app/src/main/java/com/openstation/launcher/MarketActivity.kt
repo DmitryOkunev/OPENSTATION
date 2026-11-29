@@ -171,6 +171,7 @@ class MarketActivity : Activity() {
             )
         }
         bgHost.addView(ImageView(this).apply {
+            LiquidGlassKit.ensureInitialized(this@MarketActivity)
             val wall = LiquidGlassKit.sharpWallpaper
             if (wall != null && !wall.isRecycled) {
                 setImageBitmap(wall)
@@ -289,7 +290,7 @@ class MarketActivity : Activity() {
         brandTextCol.addView(titleRow)
 
         tvDaemonPill = TextView(this).apply {
-            text = "○ Проверка службы..."
+            SpriteIcons.setBadge(this, R.drawable.ic_sp_dot_idle, "Проверка службы...", 10, 5)
             setTextColor(Color.parseColor("#94A3B8"))
             textSize = 10f
             maxLines = 1
@@ -355,20 +356,22 @@ class MarketActivity : Activity() {
                 ViewGroup.LayoutParams.WRAP_CONTENT
             )
         }
-        btnRefreshTop = MarketUiKit.createPill(this, "↺ Обновить", PillStyle.GLASS) {
+        btnRefreshTop = MarketUiKit.createPill(this, "Обновить", PillStyle.GLASS) {
             Toast.makeText(this, "Обновляю каталог...", Toast.LENGTH_SHORT).show()
             probeDaemonAndLoadCatalog(forceNetwork = true)
         }.apply {
+            SpriteIcons.setStart(this, R.drawable.ic_refresh, 14, 5)
             textSize = 11.5f
             setPadding(dp(11), dp(5), dp(11), dp(5))
             layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
                 marginEnd = dp(7)
             }
         }
-        val btnCloseTop = MarketUiKit.createPill(this, "← Домой", PillStyle.GLASS) {
+        val btnCloseTop = MarketUiKit.createPill(this, "Домой", PillStyle.GLASS) {
             finish()
             overridePendingTransition(android.R.anim.fade_in, android.R.anim.fade_out)
         }.apply {
+            SpriteIcons.setStart(this, R.drawable.ic_sp_arrow_left, 14, 5)
             textSize = 11.5f
             setPadding(dp(11), dp(5), dp(11), dp(5))
         }
@@ -387,7 +390,17 @@ class MarketActivity : Activity() {
             layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
         }
         val hintText = TextView(this).apply {
-            text = "OK — открыть  ·  ◀ ▶ — разделы  ·  ▲ ▼ — навигация  ·  Назад — закрыть"
+            text = SpriteIcons.makeInlineText(
+                this@MarketActivity,
+                listOf(
+                    0 to "OK — открыть  ·  ",
+                    R.drawable.ic_sp_arrow_left to "",
+                    R.drawable.ic_sp_arrow_right to " — разделы  ·  ",
+                    R.drawable.ic_sp_arrow_up to "",
+                    R.drawable.ic_sp_arrow_down to " — навигация  ·  Назад — закрыть"
+                ),
+                12
+            )
             setTextColor(Color.parseColor("#94A3B8"))
             textSize = 11f
             layoutParams = FrameLayout.LayoutParams(
@@ -452,13 +465,13 @@ class MarketActivity : Activity() {
     private fun updateHeaderBadges() {
         val preferRoot = MarketPrefs.isPreferDaemonRoot(this)
         if (preferRoot && daemonRootAlive) {
-            tvDaemonPill.text = "● Root-установка (openstationd)"
+            SpriteIcons.setBadge(tvDaemonPill, R.drawable.ic_sp_dot_ok, "Root-установка (openstationd)", 10, 5)
             tvDaemonPill.setTextColor(Color.parseColor("#34D399"))
         } else if (daemonRootAlive) {
-            tvDaemonPill.text = "● Служба активна · Системный режим"
+            SpriteIcons.setBadge(tvDaemonPill, R.drawable.ic_sp_dot_ok, "Служба активна · Системный режим", 10, 5)
             tvDaemonPill.setTextColor(Color.parseColor("#38BDF8"))
         } else {
-            tvDaemonPill.text = "○ Системный установщик Android"
+            SpriteIcons.setBadge(tvDaemonPill, R.drawable.ic_sp_dot_idle, "Системный установщик Android", 10, 5)
             tvDaemonPill.setTextColor(Color.parseColor("#E8C686"))
         }
 
@@ -604,13 +617,16 @@ class MarketActivity : Activity() {
             )
         }
         val sourceLabel = when (cat.source) {
-            CatalogSource.BUNDLED -> "Встроенный каталог · Настройки ⚙"
+            CatalogSource.BUNDLED -> "Встроенный каталог · Настройки"
             CatalogSource.CACHE -> "Офлайн-кэш · Настройки"
             CatalogSource.NETWORK -> "Онлайн · ${cat.apps.size} прил."
         }
         val sourcePill = MarketUiKit.createPill(this, sourceLabel, PillStyle.GLASS) {
             switchTab(MarketTab.SETTINGS)
         }.apply {
+            if (cat.source == CatalogSource.BUNDLED) {
+                SpriteIcons.setStart(this, R.drawable.ic_settings, 13, 5)
+            }
             textSize = 11f
             setPadding(dp(12), dp(5), dp(12), dp(5))
         }
@@ -782,7 +798,7 @@ class MarketActivity : Activity() {
         val updates = computeAvailableUpdates()
         if (updates.isEmpty()) {
             col.addView(buildCenteredGlassCard(
-                "Все приложения обновлены ✓",
+                "Все приложения обновлены",
                 "Установленные на Яндекс Станции Макс приложения соответствуют последним версиям в каталоге.",
                 "Проверить каталог"
             ) {
@@ -960,12 +976,13 @@ class MarketActivity : Activity() {
                 bottomMargin = dp(10)
             }
         }
-        val btnUp = MarketUiKit.createPill(this, "↑ Вверх", PillStyle.GLASS) {
+        val btnUp = MarketUiKit.createPill(this, "Вверх", PillStyle.GLASS) {
             if (canNavigateUpDir()) {
                 currentBrowseDir = currentBrowseDir.parentFile ?: currentBrowseDir
                 renderActiveTab()
             }
         }.apply {
+            SpriteIcons.setStart(this, R.drawable.ic_sp_arrow_up, 14, 5)
             alpha = if (canNavigateUpDir()) 1f else 0.45f
             layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
                 marginEnd = dp(8)
@@ -1032,7 +1049,8 @@ class MarketActivity : Activity() {
             val subCount = dir.listFiles()?.count { it.isFile && it.name.lowercase(Locale.US).endsWith(".apk") } ?: 0
             val subInfo = if (subCount > 0) "Папка · $subCount APK" else "Папка"
             val row = makeGlassListRow(
-                icon = MarketImageLoader.createMonogramDrawable("📁", Color.parseColor("#E8C686"), resources.displayMetrics.density),
+                icon = getDrawable(R.drawable.ic_sp_folder)
+                    ?: MarketImageLoader.createMonogramDrawable(dir.name, Color.parseColor("#E8C686"), resources.displayMetrics.density),
                 title = dir.name,
                 subtitle = subInfo,
                 detail = "",
@@ -1161,10 +1179,10 @@ class MarketActivity : Activity() {
         leftCard.addView(pillRoot)
 
         leftCard.addView(TextView(this).apply {
-            text = if (daemonRootAlive) {
-                "● Служба openstationd отвечает на 127.0.0.1:8080 — APK ставятся без диалогов."
+            if (daemonRootAlive) {
+                SpriteIcons.setBadge(this, R.drawable.ic_sp_dot_ok, "Служба openstationd отвечает на 127.0.0.1:8080 — APK ставятся без диалогов.", 10, 6)
             } else {
-                "○ openstationd не отвечает — используется системный PackageInstaller."
+                SpriteIcons.setBadge(this, R.drawable.ic_sp_dot_idle, "openstationd не отвечает — используется системный PackageInstaller.", 10, 6)
             }
             setTextColor(Color.parseColor(if (daemonRootAlive) "#34D399" else "#E8C686"))
             textSize = 11f
@@ -1243,16 +1261,17 @@ class MarketActivity : Activity() {
         })
         rightCard.addView(sysBox)
 
-        val unknownLabel = if (canUnknown) "✓ Установка из неизвестных источников разрешена" else "Разрешить установку из неизвестных источников"
+        val unknownLabel = if (canUnknown) "Установка из неизвестных источников разрешена" else "Разрешить установку из неизвестных источников"
         rightCard.addView(MarketUiKit.createPill(this, unknownLabel, PillStyle.GLASS) {
             openUnknownSourcesSettings()
         }.apply {
+            if (canUnknown) SpriteIcons.setStart(this, R.drawable.ic_sp_check, 14, 6)
             layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
                 bottomMargin = dp(8)
             }
         })
 
-        val storageLabel = if (hasStorage) "✓ Доступ к файлам (/sdcard/Download) выдан" else "Выдать доступ к памяти (APK с диска)"
+        val storageLabel = if (hasStorage) "Доступ к файлам (/sdcard/Download) выдан" else "Выдать доступ к памяти (APK с диска)"
         rightCard.addView(MarketUiKit.createPill(this, storageLabel, PillStyle.GLASS) {
             if (!hasStorage) {
                 requestPermissions(arrayOf(Manifest.permission.READ_EXTERNAL_STORAGE), REQ_STORAGE_PERM)
@@ -1260,6 +1279,7 @@ class MarketActivity : Activity() {
                 switchTab(MarketTab.LOCAL_APK)
             }
         }.apply {
+            if (hasStorage) SpriteIcons.setStart(this, R.drawable.ic_sp_check, 14, 6)
             layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
                 bottomMargin = dp(12)
             }
@@ -1361,7 +1381,14 @@ class MarketActivity : Activity() {
         }
         val shortSha = app.sha256.take(12) + "…" + app.sha256.takeLast(8)
         root.addView(TextView(this).apply {
-            text = "$verSummary  ·  Размер: ${MarketRepository.formatBytes(app.sizeBytes)}  ·  Android SDK ${app.minSdk}+\n🔒 SHA-256 проверен: $shortSha"
+            text = SpriteIcons.makeInlineText(
+                this@MarketActivity,
+                listOf(
+                    0 to "$verSummary  ·  Размер: ${MarketRepository.formatBytes(app.sizeBytes)}  ·  Android SDK ${app.minSdk}+\n",
+                    R.drawable.ic_sp_shield to " SHA-256 проверен: $shortSha"
+                ),
+                13
+            )
             setTextColor(Color.parseColor("#38BDF8"))
             textSize = 11.5f
             setLineSpacing(dp(2).toFloat(), 1f)
@@ -1616,7 +1643,7 @@ class MarketActivity : Activity() {
                     pb.isIndeterminate = false
                     pb.progress = 100
                     tvTitle.text = "${app.name} — Готово"
-                    tvStage.text = "✓ $message"
+                    SpriteIcons.setBadge(tvStage, R.drawable.ic_sp_check, message, 15, 6)
                     tvStage.setTextColor(Color.parseColor("#34D399"))
                     tvStats.text = "Версия v${app.versionName} установлена"
                     btnAction.text = "Закрыть"
@@ -1627,7 +1654,7 @@ class MarketActivity : Activity() {
                     activeTaskRunning = false
                     pb.isIndeterminate = false
                     tvTitle.text = "${app.name} — Ошибка"
-                    tvStage.text = "✕ $message"
+                    SpriteIcons.setBadge(tvStage, R.drawable.ic_sp_cross, message, 15, 6)
                     tvStage.setTextColor(Color.parseColor("#FB7185"))
                     tvStats.text = if (needsUnknownSourcesPermission) {
                         "Разрешите установку из неизвестных источников или включите openstationd."
@@ -1675,7 +1702,7 @@ class MarketActivity : Activity() {
                     pb.isIndeterminate = false
                     pb.progress = 100
                     tvTitle.text = "$label — Готово"
-                    tvStage.text = "✓ $message"
+                    SpriteIcons.setBadge(tvStage, R.drawable.ic_sp_check, message, 15, 6)
                     tvStage.setTextColor(Color.parseColor("#34D399"))
                     btnAction.text = "Закрыть"
                     refreshInstalledListAsync()
@@ -1685,7 +1712,7 @@ class MarketActivity : Activity() {
                     activeTaskRunning = false
                     pb.isIndeterminate = false
                     tvTitle.text = "$label — Ошибка"
-                    tvStage.text = "✕ $message"
+                    SpriteIcons.setBadge(tvStage, R.drawable.ic_sp_cross, message, 15, 6)
                     tvStage.setTextColor(Color.parseColor("#FB7185"))
                     btnAction.text = if (needsUnknownSourcesPermission) "Открыть настройки" else "Закрыть"
                     if (needsUnknownSourcesPermission) {
@@ -1911,7 +1938,7 @@ class MarketActivity : Activity() {
 
     private fun buildSlimBanner(msg: String): View {
         return TextView(this).apply {
-            text = "⚠ $msg"
+            SpriteIcons.setBadge(this, R.drawable.ic_sp_warn, msg, 15, 6)
             setTextColor(Color.parseColor("#FDE68A"))
             textSize = 11.5f
             setPadding(dp(14), dp(8), dp(14), dp(8))
@@ -1958,7 +1985,7 @@ class MarketActivity : Activity() {
     }
 
     private fun updateSettingToggleText(tv: TextView, label: String, enabled: Boolean) {
-        tv.text = if (enabled) "✓ $label: ВКЛ" else "○ $label: ВЫКЛ"
+        SpriteIcons.setBadge(tv, if (enabled) R.drawable.ic_sp_check else R.drawable.ic_sp_dot_idle, if (enabled) "$label: ВКЛ" else "$label: ВЫКЛ", 14, 6)
         tv.setTextColor(Color.parseColor(if (enabled) "#34D399" else "#CBD5E1"))
     }
 

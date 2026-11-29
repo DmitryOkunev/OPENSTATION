@@ -157,10 +157,10 @@ data class YmRotorBatch(
 
 enum class YmWaveMood(val key: String, val label: String, val seed: String?) {
     ANY("any", "Моя волна", null),
-    ENERGETIC("energetic", "Бодрая ⚡", "moodEnergy:active"),
-    FUN("fun", "Весёлая 🎉", "moodEnergy:fun"),
-    CALM("calm", "Спокойная 🌙", "moodEnergy:calm"),
-    SAD("sad", "Грустная 🌧", "moodEnergy:sad");
+    ENERGETIC("energetic", "Бодрая", "moodEnergy:active"),
+    FUN("fun", "Весёлая", "moodEnergy:fun"),
+    CALM("calm", "Спокойная", "moodEnergy:calm"),
+    SAD("sad", "Грустная", "moodEnergy:sad");
 
     companion object {
         fun fromKey(k: String?): YmWaveMood {

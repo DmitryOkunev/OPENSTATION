@@ -181,6 +181,7 @@ private:
 
     // Guard to avoid self-retriggering right after a session ends
     std::atomic<int64_t> wake_suppress_until_ms_{0};
+    std::atomic<bool> last_vqe_input_{false};
 };
 
 } // namespace openstation

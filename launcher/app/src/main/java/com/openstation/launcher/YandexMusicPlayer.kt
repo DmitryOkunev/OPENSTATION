@@ -824,7 +824,7 @@ class YandexMusicPlayer(private val context: Context) {
                 if (sid.isNotEmpty()) {
                     enqueueRotorFeedback(sid, if (newLiked) "like" else "unlike", updated)
                 }
-                pushTickerToDaemon(if (newLiked) "♥ ${updated.artists} - ${updated.title}" else "♡ Лайк снят")
+                pushTickerToDaemon(if (newLiked) "ЛАЙК: ${updated.artists} - ${updated.title}" else "ЛАЙК СНЯТ")
                 emitSnapshot(forceDaemon = true)
             }
         }

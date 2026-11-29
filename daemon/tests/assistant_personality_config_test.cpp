@@ -58,18 +58,22 @@ int main() {
         assert(vc.led_screen.visualizer_style == "pulse_bars");
     }
 
-    // gemini-3.8-live cannot be overwritten via config mutations or JSON.
+    // Default gemini-3.8-live when unset, while preserving explicit model overrides (bounded to 96 bytes).
     {
         DaemonConfig mc;
-        mc.assistant.gemini_model = "gemini-2.5-flash";
+        mc.assistant.gemini_model.clear();
         mc.sanitize_and_validate();
         assert(mc.assistant.gemini_model == "gemini-3.8-live");
+
+        mc.assistant.gemini_model = "gemini-2.5-flash";
+        mc.sanitize_and_validate();
+        assert(mc.assistant.gemini_model == "gemini-2.5-flash");
 
         json::Value patch = json::Value::make_obj();
         patch["assistant"]["geminiModel"] = json::Value::make_str("gemini-2.0-flash-exp");
         mc.from_json(patch);
         mc.sanitize_and_validate();
-        assert(mc.assistant.gemini_model == "gemini-3.8-live");
+        assert(mc.assistant.gemini_model == "gemini-2.0-flash-exp");
     }
 
     // All voices map deterministically to female vs male grammatical gender.

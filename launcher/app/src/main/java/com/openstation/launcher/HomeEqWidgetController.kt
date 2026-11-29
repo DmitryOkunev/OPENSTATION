@@ -358,7 +358,16 @@ class HomeEqWidgetController(
     private fun updateHintText() {
         if (!::tvHint.isInitialized) return
         if (adjustingChannel >= 0) {
-            tvHint.text = "▲▼ Изменить ${channelTitles[adjustingChannel]} · ◄► Полоса · OK готово"
+            tvHint.text = SpriteIcons.makeInlineText(
+                context,
+                listOf(
+                    R.drawable.ic_sp_arrow_up to "",
+                    R.drawable.ic_sp_arrow_down to " Изменить ${channelTitles[adjustingChannel]} · ",
+                    R.drawable.ic_sp_arrow_left to "",
+                    R.drawable.ic_sp_arrow_right to " Полоса · OK готово"
+                ),
+                14
+            )
             tvHint.setTextColor(Color.parseColor("#E8C686"))
         } else {
             tvHint.text = "OK на полосе — настройка уровня · Пресет: ${presetLabels[preset] ?: preset}"

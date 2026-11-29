@@ -4,6 +4,9 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>OpenStation Max — Панель управления</title>
+  <link rel="icon" href="/favicon-32.png" sizes="32x32" type="image/png" />
+  <link rel="icon" href="/favicon.svg" sizes="any" type="image/svg+xml" />
+  <link rel="apple-touch-icon" href="/apple-touch-icon.png" />
   <link rel="stylesheet" href="/style.css" />
 </head>
 <body>
@@ -57,7 +60,7 @@
       </nav>
 
       <div class="mini-player mini-side">
-        <img class="mini-cover" data-mini="cover" src="https://images.unsplash.com/photo-1619983081593-e2ba5b543168?crop=entropy&cs=tinysrgb&fit=max&fm=jpg&q=80&w=400" alt="" />
+        <img class="mini-cover" data-mini="cover" src="/sprites/vinyl.png" alt="" />
         <div class="mini-meta">
           <span class="mini-title" data-mini="title">Моя волна</span>
           <span class="mini-artist" data-mini="artist">Яндекс Музыка</span>
@@ -77,11 +80,11 @@
         <div class="badges">
           <span class="badge" id="badgeVol">Громкость: --%</span>
           <button class="btn btn-sm btn-danger" id="btnQuickMute">Микрофон: ВКЛ</button>
-          <button class="btn btn-sm" id="btnQuickBt" title="Режим Bluetooth (A2DP колонка для телефона)">ᛒ Bluetooth: ВЫКЛ</button>
+          <button class="btn btn-sm" id="btnQuickBt" title="Режим Bluetooth (A2DP колонка для телефона)"><img class="sp-ico" src="/sprites/bluetooth.svg" alt="" aria-hidden="true" /> Bluetooth: ВЫКЛ</button>
           <button class="btn btn-sm btn-accent" id="btnQuickAlice">Алиса: Спит</button>
-          <button class="btn btn-sm" id="btnQuickMusic">🌊 Моя волна</button>
-          <button class="btn btn-sm btn-ota" id="badgeOtaUpdate" style="display:none;">⬇ Обновление</button>
-          <button class="btn btn-sm btn-accent" id="btnOpenWizard">✨ Мастер</button>
+          <button class="btn btn-sm" id="btnQuickMusic"><img class="sp-ico" src="/sprites/wave.svg" alt="" aria-hidden="true" /> Моя волна</button>
+          <button class="btn btn-sm btn-ota" id="badgeOtaUpdate" style="display:none;"><img class="sp-ico" src="/sprites/download.svg" alt="" aria-hidden="true" /> Обновление</button>
+          <button class="btn btn-sm btn-accent" id="btnOpenWizard"><img class="sp-ico" src="/sprites/sparkle.svg" alt="" aria-hidden="true" /> Мастер</button>
         </div>
       </header>
 
@@ -108,7 +111,7 @@
           <h2>Подключите Яндекс Музыку</h2>
           <p class="hint">Откройте вход по QR-коду на ТВ-экране станции или вставьте OAuth-токен — Моя волна, лайки и треки появятся здесь и на телевизоре.</p>
           <div class="btn-row center-row" style="margin-bottom:12px;">
-            <button class="btn btn-accent" id="btnMusicTvLogin" type="button">📺 Открыть вход на ТВ (QR)</button>
+            <button class="btn btn-accent" id="btnMusicTvLogin" type="button"><img class="sp-ico" src="/sprites/tv.svg" alt="" aria-hidden="true" /> Открыть вход на ТВ (QR)</button>
           </div>
           <div class="input-send-row" style="width:100%;">
             <input type="password" id="musicLoginOAuthInput" placeholder="Или вставьте OAuth-токен (y0_...) / ссылку" autocomplete="off" />
@@ -136,7 +139,7 @@
               <div class="glass-content glass-content--inline">
                 <div class="player">
                   <div class="player__thumb">
-                    <img class="player__img" id="playerCoverImg" src="https://images.unsplash.com/photo-1619983081593-e2ba5b543168?crop=entropy&cs=tinysrgb&fit=max&fm=jpg&q=80&w=400" alt="Track Cover" />
+                    <img class="player__img" id="playerCoverImg" src="/sprites/vinyl.png" alt="Track Cover" />
                     <div class="player__legend">
                       <h3 class="player__legend__title" id="playerTrackTitle">Моя волна</h3>
                       <span class="player__legend__sub-title" id="playerTrackArtist">Яндекс Музыка</span>
@@ -176,12 +179,12 @@
             <div class="card">
               <div class="status-banner" id="musicStatusBanner">Ожидание состояния плеера...</div>
               <div class="btn-row" style="margin-bottom: 12px; margin-top: 10px;">
-                <button class="btn btn-sm btn-accent" id="btnMusicWave">🌊 Моя волна</button>
-                <button class="btn btn-sm" id="btnWaveEnergetic">🔥 Бодрая</button>
-                <button class="btn btn-sm" id="btnWaveJoy">😊 Весёлая</button>
-                <button class="btn btn-sm" id="btnWaveCalm">🌙 Спокойная</button>
-                <button class="btn btn-sm" id="btnWaveSad">🌧 Грустная</button>
-                <button class="btn btn-sm" id="btnMusicLikedList">♥ Лайки</button>
+                <button class="btn btn-sm btn-accent" id="btnMusicWave"><img class="sp-ico" src="/sprites/wave.svg" alt="" aria-hidden="true" /> Моя волна</button>
+                <button class="btn btn-sm" id="btnWaveEnergetic"><img class="sp-ico" src="/sprites/energy.svg" alt="" aria-hidden="true" /> Бодрая</button>
+                <button class="btn btn-sm" id="btnWaveJoy"><img class="sp-ico" src="/sprites/joy.svg" alt="" aria-hidden="true" /> Весёлая</button>
+                <button class="btn btn-sm" id="btnWaveCalm"><img class="sp-ico" src="/sprites/moon.svg" alt="" aria-hidden="true" /> Спокойная</button>
+                <button class="btn btn-sm" id="btnWaveSad"><img class="sp-ico" src="/sprites/rain.svg" alt="" aria-hidden="true" /> Грустная</button>
+                <button class="btn btn-sm" id="btnMusicLikedList"><img class="sp-ico" src="/sprites/heart_fill.svg" alt="" aria-hidden="true" /> Лайки</button>
                 <button class="btn btn-sm" id="btnLaunchMusic" style="margin-left: auto;">Экран ТВ</button>
               </div>
               <div class="input-send-row">
@@ -256,7 +259,7 @@
               <div class="apk-installer">
                 <input type="file" id="apkFileInput" accept=".apk,application/vnd.android.package-archive" style="display:none;" />
                 <div class="apk-dropzone" id="apkDropzone" tabindex="0" role="button" aria-label="Установить APK на станцию">
-                  <div class="apk-dropzone-icon">📦</div>
+                  <div class="apk-dropzone-icon"><img class="sp-ico sp-ico-lg" src="/sprites/apk.svg" alt="" aria-hidden="true" /></div>
                   <div class="apk-dropzone-meta">
                     <div class="apk-dropzone-title">Установить приложение (.apk)</div>
                     <div class="hint">Перетащите файл сюда или выберите APK с устройства (до 160 МБ)</div>
@@ -286,13 +289,13 @@
             <div id="remoteDpadWrap">
               <div class="dpad">
                 <div></div>
-                <button class="btn dpad-btn" data-key="up">▲</button>
+                <button class="btn dpad-btn" data-key="up" aria-label="Вверх"><img class="sp-ico sp-ico-btn" src="/sprites/arrow_up.svg" alt="" aria-hidden="true" /></button>
                 <div></div>
-                <button class="btn dpad-btn" data-key="left">◀</button>
+                <button class="btn dpad-btn" data-key="left" aria-label="Влево"><img class="sp-ico sp-ico-btn" src="/sprites/arrow_left.svg" alt="" aria-hidden="true" /></button>
                 <button class="btn dpad-btn btn-accent" data-key="center">OK</button>
-                <button class="btn dpad-btn" data-key="right">▶</button>
+                <button class="btn dpad-btn" data-key="right" aria-label="Вправо"><img class="sp-ico sp-ico-btn" src="/sprites/arrow_right.svg" alt="" aria-hidden="true" /></button>
                 <div></div>
-                <button class="btn dpad-btn" data-key="down">▼</button>
+                <button class="btn dpad-btn" data-key="down" aria-label="Вниз"><img class="sp-ico sp-ico-btn" src="/sprites/arrow_down.svg" alt="" aria-hidden="true" /></button>
                 <div></div>
               </div>
             </div>
@@ -301,7 +304,7 @@
               <div class="touchpad-surface" id="touchpadSurface">
                 <div class="touchpad-cursor-badge" id="touchpadStateBadge">Готов</div>
                 <div class="touchpad-hint">
-                  <div class="touchpad-hint-title">🖱 Сенсорная панель (Мышь ТВ)</div>
+                  <div class="touchpad-hint-title"><img class="sp-ico" src="/sprites/touchpad.svg" alt="" aria-hidden="true" /> Сенсорная панель (Мышь ТВ)</div>
                   <div class="hint">Проведите для курсора · Тап — ЛКМ · 2 пальца — ПКМ / скролл</div>
                 </div>
               </div>
@@ -309,8 +312,8 @@
                 <button class="btn btn-sm" id="btnMouseLeft" type="button">ЛКМ</button>
                 <button class="btn btn-sm" id="btnMouseDouble" type="button">2×ЛКМ</button>
                 <button class="btn btn-sm" id="btnMouseRight" type="button">ПКМ</button>
-                <button class="btn btn-sm" id="btnScrollUp" type="button">↑ Скролл</button>
-                <button class="btn btn-sm" id="btnScrollDown" type="button">↓ Скролл</button>
+                <button class="btn btn-sm" id="btnScrollUp" type="button"><img class="sp-ico" src="/sprites/arrow_up.svg" alt="" aria-hidden="true" /> Скролл</button>
+                <button class="btn btn-sm" id="btnScrollDown" type="button"><img class="sp-ico" src="/sprites/arrow_down.svg" alt="" aria-hidden="true" /> Скролл</button>
               </div>
               <div class="form-row" style="margin-top: 10px; margin-bottom: 8px;">
                 <label>Чувствительность курсора <span id="lblTouchSens">1.5×</span></label>
@@ -325,9 +328,9 @@
               <button class="btn btn-sm" data-key="search">Поиск</button>
             </div>
             <div class="btn-row center-row">
-              <button class="btn btn-sm" data-key="prev">⏮</button>
-              <button class="btn btn-sm" data-key="play_pause">⏯ Пауза</button>
-              <button class="btn btn-sm" data-key="next">⏭</button>
+              <button class="btn btn-sm" data-key="prev" aria-label="Предыдущий трек"><img class="sp-ico sp-ico-btn" src="/sprites/prev.svg" alt="" aria-hidden="true" /></button>
+              <button class="btn btn-sm" data-key="play_pause"><img class="sp-ico" src="/sprites/play_pause.svg" alt="" aria-hidden="true" /> Пауза</button>
+              <button class="btn btn-sm" data-key="next" aria-label="Следующий трек"><img class="sp-ico sp-ico-btn" src="/sprites/next.svg" alt="" aria-hidden="true" /></button>
             </div>
             <div class="btn-row center-row">
               <button class="btn btn-sm" data-key="vol_down">Громк −</button>
@@ -338,10 +341,10 @@
 
             <h3>Штатный BLE-пульт (YNDX) и Bluetooth</h3>
             <div class="btn-row">
-              <button class="btn btn-sm" id="btnPairBleRemote" type="button">🔗 Поиск / переподключение</button>
-              <button class="btn btn-sm" id="btnForgetBleRemote" type="button">🧹 Сбросить память</button>
-              <button class="btn btn-sm btn-accent" id="btnFindBleRemote" type="button">🔊 Найти пульт (Зуммер)</button>
-              <button class="btn btn-sm" id="btnRemoteBtToggle" type="button">ᛒ BT-колонка</button>
+              <button class="btn btn-sm" id="btnPairBleRemote" type="button"><img class="sp-ico" src="/sprites/link.svg" alt="" aria-hidden="true" /> Поиск / переподключение</button>
+              <button class="btn btn-sm" id="btnForgetBleRemote" type="button"><img class="sp-ico" src="/sprites/broom.svg" alt="" aria-hidden="true" /> Сбросить память</button>
+              <button class="btn btn-sm btn-accent" id="btnFindBleRemote" type="button"><img class="sp-ico" src="/sprites/speaker.svg" alt="" aria-hidden="true" /> Найти пульт (Зуммер)</button>
+              <button class="btn btn-sm" id="btnRemoteBtToggle" type="button"><img class="sp-ico" src="/sprites/bluetooth.svg" alt="" aria-hidden="true" /> BT-колонка</button>
             </div>
 
             <h3>Управление телевизором (HDMI)</h3>
@@ -381,7 +384,7 @@
             <!-- LIVE MIC & VQE DSP MONITOR -->
             <div class="mic-diag-box" style="margin-top: 16px;">
               <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom: 6px;">
-                <span style="font-weight: 600; font-size: 0.88rem; color: #f1f5f9;">🎙 Захват звука</span>
+                <span style="font-weight: 600; font-size: 0.88rem; color: #f1f5f9;"><img class="sp-ico" src="/sprites/mic.svg" alt="" aria-hidden="true" /> Захват звука</span>
                 <span class="badge badge-accent" id="badgeMicDsp">Ожидание</span>
               </div>
               <div class="vu-meter-wrap">
@@ -472,8 +475,8 @@
               <label>Местоположение (для прогноза погоды)</label>
               <div class="input-send-row">
                 <input type="text" id="locCity" placeholder="Автоопределение по IP..." />
-                <button class="btn btn-sm" id="btnDetectLocation" type="button">📍 По IP</button>
-                <button class="btn btn-sm" id="btnTestWeather" type="button">☀️ Погода</button>
+                <button class="btn btn-sm" id="btnDetectLocation" type="button"><img class="sp-ico" src="/sprites/pin.svg" alt="" aria-hidden="true" /> По IP</button>
+                <button class="btn btn-sm" id="btnTestWeather" type="button"><img class="sp-ico" src="/sprites/sun.svg" alt="" aria-hidden="true" /> Погода</button>
               </div>
               <div class="hint" id="weatherTestResult" style="margin-top:4px;"></div>
               <div class="hint">Часовой пояс: откройте на ТВ «Настройки → Дата и время». В автоматическом режиме он определяется по IP (VPN может повлиять на результат); для ручного выбора выключите автоматический часовой пояс.</div>
@@ -592,13 +595,23 @@
 
                 <div class="grid-2-tight">
                   <div class="form-row toggle-row">
-                    <label>Защита от эха (и перебивание по VQE)</label>
+                    <div>
+                      <label for="astEchoGuard">Защита от эха</label>
+                      <div class="hint">Не отправляет звук с микрофонов во время ответа станции.</div>
+                    </div>
                     <input type="checkbox" id="astEchoGuard" checked />
                   </div>
                   <div class="form-row toggle-row">
-                    <label>Поиск Google (платный тариф)</label>
-                    <input type="checkbox" id="astSearch" />
+                    <div>
+                      <label for="astFreeBargeIn">Перебивание без «Алисы» (бэта)</label>
+                      <div class="hint">Прерывать ответ фразой без обращения. При высокой громкости или у стены возможны ложные срабатывания.</div>
+                    </div>
+                    <input type="checkbox" id="astFreeBargeIn" />
                   </div>
+                </div>
+                <div class="form-row toggle-row">
+                  <label>Поиск Google (платный тариф)</label>
+                  <input type="checkbox" id="astSearch" />
                 </div>
               </div>
             </details>
@@ -650,6 +663,12 @@
               <input type="range" id="bassBoost" min="0" max="100" step="5" value="20" />
             </div>
 
+            <div class="form-row">
+              <label>Стартовая громкость (%)</label>
+              <input type="number" id="startupVolume" min="0" max="100" step="1" value="2" />
+              <div class="hint">Громкость после включения станции или перезапуска демона; при первом звуке плавно нарастает до последней установленной. Применяется при следующем запуске демона.</div>
+            </div>
+
             <details class="adv-details" id="detailsEq10">
               <summary>10-полосный эквалайзер (ISO 31 — 16 000 Гц)</summary>
               <div class="adv-details-body">
@@ -687,7 +706,7 @@
             </details>
 
             <details class="adv-details" id="detailsSpeakerTest">
-              <summary>🔊 Проверка динамиков (Тестовые тоны)</summary>
+              <summary><span><img class="sp-ico" src="/sprites/speaker.svg" alt="" aria-hidden="true" /> Проверка динамиков (Тестовые тоны)</span></summary>
               <div class="adv-details-body">
                 <p class="hint">Проверка работоспособности каждого усилителя и динамика станции (сабвуфер, СЧ-динамики, твитеры).</p>
                 <div class="btn-row" style="margin-top: 8px;">
@@ -695,7 +714,7 @@
                   <button class="btn btn-sm" id="btnTestSpeech" type="button">СЧ Речь (1000 Гц)</button>
                   <button class="btn btn-sm" id="btnTestHigh" type="button">ВЧ Твитеры (8000 Гц)</button>
                   <button class="btn btn-sm" id="btnTestSweep" type="button">Свип (20-15k Гц)</button>
-                  <button class="btn btn-sm btn-accent" id="btnTestChime" type="button">🔔 Чайм Алисы</button>
+                  <button class="btn btn-sm btn-accent" id="btnTestChime" type="button"><img class="sp-ico" src="/sprites/bell.svg" alt="" aria-hidden="true" /> Чайм Алисы</button>
                 </div>
                 <div class="hint" id="toneStatusText" style="margin-top:6px;"></div>
               </div>
@@ -771,7 +790,7 @@
               <h2>Передний экранчик</h2>
               <div class="row-between" style="gap:10px; margin-bottom:14px; flex-wrap:wrap;">
                 <div class="status-banner" id="fb5StatusBanner" style="margin:0; flex:1;">Проверка экранчика...</div>
-                <button class="btn btn-sm" id="btnRecoverScreen" type="button" title="Принудительно переинициализировать матрицу (fb5)">🔧 Восстановить (fb5)</button>
+                <button class="btn btn-sm" id="btnRecoverScreen" type="button" title="Принудительно переинициализировать матрицу (fb5)"><img class="sp-ico" src="/sprites/wrench.svg" alt="" aria-hidden="true" /> Восстановить (fb5)</button>
               </div>
 
               <div class="form-row">
@@ -901,7 +920,7 @@
             <div class="card" id="otaCard">
               <div class="row-between">
                 <h2>Обновления прошивки</h2>
-                <span class="badge ok" id="otaVersionBadge">v1.6.3</span>
+                <span class="badge ok" id="otaVersionBadge">v1.6.45</span>
               </div>
               <div class="status-banner" id="otaStatusBanner">Проверка версии прошивки...</div>
               <div class="ota-progress-wrap" id="otaProgressWrap" style="display:none;">
@@ -916,8 +935,8 @@
                 <input type="checkbox" id="otaAutoCheck" checked />
               </div>
               <div class="btn-row">
-                <button class="btn btn-sm" id="btnOtaCheck" type="button">↻ Проверить обновления</button>
-                <button class="btn btn-sm btn-accent" id="btnOtaInstall" type="button" style="display:none;">⬇ Установить обновление</button>
+                <button class="btn btn-sm" id="btnOtaCheck" type="button"><img class="sp-ico" src="/sprites/refresh.svg" alt="" aria-hidden="true" /> Проверить обновления</button>
+                <button class="btn btn-sm btn-accent" id="btnOtaInstall" type="button" style="display:none;"><img class="sp-ico" src="/sprites/download.svg" alt="" aria-hidden="true" /> Установить обновление</button>
                 <button class="btn btn-sm" id="btnOtaReinstall" type="button">Переустановить</button>
               </div>
 
@@ -927,10 +946,10 @@
                   <div class="status-banner" id="bootanimStatusBanner">Проверка текущей заставки...</div>
                   <input type="file" id="bootanimFileInput" accept=".zip" style="display:none;" />
                   <div class="btn-row">
-                    <button class="btn btn-sm btn-accent" id="btnBootanimOta" type="button">⬇ OpenStation</button>
-                    <button class="btn btn-sm" id="btnBootanimUpload" type="button">📁 Загрузить (.zip)</button>
-                    <button class="btn btn-sm" id="btnBootanimRestore" type="button">↩ Оригинал</button>
-                    <button class="btn btn-sm" id="btnBootanimPreview" type="button">▶ Тест 5 сек</button>
+                    <button class="btn btn-sm btn-accent" id="btnBootanimOta" type="button"><img class="sp-ico" src="/sprites/download.svg" alt="" aria-hidden="true" /> OpenStation</button>
+                    <button class="btn btn-sm" id="btnBootanimUpload" type="button"><img class="sp-ico" src="/sprites/folder.svg" alt="" aria-hidden="true" /> Загрузить (.zip)</button>
+                    <button class="btn btn-sm" id="btnBootanimRestore" type="button"><img class="sp-ico" src="/sprites/undo.svg" alt="" aria-hidden="true" /> Оригинал</button>
+                    <button class="btn btn-sm" id="btnBootanimPreview" type="button"><img class="sp-ico" src="/sprites/play.svg" alt="" aria-hidden="true" /> Тест 5 сек</button>
                   </div>
                   <div class="form-row toggle-row" style="margin-top:10px;">
                     <label>Синхронизировать заставку при OTA</label>
@@ -988,9 +1007,9 @@
               </div>
               <div class="btn-row">
                 <button class="btn btn-accent" id="btnSaveAll">Применить и сохранить</button>
-                <button class="btn btn-sm" id="btnSmartOpenWizard" type="button">✨ Мастер настройки</button>
-                <button class="btn btn-sm" id="btnStartupShow" type="button">🎇 Стартовое шоу</button>
-                <button class="btn btn-sm btn-danger" id="btnRebootStation" type="button">⏻ Перезагрузить</button>
+                <button class="btn btn-sm" id="btnSmartOpenWizard" type="button"><img class="sp-ico" src="/sprites/sparkle.svg" alt="" aria-hidden="true" /> Мастер настройки</button>
+                <button class="btn btn-sm" id="btnStartupShow" type="button"><img class="sp-ico" src="/sprites/rocket.svg" alt="" aria-hidden="true" /> Стартовое шоу</button>
+                <button class="btn btn-sm btn-danger" id="btnRebootStation" type="button"><img class="sp-ico" src="/sprites/power.svg" alt="" aria-hidden="true" /> Перезагрузить</button>
               </div>
               <details class="adv-details">
                 <summary>Кнопки, пульт (вслепую) и сервис</summary>
@@ -1027,11 +1046,11 @@
                   </div>
                   <div class="grid-3-tight">
                     <div class="form-row">
-                      <label for="remoteLeftLong">Пульт: ◄ (удержание)</label>
+                      <label for="remoteLeftLong">Пульт: <img class="sp-ico" src="/sprites/arrow_left.svg" alt="Влево" /> (удержание)</label>
                       <select id="remoteLeftLong" class="js-input-act"></select>
                     </div>
                     <div class="form-row">
-                      <label for="remoteRightLong">Пульт: ► (удержание)</label>
+                      <label for="remoteRightLong">Пульт: <img class="sp-ico" src="/sprites/arrow_right.svg" alt="Вправо" /> (удержание)</label>
                       <select id="remoteRightLong" class="js-input-act"></select>
                     </div>
                     <div class="form-row">
@@ -1068,9 +1087,9 @@
                     </div>
                   </div>
                   <div class="btn-row">
-                    <button class="btn btn-sm" id="btnRestartWifiAdb" type="button">↻ Перезапустить ADB</button>
-                    <button class="btn btn-sm" id="btnRestartDaemon" type="button">↻ Перезапустить сервис</button>
-                    <button class="btn btn-sm" id="btnOpenMiscModal" type="button">🛠 Wi-Fi / BT (misc)</button>
+                    <button class="btn btn-sm" id="btnRestartWifiAdb" type="button"><img class="sp-ico" src="/sprites/refresh.svg" alt="" aria-hidden="true" /> Перезапустить ADB</button>
+                    <button class="btn btn-sm" id="btnRestartDaemon" type="button"><img class="sp-ico" src="/sprites/refresh.svg" alt="" aria-hidden="true" /> Перезапустить сервис</button>
+                    <button class="btn btn-sm" id="btnOpenMiscModal" type="button"><img class="sp-ico" src="/sprites/wrench.svg" alt="" aria-hidden="true" /> Wi-Fi / BT (misc)</button>
                   </div>
                   <div class="hint" id="miscStatusHint" style="margin-top:6px;">Ревизия беспроводного модуля: проверка...</div>
                 </div>
@@ -1140,49 +1159,33 @@
         </div>
       </section>
 
-      <!-- TAB 7: PLUGIN MARKETPLACE -->
+      <!-- TAB 7: PLUGINS & AUDIO DSP STUDIO -->
       <section class="panel" id="tab-plugins">
         <div class="card pl-hero">
           <div class="pl-hero-top">
             <div>
-              <h2>Маркетплейс плагинов OpenStation</h2>
-              <p class="hint" id="plStatsLine">Устанавливайте расширения сообщества, включайте или отключайте их в 1 клик и выкладывайте свои плагины.</p>
+              <h2>Плагины OpenStation Max</h2>
+              <p class="hint" id="plStatsLine">Модульная система расширений и встроенный аудиопроцессор DSP.</p>
             </div>
-            <div class="btn-row" style="margin-top:0;">
-              <button class="btn btn-sm" id="btnPluginsRefresh" type="button">↻ Обновить каталог</button>
-              <button class="btn btn-sm" id="btnPluginCustomOpen" type="button">+ По URL / JSON</button>
-              <button class="btn btn-sm btn-accent" id="btnPluginSubmitOpen" type="button">📤 Выложить плагин</button>
-            </div>
-          </div>
-          <div class="pl-toolbar">
-            <input type="text" id="pluginSearchInput" placeholder="Поиск плагинов (Telegram, Wake-on-LAN, курсы, кино...)" autocomplete="off" />
-            <div class="pl-filters" id="pluginFilterChips">
-              <button class="seg active" type="button" data-plcat="all">Все</button>
-              <button class="seg" type="button" data-plcat="installed">Установленные</button>
-              <button class="seg" type="button" data-plcat="Алиса">Алиса</button>
-              <button class="seg" type="button" data-plcat="Умный дом">Умный дом</button>
-              <button class="seg" type="button" data-plcat="Подсветка">Подсветка</button>
-              <button class="seg" type="button" data-plcat="Утилиты">Утилиты</button>
+            <div class="btn-row" style="margin-top:0; align-items:center;">
+              <span class="badge" id="plDspQuickBadge">DSP: загрузка...</span>
+              <button class="btn btn-sm" id="btnPluginImportOpen" type="button">+ Локальный JSON</button>
             </div>
           </div>
-          <div class="status-banner" id="pluginCatalogBanner" style="display:none; margin-top:10px;"></div>
         </div>
 
-        <div id="pluginInstalledSection" style="display:none; margin-top:16px;">
-          <h3 class="pl-section-title">Установленные на станции</h3>
-          <div class="pl-grid" id="pluginInstalledGrid"></div>
-        </div>
+        <div id="plRootMount" class="pl-root-mount"></div>
 
-        <div style="margin-top:16px;">
-          <h3 class="pl-section-title">Каталог сообщества</h3>
-          <div class="pl-grid" id="pluginCatalogGrid"></div>
+        <div id="plCustomSection" style="display:none; margin-top:16px;">
+          <h3 class="pl-section-title">Дополнительные локальные модули</h3>
+          <div class="pl-grid" id="plCustomGrid"></div>
         </div>
       </section>
       </main>
     </div>
 
     <div class="mini-player mini-bottom">
-      <img class="mini-cover" data-mini="cover" src="https://images.unsplash.com/photo-1619983081593-e2ba5b543168?crop=entropy&cs=tinysrgb&fit=max&fm=jpg&q=80&w=400" alt="" />
+      <img class="mini-cover" data-mini="cover" src="/sprites/vinyl.png" alt="" />
       <div class="mini-meta">
         <span class="mini-title" data-mini="title">Моя волна</span>
         <span class="mini-artist" data-mini="artist">Яндекс Музыка</span>
@@ -1225,8 +1228,8 @@
             </div>
           </div>
           <div class="wizard-header-actions">
-            <span class="badge ok" id="wizFwBadge">v1.6.3</span>
-            <button class="btn btn-sm" id="btnWizClose" type="button" title="Свернуть мастер">✕</button>
+            <span class="badge ok" id="wizFwBadge">v1.6.47</span>
+            <button class="btn btn-sm" id="btnWizClose" type="button" title="Свернуть мастер" aria-label="Свернуть мастер"><img class="sp-ico sp-ico-btn" src="/sprites/close.svg" alt="" aria-hidden="true" /></button>
           </div>
         </div>
 
@@ -1254,11 +1257,11 @@
                 <div class="wiz-sprite-sub">Поиск стартует сам без нажатия кнопок. Удерживайте <b>«Домой» и «Громкость −»</b> на пульте ~5 сек до мигания индикатора.</div>
               </div>
             </div>
-            <div class="status-banner live">📡 Идёт автоматическое сканирование Bluetooth LE — поднесите пульт к станции.</div>
+            <div class="status-banner live"><img class="sp-ico" src="/sprites/antenna.svg" alt="" aria-hidden="true" /> Идёт автоматическое сканирование Bluetooth LE — поднесите пульт к станции.</div>
             <div class="btn-row" style="margin:12px 0;">
-              <button class="btn btn-accent" id="btnWizFindBle" type="button">🔔 Позвонить на пульт (Зуммер)</button>
-              <button class="btn" id="btnWizPairBle" type="button">🔄 Повторить BLE-поиск</button>
-              <button class="btn" id="btnWizForgetBle" type="button">🧹 Забыть и искать заново</button>
+              <button class="btn btn-accent" id="btnWizFindBle" type="button"><img class="sp-ico" src="/sprites/bell.svg" alt="" aria-hidden="true" /> Позвонить на пульт (Зуммер)</button>
+              <button class="btn" id="btnWizPairBle" type="button"><img class="sp-ico" src="/sprites/refresh.svg" alt="" aria-hidden="true" /> Повторить BLE-поиск</button>
+              <button class="btn" id="btnWizForgetBle" type="button"><img class="sp-ico" src="/sprites/broom.svg" alt="" aria-hidden="true" /> Забыть и искать заново</button>
             </div>
             <p class="hint">Пока пульт не привязан, вы всегда можете управлять ТВ прямо с вкладки «Пульт» на телефоне.</p>
           </div>
@@ -1274,14 +1277,14 @@
                 <div class="wiz-sprite-sub">Локальный доступ по Wi-Fi/RJ45, защита DNS и root-управление станцией.</div>
               </div>
             </div>
-            <div class="status-banner ok" id="wizNetBanner">✓ Станция в сети (компьютер больше не нужен).</div>
+            <div class="status-banner ok" id="wizNetBanner"><img class="sp-ico" src="/sprites/check.svg" alt="" aria-hidden="true" /> Станция в сети (компьютер больше не нужен).</div>
             <div class="wiz-diag-grid">
               <div class="wiz-diag-card">
-                <div class="k">🌐 Локальный адрес</div>
+                <div class="k"><img class="sp-ico" src="/sprites/globe.svg" alt="" aria-hidden="true" /> Локальный адрес</div>
                 <div class="v" id="wizDiagIp">--</div>
               </div>
               <div class="wiz-diag-card">
-                <div class="k">🔗 Имя в сети</div>
+                <div class="k"><img class="sp-ico" src="/sprites/link.svg" alt="" aria-hidden="true" /> Имя в сети</div>
                 <div class="v" id="wizDiagMdns">station-max.local</div>
               </div>
             </div>
@@ -1294,7 +1297,7 @@
             </div>
             <div class="wiz-agent-card">
               <div>
-                <div style="font-weight:600; color:#f8fafc;">🤖 Агент ADB (Root) — активен по стоку</div>
+                <div style="font-weight:600; color:#f8fafc;"><img class="sp-ico" src="/sprites/bot.svg" alt="" aria-hidden="true" /> Агент ADB (Root) — активен по стоку</div>
                 <div class="hint" id="wizAgentHint">Ассистент управляет ТВ/ADB и может сам перезагружать демон.</div>
               </div>
               <input type="checkbox" id="wizAgentStep1" checked />
@@ -1314,8 +1317,8 @@
             </div>
             <div class="status-banner" id="wizOtaLiveText">Текущая версия прошивки проверяется...</div>
             <div class="btn-row" style="margin-top:14px;">
-              <button class="btn btn-accent" id="btnWizOtaCheck" type="button">🔄 Проверить обновления</button>
-              <button class="btn btn-ota" id="btnWizOtaInstall" type="button" style="display:none;">⬇ Установить обновление</button>
+              <button class="btn btn-accent" id="btnWizOtaCheck" type="button"><img class="sp-ico" src="/sprites/refresh.svg" alt="" aria-hidden="true" /> Проверить обновления</button>
+              <button class="btn btn-ota" id="btnWizOtaInstall" type="button" style="display:none;"><img class="sp-ico" src="/sprites/download.svg" alt="" aria-hidden="true" /> Установить обновление</button>
             </div>
             <p class="hint" style="margin-top:10px;">После будущих OTA-обновлений этот мастер автоматически откроется, чтобы показать новые функции.</p>
           </div>
@@ -1403,8 +1406,8 @@
               <canvas id="wizMicWaveCanvas" height="36"></canvas>
             </div>
             <div class="btn-row">
-              <button class="btn btn-accent" id="btnWizTestGemini" type="button">⚡ Сохранить и проверить связь</button>
-              <button class="btn" id="btnWizTestSay" type="button">🎤 Разбудить</button>
+              <button class="btn btn-accent" id="btnWizTestGemini" type="button"><img class="sp-ico" src="/sprites/energy.svg" alt="" aria-hidden="true" /> Сохранить и проверить связь</button>
+              <button class="btn" id="btnWizTestSay" type="button"><img class="sp-ico" src="/sprites/mic.svg" alt="" aria-hidden="true" /> Разбудить</button>
             </div>
           </div>
 
@@ -1422,11 +1425,11 @@
             </div>
             <div class="status-banner" id="wizMusicBanner">Яндекс Музыка: проверка статуса...</div>
             <div class="status-banner ok" style="margin-bottom:12px;">
-              📺 Авторизация Яндекс Музыки выполняется <b>прямо на экране ТВ</b> — откроется страница входа с полным QR-кодом.
+              <img class="sp-ico" src="/sprites/tv.svg" alt="" aria-hidden="true" /> Авторизация Яндекс Музыки выполняется <b>прямо на экране ТВ</b> — откроется страница входа с полным QR-кодом.
             </div>
             <div class="btn-row" style="margin-bottom:14px;">
-              <button class="btn btn-accent" id="btnWizYmTv" type="button">📺 Открыть вход на ТВ</button>
-              <button class="btn" id="btnWizYmWave" type="button">🌊 Проверить «Мою волну»</button>
+              <button class="btn btn-accent" id="btnWizYmTv" type="button"><img class="sp-ico" src="/sprites/tv.svg" alt="" aria-hidden="true" /> Открыть вход на ТВ</button>
+              <button class="btn" id="btnWizYmWave" type="button"><img class="sp-ico" src="/sprites/wave.svg" alt="" aria-hidden="true" /> Проверить «Мою волну»</button>
             </div>
             <div class="grid-2-tight">
               <div class="form-row">
@@ -1509,8 +1512,8 @@
               </div>
             </div>
             <div class="btn-row" style="margin-bottom:6px;">
-              <button class="btn btn-sm" id="btnWizCecWake" type="button">📺 Включить ТВ (HDMI)</button>
-              <button class="btn btn-sm" id="btnWizStartupShow" type="button">✨ Стартовое шоу</button>
+              <button class="btn btn-sm" id="btnWizCecWake" type="button"><img class="sp-ico" src="/sprites/tv.svg" alt="" aria-hidden="true" /> Включить ТВ (HDMI)</button>
+              <button class="btn btn-sm" id="btnWizStartupShow" type="button"><img class="sp-ico" src="/sprites/sparkle.svg" alt="" aria-hidden="true" /> Стартовое шоу</button>
             </div>
           </div>
 
@@ -1519,18 +1522,18 @@
             <div class="wiz-sprite-trio">
               <img src="/sprites/station.png" alt="Станция Макс" class="wiz-sprite-img wiz-anim-float" />
               <img src="/sprites/alice.png" alt="Алиса" class="wiz-sprite-img wiz-anim-spin-slow" />
-              <img src="/sprites/ota.png" alt="v1.6.3" class="wiz-sprite-img wiz-anim-float" />
+              <img src="/sprites/ota.png" alt="OTA" class="wiz-sprite-img wiz-anim-float" />
             </div>
-            <div class="status-banner ok" id="wizStep5Banner">✨ Станция настроена и готова к работе.</div>
+            <div class="status-banner ok" id="wizStep5Banner"><img class="sp-ico" src="/sprites/sparkle.svg" alt="" aria-hidden="true" /> Станция настроена и готова к работе.</div>
             <h3>Готовность OpenStation Max</h3>
             <div class="wiz-checklist" id="wizChecklist"></div>
             <div class="wiz-cheats-grid">
               <div class="wiz-cheat-card">
-                <div class="k">🎙 «Алиса, включи мою волну»</div>
+                <div class="k"><img class="sp-ico" src="/sprites/mic.svg" alt="" aria-hidden="true" /> «Алиса, включи мою волну»</div>
                 <div class="v">Поток Яндекс Музыки и цветомузыка 24 LED.</div>
               </div>
               <div class="wiz-cheat-card">
-                <div class="k">🔄 «Алиса, перезагрузи демон»</div>
+                <div class="k"><img class="sp-ico" src="/sprites/refresh.svg" alt="" aria-hidden="true" /> «Алиса, перезагрузи демон»</div>
                 <div class="v">Безопасный голосовой рестарт openstationd.</div>
               </div>
             </div>
@@ -1540,7 +1543,7 @@
 
         <div class="wizard-footer">
           <div class="btn-row" style="margin-top:0;">
-            <button class="btn btn-sm" id="btnWizPrev" type="button">← Назад</button>
+            <button class="btn btn-sm" id="btnWizPrev" type="button"><img class="sp-ico" src="/sprites/arrow_left.svg" alt="" aria-hidden="true" /> Назад</button>
             <button class="btn btn-sm" id="btnWizSkip" type="button">Пропустить</button>
           </div>
           <div class="wiz-footer-progress">
@@ -1548,8 +1551,8 @@
             <div class="wiz-footer-bar"><div class="wiz-footer-fill" id="wizFooterFill"></div></div>
           </div>
           <div class="btn-row" style="margin-top:0;">
-            <button class="btn btn-accent" id="btnWizNext" type="button">Далее →</button>
-            <button class="btn btn-accent" id="btnWizFinish" type="button" style="display:none;">✨ Начать работу</button>
+            <button class="btn btn-accent" id="btnWizNext" type="button">Далее <img class="sp-ico" src="/sprites/arrow_right.svg" alt="" aria-hidden="true" /></button>
+            <button class="btn btn-accent" id="btnWizFinish" type="button" style="display:none;"><img class="sp-ico" src="/sprites/sparkle.svg" alt="" aria-hidden="true" /> Начать работу</button>
           </div>
         </div>
       </div>
@@ -1571,7 +1574,7 @@
             </div>
           </div>
           <div class="wizard-header-actions">
-            <button class="btn btn-sm" id="btnMiscClose" type="button" title="Закрыть">✕</button>
+            <button class="btn btn-sm" id="btnMiscClose" type="button" title="Закрыть" aria-label="Закрыть"><img class="sp-ico sp-ico-btn" src="/sprites/close.svg" alt="" aria-hidden="true" /></button>
           </div>
         </div>
 
@@ -1607,7 +1610,7 @@
 
         <div class="wizard-footer">
           <button class="btn btn-sm" id="btnMiscDismiss" type="button">Позже</button>
-          <button class="btn btn-accent" id="btnMiscFlashConfirm" type="button" disabled>⚡ Прошить misc и перезагрузить</button>
+          <button class="btn btn-accent" id="btnMiscFlashConfirm" type="button" disabled><img class="sp-ico" src="/sprites/energy.svg" alt="" aria-hidden="true" /> Прошить misc и перезагрузить</button>
         </div>
       </div>
     </div>
@@ -1632,7 +1635,7 @@
               <input type="checkbox" id="plModalEnabledSwitch" />
               <span class="pl-slider"></span>
             </label>
-            <button class="btn btn-sm" id="btnPlDetailClose" type="button">✕</button>
+            <button class="btn btn-sm" id="btnPlDetailClose" type="button" aria-label="Закрыть"><img class="sp-ico sp-ico-btn" src="/sprites/close.svg" alt="" aria-hidden="true" /></button>
           </div>
         </div>
         <div class="pl-modal-body">
@@ -1653,77 +1656,32 @@
     </div>
   </div>
 
-  <!-- PLUGIN CUSTOM INSTALL / PUBLISH MODAL -->
-  <div class="wizard-backdrop" id="pluginPublishModal" style="display:none;">
-    <div class="wizard-modal" style="max-width:740px;" role="dialog" aria-modal="true">
+  <!-- LOCAL PLUGIN IMPORT MODAL (v2) -->
+  <div class="wizard-backdrop" id="pluginImportModal" style="display:none;">
+    <div class="wizard-modal" style="max-width:640px;" role="dialog" aria-modal="true">
       <div class="wizard-layer">
         <div class="wizard-header">
           <div class="wiz-title-group">
             <div>
               <div class="wiz-title-row">
-                <h2 id="plPubTitle">Добавить или выложить плагин</h2>
+                <h2>Установить локальный плагин (JSON)</h2>
               </div>
-              <div class="sub">Тестируйте свой плагин локально и публикуйте его в общий каталог GitHub</div>
+              <div class="sub">Автономная установка собственного модуля без внешних каталогов</div>
             </div>
           </div>
           <div class="wizard-header-actions">
-            <button class="btn btn-sm" id="btnPlPubClose" type="button">✕</button>
+            <button class="btn btn-sm" id="btnPlImportClose" type="button" aria-label="Закрыть"><img class="sp-ico sp-ico-btn" src="/sprites/close.svg" alt="" aria-hidden="true" /></button>
           </div>
         </div>
         <div class="pl-modal-body">
-          <div class="seg-group" id="plPubModeTabs" style="margin-bottom:14px;">
-            <button class="seg active" type="button" data-plpub="install">Установить по URL / JSON</button>
-            <button class="seg" type="button" data-plpub="publish">Конструктор и публикация</button>
+          <div class="form-row">
+            <label>Манифест <code>plugin.json</code></label>
+            <textarea id="plCustomJsonInput" rows="10" style="width:100%; font-family:monospace; font-size:0.8rem;" placeholder='{"schemaVersion":2,"id":"my-plugin","name":"Мой модуль","version":"1.0.0","author":"Local","category":"Система","description":"Описание модуля","tools":[],"actions":[]}'></textarea>
           </div>
-
-          <div id="plPubInstallPane">
-            <div class="form-row">
-              <label>URL манифеста <code>plugin.json</code> (GitHub Raw или любой сервер)</label>
-              <div class="input-send-row">
-                <input type="url" id="plCustomUrlInput" placeholder="https://raw.githubusercontent.com/.../plugin.json" />
-                <button class="btn btn-sm btn-accent" id="btnPlInstallUrl" type="button">Установить по URL</button>
-              </div>
-            </div>
-            <div class="form-row" style="margin-top:12px;">
-              <label>Или вставьте JSON манифеста <code>plugin.json</code> напрямую (для локального теста)</label>
-              <textarea id="plCustomJsonInput" rows="8" style="width:100%; font-family:monospace; font-size:0.8rem;" placeholder='{"schemaVersion":1,"id":"my-plugin","name":"Мой плагин","version":"1.0.0","author":"Me","category":"Утилиты","description":"Описание","tools":[]}'></textarea>
-            </div>
-            <div class="btn-row">
-              <button class="btn btn-sm btn-accent" id="btnPlInstallJson" type="button">⚡ Установить JSON локально</button>
-            </div>
-          </div>
-
-          <div id="plPubCreatePane" style="display:none;">
-            <div class="grid-2-tight">
-              <div class="form-row"><label>ID (латиница, дефисы)</label><input type="text" id="plGenId" placeholder="my-smart-plugin" /></div>
-              <div class="form-row"><label>Название</label><input type="text" id="plGenName" placeholder="Мой умный плагин" /></div>
-              <div class="form-row"><label>Автор (GitHub)</label><input type="text" id="plGenAuthor" placeholder="username" /></div>
-              <div class="form-row"><label>Категория</label>
-                <select id="plGenCat">
-                  <option value="Утилиты">Утилиты</option>
-                  <option value="Алиса">Алиса</option>
-                  <option value="Умный дом">Умный дом</option>
-                  <option value="Подсветка">Подсветка</option>
-                  <option value="Медиа">Медиа</option>
-                </select>
-              </div>
-              <div class="form-row"><label>Имя инструмента Алисы (<code>a-z0-9_</code>)</label><input type="text" id="plGenTool" placeholder="plugin_my_action" /></div>
-              <div class="form-row"><label>Webhook / HTTP URL</label><input type="url" id="plGenUrl" placeholder="https://api.example.com/hook?q={{args.query}}" /></div>
-            </div>
-            <div class="form-row"><label>Описание для маркетплейса</label><input type="text" id="plGenDesc" placeholder="Что умеет ваш плагин..." /></div>
-            <div class="btn-row">
-              <button class="btn btn-sm" id="btnPlGenBuild" type="button">Сгенерировать plugin.json</button>
-              <button class="btn btn-sm" id="btnPlGenTestInstall" type="button">Протестировать на станции</button>
-              <button class="btn btn-sm" id="btnPlGenDownload" type="button">Скачать plugin.json</button>
-              <a class="btn btn-sm btn-accent" id="btnPlGenGithubIssue" target="_blank" rel="noopener" href="https://github.com/Olegu621/OPENSTATION/issues/new?template=submit-plugin.md">🚀 Выложить на GitHub</a>
-            </div>
-            <textarea id="plGenOutput" rows="7" readonly style="width:100%; margin-top:10px; font-family:monospace; font-size:0.78rem;"></textarea>
-          </div>
-          <div class="status-banner" id="plPubBanner" style="display:none; margin-top:10px;"></div>
         </div>
         <div class="wizard-footer">
-          <a class="btn btn-sm" target="_blank" rel="noopener" href="https://github.com/Olegu621/OPENSTATION/blob/main/plugins/SCHEMA.md">📘 Документация (PR / Schema)</a>
-          <button class="btn btn-sm" id="btnPlPubCloseFoot" type="button">Закрыть</button>
+          <button class="btn btn-sm" id="btnPlImportCloseFoot" type="button">Закрыть</button>
+          <button class="btn btn-accent" id="btnPlInstallJson" type="button">Установить плагин</button>
         </div>
       </div>
     </div>
@@ -1731,5 +1689,6 @@
 
   <div class="toast" id="toast"></div>
   <script src="/app.js"></script>
+  <script src="/plugins.js"></script>
 </body>
 </html>

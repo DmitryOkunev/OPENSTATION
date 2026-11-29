@@ -179,7 +179,7 @@ internal class MiscRepairDialogHelper(
         root.addView(row)
 
         root.addView(TextView(activity).apply {
-            text = "⚠ После подтверждения раздел misc будет перезаписан и станция немедленно перезагрузится."
+            SpriteIcons.setBadge(this, R.drawable.ic_sp_warn, "После подтверждения раздел misc будет перезаписан и станция немедленно перезагрузится.", 15, 6)
             setTextColor(Color.parseColor("#FCA5A5"))
             textSize = 12f
             setPadding(0, dp(12), 0, dp(4))
@@ -207,8 +207,10 @@ internal class MiscRepairDialogHelper(
         }.apply {
             (layoutParams as LinearLayout.LayoutParams).marginEnd = dp(10)
         }
-        btnFlash = makeActionButton("⚡ Прошить и перезагрузить", accent = true) {
+        btnFlash = makeActionButton("Прошить и перезагрузить", accent = true) {
             confirmFlashSelected()
+        }.apply {
+            SpriteIcons.setStart(this, R.drawable.ic_sp_bolt, 15, 6)
         }
         footer.addView(btnDismiss)
         footer.addView(btnFlash)
@@ -351,7 +353,7 @@ internal class MiscRepairDialogHelper(
         btnFlash?.isEnabled = false
         btnDismiss?.isEnabled = false
         tvStatus?.setTextColor(Color.parseColor("#FDE68A"))
-        tvStatus?.text = "⏳ Прошивка misc (${revLabel(selectedRev)}) и перезагрузка..."
+        tvStatus?.let { SpriteIcons.setBadge(it, R.drawable.ic_sp_hourglass, "Прошивка misc (${revLabel(selectedRev)}) и перезагрузка...", 15, 6) }
 
         thread(isDaemon = true) {
             var ok = false
@@ -387,13 +389,13 @@ internal class MiscRepairDialogHelper(
             handler.post {
                 if (ok) {
                     tvStatus?.setTextColor(Color.parseColor("#6EE7B7"))
-                    tvStatus?.text = "✓ misc прошит (${revLabel(selectedRev)}). Станция перезагружается..."
+                    tvStatus?.let { SpriteIcons.setBadge(it, R.drawable.ic_sp_check, "misc прошит (${revLabel(selectedRev)}). Станция перезагружается...", 15, 6) }
                 } else {
                     flashing = false
                     btnFlash?.isEnabled = true
                     btnDismiss?.isEnabled = true
                     tvStatus?.setTextColor(Color.parseColor("#FCA5A5"))
-                    tvStatus?.text = "✗ Ошибка прошивки: $err"
+                    tvStatus?.let { SpriteIcons.setBadge(it, R.drawable.ic_sp_cross, "Ошибка прошивки: $err", 15, 6) }
                 }
             }
         }

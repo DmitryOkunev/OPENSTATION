@@ -1,0 +1,733 @@
+#include "system/station_helpers.hpp"
+
+#include "assistant/proxy_selector.hpp"
+#include "assistant/tls_ws_client.hpp"
+#include "net/http_client.hpp"
+#include "utils/logger.hpp"
+
+#include <algorithm>
+#include <arpa/inet.h>
+#include <cctype>
+#include <cerrno>
+#include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <fcntl.h>
+#include <mutex>
+#include <netinet/in.h>
+#include <poll.h>
+#include <signal.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/wait.h>
+#include <thread>
+#include <unistd.h>
+
+namespace openstation {
+
+std::atomic<bool> g_stop{false};
+
+void on_signal(int) {
+    g_stop.store(true);
+}
+
+bool is_udp_port_bound(int port) {
+    char needle[16];
+    snprintf(needle, sizeof(needle), ":%04X ", static_cast<unsigned int>(port) & 0xFFFF);
+    const char* files[] = {"/proc/net/udp", "/proc/net/udp6"};
+    for (const char* path : files) {
+        FILE* f = fopen(path, "r");
+        if (!f) continue;
+        char line[512];
+        if (fgets(line, sizeof(line), f)) {
+            while (fgets(line, sizeof(line), f)) {
+                if (strstr(line, needle) != nullptr) {
+                    fclose(f);
+                    return true;
+                }
+            }
+        }
+        fclose(f);
+    }
+    return false;
+}
+
+bool send_udp_json(int port, const std::string& payload) {
+    static std::mutex s_mu;
+    static int s_fd = -1;
+    std::lock_guard<std::mutex> lk(s_mu);
+    if (s_fd < 0) {
+        s_fd = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+        if (s_fd < 0) return false;
+    }
+    struct sockaddr_in addr {};
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons(static_cast<uint16_t>(port));
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    ssize_t n = sendto(s_fd, payload.data(), payload.size(), 0,
+                       reinterpret_cast<struct sockaddr*>(&addr), sizeof(addr));
+    return n == static_cast<ssize_t>(payload.size());
+}
+
+bool ensure_launcher_service_udp(int port) {
+    if (is_udp_port_bound(port)) return true;
+    LOGI("Main", "StationAudioService UDP %d not bound yet; starting foreground service...", port);
+    spawn_detached({
+        "/system/bin/am", "start-foreground-service",
+        "-n", "com.openstation.launcher/.StationAudioService"
+    });
+    for (int i = 0; i < 30 && !g_stop.load(); ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(80));
+        if (is_udp_port_bound(port)) {
+            LOGI("Main", "StationAudioService UDP %d ready after %d ms", port, (i + 1) * 80);
+            return true;
+        }
+    }
+    LOGW("Main", "Timed out waiting for StationAudioService UDP %d", port);
+    return is_udp_port_bound(port);
+}
+
+json::Value MusicPlaybackState::to_json() const {
+    using json::Value;
+    Value o = Value::make_obj();
+    o["playing"] = Value::make_bool(playing);
+    o["paused"] = Value::make_bool(paused);
+    o["buffering"] = Value::make_bool(buffering);
+    o["ducked"] = Value::make_bool(ducked);
+    o["sourceType"] = Value::make_str(source);
+    o["sourceLabel"] = Value::make_str(source_label);
+    o["waveMood"] = Value::make_str(wave_mood);
+    o["quality"] = Value::make_str(quality);
+    o["codecLabel"] = Value::make_str(codec_label);
+    o["trackId"] = Value::make_str(track_id);
+    o["title"] = Value::make_str(title);
+    o["artist"] = Value::make_str(artist);
+    o["album"] = Value::make_str(album);
+    o["coverUrl"] = Value::make_str(cover_url);
+    o["durationMs"] = Value::make_int(duration_ms);
+    o["positionMs"] = Value::make_int(position_ms);
+    o["liked"] = Value::make_bool(liked);
+    o["hasAuth"] = Value::make_bool(has_auth);
+    o["userLogin"] = Value::make_str(user_login);
+    o["hasPlus"] = Value::make_bool(has_plus);
+    o["error"] = Value::make_str(error);
+    o["seq"] = Value::make_int(static_cast<int64_t>(seq));
+    o["updatedMs"] = Value::make_int(updated_ms);
+    return o;
+}
+
+void MusicPlaybackState::update_from_json(const json::Value& v, int64_t now_ms) {
+    if (const auto* p = v.get("playing")) playing = p->as_bool(playing);
+    if (const auto* p = v.get("paused")) paused = p->as_bool(paused);
+    if (const auto* p = v.get("buffering")) buffering = p->as_bool(buffering);
+    if (const auto* p = v.get("ducked")) ducked = p->as_bool(ducked);
+    if (const auto* p = v.get("sourceType"); p && p->is_str()) source = p->as_str();
+    if (const auto* p = v.get("sourceLabel"); p && p->is_str()) source_label = p->as_str();
+    if (const auto* p = v.get("waveMood"); p && p->is_str()) wave_mood = p->as_str();
+    if (const auto* p = v.get("quality"); p && p->is_str()) quality = p->as_str();
+    if (const auto* p = v.get("codecLabel"); p && p->is_str()) codec_label = p->as_str();
+    if (const auto* p = v.get("trackId"); p && p->is_str()) track_id = p->as_str();
+    if (const auto* p = v.get("title"); p && p->is_str()) title = p->as_str();
+    if (const auto* p = v.get("artist"); p && p->is_str()) artist = p->as_str();
+    if (const auto* p = v.get("album"); p && p->is_str()) album = p->as_str();
+    if (const auto* p = v.get("coverUrl"); p && p->is_str()) cover_url = p->as_str();
+    if (const auto* p = v.get("durationMs"); p && p->is_num()) duration_ms = p->as_i64(duration_ms);
+    if (const auto* p = v.get("positionMs"); p && p->is_num()) position_ms = p->as_i64(position_ms);
+    if (const auto* p = v.get("liked")) liked = p->as_bool(liked);
+    if (const auto* p = v.get("hasAuth")) has_auth = p->as_bool(has_auth);
+    if (const auto* p = v.get("userLogin"); p && p->is_str()) user_login = p->as_str();
+    if (const auto* p = v.get("hasPlus")) has_plus = p->as_bool(has_plus);
+    if (const auto* p = v.get("error"); p && p->is_str()) error = p->as_str();
+    ++seq;
+    updated_ms = now_ms;
+}
+
+bool write_cec_hex(const std::string& bytes_hex) {
+    FILE* f = fopen("/sys/class/cec/cmd", "w");
+    if (!f) return false;
+    bool ok = (fprintf(f, "%s", bytes_hex.c_str()) >= 0);
+    if (fflush(f) != 0) ok = false;
+    if (fclose(f) != 0) ok = false;
+    return ok;
+}
+
+bool is_valid_output_route(const std::string& r) {
+    return r == "auto" || r == "speakers" || r == "headphones" || r == "both" || r == "hdmi";
+}
+
+bool is_valid_ring_mode(const std::string& m) {
+    return m == "off" || m == "solid" || m == "breathe" || m == "spinner" ||
+           m == "rainbow" || m == "music" || m == "voice" || m == "spectrum";
+}
+
+bool is_valid_screen_mode(const std::string& m) {
+    return m == "off" || m == "clock" || m == "text" || m == "spectrum" || m == "snake";
+}
+
+bool contains_case_insensitive(const std::string& hay, const std::string& needle) {
+    if (needle.empty()) return false;
+    auto it = std::search(hay.begin(), hay.end(), needle.begin(), needle.end(),
+                          [](char a, char b) {
+                              return std::tolower(static_cast<unsigned char>(a)) ==
+                                     std::tolower(static_cast<unsigned char>(b));
+                          });
+    return it != hay.end();
+}
+
+bool is_valid_package_name(const std::string& pkg) {
+    if (pkg.empty() || pkg.size() > 128) return false;
+    if (pkg.front() == '.' || pkg.back() == '.' || pkg.find('.') == std::string::npos ||
+        pkg.find("..") != std::string::npos) {
+        return false;
+    }
+    for (unsigned char c : pkg) {
+        if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+              (c >= '0' && c <= '9') || c == '.' || c == '_')) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool spawn_detached(const std::vector<std::string>& args) {
+    if (args.empty()) return false;
+    pid_t pid = fork();
+    if (pid < 0) return false;
+    if (pid == 0) {
+        pid_t pid2 = fork();
+        if (pid2 == 0) {
+            setsid();
+            int nullfd = open("/dev/null", O_RDWR);
+            if (nullfd >= 0) {
+                dup2(nullfd, STDIN_FILENO);
+                dup2(nullfd, STDOUT_FILENO);
+                dup2(nullfd, STDERR_FILENO);
+                if (nullfd > 2) ::close(nullfd);
+            }
+            for (int fd = 3; fd < 1024; ++fd) ::close(fd);
+            std::vector<char*> c_args;
+            c_args.reserve(args.size() + 1);
+            for (const auto& s : args) c_args.push_back(const_cast<char*>(s.c_str()));
+            c_args.push_back(nullptr);
+            execvp(c_args[0], c_args.data());
+            _exit(127);
+        }
+        _exit(0);
+    }
+    int st = 0;
+    while (waitpid(pid, &st, 0) < 0 && errno == EINTR) {}
+    return true;
+}
+
+bool file_exists_plain(const char* path) {
+    struct stat st {};
+    return ::stat(path, &st) == 0;
+}
+
+bool write_text_file_atomic(const char* path, const std::string& content) {
+    std::string tmp = std::string(path) + ".tmp." + std::to_string(static_cast<long>(getpid()));
+    int fd = ::open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+    if (fd < 0) return false;
+    size_t off = 0;
+    bool ok = true;
+    while (off < content.size()) {
+        ssize_t n = ::write(fd, content.data() + off, content.size() - off);
+        if (n <= 0) {
+            if (n < 0 && errno == EINTR) continue;
+            ok = false;
+            break;
+        }
+        off += static_cast<size_t>(n);
+    }
+    if (ok && ::fsync(fd) != 0) ok = false;
+    if (::close(fd) != 0) ok = false;
+    if (!ok || ::rename(tmp.c_str(), path) != 0) {
+        ::unlink(tmp.c_str());
+        return false;
+    }
+    ::chmod(path, 0644);
+    return true;
+}
+
+bool schedule_daemon_restart(int delay_ms) {
+    int clamped_ms = std::clamp(delay_ms, 200, 15000);
+    double delay_sec = static_cast<double>(clamped_ms) / 1000.0;
+    long pid_l = static_cast<long>(getpid());
+    char sh_cmd[640];
+    snprintf(sh_cmd, sizeof(sh_cmd),
+             "sleep %.2f; kill -TERM %ld 2>/dev/null; "
+             "i=0; while kill -0 %ld 2>/dev/null && [ $i -lt 30 ]; do sleep 0.2; i=$((i+1)); done; "
+             "kill -KILL %ld 2>/dev/null; killall -9 openstationd 2>/dev/null || true; sleep 0.3; "
+             "LD_LIBRARY_PATH=/data/local/openstation/lib:/vendor/lib64:/system/lib64 "
+             "/data/local/openstation/openstationd --daemon </dev/null >/data/local/openstation/boot.log 2>&1",
+             delay_sec, pid_l, pid_l, pid_l);
+    return spawn_detached({"/system/bin/sh", "-c", sh_cmd});
+}
+
+std::string normalize_cec_action(const std::string& raw) {
+    if (raw == "wakeup") return "wake";
+    if (raw == "volume_up") return "vol_up";
+    if (raw == "volume_down") return "vol_down";
+    return raw;
+}
+
+void exec_hdmi_cec_action(const std::string& raw_act) {
+    std::string act = normalize_cec_action(raw_act);
+    unsigned int la = 4;
+    if (FILE* f = fopen("/sys/class/cec/log_addr", "r")) {
+        unsigned int v = 4;
+        if (fscanf(f, "%x", &v) == 1 && v < 15) la = v;
+        fclose(f);
+    }
+    unsigned int p0 = 0x10, p1 = 0x00;
+    if (FILE* f = fopen("/sys/class/cec/physical_addr", "r")) {
+        unsigned int pa = 0x1000;
+        if (fscanf(f, "%x", &pa) == 1) {
+            p0 = (pa >> 8) & 0xFF;
+            p1 = pa & 0xFF;
+        }
+        fclose(f);
+    }
+    char cmd[48];
+    if (act == "wake") {
+        snprintf(cmd, sizeof(cmd), "%X0 04", la);
+        write_cec_hex(cmd);
+        usleep(80000);
+        snprintf(cmd, sizeof(cmd), "%XF 82 %02X %02X", la, p0, p1);
+        write_cec_hex(cmd);
+    } else if (act == "standby") {
+        snprintf(cmd, sizeof(cmd), "%X0 36", la);
+        write_cec_hex(cmd);
+    } else if (act == "vol_up" || act == "vol_down" || act == "mute") {
+        unsigned int key = (act == "vol_up") ? 0x41 : ((act == "vol_down") ? 0x42 : 0x43);
+        snprintf(cmd, sizeof(cmd), "%X0 44 %02X", la, key);
+        write_cec_hex(cmd);
+        usleep(40000);
+        snprintf(cmd, sizeof(cmd), "%X0 45", la);
+        write_cec_hex(cmd);
+    }
+}
+
+std::string get_query_param(const std::string& query, const std::string& key) {
+    size_t pos = 0;
+    while (pos < query.size()) {
+        size_t amp = query.find('&', pos);
+        if (amp == std::string::npos) amp = query.size();
+        size_t eq = query.find('=', pos);
+        if (eq != std::string::npos && eq < amp && query.substr(pos, eq - pos) == key) {
+            return query.substr(eq + 1, amp - eq - 1);
+        }
+        pos = amp + 1;
+    }
+    return "";
+}
+
+bool is_valid_eq_preset(const std::string& p) {
+    return p == "balanced" || p == "flat" || p == "bass_boost" || p == "vocal" ||
+           p == "night" || p == "rock" || p == "electronic" || p == "custom";
+}
+
+bool is_valid_clock_style(const std::string& s) {
+    return s == "classic" || s == "minimal" || s == "bold" || s == "seconds" ||
+           s == "binary" || s == "neon" || s == "retro" || s == "matrix" ||
+           s == "yandex1" || s == "yandex2" || s == "yandex3";
+}
+
+bool is_valid_visualizer_style(const std::string& s) {
+    return s == "pulse_bars" || s == "beat_wave" || s == "bass_nova" ||
+           s == "mirror_meter" || s == "spark_burst" || s == "vu_plasma" ||
+           s == "track_title" || s == "stock_wave" || s == "stock_pads" ||
+           s == "stock_bricks" || s == "stock_fluid";
+}
+
+std::string url_decode_str(const std::string& s) {
+    std::string out;
+    out.reserve(s.size());
+    auto hex_val = [](char c) -> int {
+        if (c >= '0' && c <= '9') return c - '0';
+        if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+        if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+        return -1;
+    };
+    for (size_t i = 0; i < s.size(); ++i) {
+        if (s[i] == '+') {
+            out.push_back(' ');
+        } else if (s[i] == '%' && i + 2 < s.size()) {
+            int hi = hex_val(s[i + 1]);
+            int lo = hex_val(s[i + 2]);
+            if (hi >= 0 && lo >= 0) {
+                out.push_back(static_cast<char>((hi << 4) | lo));
+                i += 2;
+                continue;
+            }
+            out.push_back(s[i]);
+        } else {
+            out.push_back(s[i]);
+        }
+    }
+    return out;
+}
+
+std::string normalize_voice_name(const std::string& raw, const std::string& current_voice) {
+    static const char* kAllVoices[] = {"Aoede", "Kore", "Leda", "Zephyr", "Puck", "Charon", "Fenrir", "Orus"};
+    static const char* kFemaleVoices[] = {"Aoede", "Kore", "Leda", "Zephyr"};
+    static const char* kMaleVoices[] = {"Charon", "Fenrir", "Puck", "Orus"};
+
+    std::string low;
+    low.reserve(raw.size());
+    for (unsigned char ch : raw) {
+        if (ch < 128) low.push_back(static_cast<char>(std::tolower(ch)));
+        else low.push_back(static_cast<char>(ch));
+    }
+    for (const char* v : kAllVoices) {
+        std::string lv;
+        for (const char* p = v; *p; ++p) lv.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(*p))));
+        if (low.find(lv) != std::string::npos) return v;
+    }
+    if (low.find("нежный") != std::string::npos || low.find("мягк") != std::string::npos ||
+        low.find("kore") != std::string::npos) return "Kore";
+    if (low.find("тепл") != std::string::npos || low.find("тёпл") != std::string::npos) return "Aoede";
+    if (low.find("выраз") != std::string::npos) return "Leda";
+    if (low.find("ярк") != std::string::npos || low.find("бодр") != std::string::npos) return "Zephyr";
+    if (low.find("глубок") != std::string::npos || low.find("спокой") != std::string::npos ||
+        low.find("низк") != std::string::npos) return "Charon";
+    if (low.find("энерг") != std::string::npos) return "Fenrir";
+    if (low.find("дружел") != std::string::npos) return "Puck";
+    if (low.find("уверен") != std::string::npos) return "Orus";
+
+    if (low.find("муж") != std::string::npos || low.find("male") != std::string::npos ||
+        low.find("парен") != std::string::npos || low.find("парн") != std::string::npos) {
+        for (const char* v : kMaleVoices) {
+            if (current_voice != v) return v;
+        }
+        return "Charon";
+    }
+    if (low.find("жен") != std::string::npos || low.find("female") != std::string::npos ||
+        low.find("девуш") != std::string::npos) {
+        for (const char* v : kFemaleVoices) {
+            if (current_voice != v) return v;
+        }
+        return "Aoede";
+    }
+    for (size_t i = 0; i < sizeof(kAllVoices) / sizeof(kAllVoices[0]); ++i) {
+        if (current_voice == kAllVoices[i]) {
+            return kAllVoices[(i + 1) % (sizeof(kAllVoices) / sizeof(kAllVoices[0]))];
+        }
+    }
+    return "Aoede";
+}
+
+size_t find_nearest_eq_band(int freq_hz) {
+    static constexpr int kCenters[10] = {31, 62, 125, 250, 500, 1000, 2000, 4000, 8000, 16000};
+    size_t best_idx = 0;
+    double best_dist = 1e9;
+    double lf = std::log2(static_cast<double>(std::max(10, freq_hz)));
+    for (size_t i = 0; i < 10; ++i) {
+        double d = std::abs(lf - std::log2(static_cast<double>(kCenters[i])));
+        if (d < best_dist) {
+            best_dist = d;
+            best_idx = i;
+        }
+    }
+    return best_idx;
+}
+
+void parse_hex_rgb(const std::string& hex, uint8_t& r, uint8_t& g, uint8_t& b) {
+    r = 0; g = 220; b = 255;
+    std::string s = hex;
+    if (!s.empty() && s[0] == '#') s.erase(s.begin());
+    if (s.size() == 6) {
+        char* end = nullptr;
+        unsigned long v = std::strtoul(s.c_str(), &end, 16);
+        if (end && *end == '\0') {
+            r = static_cast<uint8_t>((v >> 16) & 0xFF);
+            g = static_cast<uint8_t>((v >> 8) & 0xFF);
+            b = static_cast<uint8_t>(v & 0xFF);
+        }
+    }
+}
+
+void dispatch_remote_text(const std::string& txt) {
+    static std::atomic<uint64_t> text_seq{1};
+    std::string seq = std::to_string(static_cast<long>(getpid())) + "_" + std::to_string(text_seq.fetch_add(1));
+    json::Value payload = json::Value::make_obj();
+    payload["cmd"] = json::Value::make_str("text");
+    payload["seq"] = json::Value::make_str(seq);
+    payload["text"] = json::Value::make_str(txt);
+    send_udp_json(8085, payload.dump(-1));
+}
+
+std::string read_first_line(const char* path) {
+    FILE* f = fopen(path, "r");
+    if (!f) return "";
+    char buf[256] = {};
+    std::string out;
+    if (fgets(buf, sizeof(buf), f)) {
+        out = buf;
+        while (!out.empty() && (out.back() == '\n' || out.back() == '\r' || out.back() == ' ')) {
+            out.pop_back();
+        }
+    }
+    fclose(f);
+    return out;
+}
+
+ShellResult run_argv_with_timeout(const std::vector<std::string>& args, int timeout_sec, size_t max_bytes) {
+    ShellResult sr;
+    if (args.empty()) {
+        sr.output = "empty argv";
+        return sr;
+    }
+    int pipefd[2] = {-1, -1};
+    if (pipe2(pipefd, O_CLOEXEC) != 0) {
+        sr.output = std::string("pipe() failed: ") + strerror(errno);
+        return sr;
+    }
+
+    pid_t pid = fork();
+    if (pid < 0) {
+        sr.output = std::string("fork() failed: ") + strerror(errno);
+        ::close(pipefd[0]);
+        ::close(pipefd[1]);
+        return sr;
+    }
+
+    if (pid == 0) {
+        setpgid(0, 0);
+        int devnull = open("/dev/null", O_RDONLY);
+        if (devnull >= 0) {
+            dup2(devnull, STDIN_FILENO);
+            if (devnull > 2) ::close(devnull);
+        }
+        dup2(pipefd[1], STDOUT_FILENO);
+        dup2(pipefd[1], STDERR_FILENO);
+        ::close(pipefd[0]);
+        ::close(pipefd[1]);
+        for (int fd = 3; fd < 1024; ++fd) ::close(fd);
+        std::vector<char*> c_args;
+        c_args.reserve(args.size() + 1);
+        for (const auto& s : args) c_args.push_back(const_cast<char*>(s.c_str()));
+        c_args.push_back(nullptr);
+        execvp(c_args[0], c_args.data());
+        _exit(127);
+    }
+
+    ::close(pipefd[1]);
+    int fl = fcntl(pipefd[0], F_GETFL, 0);
+    if (fl >= 0) fcntl(pipefd[0], F_SETFL, fl | O_NONBLOCK);
+
+    int tsec = std::clamp(timeout_sec, 1, 120);
+    auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(tsec);
+    std::string raw;
+    raw.reserve(4096);
+    bool truncated = false;
+    const size_t capture_cap = max_bytes * 2;
+    char buf[2048];
+    while (!g_stop.load()) {
+        auto left = std::chrono::duration_cast<std::chrono::milliseconds>(
+                        deadline - std::chrono::steady_clock::now())
+                        .count();
+        if (left <= 0) {
+            sr.timed_out = true;
+            break;
+        }
+        struct pollfd pfd {};
+        pfd.fd = pipefd[0];
+        pfd.events = POLLIN;
+        int pr = poll(&pfd, 1, static_cast<int>(std::min<int64_t>(left, 150)));
+        if (pr > 0) {
+            ssize_t n = read(pipefd[0], buf, sizeof(buf));
+            if (n > 0) {
+                if (raw.size() < capture_cap) {
+                    size_t take = std::min(static_cast<size_t>(n), capture_cap - raw.size());
+                    raw.append(buf, take);
+                    if (take < static_cast<size_t>(n)) truncated = true;
+                } else {
+                    truncated = true;
+                }
+                continue;
+            }
+            if (n == 0) break;
+            if (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) break;
+        } else if (pr < 0 && errno != EINTR) {
+            break;
+        }
+    }
+
+    ::close(pipefd[0]);
+
+    int st = 0;
+    pid_t wp = waitpid(pid, &st, sr.timed_out || g_stop.load() ? WNOHANG : 0);
+    if (wp == 0) {
+        kill(-pid, SIGKILL);
+        kill(pid, SIGKILL);
+        while (waitpid(pid, &st, 0) < 0 && errno == EINTR) {}
+        sr.timed_out = true;
+    } else if (wp > 0) {
+        if (WIFEXITED(st)) sr.exit_code = WEXITSTATUS(st);
+        else if (WIFSIGNALED(st)) sr.exit_code = 128 + WTERMSIG(st);
+    }
+
+    sr.output = ensure_utf8_and_truncate(raw, max_bytes);
+    if (truncated) sr.output += "\n...[truncated]";
+    return sr;
+}
+
+ShellResult run_shell_with_timeout(const std::string& command, int timeout_sec, size_t max_bytes) {
+    return run_argv_with_timeout({"/system/bin/sh", "-c", command}, std::clamp(timeout_sec, 1, 30), max_bytes);
+}
+
+std::string run_cmd_capture(const char* cmd) {
+    if (!cmd || !*cmd) return {};
+    return run_shell_with_timeout(cmd, 8, 65536).output;
+}
+
+std::string trim_ws_copy(const std::string& s) {
+    size_t b = 0;
+    while (b < s.size() && (s[b] == ' ' || s[b] == '\t' || s[b] == '\r' || s[b] == '\n')) ++b;
+    size_t e = s.size();
+    while (e > b && (s[e - 1] == ' ' || s[e - 1] == '\t' || s[e - 1] == '\r' || s[e - 1] == '\n')) --e;
+    return s.substr(b, e - b);
+}
+
+bool is_valid_dns_host(const std::string& host) {
+    if (host.empty() || host.size() > 128) return false;
+    for (unsigned char c : host) {
+        if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+              (c >= '0' && c <= '9') || c == '.' || c == '-')) {
+            return false;
+        }
+    }
+    return true;
+}
+
+json::Value probe_gemini_live_json(const std::string& api_key_in,
+                                   const std::string& model_in,
+                                   const std::string& proxy_host_in) {
+    using json::Value;
+
+    std::string key = trim_ws_copy(api_key_in);
+    std::string model = trim_ws_copy(model_in);
+    if (model.empty()) model = "gemini-3.8-live";
+    if (model.rfind("models/", 0) != 0) model = "models/" + model;
+    std::string proxy_host = trim_ws_copy(proxy_host_in);
+
+    Value res = Value::make_obj();
+    if (key.empty()) {
+        res["ok"] = Value::make_bool(false);
+        res["via"] = Value::make_str("");
+        res["latencyMs"] = Value::make_int(0);
+        res["code"] = Value::make_int(0);
+        res["error"] = Value::make_str("Укажите Gemini API Key");
+        return res;
+    }
+
+    ensure_sntp_time(1500);
+
+    std::string path = "/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent?key=" + key;
+    Value gen_cfg = Value::make_obj();
+    Value mods = Value::make_arr();
+    mods.push(Value::make_str("AUDIO"));
+    gen_cfg["responseModalities"] = std::move(mods);
+    Value setup_inner = Value::make_obj();
+    setup_inner["model"] = Value::make_str(model);
+    setup_inner["generationConfig"] = std::move(gen_cfg);
+    Value setup_msg = Value::make_obj();
+    setup_msg["setup"] = std::move(setup_inner);
+    std::string setup_payload = setup_msg.dump(-1);
+
+    std::vector<std::string> targets;
+    targets.push_back("");
+    if (!proxy_host.empty()) targets.push_back(proxy_host);
+
+    std::string last_err;
+    std::string last_via = "direct";
+    int last_code = 0;
+    int64_t last_ms = 0;
+
+    for (size_t idx = 0; idx < targets.size(); ++idx) {
+        const std::string& host_override = targets[idx];
+        last_via = host_override.empty() ? "direct" : host_override;
+        auto t0 = std::chrono::steady_clock::now();
+
+        TlsWsClient ws;
+        std::string err;
+        bool connected = host_override.empty()
+            ? ws.connect("generativelanguage.googleapis.com", 443, path,
+                         "/data/local/openstation/cacert.pem", err, 5500)
+            : connect_best_proxy(ws, host_override, path, "/data/local/openstation/cacert.pem", err, 5500);
+        if (!connected) {
+            last_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                          std::chrono::steady_clock::now() - t0).count();
+            last_err = err.empty() ? "TLS connect failed" : err;
+            last_code = 0;
+            continue;
+        }
+        if (!ws.send_text(setup_payload)) {
+            ws.close();
+            last_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                          std::chrono::steady_clock::now() - t0).count();
+            last_err = "Failed to send Gemini setup";
+            last_code = 0;
+            continue;
+        }
+        WsFrame fr;
+        std::string rerr;
+        WsRecvStatus st = ws.recv_frame(fr, 5000, rerr);
+        ws.close();
+        last_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                      std::chrono::steady_clock::now() - t0).count();
+
+        if (st == WsRecvStatus::Frame) {
+            Value j;
+            if (json::Parser::parse(fr.payload, j) && j.is_obj()) {
+                if (const auto* eo = j.get("error"); eo && eo->is_obj()) {
+                    const auto* msgp = eo->get("message");
+                    last_err = (msgp && msgp->is_str()) ? msgp->as_str() : "Gemini API error";
+                    last_code = 400;
+                    std::string low = last_err;
+                    for (char& c : low) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+                    if (low.find("location") != std::string::npos ||
+                        low.find("region") != std::string::npos ||
+                        low.find("country") != std::string::npos) {
+                        continue;
+                    }
+                    break;
+                }
+            }
+            res["ok"] = Value::make_bool(true);
+            res["via"] = Value::make_str(last_via);
+            res["latencyMs"] = Value::make_int(last_ms);
+            res["code"] = Value::make_int(0);
+            res["error"] = Value::make_str("");
+            return res;
+        } else if (st == WsRecvStatus::Closed) {
+            last_code = static_cast<int>(fr.close_code);
+            std::string reason = fr.payload.size() > 2 ? fr.payload.substr(2) : rerr;
+            last_err = reason.empty() ? ("WebSocket closed (" + std::to_string(last_code) + ")") : reason;
+            std::string low = last_err;
+            for (char& c : low) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+            bool geo = (last_code == 1007) ||
+                       (low.find("location") != std::string::npos) ||
+                       (low.find("country") != std::string::npos) ||
+                       (low.find("region") != std::string::npos);
+            if (!geo) {
+                break;
+            }
+        } else {
+            last_code = 0;
+            last_err = rerr.empty() ? "Timeout waiting for Gemini setupComplete" : rerr;
+        }
+    }
+
+    res["ok"] = Value::make_bool(false);
+    res["via"] = Value::make_str(last_via);
+    res["latencyMs"] = Value::make_int(last_ms);
+    res["code"] = Value::make_int(last_code);
+    res["error"] = Value::make_str(last_err);
+    return res;
+}
+
+} // namespace openstation
