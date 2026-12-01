@@ -1,7 +1,11 @@
 #include "hw/alsa_card_discovery.hpp"
 
 #include <cassert>
+#include <cstdio>
+#include <cstdlib>
 #include <string>
+#include <sys/stat.h>
+#include <unistd.h>
 
 int main() {
     using namespace openstation::hw;
@@ -93,6 +97,41 @@ int main() {
         assert(parse_i2c_audio_codec_tag("i2c:es7210_2ch") == "es7210");
         assert(parse_i2c_audio_codec_tag("i2c:ltr308").empty());
     }
+
+    // 6. sysfs I2C codec scan differentiates bound drivers from unbound DTB nodes
+#if !defined(_WIN32)
+    {
+        const char* base_tmp = (::access("/tmp", W_OK | X_OK) == 0) ? "/tmp" : "/data/local/tmp";
+        std::string tmpl_str = std::string(base_tmp) + "/os_i2c_test_XXXXXX";
+        std::string tmpl_buf = tmpl_str;
+        char* root = ::mkdtemp(&tmpl_buf[0]);
+        assert(root != nullptr);
+        std::string rdir(root);
+        std::string d_bound = rdir + "/2-002a";
+        std::string d_unbound = rdir + "/0-0008";
+        assert(::mkdir(d_bound.c_str(), 0755) == 0);
+        assert(::mkdir(d_unbound.c_str(), 0755) == 0);
+        if (FILE* f = std::fopen((d_bound + "/modalias").c_str(), "wb")) {
+            std::fputs("i2c:sy6045s\n", f);
+            std::fclose(f);
+        }
+        if (FILE* f = std::fopen((d_unbound + "/modalias").c_str(), "wb")) {
+            std::fputs("i2c:es8156\n", f);
+            std::fclose(f);
+        }
+        assert(::symlink("/sys/bus/i2c/drivers/sy6045s", (d_bound + "/driver").c_str()) == 0);
+
+        const std::string got = scan_sysfs_i2c_audio_codecs(rdir.c_str());
+        assert(got == "0-0008:es8156(no-drv),2-002a:sy6045s");
+
+        ::unlink((d_bound + "/driver").c_str());
+        ::unlink((d_bound + "/modalias").c_str());
+        ::unlink((d_unbound + "/modalias").c_str());
+        ::rmdir(d_bound.c_str());
+        ::rmdir(d_unbound.c_str());
+        ::rmdir(rdir.c_str());
+    }
+#endif
 
     return 0;
 }

@@ -8,6 +8,7 @@
 #include <optional>
 #include <sstream>
 #include <string>
+#include <sys/stat.h>
 #include <unistd.h>
 #include <vector>
 
@@ -358,15 +359,18 @@ inline std::string scan_sysfs_i2c_audio_codecs(const char* i2c_dir = "/sys/bus/i
     std::vector<std::string> found;
     while (struct dirent* ent = ::readdir(dir)) {
         if (ent->d_name[0] == '.') continue;
-        std::string mod_path = std::string(i2c_dir) + "/" + ent->d_name + "/modalias";
+        std::string dev_dir = std::string(i2c_dir) + "/" + ent->d_name;
+        std::string mod_path = dev_dir + "/modalias";
         std::string modalias = ascii_trim(read_text_bounded(mod_path.c_str(), 256));
         if (modalias.empty()) {
-            std::string name_path = std::string(i2c_dir) + "/" + ent->d_name + "/name";
+            std::string name_path = dev_dir + "/name";
             modalias = ascii_trim(read_text_bounded(name_path.c_str(), 256));
         }
         std::string tag = parse_i2c_audio_codec_tag(modalias);
         if (!tag.empty()) {
-            std::string entry = std::string(ent->d_name) + ":" + tag;
+            struct stat drv_st {};
+            const bool bound = (::lstat((dev_dir + "/driver").c_str(), &drv_st) == 0);
+            std::string entry = std::string(ent->d_name) + ":" + tag + (bound ? "" : "(no-drv)");
             if (std::find(found.begin(), found.end(), entry) == found.end()) {
                 found.push_back(std::move(entry));
             }

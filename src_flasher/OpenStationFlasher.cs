@@ -19,8 +19,8 @@ using System.Windows.Media;
 [assembly: AssemblyTitle("OpenStation Max Installer")]
 [assembly: AssemblyDescription("One-Click Installer powered by yasta_flasher engine")]
 [assembly: AssemblyProduct("OpenStation Max")]
-[assembly: AssemblyVersion("1.6.47.0")]
-[assembly: AssemblyFileVersion("1.6.47.0")]
+[assembly: AssemblyVersion("1.6.48.0")]
+[assembly: AssemblyFileVersion("1.6.48.0")]
 
 namespace OpenStationFlasher
 {
@@ -94,7 +94,7 @@ namespace OpenStationFlasher
                 }
             }
             catch { }
-            return "v1.6.47";
+            return "v1.6.48";
         }
         private const string GITHUB_LATEST_API = "https://api.github.com/repos/Olegu621/OPENSTATION/releases/latest";
 
@@ -441,7 +441,7 @@ namespace OpenStationFlasher
             revGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
             revGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
 
-            _revCard0008 = CreateRevisionOption("YNDX-0008 / 00052", "Intel Wi-Fi/BT · misc.img", "0008");
+            _revCard0008 = CreateRevisionOption("YNDX-00052 / 0008*", "SY6045 Intel · НЕ для ранних 0008 TI", "0008");
             _revCard0008.Margin = new Thickness(0, 0, 5, 0);
             Grid.SetColumn(_revCard0008, 0);
             revGrid.Children.Add(_revCard0008);
@@ -451,7 +451,7 @@ namespace OpenStationFlasher
             Grid.SetColumn(_revCard00053, 1);
             revGrid.Children.Add(_revCard00053);
 
-            _revCardAuto = CreateRevisionOption("Не знаю / Авто", "Не менять misc · автофикс", "auto");
+            _revCardAuto = CreateRevisionOption("Авто (рекомендуется)", "Не менять misc · безопасно для 0008 TI", "auto");
             _revCardAuto.Margin = new Thickness(5, 0, 0, 0);
             Grid.SetColumn(_revCardAuto, 2);
             revGrid.Children.Add(_revCardAuto);
@@ -1211,10 +1211,10 @@ namespace OpenStationFlasher
             string selectedRev = "auto";
             Dispatcher.Invoke(() => selectedRev = _selectedRevision);
             string revSummary = selectedRev == "0008"
-                ? "YNDX-0008 / 00052 (Intel -> запись misc.img)"
+                ? "YNDX-00052 / 0008 (SY6045S Intel -> запись misc.img; НЕ выбирайте для ранних YNDX-0008 TI!)"
                 : (selectedRev == "00053"
                     ? "YNDX-00053 (Realtek/Unisoc -> запись misc_00053.img)"
-                    : "Не выбрана / Авто (раздел misc не перезаписывается)");
+                    : "Авто (раздел misc не перезаписывается — безопасно для всех ревизий)");
             bool proceed = false;
             Dispatcher.Invoke(() =>
             {

@@ -15,6 +15,7 @@
 #include "hw/misc_repair.hpp"
 #include "hw/uinput_keys.hpp"
 #include "net/adb_manager.hpp"
+#include "net/ha_client.hpp"
 #include "net/http_client.hpp"
 #include "net/mdns_responder.hpp"
 #include "net/media_receivers.hpp"
@@ -64,7 +65,7 @@
 
 namespace {
 
-constexpr const char* kFirmwareVersion = "1.6.47";
+constexpr const char* kFirmwareVersion = "1.6.48";
 constexpr const char* kPostOtaWizardPath = "/data/local/openstation/post_ota_wizard.ver";
 constexpr const char* kLastBootedFwPath = "/data/local/openstation/.last_booted_fw_ver";
 constexpr const char* kVolumeTargetPath = "/data/local/openstation/volume_target";
@@ -737,8 +738,7 @@ int main(int argc, char** argv) {
         auto set_amp_vols = [&](int w, int t, int h, bool force_w, bool force_t, bool force_h) {
             if (ti_codec) {
                 if (force_w || w != last_applied_woo) {
-                    if (mixer.set_int("Woofer DSP Playback Volume", w, -1) ||
-                        mixer.set_int("Tweeters DSP Playback Volume", w, -1)) {
+                    if (mixer.set_int("Woofer DSP Playback Volume", w, -1)) {
                         last_applied_woo = w;
                     }
                 }
@@ -748,7 +748,7 @@ int main(int argc, char** argv) {
                     }
                 }
                 if (force_h || h != last_applied_hp) {
-                    int ti_hp = (h <= 0) ? 0 : std::clamp((h * 63 + 96) / 193, 1, 63);
+                    int ti_hp = (h <= 0) ? 0 : std::clamp((h * 63 + 127) / 255, 1, 63);
                     if (mixer.set_int("Headphone HPA Volume", ti_hp, -1)) {
                         last_applied_hp = h;
                     }
@@ -855,16 +855,31 @@ int main(int argc, char** argv) {
         bool want_hp = !want_muted &&
                        (route_snap == "headphones" || route_snap == "both" ||
                         (route_snap == "auto" && hp_plugged));
+        const bool ti_codec = (mixer.codec_family() == "ti_tas5825");
+        const char* kWooVolCtrl = ti_codec ? "Woofer DSP Playback Volume" : "Woofer Master Playback Volume";
+        const char* kTweVolCtrl = ti_codec ? "Tweeters DSP Playback Volume" : "Tweeters Master Playback Volume";
+        const char* kHpVolCtrl = ti_codec ? "Headphone HPA Volume" : "Headphone DAC Playback Volume";
+        const int exp_hw_hp = ti_codec
+            ? ((exp_hp <= 0) ? 0 : std::clamp((exp_hp * 63 + 127) / 255, 1, 63))
+            : exp_hp;
+
         long hw_w = -1, hw_t = -1, hw_h = -1;
-        if (!mixer.get_int("Woofer Master Playback Volume", hw_w) ||
-            !mixer.get_int("Tweeters Master Playback Volume", hw_t) ||
-            !mixer.get_int("Headphone DAC Playback Volume", hw_h)) {
+        if (!mixer.get_int(kWooVolCtrl, hw_w) ||
+            !mixer.get_int(kTweVolCtrl, hw_t) ||
+            !mixer.get_int(kHpVolCtrl, hw_h)) {
             return;
         }
         bool sw_w = want_spk, sw_t = want_spk, sw_h = want_hp;
-        mixer.get_bool("Woofer Master Playback Switch", sw_w);
-        mixer.get_bool("Tweeters Master Playback Switch", sw_t);
-        mixer.get_bool("Headphone Headphone Switch", sw_h);
+        if (!ti_codec) {
+            mixer.get_bool("Woofer Master Playback Switch", sw_w);
+            mixer.get_bool("Tweeters Master Playback Switch", sw_t);
+            mixer.get_bool("Headphone Headphone Switch", sw_h);
+        } else {
+            bool hpa_muted = !want_hp;
+            if (mixer.get_bool("Headphone HPA Mute Switch", hpa_muted)) {
+                sw_h = !hpa_muted;
+            }
+        }
         bool hdmi_mute = !want_hdmi || want_muted;
         const bool has_hdmi_mute = mixer.get_bool("Audio hdmi-out mute", hdmi_mute);
         std::string loopback_source;
@@ -872,21 +887,21 @@ int main(int argc, char** argv) {
         const char* want_lb = openstation::loopback_source_for_revision(want_hdmi, mixer.hw_revision());
         const bool route_drift = (has_hdmi_mute && hdmi_mute != (!want_hdmi || want_muted)) ||
                                  (has_loopback && loopback_source != want_lb);
-        if (hw_w != exp_woo || hw_t != exp_twe || hw_h != exp_hp ||
+        if (hw_w != exp_woo || hw_t != exp_twe || hw_h != exp_hw_hp ||
             sw_w != want_spk || sw_t != want_spk || sw_h != want_hp || route_drift) {
             static auto last_drift_log = std::chrono::steady_clock::time_point::min();
             const auto log_now = std::chrono::steady_clock::now();
             if (log_now - last_drift_log >= std::chrono::seconds(5)) {
                 last_drift_log = log_now;
                 LOGW("Audio", "Reconciling external ALSA drift (vol %ld/%ld/%ld -> %d/%d/%d, sw %d/%d/%d -> %d/%d/%d, route_drift=%d)",
-                     hw_w, hw_t, hw_h, exp_woo, exp_twe, exp_hp,
+                     hw_w, hw_t, hw_h, exp_woo, exp_twe, exp_hw_hp,
                      sw_w ? 1 : 0, sw_t ? 1 : 0, sw_h ? 1 : 0,
                      want_spk ? 1 : 0, want_spk ? 1 : 0, want_hp ? 1 : 0,
                      route_drift ? 1 : 0);
             }
-            mixer.set_int("Woofer Master Playback Volume", exp_woo, -1);
-            mixer.set_int("Tweeters Master Playback Volume", exp_twe, -1);
-            mixer.set_int("Headphone DAC Playback Volume", exp_hp, -1);
+            mixer.set_int(kWooVolCtrl, exp_woo, -1);
+            mixer.set_int(kTweVolCtrl, exp_twe, -1);
+            mixer.set_int(kHpVolCtrl, exp_hw_hp, -1);
             mixer.apply_output_route(route_snap, hp_plugged, want_muted);
         }
         last_applied_woo = exp_woo;
@@ -2106,6 +2121,11 @@ int main(int argc, char** argv) {
                "; экран: " + c.led_screen.mode +
                "; микрофон: " + std::string(c.audio.mic_muted ? "выкл" : "вкл") +
                " (чувствительность " + std::to_string(c.audio.mic_sensitivity) + "%)\n";
+        if (!c.home_assistant.url.empty() && !c.home_assistant.token.empty()) {
+            ctx += "- Home Assistant подключён (" + c.home_assistant.url + "): для получения списка устройств/датчиков/сцен и их состояний ВСЕГДА вызывай ha_get_states, а для управления — ha_call_service.\n";
+        } else {
+            ctx += "- Home Assistant не настроен (URL/токен не заданы в разделе «Умный дом»).\n";
+        }
         if (ms.playing && !ms.title.empty()) {
             ctx += "- Сейчас играет: " + ms.artist + " — " + ms.title + "\n";
         }
@@ -3555,6 +3575,53 @@ int main(int argc, char** argv) {
             return res;
         }
 
+        if (name == "ha_get_states") {
+            HomeAssistantConfig ha;
+            {
+                std::lock_guard<std::mutex> lk(cfg_mu);
+                ha = cfg.home_assistant;
+            }
+            std::string domain = args.get("domain") ? args.get("domain")->as_str() : "";
+            std::string query = args.get("query") ? args.get("query")->as_str() : "";
+            return openstation::ha_fetch_states_with(
+                ha, openstation::http_perform, domain, query,
+                /*for_assistant=*/true, /*max_items=*/60, &g_stop).body;
+        }
+
+        if (name == "ha_call_service") {
+            HomeAssistantConfig ha;
+            {
+                std::lock_guard<std::mutex> lk(cfg_mu);
+                ha = cfg.home_assistant;
+            }
+            std::string domain = args.get("domain") ? args.get("domain")->as_str() : "";
+            std::string service = args.get("service") ? args.get("service")->as_str() : "";
+            std::string entity_id = args.get("entity_id") ? args.get("entity_id")->as_str() : "";
+            Value extra = Value::make_obj();
+            if (const auto* dj = args.get("data_json"); dj && dj->is_str() && !dj->as_str().empty()) {
+                Value parsed;
+                if (!json::Parser::parse(dj->as_str(), parsed) || !parsed.is_obj()) {
+                    res["ok"] = Value::make_bool(false);
+                    res["error"] = Value::make_str("data_json must be a JSON object");
+                    return res;
+                }
+                extra = std::move(parsed);
+            }
+            if (const auto* b = args.get("brightness_pct"); b && b->is_num()) {
+                extra["brightness_pct"] = Value::make_int(std::clamp(b->as_int(100), 0, 100));
+            }
+            if (const auto* t = args.get("temperature"); t && t->is_num()) {
+                extra["temperature"] = Value::make_num(t->as_double(22.0));
+            }
+            auto r = openstation::ha_call_service_with(
+                ha, openstation::http_perform, domain, service, entity_id,
+                &extra, /*allow_assistant_domains=*/true, &g_stop);
+            if (r.body.get("ok") && r.body.get("ok")->as_bool(false)) {
+                leds.trigger_task_icon("sparkle", 80, 220, 255, 3600);
+            }
+            return r.body;
+        }
+
         if (name == "stop_assistant") {
             res["ok"] = Value::make_bool(true);
             res["stopSession"] = Value::make_bool(true);
@@ -4596,11 +4663,14 @@ fi
                     c = cfg;
                 }
                 std::string key = c.assistant.gemini_api_key;
-                const std::string model = "gemini-3.8-live";
+                std::string model = c.assistant.gemini_model.empty() ? std::string("gemini-3.8-live") : c.assistant.gemini_model;
                 std::string proxy = c.assistant.gemini_proxy_host;
                 if (v.is_obj()) {
                     if (const auto* k = v.get("geminiApiKey"); k && k->is_str() && !trim_ws_copy(k->as_str()).empty()) {
                         key = k->as_str();
+                    }
+                    if (const auto* m = v.get("geminiModel"); m && m->is_str() && !trim_ws_copy(m->as_str()).empty()) {
+                        model = trim_ws_copy(m->as_str());
                     }
                     if (const auto* p = v.get("geminiProxyHost"); p && p->is_str()) {
                         proxy = p->as_str();
@@ -5490,36 +5560,11 @@ fi
             }
             if ((req.method == "GET" && req.path == "/api/ha/states") ||
                 (req.method == "POST" && req.path == "/api/ha/service")) {
-                static const char* kHaDomains[] = {"light", "switch", "fan", "cover", "climate", "vacuum",
-                                                   "media_player", "scene", "script", "sensor", "binary_sensor"};
-                auto ha_domain_ok = [](const std::string& d) {
-                    for (const char* x : kHaDomains) if (d == x) return true;
-                    return false;
-                };
-                auto err_json = [](const std::string& code, const std::string& detail, int http_code) {
-                    json::Value e = json::Value::make_obj();
-                    e["ok"] = json::Value::make_bool(false);
-                    e["error"] = json::Value::make_str(code);
-                    if (!detail.empty()) e["detail"] = json::Value::make_str(detail);
-                    return HttpResponse::json(e.dump(-1), http_code);
-                };
                 HomeAssistantConfig ha;
                 {
                     std::lock_guard<std::mutex> lk(cfg_mu);
                     ha = cfg.home_assistant;
                 }
-                if (ha.url.empty() || ha.token.empty()) return err_json("not_configured", "", 200);
-                if (ha.url.rfind("http://", 0) != 0 && ha.url.rfind("https://", 0) != 0) {
-                    return err_json("bad_url", "homeAssistant.url must start with http:// or https://", 200);
-                }
-
-                HttpClientRequest hreq;
-                hreq.timeout_ms = 5000;
-                hreq.max_redirects = 0; // never forward the bearer token elsewhere
-                hreq.max_body_bytes = 4 * 1024 * 1024;
-                hreq.headers["Authorization"] = "Bearer " + ha.token;
-                hreq.headers["Accept"] = "application/json";
-
                 if (req.path == "/api/ha/service") {
                     json::Value v;
                     if (!json::Parser::parse(req.body, v) || !v.is_obj()) {
@@ -5529,89 +5574,18 @@ fi
                         const auto* x = v.get(k);
                         return (x && x->is_str()) ? x->as_str() : std::string();
                     };
-                    auto charset_ok = [](const std::string& s, bool allow_dot_digits) {
-                        if (s.empty() || s.size() > 128) return false;
-                        for (char ch : s) {
-                            bool ok = (ch >= 'a' && ch <= 'z') || ch == '_' ||
-                                      (allow_dot_digits && ((ch >= '0' && ch <= '9') || ch == '.'));
-                            if (!ok) return false;
-                        }
-                        return true;
-                    };
-                    std::string domain = str_of("domain"), service = str_of("service"), entity = str_of("entity_id");
-                    if (!(ha_domain_ok(domain) || domain == "homeassistant")) {
-                        return HttpResponse::json("{\"error\":\"domain not allowed\"}", 400);
-                    }
-                    if (!charset_ok(service, false)) {
-                        return HttpResponse::json("{\"error\":\"invalid service\"}", 400);
-                    }
-                    if (!charset_ok(entity, true) || entity.find('.') == std::string::npos) {
-                        return HttpResponse::json("{\"error\":\"invalid entity_id\"}", 400);
-                    }
-                    json::Value body = json::Value::make_obj();
-                    if (const auto* d = v.get("data"); d && d->is_obj()) body = *d;
-                    body["entity_id"] = json::Value::make_str(entity);
-                    hreq.method = "POST";
-                    hreq.url = ha.url + "/api/services/" + domain + "/" + service;
-                    hreq.body = body.dump(-1);
-                } else {
-                    hreq.method = "GET";
-                    hreq.url = ha.url + "/api/states";
+                    const auto* data_obj = v.get("data");
+                    auto r = openstation::ha_call_service_with(
+                        ha, openstation::http_perform,
+                        str_of("domain"), str_of("service"), str_of("entity_id"),
+                        (data_obj && data_obj->is_obj()) ? data_obj : nullptr,
+                        /*allow_assistant_domains=*/false, &g_stop);
+                    return HttpResponse::json(r.body.dump(-1), r.http_status);
                 }
-
-                HttpClientResponse hres = http_perform(hreq);
-                if (!hres.ok) return err_json("network", hres.error, 502);
-                if (hres.status_code == 401 || hres.status_code == 403) return err_json("unauthorized", "", 502);
-                if (hres.status_code < 200 || hres.status_code >= 300) {
-                    return err_json("http_" + std::to_string(hres.status_code), hres.body.substr(0, 200), 502);
-                }
-
-                json::Value out = json::Value::make_obj();
-                out["ok"] = json::Value::make_bool(true);
-                if (req.path == "/api/ha/service") {
-                    out["status"] = json::Value::make_int(hres.status_code);
-                    return HttpResponse::json(out.dump(-1));
-                }
-
-                json::Value states;
-                if (!json::Parser::parse(hres.body, states) || !states.is_arr()) {
-                    return err_json("bad_response", hres.truncated ? "response too large" : "", 502);
-                }
-                json::Value ents = json::Value::make_arr();
-                for (const auto& st : states.arr_val) {
-                    const auto* eid = st.get("entity_id");
-                    if (!eid || !eid->is_str()) continue;
-                    std::string id = eid->as_str();
-                    std::string domain = id.substr(0, id.find('.'));
-                    if (!ha_domain_ok(domain)) continue;
-                    static const json::Value kEmptyObj = json::Value::make_obj();
-                    const json::Value* attrs = st.get("attributes");
-                    if (!attrs || !attrs->is_obj()) attrs = &kEmptyObj;
-                    auto attr_str = [&](const char* k) {
-                        const auto* x = attrs->get(k);
-                        return (x && x->is_str()) ? x->as_str() : std::string();
-                    };
-                    std::string dc = attr_str("device_class");
-                    if (domain == "sensor" && dc != "temperature" && dc != "humidity") continue;
-                    if (domain == "binary_sensor" && dc != "door" && dc != "window" && dc != "motion") continue;
-                    json::Value e = json::Value::make_obj();
-                    e["entity_id"] = json::Value::make_str(id);
-                    e["domain"] = json::Value::make_str(domain);
-                    std::string name = attr_str("friendly_name");
-                    e["name"] = json::Value::make_str(name.empty() ? id : name);
-                    e["state"] = json::Value::make_str(st.get("state") ? st.get("state")->as_str() : "");
-                    std::string area = attr_str("area");
-                    e["area"] = json::Value::make_str(area.empty() ? attr_str("area_id") : area);
-                    if (const auto* b = attrs->get("brightness"); domain == "light" && b && b->is_num()) {
-                        e["brightness_pct"] = json::Value::make_int(std::lround(b->as_double(0.0) / 255.0 * 100.0));
-                    }
-                    std::string unit = attr_str("unit_of_measurement");
-                    if (!unit.empty()) e["unit"] = json::Value::make_str(unit);
-                    e["device_class"] = json::Value::make_str(dc);
-                    ents.push(std::move(e));
-                }
-                out["entities"] = std::move(ents);
-                return HttpResponse::json(out.dump(-1));
+                auto r = openstation::ha_fetch_states_with(
+                    ha, openstation::http_perform, "", "",
+                    /*for_assistant=*/false, /*max_items=*/0, &g_stop);
+                return HttpResponse::json(r.body.dump(-1), r.http_status);
             }
             if (req.method == "POST" && req.path == "/api/apps/cache") {
                 json::Value v;

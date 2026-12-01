@@ -269,7 +269,7 @@ function Resolve-RomReleaseZipDownload {
     } catch {}
 
     if (-not $dlUrl) {
-        if (-not $fileName) { $fileName = "OpenStationMax-ROM-v1.6.47.zip" }
+        if (-not $fileName) { $fileName = "OpenStationMax-ROM-v1.6.48.zip" }
         $dlUrl = "https://github.com/$Repo/releases/latest/download/$fileName"
     }
     if (-not $resolvedSha256 -and $ExpectedSha256 -and ($fileName -eq $ExpectedFileName)) {

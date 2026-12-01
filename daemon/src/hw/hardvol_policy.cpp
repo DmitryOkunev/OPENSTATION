@@ -83,18 +83,25 @@ void repair_wireless_hardware_if_needed() {
         LOGW("Hardware", "Repairing Realtek RTL8822ES wireless stack (wlan0=%d ttyS1=%d btlinux=%d vendor_bt=%d)",
              had_wlan0 ? 1 : 0, had_tty_s1 ? 1 : 0, had_btlinux ? 1 : 0, had_vendor_bt ? 1 : 0);
 
-        const char* repair_sh =
-            "if [ \"$(getprop init.svc.btlinux-1.0 | tr -d '\\r\\n')\" = \"running\" ]; then stop btlinux-1.0 2>/dev/null || true; fi; "
-            "[ -x /vendor/bin/wifi_power ] && /vendor/bin/wifi_power 1 >/dev/null 2>&1 || true; "
-            "for m in /vendor/lib/modules/cfg80211.ko /vendor/lib/modules/mac80211.ko /vendor/lib/modules/88x2es.ko; do "
-            "  b=$(basename \"$m\" .ko); "
-            "  [ -f \"$m\" ] && ! grep -q \"^${b} \" /proc/modules 2>/dev/null && insmod \"$m\" 2>/dev/null || true; "
-            "done; "
-            "i=0; while [ $i -lt 15 ] && [ ! -d /sys/class/net/wlan0 ]; do i=$((i+1)); sleep 0.1; done; "
+        // RTL8822ES needs a clean off->on reset before insmod 88x2es.ko if wlan0 failed to probe,
+        // and must NEVER receive a redundant wifi_power 1 pulse while wlan0/88x2es is already active.
+        std::string repair_sh =
+            "if [ \"$(getprop init.svc.btlinux-1.0 | tr -d '\\r\\n')\" = \"running\" ]; then stop btlinux-1.0 2>/dev/null || true; fi; ";
+        if (!had_wlan0) {
+            repair_sh +=
+                "if grep -q '^88x2es ' /proc/modules 2>/dev/null; then rmmod 88x2es 2>/dev/null || true; sleep 1; fi; "
+                "if [ -x /vendor/bin/wifi_power ]; then /vendor/bin/wifi_power 0 >/dev/null 2>&1 || true; sleep 1; /vendor/bin/wifi_power 1 >/dev/null 2>&1 || true; fi; "
+                "for m in /vendor/lib/modules/cfg80211.ko /vendor/lib/modules/mac80211.ko /vendor/lib/modules/88x2es.ko; do "
+                "  b=$(basename \"$m\" .ko); "
+                "  [ -f \"$m\" ] && ! grep -q \"^${b} \" /proc/modules 2>/dev/null && insmod \"$m\" 2>/dev/null || true; "
+                "done; "
+                "i=0; while [ $i -lt 20 ] && [ ! -d /sys/class/net/wlan0 ]; do i=$((i+1)); sleep 0.1; done; ";
+        }
+        repair_sh +=
             "[ -e /dev/ttyS1 ] && chown bluetooth:bluetooth /dev/ttyS1 2>/dev/null && chmod 0660 /dev/ttyS1 2>/dev/null || true; "
             "if [ \"$(getprop init.svc.vendor.bluetooth-1-0 | tr -d '\\r\\n')\" != \"running\" ]; then start vendor.bluetooth-1-0 2>/dev/null || true; fi";
 
-        int status = std::system(repair_sh);
+        int status = std::system(repair_sh.c_str());
         (void)status;
 
         if (!had_wlan0 && path_exists("/sys/class/net/wlan0")) {

@@ -1060,10 +1060,11 @@ json::Value AssistantManager::build_setup_json(const AssistantConfig& c, bool an
               "- У тебя ЕСТЬ полный root-доступ ко всей колонке и Android TV: аппаратный звук/эквалайзер (set_volume, set_eq_preset, "
               "set_audio_route, play_sound, set_mic_mute), LED-кольцо и экран-матрица (set_led_ring, set_led_screen, show_screen_banner), "
               "таймеры/будильники (manage_timer), HDMI-CEC и пульт ТВ (tv_hdmi_cec, remote_control, type_text), встроенный нативный плеер "
-              "Яндекс Музыка (music_control), приложения и ссылки (manage_apps), умный дом MQTT/HTTP (mqtt_publish, http_request), "
+              "Яндекс Музыка (music_control), приложения и ссылки (manage_apps), умный дом Home Assistant / MQTT / HTTP (ha_get_states, ha_call_service, mqtt_publish, http_request), "
               "диагностика и ограниченное управление питанием (system_info, device_power).\n"
               "- Музыка (music_control): на команды «включи музыку», «поставь музыку», «давай музыку», «включи мою волну» (без конкретного названия) "
-              "ВСЕГДА сразу вызывай music_control(action=\"play_my_wave\"). Если назван исполнитель/песня/жанр — вызывай music_control(action=\"play_query\", query=\"...\"); "
+              "ВСЕГДА сразу вызывай music_control(action=\"play_my_wave\"). Если назван исполнитель/песня/жанр — вызывай music_control(action=\"play_query\", query=\"...\"). "
+              "ВАЖНО для query: пиши запрос строго кириллицей, так как его произнёс пользователь (НИКОГДА не транслитерируй и не переводи русские имена/названия в латиницу — например, пиши «Мэтт Кит», а не «Madakit»); "
               "если попросили настроение волны («бодрую/весёлую/спокойную/грустную волну») — action=\"play_my_wave\" с mood. "
               "Для «дальше/следующий» -> next, «назад/предыдущий» -> prev: СТРОГО вызывай music_control МОЛЧА и НИЧЕГО НЕ ПРОИЗНОСИ В ГОЛОС (не говори «включаю следующий трек», «переключаю» или любые другие фразы подтверждения — сразу молча переключай трек!). "
               "Для «лайк/нравится» -> like, «дизлайк/не нравится» -> dislike, "
@@ -1514,6 +1515,34 @@ json::Value AssistantManager::build_setup_json(const AssistantConfig& c, bool an
             "Publish a message to any MQTT topic if the smart-home MQTT broker is connected.",
             std::move(p),
             {"topic", "payload"},
+            nb));
+    }
+
+    {
+        Value p = Value::make_obj();
+        p["domain"] = make_prop("STRING", "Optional Home Assistant domain filter e.g. light, switch, climate, cover, fan, scene, script, sensor");
+        p["query"] = make_prop("STRING", "Optional case-insensitive Russian or English substring to match friendly name, room/area, or entity_id");
+        decls.push(make_func_decl(
+            "ha_get_states",
+            "Fetch live devices, sensors, climate, scenes, and states from Home Assistant. Always call this before saying smart home devices are unavailable or unknown.",
+            std::move(p),
+            {},
+            nb));
+    }
+
+    {
+        Value p = Value::make_obj();
+        p["domain"] = make_prop("STRING", "Home Assistant domain e.g. light, switch, fan, cover, climate, scene, script, lock, automation, homeassistant");
+        p["service"] = make_prop("STRING", "Service name e.g. turn_on, turn_off, toggle, set_temperature, open_cover, close_cover");
+        p["entity_id"] = make_prop("STRING", "Target entity_id e.g. light.living_room");
+        p["brightness_pct"] = make_prop("INTEGER", "Optional light brightness percent 0..100");
+        p["temperature"] = make_prop("NUMBER", "Optional target temperature for climate/water_heater");
+        p["data_json"] = make_prop("STRING", "Optional JSON object string with extra Home Assistant service parameters");
+        decls.push(make_func_decl(
+            "ha_call_service",
+            "Control any configured Home Assistant entity or run a scene/script/automation.",
+            std::move(p),
+            {"domain", "service", "entity_id"},
             nb));
     }
 

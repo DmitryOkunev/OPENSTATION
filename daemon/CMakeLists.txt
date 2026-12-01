@@ -151,6 +151,7 @@ if(OPENSTATION_BUILD_TESTS)
         assistant_intents_test
         audio_recovery_policy_test
         framebuffer_pixel_test
+        ha_client_test
         hdmi_route_worker_test
         led_ring_policy_test
         listening_deadline_test

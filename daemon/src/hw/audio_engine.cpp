@@ -1709,7 +1709,7 @@ bool AudioEngine::play_alsa_fallback(PlayChunk& chunk, bool& has_chunk, size_t& 
         struct snd_xferi xfer {};
         if (pcm_fmt == SNDRV_PCM_FORMAT_S32_LE) {
             for (size_t i = 0; i < tx32_buf.size(); ++i) {
-                tx32_buf[i] = static_cast<int32_t>(ptr[i]) << 16;
+                tx32_buf[i] = static_cast<int32_t>(static_cast<uint32_t>(static_cast<uint16_t>(ptr[i])) << 16);
             }
             xfer.buf = tx32_buf.data();
         } else {

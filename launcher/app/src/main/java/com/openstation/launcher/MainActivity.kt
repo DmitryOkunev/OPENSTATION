@@ -772,7 +772,8 @@ class MainActivity : Activity() {
                                     return true
                                 }
                                 if (::eqWidgetController.isInitialized && eqWidgetController.isOwningFocus(cur)) {
-                                    return false
+                                    btnHeroOrbClick.requestFocus()
+                                    return true
                                 }
                                 if ((cur === btnHeroOrbClick || cur == null) &&
                                     ::wRightCol.isInitialized && wRightCol.visibility == View.VISIBLE
@@ -821,7 +822,8 @@ class MainActivity : Activity() {
                                     return true
                                 }
                                 if (::eqWidgetController.isInitialized && eqWidgetController.isOwningFocus(cur)) {
-                                    return false
+                                    switchToPage(1)
+                                    return true
                                 }
                                 if ((cur === btnHeroOrbClick || cur == null) &&
                                     ::wLeftCol.isInitialized && wLeftCol.visibility == View.VISIBLE

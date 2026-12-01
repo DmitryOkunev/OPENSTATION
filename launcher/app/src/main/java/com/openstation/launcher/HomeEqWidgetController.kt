@@ -260,8 +260,12 @@ class HomeEqWidgetController(
                         channelBoxes[next].requestFocus()
                         return true
                     }
+                    if (adjustingChannel >= 0 && chIdx == 0) {
+                        return true // stay cleanly anchored at left edge while adjusting
+                    }
                     if (focused === btnPresetPill || chIdx == 0) {
-                        return true // stay cleanly anchored at left edge of EQ
+                        // Allow parent DPAD_LEFT handler to switch pages or leave widget
+                        return false
                     }
                 }
                 KeyEvent.KEYCODE_DPAD_RIGHT -> {

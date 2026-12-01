@@ -1054,6 +1054,17 @@ case "$CHIP_TYPE" in
 "Realtek")
     echo Starting Realtek Wi-Fi/BT
     stop btlinux-1.0 2>/dev/null || true
+    if [ ! -d /sys/class/net/wlan0 ]; then
+      if grep -q '^88x2es ' /proc/modules 2>/dev/null; then
+        rmmod 88x2es 2>/dev/null || true
+        sleep 1
+      fi
+      if [ -x /vendor/bin/wifi_power ]; then
+        /vendor/bin/wifi_power 0 >/dev/null 2>&1 || true
+        sleep 1
+        /vendor/bin/wifi_power 1 >/dev/null 2>&1 || true
+      fi
+    fi
     load_ko /vendor/lib/modules/cfg80211.ko
     load_ko /vendor/lib/modules/mac80211.ko
     load_ko /vendor/lib/modules/88x2es.ko

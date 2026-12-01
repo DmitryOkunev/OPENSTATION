@@ -12,6 +12,7 @@
   let wsWatchdogTimer = null;
   let lastWsMsgAt = 0;
   let saveTimer = null;
+  let configPushInFlight = false;
   const dirtySections = new Set();
   let volTimer = null;
   let ampVolTimer = null;
@@ -194,9 +195,9 @@
   async function pushConfig(notify = false) {
     saveTimer = null;
     const onlyDirty = !notify && dirtySections.size > 0;
-    const want = (sec) => !onlyDirty || dirtySections.has(sec);
-    if (!onlyDirty) dirtySections.clear();
-    const sentSections = Array.from(dirtySections);
+    const activeDirty = onlyDirty ? new Set(dirtySections) : null;
+    const want = (sec) => !onlyDirty || activeDirty.has(sec);
+    const sentSections = Array.from(activeDirty || []);
     dirtySections.clear();
     const payload = {};
     if (want("device") && $("devHost")) payload.deviceHostname = $("devHost").value.trim() || "station-max";
@@ -324,6 +325,7 @@
 
     if (!Object.keys(payload).length) return;
 
+    configPushInFlight = true;
     try {
       const next = await api("/api/config", "POST", payload);
       applyTelemetry(next, false);
@@ -331,6 +333,8 @@
     } catch (e) {
       sentSections.forEach((s) => dirtySections.add(s));
       showToast("Ошибка сохранения: " + e.message, true);
+    } finally {
+      configPushInFlight = false;
     }
   }
 
@@ -949,8 +953,12 @@
         const dtNow = diag.dtId || "неизвестно";
         const revNow = diag.hwRevision || "?";
         const i2cNow = diag.i2cAudio || "кодеки не обнаружены";
+        const noDrv = i2cNow.includes("(no-drv)");
         const bak = diag.backupDtId ? `, в бэкапе misc: ${diag.backupDtId}` : "";
-        diagMsg = `Звуковая карта AML-AUGESOUND не найдена — в ALSA активна только заглушка Loopback (${cardsSummary}). Проверьте ревизию misc/DTB (сейчас DTB: ${dtNow}, rev=${revNow}${bak}; I2C: ${i2cNow}; ранние YNDX-0008 на чипах TI vs SY6045S rev3/4/5) или шлейф/питание платы звука.`;
+        diagMsg = `Звуковая карта AML-AUGESOUND не найдена — в ALSA активна только заглушка Loopback (${cardsSummary}). ` +
+          (noDrv
+            ? `Кодеки текущего DTB не привязались на шине I2C (I2C: ${i2cNow}; DTB: ${dtNow}, rev=${revNow}${bak}) — вероятно, misc.img (rev35f/SY6045S) прошит на раннюю плату YNDX-0008 (TI TAS5825M) или отсутствует питание платы звука.`
+            : `Проверьте ревизию misc/DTB (сейчас DTB: ${dtNow}, rev=${revNow}${bak}; I2C: ${i2cNow}; ранние YNDX-0008 на чипах TI vs SY6045S rev3/4/5) или шлейф/питание платы звука.`);
         if (playDetail || capDetail) diagMsg += ` [${capDetail || playDetail}]`;
       } else if (hwMissing) {
         const dtNow = diag.dtId ? ` · DTB: ${diag.dtId}` : "";
@@ -1176,7 +1184,7 @@
       if ($("otaBranch")) $("otaBranch").value = cfg.ota?.branch || "main";
       if ($("otaAutoCheck")) $("otaAutoCheck").checked = cfg.ota?.autoCheck !== false;
       if ($("otaSyncBootanim")) $("otaSyncBootanim").checked = cfg.ota?.syncBootanimation !== false;
-    } else if (!saveTimer) {
+    } else if (!saveTimer && !configPushInFlight && !dirtySections.size) {
       if (cfg.ledRing?.mode) {
         document.querySelectorAll("#ringModes .seg").forEach((b) => {
           b.classList.toggle("active", b.dataset.mode === cfg.ledRing.mode);
