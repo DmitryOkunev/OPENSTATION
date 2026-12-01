@@ -65,7 +65,7 @@
 
 namespace {
 
-constexpr const char* kFirmwareVersion = "1.6.48";
+constexpr const char* kFirmwareVersion = "1.6.49";
 constexpr const char* kPostOtaWizardPath = "/data/local/openstation/post_ota_wizard.ver";
 constexpr const char* kLastBootedFwPath = "/data/local/openstation/.last_booted_fw_ver";
 constexpr const char* kVolumeTargetPath = "/data/local/openstation/volume_target";
@@ -562,6 +562,7 @@ int main(int argc, char** argv) {
         });
     };
 
+    repair_jtag_audio_conflict_if_needed();
     for (int attempt = 0; attempt < 25 && !g_stop.load(); ++attempt) {
         if (mixer.init(-1)) break;
         std::this_thread::sleep_for(std::chrono::milliseconds(400));

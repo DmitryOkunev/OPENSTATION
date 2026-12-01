@@ -6,8 +6,8 @@
 #>
 [CmdletBinding()]
 param(
-    [string]$Version = "1.6.48",
-    [string]$Changelog = "Исправлен авто-сейв подсветки и экрана в WebUI, фокус эквалайзера с пульта и поиск треков в Яндекс.Музыке (альбомы/плейлисты/артисты и кириллические запросы); Джарвис и Алиса получили управление устройствами Home Assistant, а smart-auto прокси — DNS-резерв с TCP fallback; исправлен инит Wi-Fi Realtek RTL8822ES, диагностика unbound I2C аудиокодеков и ревизий TI YNDX-0008, а также баги микшера TAS5825 и аудиодрайвера.",
+    [string]$Version = "1.6.49",
+    [string]$Changelog = "Исправлена корневая причина пропадания звуковой карты AML-AUGESOUND (0:Loopback) после прошивки misc: добавлен jtag=disable в bootargs (освобождает gpio-503 для reset-пина SY6045S 2-002a), автоматический ремонт уже прошитого misc без авто-перезагрузки и мгновенное восстановление звука при старте openstationd по OTA; добавлена ранняя отвязка JTAG в rc_local.sh и уточнена диагностика аудио в WebUI.",
     [switch]$Clean,
     [switch]$RebuildIme
 )

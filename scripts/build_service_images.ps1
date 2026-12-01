@@ -923,6 +923,9 @@ inserted=0
 while IFS= read -r line || [ -n "$line" ]; do
     cl=$(printf '%s' "$line" | tr -d '\r')
     case "$cl" in
+        *"# --- OPENSTATION JTAG FIX ---"*)
+            continue
+            ;;
         *"# --- OPENSTATION DAEMON START ---"*)
             skip=1
             continue
@@ -933,6 +936,11 @@ while IFS= read -r line || [ -n "$line" ]; do
             ;;
     esac
     [ "$skip" -eq 1 ] && continue
+    case "$cl" in
+        *"setprop vendor.load_i2c_modules"*)
+            printf '[ -e /sys/bus/platform/drivers/jtag/jtag ] && printf jtag > /sys/bus/platform/drivers/jtag/unbind 2>/dev/null || true # --- OPENSTATION JTAG FIX ---\n' >> "$BUILD/rc_local.tmp"
+            ;;
+    esac
     if [ "$inserted" -eq 0 ]; then
         case "$cl" in
             *"while true; do sleep"*|"exit 0"*)

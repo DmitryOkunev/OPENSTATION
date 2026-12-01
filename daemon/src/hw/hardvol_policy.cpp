@@ -1,5 +1,6 @@
 #include "hw/hardvol_policy.hpp"
 
+#include "hw/alsa_card_discovery.hpp"
 #include "system/station_helpers.hpp"
 #include "utils/logger.hpp"
 
@@ -229,6 +230,110 @@ void startup_misc_and_wireless_hardware() {
          "Wireless hardware check flagged mismatch/failure (wifi=%d bt=%d dt_match=%d chip=%s cur_dt=%s rec_rev=%s); auto-flash disabled, awaiting UI/manual action if needed",
          rep.wifi_ok ? 1 : 0, rep.bt_ok ? 1 : 0, rep.dt_matches ? 1 : 0,
          hw::chip_name(rep.chip), rep.current_dt_id.c_str(), rep.recommended_revision.c_str());
+}
+
+bool repair_jtag_audio_conflict_if_needed() {
+    const auto misc_jtag = hw::ensure_misc_jtag_disabled(hw::MiscPaths{});
+    if (misc_jtag.wrote_flash) {
+        LOGI("Audio", "Persistent misc jtag=disable fix applied: %s", misc_jtag.detail.c_str());
+    } else if (misc_jtag.action == hw::MiscRepairAction::Failed) {
+        LOGW("Audio", "Persistent misc jtag=disable check failed: %s", misc_jtag.detail.c_str());
+    }
+
+    auto path_exists = [](const char* p) {
+        struct stat st {};
+        return ::lstat(p, &st) == 0;
+    };
+
+    const bool jtag_bound = path_exists("/sys/bus/platform/drivers/jtag/jtag");
+    const auto initial_probe = hw::probe_live_asound();
+    const bool had_hw_card = initial_probe.has_hw_card();
+    const bool sy_2a_unbound = path_exists("/sys/bus/i2c/devices/2-002a") &&
+                               !path_exists("/sys/bus/i2c/devices/2-002a/driver");
+    const bool sy_2b_unbound = path_exists("/sys/bus/i2c/devices/2-002b") &&
+                               !path_exists("/sys/bus/i2c/devices/2-002b/driver");
+
+    if (!jtag_bound && (had_hw_card || (!sy_2a_unbound && !sy_2b_unbound))) {
+        return false;
+    }
+
+    if (jtag_bound && had_hw_card && !sy_2a_unbound && !sy_2b_unbound) {
+        auto sr = run_shell_with_timeout(
+            "printf 'jtag' > /sys/bus/platform/drivers/jtag/unbind 2>/dev/null || true",
+            5, 256);
+        (void)sr;
+        LOGI("Audio", "Released platform/jtag GPIO claim while AMLAUGESOUND is already active");
+        return true;
+    }
+
+    LOGW("Audio",
+         "Detected audio/jtag GPIO conflict requiring runtime recovery (jtag_bound=%d hw_card=%d 2a_unbound=%d 2b_unbound=%d cards=%s)",
+         jtag_bound ? 1 : 0, had_hw_card ? 1 : 0, sy_2a_unbound ? 1 : 0, sy_2b_unbound ? 1 : 0,
+         initial_probe.cards_summary.c_str());
+
+    std::string cmd = jtag_bound ? R"SH(
+aloop_removed=0
+if grep -q '^snd_aloop ' /proc/modules 2>/dev/null; then
+    stop audioserver 2>/dev/null || true
+    stop vendor.audio-hal-2-0 2>/dev/null || true
+    sleep 0.3
+    if rmmod snd_aloop 2>/dev/null; then
+        aloop_removed=1
+    fi
+fi
+if [ -e /sys/bus/platform/drivers/jtag/jtag ] && [ -w /sys/bus/platform/drivers/jtag/unbind ]; then
+    printf 'jtag' > /sys/bus/platform/drivers/jtag/unbind 2>/dev/null || true
+    sleep 0.1
+fi
+)SH" : "aloop_removed=0\n";
+
+    cmd += R"SH(
+for dev in 2-002a 2-002b; do
+    if [ -e "/sys/bus/i2c/devices/$dev" ] && [ ! -e "/sys/bus/i2c/devices/$dev/driver" ] && [ -w /sys/bus/i2c/drivers/sy6045s/bind ]; then
+        printf '%s' "$dev" > /sys/bus/i2c/drivers/sy6045s/bind 2>/dev/null || true
+    fi
+done
+hw_found=0
+i=0
+while [ $i -lt 30 ]; do
+    if grep -q "AUGESOUND" /proc/asound/cards 2>/dev/null; then
+        hw_found=1
+        break
+    fi
+    i=$((i + 1))
+    sleep 0.1
+done
+if [ "$aloop_removed" -eq 1 ] && [ -f /vendor/lib/modules/snd-aloop.ko ] && ! grep -q '^snd_aloop ' /proc/modules 2>/dev/null; then
+    insmod /vendor/lib/modules/snd-aloop.ko 2>/dev/null || true
+fi
+if [ "$hw_found" -eq 1 ]; then
+    [ -x /vendor/bin/amplifiers_fw.sh ] && /vendor/bin/amplifiers_fw.sh >/dev/null 2>&1 || true
+fi
+if [ "$aloop_removed" -eq 1 ] || [ "$hw_found" -eq 1 ]; then
+    stop audioserver 2>/dev/null || true
+    stop vendor.audio-hal-2-0 2>/dev/null || true
+    sleep 0.3
+    start vendor.audio-hal-2-0 2>/dev/null || true
+    start audioserver 2>/dev/null || true
+    i=0
+    while [ $i -lt 15 ]; do
+        h=$(getprop init.svc.vendor.audio-hal-2-0 2>/dev/null | tr -d '\r\n')
+        a=$(getprop init.svc.audioserver 2>/dev/null | tr -d '\r\n')
+        [ "$h" = "running" ] && [ "$a" = "running" ] && break
+        i=$((i + 1))
+        sleep 1
+    done
+fi
+echo "aloop_removed=$aloop_removed hw_found=$hw_found"
+)SH";
+
+    auto sr = run_shell_with_timeout(cmd, 25, 1024);
+    const auto after_probe = hw::probe_live_asound();
+    LOGI("Audio", "Runtime jtag/sy6045s recovery done (%s): cards %s -> %s",
+         trim_ws_copy(sr.output).c_str(),
+         initial_probe.cards_summary.c_str(),
+         after_probe.cards_summary.c_str());
+    return after_probe.has_hw_card();
 }
 
 bool ensure_hardvol_passthrough_active(AlsaMixer& mixer) {

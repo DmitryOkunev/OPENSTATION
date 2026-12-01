@@ -25,6 +25,7 @@ struct MiscRepairUiState {
 extern MiscRepairUiState g_misc_repair_state;
 
 void repair_wireless_hardware_if_needed();
+bool repair_jtag_audio_conflict_if_needed();
 hw::MiscRepairReport refresh_misc_repair_status(bool allow_power_up);
 json::Value build_misc_repair_json(int64_t uptime_sec);
 void startup_misc_and_wireless_hardware();

@@ -752,6 +752,52 @@ inline void preserve_device_identity_in_misc(const std::vector<uint8_t>& orig_bu
     }
 }
 
+inline bool commit_misc_image_with_backup_and_verify(
+    int fd,
+    const MiscPaths& paths,
+    const std::vector<uint8_t>& current_buf,
+    const std::vector<uint8_t>& target_buf,
+    const char* write_err,
+    const char* verify_err,
+    const char* rollback_err,
+    MiscRepairReport& report) {
+    // Preserve first-time backup of original misc before overwriting.
+    if (!paths.backup_path.empty() && !path_exists_plain(paths.backup_path)) {
+        ensure_parent_dir(paths.backup_path);
+        const std::string btmp = paths.backup_path + ".tmp";
+        int bfd = ::open(btmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0600);
+        if (bfd >= 0) {
+            if (write_exact_at(bfd, 0, current_buf.data(), current_buf.size())) {
+                ::close(bfd);
+                if (::rename(btmp.c_str(), paths.backup_path.c_str()) == 0) {
+                    report.backup_created = true;
+                } else {
+                    ::unlink(btmp.c_str());
+                }
+            } else {
+                ::close(bfd);
+                ::unlink(btmp.c_str());
+            }
+        }
+    }
+
+    if (!write_exact_at(fd, 0, target_buf.data(), target_buf.size())) {
+        report.action = MiscRepairAction::Failed;
+        report.detail = write_err;
+        return false;
+    }
+
+    std::vector<uint8_t> verify_buf(kMiscImageSize, 0x00u);
+    if (!read_exact_at(fd, 0, verify_buf.data(), verify_buf.size()) ||
+        std::memcmp(verify_buf.data(), target_buf.data(), kMiscImageSize) != 0) {
+        const bool rb_ok = write_exact_at(fd, 0, current_buf.data(), current_buf.size());
+        report.action = MiscRepairAction::Failed;
+        report.detail = rb_ok ? verify_err : rollback_err;
+        return false;
+    }
+    return true;
+}
+
 inline void write_verified_misc_image_internal(
     MiscTarget target,
     MiscRepairReport& report,
@@ -828,41 +874,13 @@ inline void write_verified_misc_image_internal(
         return;
     }
 
-    // Preserve first-time backup of original misc before overwriting.
-    if (!paths.backup_path.empty() && !path_exists_plain(paths.backup_path)) {
-        ensure_parent_dir(paths.backup_path);
-        const std::string btmp = paths.backup_path + ".tmp";
-        int bfd = ::open(btmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0600);
-        if (bfd >= 0) {
-            if (write_exact_at(bfd, 0, current_buf.data(), current_buf.size())) {
-                ::close(bfd);
-                if (::rename(btmp.c_str(), paths.backup_path.c_str()) == 0) {
-                    report.backup_created = true;
-                } else {
-                    ::unlink(btmp.c_str());
-                }
-            } else {
-                ::close(bfd);
-                ::unlink(btmp.c_str());
-            }
-        }
-    }
-
-    if (!write_exact_at(fd, 0, target_img.data(), target_img.size())) {
+    if (!detail::commit_misc_image_with_backup_and_verify(
+            fd, paths, current_buf, target_img,
+            "Failed writing target misc image",
+            "misc write verification failed; rolled back",
+            "misc write verification failed; rollback failed",
+            report)) {
         ::close(fd);
-        report.action = MiscRepairAction::Failed;
-        report.detail = "Failed writing target misc image";
-        return;
-    }
-
-    std::vector<uint8_t> verify_buf(kMiscImageSize, 0x00u);
-    if (!read_exact_at(fd, 0, verify_buf.data(), verify_buf.size()) ||
-        std::memcmp(verify_buf.data(), target_img.data(), kMiscImageSize) != 0) {
-        const bool rb_ok = write_exact_at(fd, 0, current_buf.data(), current_buf.size());
-        ::close(fd);
-        report.action = MiscRepairAction::Failed;
-        report.detail = rb_ok ? "misc write verification failed; rolled back"
-                              : "misc write verification failed; rollback failed";
         return;
     }
     ::close(fd);
@@ -997,6 +1015,144 @@ inline MiscRepairReport auto_repair_misc_if_needed(
         /*use_reboot_guard=*/true,
         /*reboot_if_already_matching=*/false,
         reboot_hook);
+    return report;
+}
+
+/**
+ * Ensures an existing `uboot-command` block in misc specifies `jtag=disable` in its
+ * `bootargs` so U-Boot keeps `/jtag/status = "disabled"` and kernel `jtag` (`apao`)
+ * cannot claim `gpio-503` (SY6045S `reset-gpios`). Blank/non-uboot misc partitions
+ * are left untouched. Never triggers an automatic reboot.
+ */
+inline MiscRepairReport ensure_misc_jtag_disabled(const MiscPaths& paths = MiscPaths{}) {
+    MiscRepairReport report;
+    detail::DirLockGuard lock(paths.lock_dir_path);
+    if (!paths.lock_dir_path.empty() && !lock.locked) {
+        report.action = MiscRepairAction::Failed;
+        report.detail = "Another misc repair operation is already in progress";
+        return report;
+    }
+
+    report.block_device = resolve_misc_block_device(paths);
+    if (report.block_device.empty()) {
+        report.action = MiscRepairAction::NoOp;
+        report.detail = "misc block device not found";
+        return report;
+    }
+
+    int fd = ::open(report.block_device.c_str(), O_RDWR | O_CLOEXEC);
+    if (fd < 0) {
+        report.action = MiscRepairAction::Failed;
+        report.detail = "Failed to open misc block device for read/write";
+        return report;
+    }
+
+    struct stat bst {};
+    if (::fstat(fd, &bst) == 0 && S_ISBLK(bst.st_mode)) {
+#if defined(__linux__) && defined(BLKGETSIZE64)
+        uint64_t blk_bytes = 0;
+        if (::ioctl(fd, BLKGETSIZE64, &blk_bytes) == 0 && blk_bytes < kMiscImageSize) {
+            ::close(fd);
+            report.action = MiscRepairAction::Failed;
+            report.detail = "misc block device is smaller than 1 MiB";
+            return report;
+        }
+#endif
+    }
+
+    std::vector<uint8_t> hdr(kMiscHeaderSize, 0x00u);
+    if (!detail::read_exact_at(fd, 0, hdr.data(), hdr.size())) {
+        ::close(fd);
+        report.action = MiscRepairAction::Failed;
+        report.detail = "Failed to read misc header";
+        return report;
+    }
+
+    if (std::memcmp(hdr.data(), "uboot-command\0", 14) != 0) {
+        ::close(fd);
+        report.action = MiscRepairAction::NoOp;
+        report.detail = "misc does not contain uboot-command; untouched";
+        return report;
+    }
+
+    std::string cmd(reinterpret_cast<const char*>(hdr.data() + 64), 1549u - 64u);
+    size_t nul = cmd.find('\0');
+    if (nul != std::string::npos) cmd.resize(nul);
+    if (cmd.empty()) {
+        ::close(fd);
+        report.action = MiscRepairAction::NoOp;
+        report.detail = "misc uboot-command is empty; untouched";
+        return report;
+    }
+
+    auto has_jtag_param = [&]() -> bool {
+        size_t pos = 0;
+        while ((pos = cmd.find("jtag=", pos)) != std::string::npos) {
+            if (pos == 0 || cmd[pos - 1] == ' ' || cmd[pos - 1] == '"' || cmd[pos - 1] == ';') {
+                return true;
+            }
+            pos += 5;
+        }
+        return false;
+    };
+    if (has_jtag_param()) {
+        ::close(fd);
+        report.flash_matched_target = true;
+        report.action = MiscRepairAction::NoOp;
+        report.detail = "misc bootargs already contains jtag parameter";
+        return report;
+    }
+
+    static constexpr const char* kSetBootargsPrefix = "setenv bootargs \"";
+    const size_t ba_pos = cmd.find(kSetBootargsPrefix);
+    if (ba_pos == std::string::npos) {
+        ::close(fd);
+        report.action = MiscRepairAction::NoOp;
+        report.detail = "misc uboot-command lacks setenv bootargs quotes; untouched";
+        return report;
+    }
+    const size_t ba_content = ba_pos + std::strlen(kSetBootargsPrefix);
+    const size_t ba_end = cmd.find('"', ba_content);
+    const size_t hw_pos = cmd.find("androidboot.hardware=amlogic", ba_content);
+    const size_t insert_pos =
+        (hw_pos != std::string::npos && (ba_end == std::string::npos || hw_pos < ba_end))
+            ? hw_pos
+            : ba_content;
+    cmd.insert(insert_pos, "jtag=disable ");
+    if (cmd.size() + 1 > (1549u - 64u)) {
+        ::close(fd);
+        report.action = MiscRepairAction::Failed;
+        report.detail = "Patched uboot-command exceeds 1484-byte slot";
+        return report;
+    }
+
+    std::vector<uint8_t> current_buf(kMiscImageSize, 0x00u);
+    if (!detail::read_exact_at(fd, 0, current_buf.data(), current_buf.size())) {
+        ::close(fd);
+        report.action = MiscRepairAction::Failed;
+        report.detail = "Failed to read full misc block before patching";
+        return report;
+    }
+
+    std::vector<uint8_t> patched_buf = current_buf;
+    std::memset(patched_buf.data() + 64, 0, 1549u - 64u);
+    std::memcpy(patched_buf.data() + 64, cmd.data(), cmd.size());
+
+    if (!detail::commit_misc_image_with_backup_and_verify(
+            fd, paths, current_buf, patched_buf,
+            "Failed writing jtag=disable misc image",
+            "misc jtag patch verification failed; rolled back",
+            "misc jtag patch verification failed; rollback failed",
+            report)) {
+        ::close(fd);
+        return report;
+    }
+
+    ::close(fd);
+    ::sync();
+    report.wrote_flash = true;
+    report.action = MiscRepairAction::UpdatedNoReboot;
+    report.detail = "Injected jtag=disable into misc bootargs (takes effect on next reboot)";
     return report;
 }
 

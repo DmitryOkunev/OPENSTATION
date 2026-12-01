@@ -954,11 +954,14 @@
         const revNow = diag.hwRevision || "?";
         const i2cNow = diag.i2cAudio || "кодеки не обнаружены";
         const noDrv = i2cNow.includes("(no-drv)");
+        const jtagSyHint = /2-002a:sy6045s\(no-drv\)/i.test(i2cNow) && /2-002b:sy6045s(?!\(no-drv\))/i.test(i2cNow);
         const bak = diag.backupDtId ? `, в бэкапе misc: ${diag.backupDtId}` : "";
         diagMsg = `Звуковая карта AML-AUGESOUND не найдена — в ALSA активна только заглушка Loopback (${cardsSummary}). ` +
-          (noDrv
-            ? `Кодеки текущего DTB не привязались на шине I2C (I2C: ${i2cNow}; DTB: ${dtNow}, rev=${revNow}${bak}) — вероятно, misc.img (rev35f/SY6045S) прошит на раннюю плату YNDX-0008 (TI TAS5825M) или отсутствует питание платы звука.`
-            : `Проверьте ревизию misc/DTB (сейчас DTB: ${dtNow}, rev=${revNow}${bak}; I2C: ${i2cNow}; ранние YNDX-0008 на чипах TI vs SY6045S rev3/4/5) или шлейф/питание платы звука.`);
+          (jtagSyHint
+            ? `Усилитель SY6045S 2-002a не получил reset GPIO (I2C: ${i2cNow}; DTB: ${dtNow}, rev=${revNow}${bak}) — возможен конфликт драйвера JTAG (gpio-503 при отсутствии jtag=disable в misc) или неисправность шлейфа/питания платы звука; перезагрузите станцию после обновления.`
+            : (noDrv
+                ? `Кодеки текущего DTB не привязались на шине I2C (I2C: ${i2cNow}; DTB: ${dtNow}, rev=${revNow}${bak}) — возможен конфликт JTAG (отсутствует jtag=disable в misc), несовпадение ревизии misc (rev35f на плате TI TAS5825M) или отсутствие питания платы звука.`
+                : `Проверьте ревизию misc/DTB (сейчас DTB: ${dtNow}, rev=${revNow}${bak}; I2C: ${i2cNow}; ранние YNDX-0008 на чипах TI vs SY6045S rev3/4/5) или шлейф/питание платы звука.`));
         if (playDetail || capDetail) diagMsg += ` [${capDetail || playDetail}]`;
       } else if (hwMissing) {
         const dtNow = diag.dtId ? ` · DTB: ${diag.dtId}` : "";

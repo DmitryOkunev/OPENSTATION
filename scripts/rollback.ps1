@@ -223,6 +223,9 @@ elif [ -f /vendor/bin/rc_local.sh ] && grep -q "OPENSTATION DAEMON START" /vendo
     while IFS= read -r line || [ -n "$line" ]; do
         line_clean=$(printf '%s' "$line" | tr -d '\r')
         case "$line_clean" in
+            *"# --- OPENSTATION JTAG FIX ---"*)
+                continue
+                ;;
             *"# --- OPENSTATION DAEMON START ---"*)
                 skip=1
                 continue

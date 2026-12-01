@@ -769,6 +769,9 @@ strip_openstation_block() {
     while IFS= read -r line || [ -n "$line" ]; do
         line_clean=$(printf '%s' "$line" | tr -d '\r')
         case "$line_clean" in
+            *"# --- OPENSTATION JTAG FIX ---"*)
+                continue
+                ;;
             *"# --- OPENSTATION DAEMON START ---"*)
                 skip=1
                 continue
@@ -1391,6 +1394,9 @@ inserted=0
 while IFS= read -r line || [ -n "$line" ]; do
     line_clean=$(printf '%s' "$line" | tr -d '\r')
     case "$line_clean" in
+        *"# --- OPENSTATION JTAG FIX ---"*)
+            continue
+            ;;
         *"# --- OPENSTATION DAEMON START ---"*)
             skip=1
             continue
@@ -1401,6 +1407,11 @@ while IFS= read -r line || [ -n "$line" ]; do
             ;;
     esac
     [ "$skip" -eq 1 ] && continue
+    case "$line_clean" in
+        *"setprop vendor.load_i2c_modules"*)
+            printf '[ -e /sys/bus/platform/drivers/jtag/jtag ] && printf jtag > /sys/bus/platform/drivers/jtag/unbind 2>/dev/null || true # --- OPENSTATION JTAG FIX ---\n' >> /data/local/openstation/rc_local_out.sh
+            ;;
+    esac
     if [ "$inserted" -eq 0 ]; then
         case "$line_clean" in
             *"while true; do sleep"*|"exit 0"*)
@@ -1870,7 +1881,7 @@ if (-not $manifestPushed) {
     $genMf = [ordered]@{
         name         = "OpenStation Max"
         device       = "yandexstation_2"
-        version      = "1.6.48"
+        version      = "1.6.49"
         autonomous   = $true
         buildTimeUtc = [DateTime]::UtcNow.ToString("yyyy-MM-ddTHH:mm:ssZ")
         files        = $genFiles
@@ -1967,7 +1978,7 @@ if ($checkText -match 'inet\s+(\d+\.\d+\.\d+\.\d+)/') {
 
 Write-Host ""
 Write-Host "========================================================================" -ForegroundColor Green
-Write-Host "  OpenStation Max v1.6.48 УСПЕШНО ПРОШИТА!" -ForegroundColor Green
+Write-Host "  OpenStation Max v1.6.49 УСПЕШНО ПРОШИТА!" -ForegroundColor Green
 Write-Host "  Веб-пульт и Мастер: http://${stationIp}:8080/#wizard" -ForegroundColor Cyan
 Write-Host "  mDNS в локальной сети: http://station-max.local:8080" -ForegroundColor Cyan
 Write-Host "  Wi-Fi ADB: adb connect ${stationIp}:5555" -ForegroundColor Cyan

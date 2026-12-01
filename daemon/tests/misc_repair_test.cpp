@@ -98,8 +98,10 @@ int main() {
     assert(intel_img.size() == kMiscImageSize);
     assert(mod53_img.size() == kMiscImageSize);
     assert(intel_img != mod53_img);
-    assert(std::string(intel_img.begin() + 720, intel_img.begin() + 740).find("rev35f") != std::string::npos);
-    assert(std::string(mod53_img.begin() + 720, mod53_img.begin() + 740).find("rev375f") != std::string::npos);
+    assert(std::string(intel_img.begin() + 64, intel_img.begin() + 1549).find("jtag=disable ") != std::string::npos);
+    assert(std::string(mod53_img.begin() + 64, mod53_img.begin() + 1549).find("jtag=disable ") != std::string::npos);
+    assert(std::string(intel_img.begin() + 730, intel_img.begin() + 755).find("rev35f") != std::string::npos);
+    assert(std::string(mod53_img.begin() + 730, mod53_img.begin() + 755).find("rev375f") != std::string::npos);
 
     const std::string root = mkdtemp_dir("misc_repair_test");
 
@@ -378,6 +380,82 @@ int main() {
         assert(flashed_cmd.find("androidboot.serialno=" + custom) != std::string::npos);
         assert(flashed_cmd.find("androidboot.deviceid=" + custom) != std::string::npos);
         assert(flashed_cmd.find("g12a_s905x2_rev375f") != std::string::npos);
+    }
+
+    // 15. ensure_misc_jtag_disabled patches legacy uboot-command lacking jtag= while preserving identity and [1549..] trailer
+    {
+        auto p = make_base_paths(root + "/t_jtag_legacy");
+        std::vector<uint8_t> legacy(kMiscImageSize, 0x00u);
+        const std::string cmd =
+            " setenv silent 0;setenv lock 10000000;setenv avb2 0;saveenv;"
+            "setenv bootargs \"init=/init androidboot.serialno=YNDXJTAG0001 "
+            "androidboot.deviceid=YNDXJTAG0001 androidboot.hardware=amlogic "
+            "androidboot.hardware.revision=4 androidboot.hardware.amlogic_dt_id=g12a_s905x2_rev35f\";"
+            "imgread kernel ${boot_part} ${loadaddr};bootm ${loadaddr};";
+        std::memcpy(legacy.data(), "uboot-command", 13);
+        std::memcpy(legacy.data() + 64, cmd.data(), cmd.size());
+        for (size_t i = 1549; i < 1580; ++i) legacy[i] = static_cast<uint8_t>(0xA0u + (i - 1549));
+        legacy[5000] = 0x5Au;
+        write_bytes(p.misc_block_by_name, legacy);
+
+        auto rep = ensure_misc_jtag_disabled(p);
+        assert(rep.action == MiscRepairAction::UpdatedNoReboot);
+        assert(rep.wrote_flash);
+        assert(rep.backup_created);
+
+        auto after = read_bytes(p.misc_block_by_name);
+        std::string after_cmd(reinterpret_cast<const char*>(after.data() + 64), 1549 - 64);
+        after_cmd.resize(after_cmd.find('\0'));
+        assert(after_cmd.find("jtag=disable androidboot.hardware=amlogic") != std::string::npos);
+        assert(after_cmd.find("androidboot.serialno=YNDXJTAG0001") != std::string::npos);
+        assert(after_cmd.find("androidboot.deviceid=YNDXJTAG0001") != std::string::npos);
+        assert(after_cmd.find("g12a_s905x2_rev35f") != std::string::npos);
+        for (size_t i = 1549; i < 1580; ++i) {
+            assert(after[i] == static_cast<uint8_t>(0xA0u + (i - 1549)));
+        }
+        assert(after[5000] == 0x5Au);
+
+        // Second pass is idempotent NoOp
+        auto rep2 = ensure_misc_jtag_disabled(p);
+        assert(rep2.action == MiscRepairAction::NoOp);
+        assert(!rep2.wrote_flash);
+        assert(read_bytes(p.misc_block_by_name) == after);
+    }
+
+    // 16. ensure_misc_jtag_disabled leaves blank stock misc and explicit jtag= misc completely untouched
+    {
+        auto p_blank = make_base_paths(root + "/t_jtag_blank");
+        std::vector<uint8_t> zeros(kMiscImageSize, 0x00u);
+        write_bytes(p_blank.misc_block_by_name, zeros);
+        auto rep_blank = ensure_misc_jtag_disabled(p_blank);
+        assert(rep_blank.action == MiscRepairAction::NoOp);
+        assert(!rep_blank.wrote_flash);
+        assert(read_bytes(p_blank.misc_block_by_name) == zeros);
+
+        auto p_custom = make_base_paths(root + "/t_jtag_already");
+        std::vector<uint8_t> custom(kMiscImageSize, 0x00u);
+        const std::string cmd = "setenv bootargs \"init=/init jtag=enable androidboot.hardware=amlogic\";bootm;";
+        std::memcpy(custom.data(), "uboot-command", 13);
+        std::memcpy(custom.data() + 64, cmd.data(), cmd.size());
+        write_bytes(p_custom.misc_block_by_name, custom);
+        auto rep_custom = ensure_misc_jtag_disabled(p_custom);
+        assert(rep_custom.action == MiscRepairAction::NoOp);
+        assert(!rep_custom.wrote_flash);
+        assert(read_bytes(p_custom.misc_block_by_name) == custom);
+
+        auto p_no_hw = make_base_paths(root + "/t_jtag_no_hw_token");
+        std::vector<uint8_t> no_hw(kMiscImageSize, 0x00u);
+        const std::string cmd_no_hw = "setenv bootargs \"init=/init custom=1\";bootm;";
+        std::memcpy(no_hw.data(), "uboot-command", 13);
+        std::memcpy(no_hw.data() + 64, cmd_no_hw.data(), cmd_no_hw.size());
+        write_bytes(p_no_hw.misc_block_by_name, no_hw);
+        auto rep_no_hw = ensure_misc_jtag_disabled(p_no_hw);
+        assert(rep_no_hw.action == MiscRepairAction::UpdatedNoReboot);
+        assert(rep_no_hw.wrote_flash);
+        auto no_hw_after = read_bytes(p_no_hw.misc_block_by_name);
+        std::string no_hw_cmd(reinterpret_cast<const char*>(no_hw_after.data() + 64), 1549 - 64);
+        no_hw_cmd.resize(no_hw_cmd.find('\0'));
+        assert(no_hw_cmd.find("setenv bootargs \"jtag=disable init=/init custom=1\"") != std::string::npos);
     }
 
     std::printf("ALL_MISC_REPAIR_TESTS_PASSED\n");
