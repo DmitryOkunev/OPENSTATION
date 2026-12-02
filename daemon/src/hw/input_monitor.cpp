@@ -21,6 +21,13 @@ constexpr int kKeyAction = 582;     // Custom Yandex Action button
 constexpr int kRotaryUp = 104;      // KEY_PAGEUP on rotary-volume
 constexpr int kRotaryDown = 109;    // KEY_PAGEDOWN on rotary-volume
 constexpr int kSwHeadphone = 2;     // SW_HEADPHONE_INSERT
+
+inline bool has_evdev_key(int fd, int key_code) {
+    unsigned char bits[(KEY_MAX + 7) / 8] = {};
+    if (ioctl(fd, EVIOCGBIT(EV_KEY, sizeof(bits)), bits) < 0) return false;
+    if (key_code < 0 || key_code >= KEY_MAX) return false;
+    return (bits[key_code / 8] & (1 << (key_code % 8))) != 0;
+}
 } // namespace
 
 InputMonitor::~InputMonitor() {
@@ -91,14 +98,21 @@ void InputMonitor::scan_devices() {
                    sname.find("meson-ir") != std::string::npos ||
                    sname.find("amlogic_ir") != std::string::npos ||
                    sname.find("Bluetooth") != std::string::npos ||
-                   sname.find("keypad") != std::string::npos) {
+                   sname.find("keypad") != std::string::npos ||
+                   has_evdev_key(fd, KEY_POWER) ||
+                   has_evdev_key(fd, KEY_HOMEPAGE)) {
             role = DevRole::RemoteControl;
             match = true;
         }
 
         if (match) {
             LOGI("InputMonitor", "Watching %s (%s, role=%d)", path.c_str(), sname.c_str(), static_cast<int>(role));
-            fds_.push_back(WatchedFd{fd, role, sname, path, {}});
+            WatchedFd w;
+            w.fd = fd;
+            w.role = role;
+            w.name = std::move(sname);
+            w.path = std::move(path);
+            fds_.push_back(std::move(w));
         } else {
             ::close(fd);
         }
@@ -139,6 +153,7 @@ void InputMonitor::poll_loop() {
 
     MuteButtonTracker mute_tracker;
     clock::time_point last_home_press_tp{};
+    clock::time_point last_power_press_tp{};
     clock::time_point last_rescan_tp = clock::now();
 
     while (running_.load()) {
@@ -286,6 +301,15 @@ void InputMonitor::poll_loop() {
                             last_home_press_tp = hnow;
                             LOGI("InputMonitor", "Remote Home/Exit key detected (%d on %s) -> HomePress", ev.code, fds_[i].name.c_str());
                             if (cb_) cb_(HwEventType::HomePress);
+                        }
+                    } else if (ev.value == 1 && is_remote_power_key(ev.code)) {
+                        auto pnow = clock::now();
+                        if (pnow - last_power_press_tp >= std::chrono::milliseconds(350)) {
+                            last_power_press_tp = pnow;
+                            const bool from_cec = (fds_[i].name.find("cec") != std::string::npos);
+                            LOGI("InputMonitor", "Remote Power key detected (%d on %s, cec=%d)",
+                                 ev.code, fds_[i].name.c_str(), from_cec ? 1 : 0);
+                            if (cb_) cb_(from_cec ? HwEventType::RemoteCecPower : HwEventType::RemotePower);
                         }
                     }
                 }

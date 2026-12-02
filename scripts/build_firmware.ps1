@@ -6,8 +6,8 @@
 #>
 [CmdletBinding()]
 param(
-    [string]$Version = "1.6.52",
-    [string]$Changelog = "Исправлен преждевременный откат OTA на станциях YNDX-00052/0008 (тайм-аут ожидания готовности openstationd увеличен с 15 до 60 с); исправлена установка APK из Маркета и /storage/emulated/0/Download (потоковый pm install --user 0 -S с увеличенным тайм-аутом, проверка регистрации пакета у user 0, авто-выдача прав чтения памяти и установки пакетов, точный фильтр «Сторонние приложения»).",
+    [string]$Version = "1.6.53",
+    [string]$Changelog = "Исправлена установка, автоактивация и видимость виртуальной клавиатуры OpenStationIME (поддержка показа при подключённом пульте + пункт «Клавиатура» в настройках ТВ и веб-пульте); добавлен спящий режим и пробуждение по кнопке питания пульта (с паузой медиа, отключением подсветки/матрицы в сне и HDMI-CEC standby/wake); в OpenStation Market добавлены VPN-клиенты (AmneziaVPN, AmneziaWG, WireGuard, v2rayNG, Hiddify, NekoBox, ByeByeDPI, OpenVPN), KinoTrend и FreezeYou! с автоматической выдачей всех разрешений и Device Owner.",
     [switch]$Clean,
     [switch]$RebuildIme
 )

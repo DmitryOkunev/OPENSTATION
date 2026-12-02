@@ -59,5 +59,34 @@ int main() {
     }
     assert(mute.on_press(t + seconds(2) + milliseconds(400)) == MuteButtonTracker::Action::BluetoothToggle);
     assert(mute.tick(t + seconds(3)) == MuteButtonTracker::Action::None);
+
+    // Power / sleep button state tracker (handles normal toggle, Android race on wake, bounce, and CEC echo)
+    assert(openstation::is_remote_power_key(KEY_POWER));
+    assert(openstation::is_remote_power_key(KEY_SLEEP));
+    assert(!openstation::is_remote_power_key(KEY_HOMEPAGE));
+
+    using PowerTracker = openstation::RemotePowerStateTracker;
+    PowerTracker pwr(true);
+    assert(pwr.is_awake());
+    // 1. Awake -> press Power -> EnterSleep
+    assert(pwr.on_remote_power_press(false, 5000) == PowerTracker::Decision::EnterSleep);
+    assert(!pwr.is_awake());
+    // Bounce within 850ms is ignored
+    assert(pwr.on_remote_power_press(false, 5400) == PowerTracker::Decision::Ignore);
+    // Broadcast ACTION_SCREEN_OFF arrives at 5080
+    pwr.on_screen_state_reported(false, 5080);
+    assert(!pwr.is_awake());
+    // 2. While asleep, Android wakes up from hardware KEY_POWER and fires ACTION_SCREEN_ON 40ms before InputMonitor
+    pwr.on_screen_state_reported(true, 10000);
+    assert(pwr.on_remote_power_press(false, 10040) == PowerTracker::Decision::CompleteWake);
+    assert(pwr.is_awake());
+    // Next Power press >850ms later sleeps cleanly again
+    assert(pwr.on_remote_power_press(false, 12000) == PowerTracker::Decision::EnterSleep);
+    // 3. Direct wake when screen_state still reports asleep
+    assert(pwr.on_remote_power_press(false, 13000) == PowerTracker::Decision::CompleteWake);
+    // 4. CEC echo suppression within 1600ms of daemon CEC standby/wake
+    pwr.note_cec_power_tx(15000);
+    assert(pwr.on_remote_power_press(true, 15500) == PowerTracker::Decision::Ignore);
+    assert(pwr.on_remote_power_press(true, 17000) == PowerTracker::Decision::EnterSleep);
     return 0;
 }

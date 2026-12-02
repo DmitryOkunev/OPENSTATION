@@ -740,11 +740,29 @@ try {
         appops set com.openstation.launcher WRITE_EXTERNAL_STORAGE allow 2>/dev/null || true
         appops set com.openstation.launcher REQUEST_INSTALL_PACKAGES allow 2>/dev/null || true
         appops set com.openstation.launcher SYSTEM_ALERT_WINDOW allow 2>/dev/null || true
+        settings put secure show_ime_with_hard_keyboard 1 2>/dev/null || true
+        ime_attempt=0
+        while [ $ime_attempt -lt 8 ]; do
+          ime_all=$(ime list -a -s 2>/dev/null || true)
+          case "$ime_all" in
+            *com.openstation.ime/.OpenStationImeService*) break ;;
+          esac
+          ime_attempt=$((ime_attempt + 1))
+          sleep 1
+        done
         ime enable com.openstation.ime/.OpenStationImeService 2>/dev/null || true
         cur_ime=$(settings get secure default_input_method 2>/dev/null | tr -d '\r\n')
-        if [ ! -f /data/local/openstation/.rom_boot_configured ] || [ -z "$cur_ime" ] || [ "$cur_ime" = "null" ]; then
-          ime set com.openstation.ime/.OpenStationImeService 2>/dev/null || true
-        fi
+        case "$cur_ime" in
+          com.openstation.ime/.OpenStationImeService) ;;
+          ""|null|ru.yandex.androidkeyboard*)
+            ime set com.openstation.ime/.OpenStationImeService 2>/dev/null || true
+            ;;
+          *)
+            if [ ! -f /data/local/openstation/.rom_boot_configured ]; then
+              ime set com.openstation.ime/.OpenStationImeService 2>/dev/null || true
+            fi
+            ;;
+        esac
         cur_home=$(pm resolve-activity --brief -c android.intent.category.HOME -a android.intent.action.MAIN 2>/dev/null | tr -d '\r\n')
         case "$cur_home" in
           *com.openstation.launcher*) ;;

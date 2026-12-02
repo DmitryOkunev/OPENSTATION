@@ -2314,6 +2314,18 @@
       } catch (e) { showToast("Ошибка запуска шоу: " + e.message, true); }
     });
   }
+  if ($("btnActivateIme")) {
+    $("btnActivateIme").addEventListener("click", async () => {
+      try {
+        const r = await api("/api/system/ime", "POST", {});
+        if (r && r.ok) {
+          showToast("Клавиатура OpenStation включена и активна на ТВ");
+        } else {
+          showToast("Не удалось найти OpenStationIME — проверьте OTA-обновление", true);
+        }
+      } catch (e) { showToast("Ошибка активации клавиатуры: " + e.message, true); }
+    });
+  }
 
   function stopHttpFallbackPoll() {
     clearInterval(httpPollTimer);

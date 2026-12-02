@@ -66,7 +66,7 @@
 
 namespace {
 
-constexpr const char* kFirmwareVersion = "1.6.52";
+constexpr const char* kFirmwareVersion = "1.6.53";
 constexpr const char* kPostOtaWizardPath = "/data/local/openstation/post_ota_wizard.ver";
 constexpr const char* kLastBootedFwPath = "/data/local/openstation/.last_booted_fw_ver";
 constexpr const char* kVolumeTargetPath = "/data/local/openstation/volume_target";
@@ -280,28 +280,12 @@ int main(int argc, char** argv) {
             char boot[PROP_VALUE_MAX] {};
             __system_property_get("sys.boot_completed", boot);
             if (strcmp(boot, "1") == 0) {
-                run_argv_with_timeout({"/system/bin/pm", "grant", "com.openstation.launcher", "android.permission.RECORD_AUDIO"}, 5);
-                run_argv_with_timeout({"/system/bin/pm", "grant", "com.openstation.launcher", "android.permission.ACCESS_FINE_LOCATION"}, 5);
-                run_argv_with_timeout({"/system/bin/pm", "grant", "com.openstation.launcher", "android.permission.ACCESS_COARSE_LOCATION"}, 5);
-                run_argv_with_timeout({"/system/bin/pm", "grant", "com.openstation.launcher", "android.permission.READ_EXTERNAL_STORAGE"}, 5);
-                run_argv_with_timeout({"/system/bin/pm", "grant", "com.openstation.launcher", "android.permission.WRITE_EXTERNAL_STORAGE"}, 5);
-                run_argv_with_timeout({"/system/bin/appops", "set", "com.openstation.launcher", "RECORD_AUDIO", "allow"}, 5);
-                run_argv_with_timeout({"/system/bin/appops", "set", "com.openstation.launcher", "FINE_LOCATION", "allow"}, 5);
-                run_argv_with_timeout({"/system/bin/appops", "set", "com.openstation.launcher", "COARSE_LOCATION", "allow"}, 5);
-                run_argv_with_timeout({"/system/bin/appops", "set", "com.openstation.launcher", "READ_EXTERNAL_STORAGE", "allow"}, 5);
-                run_argv_with_timeout({"/system/bin/appops", "set", "com.openstation.launcher", "WRITE_EXTERNAL_STORAGE", "allow"}, 5);
-                run_argv_with_timeout({"/system/bin/appops", "set", "com.openstation.launcher", "REQUEST_INSTALL_PACKAGES", "allow"}, 5);
-                run_argv_with_timeout({"/system/bin/appops", "set", "com.openstation.launcher", "SYSTEM_ALERT_WINDOW", "allow"}, 5);
-                ShellResult inm = run_argv_with_timeout({"/system/bin/settings", "get", "secure", "install_non_market_apps"}, 4);
-                if (trim_ws_copy(inm.output) != "1") {
-                    run_argv_with_timeout({"/system/bin/settings", "put", "secure", "install_non_market_apps", "1"}, 4);
-                    run_argv_with_timeout({"/system/bin/settings", "put", "global", "install_non_market_apps", "1"}, 4);
-                }
-                ShellResult loc = run_argv_with_timeout({"/system/bin/settings", "get", "secure", "location_mode"}, 4);
-                const std::string cur_loc = trim_ws_copy(loc.output);
-                if (cur_loc.empty() || cur_loc == "0" || cur_loc == "null") {
-                    run_argv_with_timeout({"/system/bin/settings", "put", "secure", "location_mode", "3"}, 4);
-                    LOGI("BLE", "Enabled secure location_mode=3 for Android BLE remote scanning");
+                grant_post_install_app_permissions("com.openstation.launcher", false);
+                ensure_openstation_ime_active(false, 8);
+                ShellResult fz = run_argv_with_timeout(
+                    {"/system/bin/pm", "path", "--user", "0", "cf.playhi.freezeyou"}, 5);
+                if (fz.exit_code == 0 && fz.output.find("package:") != std::string::npos) {
+                    grant_post_install_app_permissions("cf.playhi.freezeyou", false);
                 }
                 return;
             }
@@ -557,7 +541,68 @@ int main(int argc, char** argv) {
         apply_bluetooth_mode(!current, !current, 300);
     };
 
+    std::mutex power_mu;
+    openstation::RemotePowerStateTracker power_tracker(true);
+
+    auto apply_power_sleep_mode = [&](bool asleep, bool send_cec, bool update_tracker) {
+        const int64_t now_ms = steady_ms_now();
+        {
+            std::lock_guard<std::mutex> lk(power_mu);
+            if (update_tracker) power_tracker.set_explicit_awake(!asleep, now_ms);
+            if (send_cec) power_tracker.note_cec_power_tx(now_ms);
+        }
+        if (asleep) {
+            LOGI("Power", "Entering sleep mode (send_cec=%d)", send_cec ? 1 : 0);
+            if (assistant.is_active()) assistant.stop_session();
+            if (wyoming.is_streaming()) wyoming.stop_session();
+            if (is_udp_port_bound(8086)) {
+                json::Value cmd = json::Value::make_obj();
+                cmd["cmd"] = json::Value::make_str("sleep_state");
+                cmd["asleep"] = json::Value::make_bool(true);
+                send_udp_json(8086, cmd.dump(-1));
+            }
+            leds.set_sleep_mode(true);
+            uinput.send_key(142); // KEY_SLEEP
+            if (send_cec) {
+                std::thread([] { exec_hdmi_cec_action("standby"); }).detach();
+            }
+        } else {
+            LOGI("Power", "Waking from sleep mode (send_cec=%d)", send_cec ? 1 : 0);
+            leds.set_sleep_mode(false);
+            leds.trigger_flash(0, 212, 255, 320);
+            if (is_udp_port_bound(8086)) {
+                json::Value cmd = json::Value::make_obj();
+                cmd["cmd"] = json::Value::make_str("sleep_state");
+                cmd["asleep"] = json::Value::make_bool(false);
+                send_udp_json(8086, cmd.dump(-1));
+            }
+            uinput.send_key(143); // KEY_WAKEUP
+            if (send_cec) {
+                std::thread([] { exec_hdmi_cec_action("wake"); }).detach();
+            }
+        }
+    };
+
+    auto handle_remote_power_toggle = [&](bool from_cec) {
+        const int64_t now_ms = steady_ms_now();
+        openstation::RemotePowerStateTracker::Decision dec;
+        {
+            std::lock_guard<std::mutex> lk(power_mu);
+            dec = power_tracker.on_remote_power_press(from_cec, now_ms);
+        }
+        if (dec == openstation::RemotePowerStateTracker::Decision::EnterSleep) {
+            apply_power_sleep_mode(true, !from_cec, false);
+        } else if (dec == openstation::RemotePowerStateTracker::Decision::CompleteWake) {
+            apply_power_sleep_mode(false, !from_cec, false);
+        }
+    };
+
     auto trigger_go_home = [&]() {
+        {
+            std::lock_guard<std::mutex> lk(power_mu);
+            power_tracker.note_other_wake(steady_ms_now());
+        }
+        leds.set_sleep_mode(false);
         LOGI("Main", "Returning to Home screen (Alice orb)...");
         if (is_udp_port_bound(8086)) {
             json::Value hcmd = json::Value::make_obj();
@@ -1479,6 +1524,14 @@ int main(int argc, char** argv) {
             }
             case HwEventType::RemotePlayDouble: {
                 execute_input_action(c.input.remote_play_double, c);
+                break;
+            }
+            case HwEventType::RemotePower: {
+                handle_remote_power_toggle(false);
+                break;
+            }
+            case HwEventType::RemoteCecPower: {
+                handle_remote_power_toggle(true);
                 break;
             }
             case HwEventType::RemoteAssistantRelease: {
@@ -2627,15 +2680,13 @@ int main(int argc, char** argv) {
             std::string act = normalize_device_power_action(
                 args.get("action") ? args.get("action")->as_str() : "");
             if (act == "screen_wake") {
-                uinput.send_key(143); // KEY_WAKEUP
-                exec_hdmi_cec_action("wake");
+                apply_power_sleep_mode(false, true, true);
                 res["ok"] = Value::make_bool(true);
                 res["action"] = Value::make_str(act);
                 return res;
             }
             if (act == "screen_sleep") {
-                uinput.send_key(142); // KEY_SLEEP
-                exec_hdmi_cec_action("standby");
+                apply_power_sleep_mode(true, true, true);
                 res["ok"] = Value::make_bool(true);
                 res["action"] = Value::make_str(act);
                 return res;
@@ -4272,6 +4323,10 @@ fi
         root["mqtt"] = mqtt.get_status_json();
         root["ota"] = ota.get_status_json();
         root["plugins"] = plugins.get_summary_json();
+        {
+            std::lock_guard<std::mutex> lk(power_mu);
+            root["sleepMode"] = Value::make_bool(!power_tracker.is_awake());
+        }
         root["bootanim"] = ota.get_bootanim_status_json();
         root["wifiAdb"] = adb_mgr.get_status_json(local_ip, c.device_hostname);
 
@@ -4305,6 +4360,26 @@ fi
         root["ringingAlarm"] = ringing_alarm_json();
         root["config"] = std::move(public_config);
         return root;
+    };
+
+    auto dispatch_remote_action = [&](const std::string& action) -> bool {
+        if (action == "home") {
+            trigger_go_home();
+            return true;
+        }
+        if (action == "power") {
+            handle_remote_power_toggle(false);
+            return true;
+        }
+        if (action == "sleep") {
+            apply_power_sleep_mode(true, true, true);
+            return true;
+        }
+        if (action == "wake" || action == "wakeup") {
+            apply_power_sleep_mode(false, true, true);
+            return true;
+        }
+        return uinput.send_android_action(action);
     };
 
     Logger::instance().set_sink([&](const std::string& line) {
@@ -5381,6 +5456,33 @@ fi
                 });
                 return HttpResponse::json("{\"ok\":true}");
             }
+            if (req.method == "POST" && req.path == "/api/system/screen_state") {
+                json::Value v;
+                if (!json::Parser::parse(req.body, v) || !v.is_obj() || !v.get("awake")) {
+                    return HttpResponse::json("{\"ok\":false,\"error\":\"missing awake\"}", 400);
+                }
+                const bool awake = v.get("awake")->as_bool(true);
+                {
+                    std::lock_guard<std::mutex> lk(power_mu);
+                    power_tracker.on_screen_state_reported(awake, steady_ms_now());
+                }
+                leds.set_sleep_mode(!awake);
+                json::Value out = json::Value::make_obj();
+                out["ok"] = json::Value::make_bool(true);
+                out["awake"] = json::Value::make_bool(awake);
+                return HttpResponse::json(out.dump(-1));
+            }
+            if (req.method == "GET" && req.path == "/api/system/ime") {
+                json::Value out = get_openstation_ime_status_json();
+                out["ok"] = json::Value::make_bool(true);
+                return HttpResponse::json(out.dump(-1));
+            }
+            if (req.method == "POST" && req.path == "/api/system/ime") {
+                const bool active = ensure_openstation_ime_active(true, 6);
+                json::Value out = get_openstation_ime_status_json();
+                out["ok"] = json::Value::make_bool(active);
+                return HttpResponse::json(out.dump(-1));
+            }
             if (req.method == "GET" && req.path == "/api/ota/status") {
                 return HttpResponse::json(ota.get_status_json().dump(-1));
             }
@@ -5675,12 +5777,7 @@ fi
                 }
                 bool ok = false;
                 if (auto* act = v.get("action"); act && act->is_str()) {
-                    if (act->as_str() == "home") {
-                        trigger_go_home();
-                        ok = true;
-                    } else {
-                        ok = uinput.send_android_action(act->as_str());
-                    }
+                    ok = dispatch_remote_action(act->as_str());
                 } else if (auto* kc = v.get("keycode"); kc && kc->is_num()) {
                     ok = uinput.send_key(kc->as_int());
                 }
@@ -5749,10 +5846,16 @@ fi
                     return HttpResponse::json("{\"error\":\"missing cmd\"}", 400);
                 }
                 std::string act = normalize_cec_action(v.get("cmd")->as_str());
-                exec_hdmi_cec_action(act);
+                if (act == "standby" || act == "wake") {
+                    std::lock_guard<std::mutex> lk(power_mu);
+                    power_tracker.note_cec_power_tx(steady_ms_now());
+                    if (act == "wake") power_tracker.set_explicit_awake(true, steady_ms_now());
+                }
                 if (act == "wake") {
+                    leds.set_sleep_mode(false);
                     uinput.send_key(143); // KEY_WAKEUP
                 }
+                exec_hdmi_cec_action(act);
                 json::Value payload = json::Value::make_obj();
                 payload["cmd"] = json::Value::make_str("cec");
                 payload["action"] = json::Value::make_str(act);
@@ -6105,9 +6208,7 @@ fi
             if (json::Parser::parse(ws_msg, v) && v.get("cmd")) {
                 std::string cmd = v.get("cmd")->as_str();
                 if (cmd == "key" && v.get("action")) {
-                    std::string act = v.get("action")->as_str();
-                    if (act == "home") trigger_go_home();
-                    else uinput.send_android_action(act);
+                    dispatch_remote_action(v.get("action")->as_str());
                 } else if (cmd == "mouse_move") {
                     int dx = v.get("dx") ? v.get("dx")->as_int(0) : 0;
                     int dy = v.get("dy") ? v.get("dy")->as_int(0) : 0;
@@ -6129,6 +6230,17 @@ fi
         write_text_file_atomic("/data/local/openstation/openstationd.ready",
                                std::to_string(static_cast<long>(getpid())) + "\n");
     }
+    std::thread([&] {
+        ShellResult pw = run_argv_with_timeout({"/system/bin/dumpsys", "power"}, 4, 4096);
+        if (pw.exit_code == 0 && pw.output.find("mWakefulness=Asleep") != std::string::npos) {
+            {
+                std::lock_guard<std::mutex> lk(power_mu);
+                power_tracker.set_explicit_awake(false, steady_ms_now());
+            }
+            leds.set_sleep_mode(true);
+            LOGI("Power", "Initial state sync: display is Asleep");
+        }
+    }).detach();
 
     {
         std::lock_guard<std::mutex> lk(cfg_mu);

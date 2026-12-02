@@ -27,7 +27,9 @@ enum class HwEventType {
     RemoteLeftLong,
     RemoteRightLong,
     RemoteBackLong,
-    RemotePlayDouble
+    RemotePlayDouble,
+    RemotePower,
+    RemoteCecPower
 };
 
 class InputMonitor {
@@ -47,15 +49,15 @@ private:
     enum class DevRole { Keypad, Rotary, HeadphoneJack, RemoteControl };
     struct WatchedFd {
         int fd = -1;
-        DevRole role;
+        DevRole role = DevRole::RemoteControl;
         std::string name;
         std::string path;
-        RemoteAssistantPress assistant_press;
-        RemoteKeyGestureTracker assistant_gesture;
-        RemoteKeyGestureTracker left_gesture;
-        RemoteKeyGestureTracker right_gesture;
-        RemoteKeyGestureTracker back_gesture;
-        RemoteKeyGestureTracker play_gesture;
+        RemoteAssistantPress assistant_press{};
+        RemoteKeyGestureTracker assistant_gesture{};
+        RemoteKeyGestureTracker left_gesture{};
+        RemoteKeyGestureTracker right_gesture{};
+        RemoteKeyGestureTracker back_gesture{};
+        RemoteKeyGestureTracker play_gesture{};
     };
 
     void scan_devices();

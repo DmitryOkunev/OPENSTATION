@@ -472,6 +472,15 @@ void FramebufferHw::set_ota_progress(bool active, int percent) {
     cv_.notify_one();
 }
 
+void FramebufferHw::set_sleep_mode(bool asleep) {
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (sleep_mode_.exchange(asleep) == asleep) return;
+        ++wake_seq_;
+    }
+    cv_.notify_all();
+}
+
 void FramebufferHw::trigger_volume_osd(int percent) {
     {
         std::lock_guard<std::mutex> lk(mu_);
@@ -807,9 +816,11 @@ void FramebufferHw::render_ring(double t_sec, const LedRingConfig& cfg) {
     }
     float peak_spec = 0.0f;
     for (float b : spec) peak_spec = std::max(peak_spec, std::clamp(b, 0.0f, 1.0f));
+    const bool asleep = sleep_mode_.load();
     const bool ring_override =
         startup_active || cal_active || osd_active || bt_active || flash_active || (vstate != VoiceVisualState::Idle);
-    const int hw_bl = effective_ring_backlight(cfg.mode, ring_override, muted, peak_spec, bl);
+    const std::string eff_ring_mode = asleep ? std::string("off") : cfg.mode;
+    const int hw_bl = effective_ring_backlight(eff_ring_mode, ring_override, muted, peak_spec, bl);
     eff_brightness_.store(hw_bl);
     if (should_write_ring_backlight(last_fb4_bl_, hw_bl) && fb4_.fd >= 0) {
         write_backlight(fb4_.bl_path, hw_bl, fb4_max_bl_);
@@ -916,6 +927,8 @@ void FramebufferHw::render_ring(double t_sec, const LedRingConfig& cfg) {
                 logical[i] = scale_rgb(lerp_rgb(Rgb{0, 200, 160}, Rgb{160, 255, 240}, w), energy);
             }
         }
+    } else if (asleep) {
+        logical.fill(Rgb{0, 0, 0});
     } else if (muted && cfg.mode != "off") {
         // Dedicated muted ring indication matching physical Station Max cue
         float pulse = 0.35f + 0.65f * (0.5f + 0.5f * std::sin(static_cast<float>(t_sec * 2.2)));
@@ -1135,11 +1148,15 @@ void FramebufferHw::render_screen(double t_sec, const LedScreenConfig& cfg) {
         double norm = std::clamp(std::log10(lux + 1.0) / 2.4, 0.05, 1.0);
         bl = std::clamp(static_cast<int>(norm * max_bl), 1, max_bl);
     }
-    if ((vstate != VoiceVisualState::Idle || scr_override_active || osd_active || startup_active || bt_active || task_active || weather_active || music_vis_active || ota_active) &&
-        bl < std::max(1, max_bl / 3)) {
+    const bool asleep = sleep_mode_.load();
+    const bool scr_has_override =
+        (vstate != VoiceVisualState::Idle || scr_override_active || osd_active || startup_active || bt_active || task_active || weather_active || ota_active);
+    if (asleep && !scr_has_override) {
+        bl = 0;
+    } else if ((scr_has_override || music_vis_active) && bl < std::max(1, max_bl / 3)) {
         bl = std::max(1, max_bl / 3);
     }
-    if (last_fb5_bl_ < 0 || std::abs(bl - last_fb5_bl_) >= 2) {
+    if (last_fb5_bl_ < 0 || std::abs(bl - last_fb5_bl_) >= 2 || ((bl == 0) != (last_fb5_bl_ == 0))) {
         write_backlight(fb5_.bl_path, bl, max_bl);
         last_fb5_bl_ = bl;
     }
@@ -1172,6 +1189,8 @@ void FramebufferHw::render_screen(double t_sec, const LedScreenConfig& cfg) {
         scene_key = "banner";
     } else if (vstate != VoiceVisualState::Idle) {
         scene_key = "voice:" + std::to_string(static_cast<int>(vstate));
+    } else if (asleep) {
+        scene_key = "sleep";
     } else if (cfg.mode == "off") {
         scene_key = "off";
     } else if (music_vis_active) {
@@ -2272,7 +2291,7 @@ void FramebufferHw::render_screen(double t_sec, const LedScreenConfig& cfg) {
                 }
             }
         }
-    } else if (cfg.mode == "off") {
+    } else if (asleep || cfg.mode == "off") {
         // target remains black, crossfades smoothly off
     } else if (music_vis_active) {
         render_visualizer(cfg.visualizer_style, col);

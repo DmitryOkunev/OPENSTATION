@@ -25,6 +25,7 @@ import android.os.Looper
 import android.os.PowerManager
 import android.os.SystemClock
 import android.util.Log
+import android.view.KeyEvent
 import android.widget.Toast
 import org.json.JSONObject
 import java.net.DatagramPacket
@@ -189,6 +190,43 @@ class StationAudioService : Service() {
         }
     }
 
+    private val screenStateReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            val act = intent?.action ?: return
+            val awake = when (act) {
+                Intent.ACTION_SCREEN_ON -> true
+                Intent.ACTION_SCREEN_OFF -> false
+                else -> return
+            }
+            if (!awake) {
+                pauseMediaForSleep()
+            }
+            reportScreenStateToDaemon(awake)
+        }
+    }
+
+    private fun reportScreenStateToDaemon(awake: Boolean) {
+        thread(isDaemon = true) {
+            postJsonToDaemon("/api/system/screen_state", JSONObject().put("awake", awake))
+        }
+    }
+
+    private fun pauseMediaForSleep() {
+        val radioWasPlaying = radioPlayer.isActiveOwner() && radioPlayer.getSnapshot().playing
+        val musicWasPlaying = musicPlayer.getSnapshot().playing
+        radioPlayer.pause()
+        musicPlayer.pause()
+        if (!radioWasPlaying && !musicWasPlaying) {
+            try {
+                if (audioManager.isMusicActive) {
+                    val now = SystemClock.uptimeMillis()
+                    audioManager.dispatchMediaKeyEvent(KeyEvent(now, now, KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_MEDIA_PAUSE, 0))
+                    audioManager.dispatchMediaKeyEvent(KeyEvent(now, now + 15L, KeyEvent.ACTION_UP, KeyEvent.KEYCODE_MEDIA_PAUSE, 0))
+                }
+            } catch (_: Throwable) {}
+        }
+    }
+
     private val volumeReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
             val stream = intent?.getIntExtra(EXTRA_VOLUME_STREAM_TYPE, -1) ?: -1
@@ -254,6 +292,17 @@ class StationAudioService : Service() {
         } catch (t: Throwable) {
             Log.w(TAG, "register btEventReceiver failed: ${t.message}")
         }
+        try {
+            val sf = IntentFilter().apply {
+                addAction(Intent.ACTION_SCREEN_ON)
+                addAction(Intent.ACTION_SCREEN_OFF)
+            }
+            registerReceiver(screenStateReceiver, sf)
+            val pm = getSystemService(PowerManager::class.java)
+            if (pm != null) reportScreenStateToDaemon(pm.isInteractive)
+        } catch (t: Throwable) {
+            Log.w(TAG, "register screenStateReceiver failed: ${t.message}")
+        }
         initEqualizer()
         applyEqPreset(currentPreset)
         startUdpCommandLoop()
@@ -301,6 +350,7 @@ class StationAudioService : Service() {
         bleRemoteManager = null
         try { unregisterReceiver(volumeReceiver) } catch (_: Throwable) {}
         try { unregisterReceiver(btEventReceiver) } catch (_: Throwable) {}
+        try { unregisterReceiver(screenStateReceiver) } catch (_: Throwable) {}
         try { volPushHandler?.removeCallbacks(pendingVolPush) } catch (_: Throwable) {}
         try { volPushThread?.quitSafely() } catch (_: Throwable) {}
         volPushHandler = null
@@ -719,6 +769,12 @@ class StationAudioService : Service() {
                     val tts = obj.optDouble("ttsRms", 0.0).toFloat()
                     val mic = obj.optDouble("micRms", 0.0).toFloat()
                     LiveOrbState.updateVoiceLevel(st, tts, mic)
+                }
+                "sleep_state" -> {
+                    val asleep = obj.optBoolean("asleep", false)
+                    if (asleep) {
+                        pauseMediaForSleep()
+                    }
                 }
             }
         } catch (t: Throwable) {

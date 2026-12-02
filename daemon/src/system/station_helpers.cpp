@@ -3,6 +3,7 @@
 #include "assistant/proxy_selector.hpp"
 #include "assistant/tls_ws_client.hpp"
 #include "net/http_client.hpp"
+#include "ota/apk_path.hpp"
 #include "utils/logger.hpp"
 
 #include <algorithm>
@@ -822,9 +823,178 @@ ApkInstallOutcome install_apk_file(const std::string& apk_path, const std::strin
                 return {false, false, diag};
             }
         }
+        grant_post_install_app_permissions(expected_pkg, false);
     }
 
     return {true, false, sr.output};
+}
+
+bool ensure_openstation_ime_active(bool force_select, int wait_reg_sec) {
+    ShellResult pcheck = run_argv_with_timeout(
+        {"/system/bin/pm", "path", "--user", "0", kOpenStationImePkg}, 5);
+    if (pcheck.exit_code != 0 || pcheck.output.find("package:") == std::string::npos) {
+        if (file_exists_plain("/system/app/OpenStationIME/OpenStationIME.apk")) {
+            run_argv_with_timeout(
+                {"/system/bin/cmd", "package", "install-existing", "--user", "0", kOpenStationImePkg}, 10);
+            pcheck = run_argv_with_timeout(
+                {"/system/bin/pm", "path", "--user", "0", kOpenStationImePkg}, 5);
+            if (pcheck.exit_code != 0 || pcheck.output.find("package:") == std::string::npos) {
+                run_argv_with_timeout(
+                    {"/system/bin/pm", "install", "--user", "0", "-r", "-g", "-d",
+                     "/system/app/OpenStationIME/OpenStationIME.apk"}, 60);
+            }
+        }
+    }
+
+    const int max_polls = std::max(1, wait_reg_sec * 2);
+    std::string all_imes;
+    for (int i = 0; i < max_polls && !g_stop.load(); ++i) {
+        ShellResult all_res = run_argv_with_timeout({"/system/bin/ime", "list", "-a", "-s"}, 5);
+        all_imes = all_res.output;
+        if (ime_list_contains(all_imes, kOpenStationImeId)) break;
+        std::this_thread::sleep_for(std::chrono::milliseconds(500));
+    }
+
+    if (!ime_list_contains(all_imes, kOpenStationImeId)) {
+        LOGW("IME", "OpenStationIME (%s) is not registered in Android InputMethodManager", kOpenStationImeId);
+        return false;
+    }
+
+    run_argv_with_timeout({"/system/bin/ime", "enable", kOpenStationImeId}, 5);
+
+    ShellResult cur_res = run_argv_with_timeout(
+        {"/system/bin/settings", "get", "secure", "default_input_method"}, 5);
+    const std::string cur_ime = trim_ws_copy(cur_res.output);
+    if (force_select || should_select_openstation_ime(cur_ime, all_imes)) {
+        ShellResult set_res = run_argv_with_timeout({"/system/bin/ime", "set", kOpenStationImeId}, 5);
+        LOGI("IME", "Selected OpenStationIME (%s -> %s)", kOpenStationImeId, trim_ws_copy(set_res.output).c_str());
+    }
+
+    ShellResult hard_res = run_argv_with_timeout(
+        {"/system/bin/settings", "get", "secure", "show_ime_with_hard_keyboard"}, 4);
+    if (trim_ws_copy(hard_res.output) != "1") {
+        run_argv_with_timeout(
+            {"/system/bin/settings", "put", "secure", "show_ime_with_hard_keyboard", "1"}, 4);
+        LOGI("IME", "Enabled show_ime_with_hard_keyboard=1 so virtual keyboard stays visible with remotes");
+    }
+    return true;
+}
+
+json::Value get_openstation_ime_status_json() {
+    using json::Value;
+    Value out = Value::make_obj();
+    ShellResult pcheck = run_argv_with_timeout(
+        {"/system/bin/pm", "path", "--user", "0", kOpenStationImePkg}, 5);
+    const bool installed = (pcheck.exit_code == 0 && pcheck.output.find("package:") != std::string::npos);
+    ShellResult all_res = run_argv_with_timeout({"/system/bin/ime", "list", "-a", "-s"}, 5);
+    ShellResult en_res = run_argv_with_timeout({"/system/bin/ime", "list", "-s"}, 5);
+    ShellResult def_res = run_argv_with_timeout(
+        {"/system/bin/settings", "get", "secure", "default_input_method"}, 4);
+    ShellResult hard_res = run_argv_with_timeout(
+        {"/system/bin/settings", "get", "secure", "show_ime_with_hard_keyboard"}, 4);
+    const std::string def_ime = trim_ws_copy(def_res.output);
+    const bool registered = ime_list_contains(all_res.output, kOpenStationImeId);
+    const bool enabled = ime_list_contains(en_res.output, kOpenStationImeId);
+    const bool selected = (def_ime == kOpenStationImeId);
+    out["imeId"] = Value::make_str(kOpenStationImeId);
+    out["installed"] = Value::make_bool(installed && registered);
+    out["enabled"] = Value::make_bool(enabled);
+    out["selected"] = Value::make_bool(selected);
+    out["defaultIme"] = Value::make_str(def_ime);
+    out["showWithHardKeyboard"] = Value::make_bool(trim_ws_copy(hard_res.output) == "1");
+    return out;
+}
+
+void grant_post_install_app_permissions(const std::string& pkg_name, bool launch_home_if_launcher) {
+    if (pkg_name.empty()) return;
+    if (pkg_name == kOpenStationImePkg) {
+        ensure_openstation_ime_active(true, 10);
+        return;
+    }
+    if (pkg_name == "com.openstation.launcher") {
+        static constexpr const char* kLauncherPerms[] = {
+            "android.permission.RECORD_AUDIO",
+            "android.permission.ACCESS_FINE_LOCATION",
+            "android.permission.ACCESS_COARSE_LOCATION",
+            "android.permission.READ_EXTERNAL_STORAGE",
+            "android.permission.WRITE_EXTERNAL_STORAGE"
+        };
+        static constexpr const char* kLauncherOps[] = {
+            "RECORD_AUDIO",
+            "FINE_LOCATION",
+            "COARSE_LOCATION",
+            "READ_EXTERNAL_STORAGE",
+            "WRITE_EXTERNAL_STORAGE",
+            "REQUEST_INSTALL_PACKAGES",
+            "SYSTEM_ALERT_WINDOW"
+        };
+        for (const char* perm : kLauncherPerms) {
+            run_argv_with_timeout({"/system/bin/pm", "grant", "--user", "0", pkg_name, perm}, 5);
+        }
+        for (const char* op : kLauncherOps) {
+            run_argv_with_timeout({"/system/bin/appops", "set", pkg_name, op, "allow"}, 5);
+        }
+        ShellResult inm = run_argv_with_timeout({"/system/bin/settings", "get", "secure", "install_non_market_apps"}, 4);
+        if (trim_ws_copy(inm.output) != "1") {
+            run_argv_with_timeout({"/system/bin/settings", "put", "secure", "install_non_market_apps", "1"}, 4);
+            run_argv_with_timeout({"/system/bin/settings", "put", "global", "install_non_market_apps", "1"}, 4);
+        }
+        ShellResult loc = run_argv_with_timeout({"/system/bin/settings", "get", "secure", "location_mode"}, 4);
+        const std::string cur_loc = trim_ws_copy(loc.output);
+        if (cur_loc.empty() || cur_loc == "0" || cur_loc == "null") {
+            run_argv_with_timeout({"/system/bin/settings", "put", "secure", "location_mode", "3"}, 4);
+            LOGI("BLE", "Enabled secure location_mode=3 for Android BLE remote scanning");
+        }
+        ShellResult home_res = run_argv_with_timeout(
+            {"/system/bin/cmd", "package", "set-home-activity", "com.openstation.launcher/.MainActivity"}, 8);
+        if (home_res.exit_code != 0) {
+            run_argv_with_timeout(
+                {"/system/bin/pm", "set-home-activity", "com.openstation.launcher/.MainActivity"}, 8);
+        }
+        if (launch_home_if_launcher) {
+            run_argv_with_timeout(
+                {"/system/bin/am", "start", "-a", "android.intent.action.MAIN", "-c", "android.intent.category.HOME",
+                 "-n", "com.openstation.launcher/.MainActivity"}, 10);
+        }
+        return;
+    }
+    if (pkg_name == "cf.playhi.freezeyou") {
+        static constexpr const char* kFreezePerms[] = {
+            "android.permission.READ_EXTERNAL_STORAGE",
+            "android.permission.WRITE_EXTERNAL_STORAGE"
+        };
+        static constexpr const char* kFreezeOps[] = {
+            "READ_EXTERNAL_STORAGE",
+            "WRITE_EXTERNAL_STORAGE",
+            "REQUEST_INSTALL_PACKAGES",
+            "SYSTEM_ALERT_WINDOW",
+            "GET_USAGE_STATS",
+            "RUN_IN_BACKGROUND"
+        };
+        for (const char* perm : kFreezePerms) {
+            run_argv_with_timeout({"/system/bin/pm", "grant", "--user", "0", pkg_name, perm}, 5);
+        }
+        for (const char* op : kFreezeOps) {
+            run_argv_with_timeout({"/system/bin/appops", "set", pkg_name, op, "allow"}, 5);
+        }
+        run_argv_with_timeout({"/system/bin/dumpsys", "deviceidle", "whitelist", "+cf.playhi.freezeyou"}, 6);
+        run_argv_with_timeout(
+            {"/system/bin/cmd", "notification", "allow_listener",
+             "cf.playhi.freezeyou/cf.playhi.freezeyou.MyNotificationListenerService"}, 6);
+        ShellResult dp = run_argv_with_timeout({"/system/bin/dumpsys", "device_policy"}, 6);
+        const bool already_owner = dp.exit_code == 0 &&
+                                   dp.output.find("cf.playhi.freezeyou") != std::string::npos &&
+                                   dp.output.find("Device Owner:") != std::string::npos;
+        if (already_owner) {
+            LOGI("Apps", "Granted FreezeYou permissions (Device Owner already active)");
+        } else {
+            run_argv_with_timeout(
+                {"/system/bin/dpm", "set-active-admin", "--user", "0", "cf.playhi.freezeyou/.DeviceAdminReceiver"}, 8);
+            ShellResult dpm_res = run_argv_with_timeout(
+                {"/system/bin/dpm", "set-device-owner", "--user", "0", "cf.playhi.freezeyou/.DeviceAdminReceiver"}, 10);
+            LOGI("Apps", "Granted FreezeYou permissions + admin/device-owner: %s", trim_ws_copy(dpm_res.output).c_str());
+        }
+    }
 }
 
 } // namespace openstation

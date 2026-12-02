@@ -43,6 +43,8 @@ public:
     void set_music_playing(bool playing);
     void set_music_track_title(const std::string& title);
     void set_ota_progress(bool active, int percent);
+    void set_sleep_mode(bool asleep);
+    bool is_sleep_mode() const { return sleep_mode_.load(); }
     void trigger_volume_osd(int percent);
     void update_volume_osd_if_active(int percent);
     void trigger_flash(uint8_t r, uint8_t g, uint8_t b, int duration_ms = 600);
@@ -200,6 +202,7 @@ private:
     std::atomic<int> eff_brightness_{160};
     std::atomic<bool> fb4_present_{false};
     std::atomic<bool> fb5_present_{false};
+    std::atomic<bool> sleep_mode_{false};
     int scroll_px_ = 0;
     double last_scroll_t_ = 0.0;
 };

@@ -1,6 +1,7 @@
 #include "ota/ota_manager.hpp"
 #include "ota/apk_path.hpp"
 #include "net/http_client.hpp"
+#include "system/station_helpers.hpp"
 #include "utils/logger.hpp"
 
 #include <mbedtls/sha256.h>
@@ -628,34 +629,8 @@ bool parse_dumpsys_package(const std::string& pkg_name,
 }
 
 void apply_post_install_pkg_setup(const std::string& pkg_name) {
-    int dummy_rc = 0;
-    std::string dummy_out;
-    if (pkg_name == "com.openstation.ime") {
-        run_shell_capture(
-            "/system/bin/ime enable com.openstation.ime/.OpenStationImeService; "
-            "/system/bin/ime set com.openstation.ime/.OpenStationImeService",
-            10, dummy_rc, dummy_out);
-    } else if (pkg_name == "com.openstation.launcher") {
-        run_shell_capture(
-            "pm grant com.openstation.launcher android.permission.RECORD_AUDIO 2>/dev/null || true; "
-            "pm grant com.openstation.launcher android.permission.ACCESS_FINE_LOCATION 2>/dev/null || true; "
-            "pm grant com.openstation.launcher android.permission.ACCESS_COARSE_LOCATION 2>/dev/null || true; "
-            "pm grant com.openstation.launcher android.permission.READ_EXTERNAL_STORAGE 2>/dev/null || true; "
-            "pm grant com.openstation.launcher android.permission.WRITE_EXTERNAL_STORAGE 2>/dev/null || true; "
-            "appops set com.openstation.launcher RECORD_AUDIO allow 2>/dev/null || true; "
-            "appops set com.openstation.launcher FINE_LOCATION allow 2>/dev/null || true; "
-            "appops set com.openstation.launcher COARSE_LOCATION allow 2>/dev/null || true; "
-            "appops set com.openstation.launcher READ_EXTERNAL_STORAGE allow 2>/dev/null || true; "
-            "appops set com.openstation.launcher WRITE_EXTERNAL_STORAGE allow 2>/dev/null || true; "
-            "appops set com.openstation.launcher REQUEST_INSTALL_PACKAGES allow 2>/dev/null || true; "
-            "appops set com.openstation.launcher SYSTEM_ALERT_WINDOW allow 2>/dev/null || true; "
-            "settings put secure install_non_market_apps 1 2>/dev/null || true; "
-            "settings put global install_non_market_apps 1 2>/dev/null || true; "
-            "cmd package set-home-activity com.openstation.launcher/.MainActivity 2>/dev/null || "
-            "pm set-home-activity com.openstation.launcher/.MainActivity 2>/dev/null || true; "
-            "am start -a android.intent.action.MAIN -c android.intent.category.HOME -n com.openstation.launcher/.MainActivity",
-            15, dummy_rc, dummy_out);
-    }
+    openstation::grant_post_install_app_permissions(
+        pkg_name, pkg_name == "com.openstation.launcher");
 }
 
 enum class ApkInstallResult {
@@ -680,8 +655,21 @@ ApkInstallResult install_apk_with_sig_fallback(const std::string& apk_path,
 
     int rc = -1;
     std::string out;
-    bool ok = run_shell_capture("/system/bin/pm install -r -g -d " + sh_apk, timeout_sec, rc, out);
-    if (ok && rc == 0 && out.find("Failure") == std::string::npos) {
+    auto pm_ok = [](bool cmd_ok, int exit_rc, const std::string& pm_out) {
+        return cmd_ok && exit_rc == 0 && pm_out.find("Failure") == std::string::npos;
+    };
+    auto ensure_user0 = [&](const std::string& pkg) {
+        int prc = -1;
+        std::string pout;
+        if (!run_shell_capture("/system/bin/pm path --user 0 " + escape_sh_single(pkg), 8, prc, pout) ||
+            prc != 0 || pout.find("package:") == std::string::npos) {
+            run_shell_capture("/system/bin/cmd package install-existing --user 0 " + escape_sh_single(pkg), 12, prc, pout);
+        }
+    };
+
+    bool ok = run_shell_capture("/system/bin/pm install --user 0 -r -g -d " + sh_apk, timeout_sec, rc, out);
+    if (pm_ok(ok, rc, out)) {
+        ensure_user0(pkg_name);
         apply_post_install_pkg_setup(pkg_name);
         return ApkInstallResult::Ok;
     }
@@ -694,8 +682,9 @@ ApkInstallResult install_apk_with_sig_fallback(const std::string& apk_path,
 
         rc = -1;
         out.clear();
-        ok = run_shell_capture("/system/bin/pm install -g -d " + sh_apk, timeout_sec, rc, out);
-        if (ok && rc == 0 && out.find("Failure") == std::string::npos) {
+        ok = run_shell_capture("/system/bin/pm install --user 0 -g -d " + sh_apk, timeout_sec, rc, out);
+        if (pm_ok(ok, rc, out)) {
+            ensure_user0(pkg_name);
             apply_post_install_pkg_setup(pkg_name);
             return ApkInstallResult::Ok;
         }
@@ -1284,14 +1273,29 @@ bool OtaManager::fetch_and_parse_manifest(std::string& out_err) {
     std::vector<std::string> changed;
     int cmp = compare_semver(remote_ver, inst_ver);
 
+    // Verify actual on-device IME APK presence/SHA so a missing or partial IME is always flagged for OTA repair
+    bool live_ime_missing_or_mismatch = false;
+    {
+        int irc = -1;
+        std::string ipaths;
+        if (!run_shell_capture("pm path --user 0 com.openstation.ime", 8, irc, ipaths) || irc != 0) {
+            live_ime_missing_or_mismatch = true;
+        } else {
+            const std::string ibase = base_apk_path_from_pm(ipaths);
+            if (ibase.empty() || compute_file_sha256(ibase) != ri.sha256) {
+                live_ime_missing_or_mismatch = true;
+            }
+        }
+    }
+
     {
         std::lock_guard<std::mutex> lk(mu_);
         if (local_daemon_sha_ != rd.sha256) changed.push_back("daemon");
         if (local_launcher_sha_.empty() || local_launcher_sha_ != rl.sha256) {
             if (!local_launcher_sha_.empty() || cmp > 0) changed.push_back("launcher");
         }
-        if (local_ime_sha_.empty() || local_ime_sha_ != ri.sha256) {
-            if (!local_ime_sha_.empty() || cmp > 0) changed.push_back("ime");
+        if (live_ime_missing_or_mismatch || local_ime_sha_.empty() || local_ime_sha_ != ri.sha256) {
+            if (live_ime_missing_or_mismatch || !local_ime_sha_.empty() || cmp > 0) changed.push_back("ime");
         }
         if (has_remote_bootanim && cfg_.sync_bootanimation && local_bootanim_sha_ != rb.sha256) {
             changed.push_back("bootanimation");
@@ -1453,21 +1457,29 @@ void OtaManager::repair_mismatched_apks_on_boot() {
         parse_dumpsys_package("com.openstation.launcher", launcher_ok, launcher_ver, &launcher_has_market);
     bool check_ime = has_ime_art && parse_dumpsys_package("com.openstation.ime", ime_ok, ime_ver);
 
-    bool repair_launcher = check_launcher &&
-        (!launcher_ok || !launcher_has_market || (!launcher_ver.empty() && compare_semver(launcher_ver, manifest_ver) < 0));
-    bool repair_ime = check_ime && !ime_ok;
-    if (repair_launcher && launcher_ok) {
+    auto apk_matches_expected = [&](const char* pkg, const std::string& expected_sha) -> bool {
         int rc = -1;
         std::string paths;
-        if (run_shell_capture("pm path com.openstation.launcher", 10, rc, paths) && rc == 0) {
-            const std::string base = base_apk_path_from_pm(paths);
-            if (!base.empty() && compute_file_sha256(base) == launcher_art.sha256) {
-                LOGI("OTA", "Installed launcher matches manifest SHA-256; no repair needed");
-                repair_launcher = false;
-            }
+        if (!run_shell_capture("pm path --user 0 " + escape_sh_single(pkg), 10, rc, paths) || rc != 0) {
+            return false;
         }
+        const std::string base = base_apk_path_from_pm(paths);
+        return !base.empty() && compute_file_sha256(base) == expected_sha;
+    };
+
+    bool repair_launcher = check_launcher &&
+        (!launcher_ok || !launcher_has_market || (!launcher_ver.empty() && compare_semver(launcher_ver, manifest_ver) < 0));
+    if (repair_launcher && launcher_ok && apk_matches_expected("com.openstation.launcher", launcher_art.sha256)) {
+        LOGI("OTA", "Installed launcher matches manifest SHA-256; no repair needed");
+        repair_launcher = false;
+    }
+
+    bool repair_ime = check_ime && !apk_matches_expected("com.openstation.ime", ime_art.sha256);
+    if (!ime_ok && has_ime_art) {
+        repair_ime = true;
     }
     if (!repair_launcher && !repair_ime) {
+        openstation::ensure_openstation_ime_active(false, 6);
         return;
     }
 
@@ -1538,6 +1550,7 @@ void OtaManager::repair_mismatched_apks_on_boot() {
         std::lock_guard<std::mutex> lk(mu_);
         refresh_local_hashes_locked();
     }
+    openstation::ensure_openstation_ime_active(false, 6);
     emit_status();
 }
 
@@ -1941,6 +1954,11 @@ void OtaManager::run_install_sync(bool force) {
     script += "  printf '%s\\n' " + escape_sh_single(target_ver) + " > " + kPostOtaWizardPath + " || LAUNCH_OK=0\n";
     script += "  chmod 644 " + std::string(kPostOtaWizardPath) + " 2>/dev/null || true\n";
     script += "fi\n";
+    if (need_ime) {
+        script += "settings put secure show_ime_with_hard_keyboard 1 2>/dev/null || true\n";
+        script += "/system/bin/ime enable com.openstation.ime/.OpenStationImeService 2>/dev/null || true\n";
+        script += "/system/bin/ime set com.openstation.ime/.OpenStationImeService 2>/dev/null || true\n";
+    }
     if (need_launcher)
         script += "am start -a android.intent.action.MAIN -c android.intent.category.HOME -n com.openstation.launcher/.MainActivity\n";
     script += "if [ \"$LAUNCH_OK\" = 1 ]; then\n";

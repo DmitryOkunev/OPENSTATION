@@ -2181,6 +2181,9 @@ class MainActivity : Activity() {
             SysItem(R.drawable.ic_hw_wifi, false, "Чип Wi-Fi/BT") {
                 miscRepairHelper.showManual()
             },
+            SysItem(R.drawable.ic_hw_keyboard, false, "Клавиатура") {
+                showKeyboardModal()
+            },
             SysItem(R.drawable.ic_hw_eq, false, "Звук и аудио") {
                 openTvSoundSettings()
             },
@@ -5581,6 +5584,134 @@ class MainActivity : Activity() {
         footer.addView(btnDone)
         panel.addView(footer)
         presentOverlayModal(panel, pillEcho)
+    }
+
+    private fun showKeyboardModal() {
+        timersScreenRef = null
+        val panel = makeModalGlassPanel(620)
+        panel.addView(TextView(this).apply {
+            text = "ВИРТУАЛЬНАЯ КЛАВИАТУРА"
+            setTextColor(Color.WHITE)
+            textSize = 17f
+            letterSpacing = 0.05f
+            typeface = Typeface.DEFAULT_BOLD
+        })
+        panel.addView(TextView(this).apply {
+            text = "Экранная клавиатура OpenStation для поиска и ввода текста с пульта ДУ в любом ТВ-приложении."
+            setTextColor(Color.parseColor("#94A3B8"))
+            textSize = 12f
+            setPadding(0, dp(4), 0, dp(12))
+        })
+
+        val tvStatus = TextView(this).apply {
+            text = "Проверяю состояние клавиатуры…"
+            setTextColor(Color.parseColor("#E2E8F0"))
+            textSize = 13f
+            setPadding(dp(12), dp(10), dp(12), dp(10))
+            setBackgroundColor(Color.parseColor("#18FFFFFF"))
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                bottomMargin = dp(12)
+            }
+        }
+        panel.addView(tvStatus)
+
+        fun applyStatusJson(obj: JSONObject?) {
+            if (obj == null) {
+                val cur = try { Settings.Secure.getString(contentResolver, Settings.Secure.DEFAULT_INPUT_METHOD).orEmpty() } catch (_: Throwable) { "" }
+                tvStatus.text = "Текущая клавиатура: ${cur.ifBlank { "не выбрана" }}\nПоказ с пультом: локальная проверка"
+                return
+            }
+            val inst = obj.optBoolean("installed", false)
+            val en = obj.optBoolean("enabled", false)
+            val sel = obj.optBoolean("selected", false)
+            val hard = obj.optBoolean("showWithHardKeyboard", false)
+            val def = obj.optString("defaultIme", "")
+            val stateLine = when {
+                !inst -> "OpenStation Клавиатура не найдена (нажмите «Включить» или обновите прошивку через OTA)"
+                sel && en && hard -> "Активна: OpenStation Клавиатура (отображается с пультом и виртуальным пультом)"
+                else -> "Установлена, но требует активации (сейчас: ${def.ifBlank { "не выбрана" }})"
+            }
+            tvStatus.text = "$stateLine\nВключена: ${if (en) "да" else "нет"} · По умолчанию: ${if (sel) "да" else "нет"} · При пульте: ${if (hard) "да" else "нет"}"
+        }
+
+        fun queryImeStatus(activate: Boolean) {
+            thread(isDaemon = true) {
+                var parsed: JSONObject? = null
+                try {
+                    val conn = (java.net.URL("http://127.0.0.1:8080/api/system/ime").openConnection() as java.net.HttpURLConnection).apply {
+                        connectTimeout = 1500
+                        readTimeout = if (activate) 8000 else 2000
+                        requestMethod = if (activate) "POST" else "GET"
+                        if (activate) {
+                            doOutput = true
+                            setRequestProperty("Content-Type", "application/json")
+                            outputStream.use { it.write("{}".toByteArray()) }
+                        }
+                    }
+                    val code = conn.responseCode
+                    val body = (if (code in 200..299) conn.inputStream else conn.errorStream)?.bufferedReader()?.use { it.readText() }
+                    conn.disconnect()
+                    if (!body.isNullOrBlank()) parsed = JSONObject(body)
+                } catch (_: Throwable) {}
+                runOnUiThread {
+                    applyStatusJson(parsed)
+                    if (activate && parsed != null) {
+                        val ok = parsed.optBoolean("ok", false)
+                        Toast.makeText(
+                            this,
+                            if (ok) "Клавиатура OpenStation активирована" else "OpenStationIME не установлена — запустите OTA-восстановление",
+                            Toast.LENGTH_SHORT
+                        ).show()
+                    }
+                }
+            }
+        }
+
+        lateinit var btnActivate: TextView
+        btnActivate = makeModalChoicePill("Включить OpenStation Клавиатуру", true) {
+            tvStatus.text = "Активация OpenStation Клавиатуры…"
+            queryImeStatus(activate = true)
+        }
+        val rowActions = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                bottomMargin = dp(8)
+            }
+        }
+        rowActions.addView(btnActivate)
+        val btnSysIme = makeModalChoicePill("Язык и ввод ТВ", false) {
+            closeHomeCustomizationMenu()
+            openSettingsIntent(Settings.ACTION_INPUT_METHOD_SETTINGS, "com.android.tv.settings")
+        }
+        (btnSysIme.layoutParams as? LinearLayout.LayoutParams ?: LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT
+        )).apply { marginStart = dp(8) }.also { btnSysIme.layoutParams = it }
+        rowActions.addView(btnSysIme)
+        panel.addView(rowActions)
+
+        val footer = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.END
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                topMargin = dp(8)
+            }
+        }
+        val btnDone = TextView(this).apply {
+            text = "Готово"
+            setTextColor(Color.parseColor("#090D16"))
+            textSize = 12.5f
+            typeface = Typeface.DEFAULT_BOLD
+            setPadding(dp(20), dp(8), dp(20), dp(8))
+            setBackgroundResource(R.drawable.bg_pill_gold)
+            isFocusable = true
+            isClickable = true
+            setOnClickListener { closeHomeCustomizationMenu() }
+        }
+        footer.addView(btnDone)
+        panel.addView(footer)
+        presentOverlayModal(panel, btnActivate)
+        queryImeStatus(activate = false)
     }
 
     private fun showTimersModal() {
