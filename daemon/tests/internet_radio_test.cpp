@@ -9,6 +9,10 @@
 
 using namespace openstation;
 
+namespace openstation {
+bool ensure_sntp_time(int) { return false; }
+} // namespace openstation
+
 int main() {
     std::atomic<bool> stop{false};
     const char* tmp_dir = getenv("TMPDIR");
