@@ -91,7 +91,9 @@ int main() {
 
     // 5. Bootloader DT id extraction from misc backup blob + i2c modalias parsing
     {
-        std::string blob = std::string("uboot-command\0\0\0setenv bootargs \"init=/init androidboot.hardware.revision=3 androidboot.hardware.amlogic_dt_id=g12a_s905x2_rev3\"", 154);
+        static constexpr char kBlob[] =
+            "uboot-command\0\0\0setenv bootargs \"init=/init androidboot.hardware.revision=3 androidboot.hardware.amlogic_dt_id=g12a_s905x2_rev3\"";
+        const std::string blob(kBlob, sizeof(kBlob) - 1);
         assert(extract_amlogic_dt_id_from_blob(blob) == "g12a_s905x2_rev3");
         assert(parse_i2c_audio_codec_tag("i2c:tas5825m") == "tas5825m");
         assert(parse_i2c_audio_codec_tag("i2c:es7210_2ch") == "es7210");
