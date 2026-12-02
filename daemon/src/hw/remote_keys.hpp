@@ -125,45 +125,60 @@ private:
     Clock::time_point pending_short_tp_{};
 };
 
-// Hardware Mute button: 1..4 taps -> single MuteToggle (never swallowed by even count);
-// 5 rapid taps -> BluetoothToggle.
+// Hardware Mute latching switch (Yandex Station Max rear push-push button:
+// EV_KEY KEY_MICMUTE sends value=1 when pushed IN and value=0 when popped OUT).
+// Both transitions immediately sync software mute state with physical position;
+// 5 rapid clicks (within multi_window_ms) also toggle Bluetooth A2DP pairing.
 class MuteButtonTracker {
 public:
     using Clock = std::chrono::steady_clock;
-    enum class Action { None, MuteToggle, BluetoothToggle };
+    enum class Action { None, MuteOn, MuteOff };
+    struct Result {
+        Action mute = Action::None;
+        bool bluetooth_toggle = false;
+    };
 
-    Action on_press(Clock::time_point now, int multi_window_ms = 480) {
-        if (pending_ && (now - last_tap_ <= std::chrono::milliseconds(multi_window_ms))) {
+    void seed_state(bool latched_down) {
+        has_state_ = true;
+        last_down_ = latched_down;
+        has_edge_ = false;
+        tap_count_ = 0;
+    }
+
+    Result on_switch_event(int value,
+                           Clock::time_point now,
+                           int debounce_ms = 40,
+                           int bt_window_ms = 900) {
+        Result res;
+        if (value != 0 && value != 1) return res;
+        const bool down = (value == 1);
+        if (has_state_ && down == last_down_ && has_edge_ &&
+            (now - last_edge_tp_) < std::chrono::milliseconds(debounce_ms)) {
+            return res;
+        }
+        if (has_edge_ && (now - last_edge_tp_) <= std::chrono::milliseconds(bt_window_ms)) {
             ++tap_count_;
         } else {
             tap_count_ = 1;
         }
-        last_tap_ = now;
-        pending_ = true;
+        last_edge_tp_ = now;
+        has_edge_ = true;
+        has_state_ = true;
+        last_down_ = down;
+        res.mute = down ? Action::MuteOn : Action::MuteOff;
         if (tap_count_ >= 5) {
-            pending_ = false;
             tap_count_ = 0;
-            return Action::BluetoothToggle;
+            res.bluetooth_toggle = true;
         }
-        return Action::None;
-    }
-
-    Action tick(Clock::time_point now, int expire_ms = 350) {
-        if (pending_ && (now - last_tap_ >= std::chrono::milliseconds(expire_ms))) {
-            pending_ = false;
-            int cnt = tap_count_;
-            tap_count_ = 0;
-            if (cnt > 0 && cnt < 5) {
-                return Action::MuteToggle;
-            }
-        }
-        return Action::None;
+        return res;
     }
 
 private:
+    bool has_state_ = false;
+    bool last_down_ = false;
+    bool has_edge_ = false;
     int tap_count_ = 0;
-    bool pending_ = false;
-    Clock::time_point last_tap_{};
+    Clock::time_point last_edge_tp_{};
 };
 
 // Coordinates physical remote Power / CEC Power presses with Android's Screen On/Off broadcasts

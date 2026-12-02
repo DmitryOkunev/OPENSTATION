@@ -48,17 +48,32 @@ int main() {
     assert(gk.tick(t + seconds(3) + milliseconds(650)) == RemoteGesture::Long);
     assert(gk.event(0, t + seconds(3) + milliseconds(900), true) == RemoteGesture::None);
 
-    // Mute button: 1 or 2 taps still toggle MuteToggle once; 5 taps trigger BluetoothToggle
+    // Physical Mute latching switch: value=1 (latched IN) -> MuteOn, value=0 (popped OUT) -> MuteOff;
+    // 5 rapid clicks (alternating 1/0 within 900ms, e.g. ~600ms hardware clicks) -> BluetoothToggle
     using openstation::MuteButtonTracker;
     MuteButtonTracker mute;
-    assert(mute.on_press(t) == MuteButtonTracker::Action::None);
-    assert(mute.on_press(t + milliseconds(180)) == MuteButtonTracker::Action::None);
-    assert(mute.tick(t + milliseconds(550)) == MuteButtonTracker::Action::MuteToggle);
-    for (int i = 0; i < 4; ++i) {
-        assert(mute.on_press(t + seconds(2) + milliseconds(i * 100)) == MuteButtonTracker::Action::None);
-    }
-    assert(mute.on_press(t + seconds(2) + milliseconds(400)) == MuteButtonTracker::Action::BluetoothToggle);
-    assert(mute.tick(t + seconds(3)) == MuteButtonTracker::Action::None);
+    mute.seed_state(false);
+    // Repeated same-state contact bounce within 40ms is ignored
+    auto r1 = mute.on_switch_event(1, t);
+    assert(r1.mute == MuteButtonTracker::Action::MuteOn && !r1.bluetooth_toggle);
+    auto rb = mute.on_switch_event(1, t + milliseconds(15));
+    assert(rb.mute == MuteButtonTracker::Action::None && !rb.bluetooth_toggle);
+    // EV_KEY repeat (value=2) is ignored
+    auto rr = mute.on_switch_event(2, t + milliseconds(100));
+    assert(rr.mute == MuteButtonTracker::Action::None && !rr.bluetooth_toggle);
+    // Popping switch OUT ~610ms later -> immediate MuteOff (2nd click of 5-tap sequence)
+    auto r2 = mute.on_switch_event(0, t + milliseconds(610));
+    assert(r2.mute == MuteButtonTracker::Action::MuteOff && !r2.bluetooth_toggle);
+    // 3rd, 4th, 5th clicks at ~620ms intervals complete BluetoothToggle on tap 5 while syncing state
+    auto r3 = mute.on_switch_event(1, t + milliseconds(1230));
+    assert(r3.mute == MuteButtonTracker::Action::MuteOn && !r3.bluetooth_toggle);
+    auto r4 = mute.on_switch_event(0, t + milliseconds(1850));
+    assert(r4.mute == MuteButtonTracker::Action::MuteOff && !r4.bluetooth_toggle);
+    auto r5 = mute.on_switch_event(1, t + milliseconds(2470));
+    assert(r5.mute == MuteButtonTracker::Action::MuteOn && r5.bluetooth_toggle);
+    // Slow press after >900ms restarts tap count
+    auto r6 = mute.on_switch_event(0, t + seconds(4));
+    assert(r6.mute == MuteButtonTracker::Action::MuteOff && !r6.bluetooth_toggle);
 
     // Power / sleep button state tracker (handles normal toggle, Android race on wake, bounce, and CEC echo)
     assert(openstation::is_remote_power_key(KEY_POWER));

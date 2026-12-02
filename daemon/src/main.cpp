@@ -66,7 +66,7 @@
 
 namespace {
 
-constexpr const char* kFirmwareVersion = "1.6.54";
+constexpr const char* kFirmwareVersion = "1.6.55";
 constexpr const char* kPostOtaWizardPath = "/data/local/openstation/post_ota_wizard.ver";
 constexpr const char* kLastBootedFwPath = "/data/local/openstation/.last_booted_fw_ver";
 constexpr const char* kVolumeTargetPath = "/data/local/openstation/volume_target";
@@ -1459,7 +1459,32 @@ int main(int argc, char** argv) {
             }
             case HwEventType::MuteToggle: {
                 const bool muted_now = toggle_mic_mute_state(false);
+                leds.trigger_screen_text(muted_now ? "МИКР: ВЫКЛ" : "МИКР: ВКЛ",
+                                         muted_now ? 255 : 0, muted_now ? 70 : 225, muted_now ? 70 : 255, 2200);
                 LOGI("Main", "Mic mute toggled -> %s", muted_now ? "MUTED" : "LIVE");
+                break;
+            }
+            case HwEventType::MuteOn:
+            case HwEventType::MuteOff: {
+                const bool want_muted = (ev == HwEventType::MuteOn);
+                const bool muted_now = toggle_mic_mute_state(false, &want_muted);
+                leds.trigger_screen_text(muted_now ? "МИКР: ВЫКЛ" : "МИКР: ВКЛ",
+                                         muted_now ? 255 : 0, muted_now ? 70 : 225, muted_now ? 70 : 255, 2200);
+                LOGI("Main", "Physical Mute switch -> %s", muted_now ? "MUTED" : "LIVE");
+                break;
+            }
+            case HwEventType::MuteSyncOn:
+            case HwEventType::MuteSyncOff: {
+                const bool want_muted = (ev == HwEventType::MuteSyncOn);
+                bool cur_muted = false;
+                {
+                    std::lock_guard<std::mutex> lk(cfg_mu);
+                    cur_muted = cfg.audio.mic_muted;
+                }
+                if (cur_muted != want_muted) {
+                    toggle_mic_mute_state(false, &want_muted);
+                    LOGI("Main", "Initial physical Mute switch sync -> %s", want_muted ? "MUTED" : "LIVE");
+                }
                 break;
             }
             case HwEventType::BluetoothToggle: {

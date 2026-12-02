@@ -74,6 +74,14 @@ void InputMonitor::scan_devices() {
         if (sname.find("gpio_keypad") != std::string::npos) {
             role = DevRole::Keypad;
             match = true;
+            unsigned char key_bits[(KEY_MAX + 7) / 8] = {};
+            if (ioctl(fd, EVIOCGKEY(sizeof(key_bits)), key_bits) >= 0) {
+                const bool latched = (key_bits[kKeyMute / 8] & (1 << (kKeyMute % 8))) != 0;
+                mute_latched_.store(latched);
+                has_initial_mute_state_.store(true);
+                LOGI("InputMonitor", "Initial physical Mute switch state: %s",
+                     latched ? "latched (MUTED)" : "released (LIVE)");
+            }
         } else if (sname.find("rotary-volume") != std::string::npos) {
             role = DevRole::Rotary;
             match = true;
@@ -123,6 +131,7 @@ void InputMonitor::scan_devices() {
 bool InputMonitor::start(Callback cb) {
     if (running_.load()) stop();
     cb_ = std::move(cb);
+    has_initial_mute_state_.store(false);
     scan_devices();
     running_.store(true);
     worker_ = std::thread(&InputMonitor::poll_loop, this);
@@ -152,6 +161,11 @@ void InputMonitor::poll_loop() {
     clock::time_point action_down_tp;
 
     MuteButtonTracker mute_tracker;
+    if (has_initial_mute_state_.load()) {
+        const bool init_latched = mute_latched_.load();
+        mute_tracker.seed_state(init_latched);
+        if (cb_) cb_(init_latched ? HwEventType::MuteSyncOn : HwEventType::MuteSyncOff);
+    }
     clock::time_point last_home_press_tp{};
     clock::time_point last_power_press_tp{};
     clock::time_point last_rescan_tp = clock::now();
@@ -178,12 +192,6 @@ void InputMonitor::poll_loop() {
             action_long_fired = true;
             LOGI("InputMonitor", "Action button long press");
             if (cb_) cb_(HwEventType::ActionLong);
-        }
-
-        const auto mute_act = mute_tracker.tick(now);
-        if (mute_act == MuteButtonTracker::Action::MuteToggle) {
-            LOGI("InputMonitor", "Hardware Mute button -> MuteToggle");
-            if (cb_) cb_(HwEventType::MuteToggle);
         }
 
         if (ret < 0) {
@@ -233,8 +241,16 @@ void InputMonitor::poll_loop() {
                         if (cb_) cb_(HwEventType::RotaryDown);
                     }
                 } else if (fds_[i].role == DevRole::Keypad && ev.type == EV_KEY) {
-                    if (ev.code == kKeyMute && ev.value == 1) {
-                        if (mute_tracker.on_press(now) == MuteButtonTracker::Action::BluetoothToggle) {
+                    if (ev.code == kKeyMute && (ev.value == 0 || ev.value == 1)) {
+                        const auto mres = mute_tracker.on_switch_event(ev.value, now);
+                        if (mres.mute == MuteButtonTracker::Action::MuteOn) {
+                            LOGI("InputMonitor", "Hardware Mute switch latched IN (val=1) -> MuteOn");
+                            if (cb_) cb_(HwEventType::MuteOn);
+                        } else if (mres.mute == MuteButtonTracker::Action::MuteOff) {
+                            LOGI("InputMonitor", "Hardware Mute switch popped OUT (val=0) -> MuteOff");
+                            if (cb_) cb_(HwEventType::MuteOff);
+                        }
+                        if (mres.bluetooth_toggle) {
                             LOGI("InputMonitor", "Hardware Mute 5-tap detected -> BluetoothToggle!");
                             if (cb_) cb_(HwEventType::BluetoothToggle);
                         }

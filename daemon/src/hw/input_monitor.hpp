@@ -13,6 +13,10 @@ enum class HwEventType {
     RotaryUp,
     RotaryDown,
     MuteToggle,
+    MuteOn,
+    MuteOff,
+    MuteSyncOn,
+    MuteSyncOff,
     ActionShort,
     ActionLong,
     JackPlugged,
@@ -67,6 +71,8 @@ private:
     std::vector<WatchedFd> fds_;
     std::atomic<bool> running_{false};
     std::atomic<bool> hp_plugged_{false};
+    std::atomic<bool> mute_latched_{false};
+    std::atomic<bool> has_initial_mute_state_{false};
     std::atomic<bool> remote_assistant_double_{true};
     std::thread worker_;
 };
