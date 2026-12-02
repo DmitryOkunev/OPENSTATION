@@ -288,6 +288,7 @@ bool is_safe_station_tool(const std::string& tool_name) {
            tool_name == "set_mic_mute" ||
            tool_name == "play_sound" ||
            tool_name == "music_control" ||
+           tool_name == "radio_control" ||
            tool_name == "manage_apps" ||
            tool_name == "manage_timer" ||
            tool_name == "tv_hdmi_cec" ||

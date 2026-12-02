@@ -17,6 +17,7 @@
 #include "net/adb_manager.hpp"
 #include "net/ha_client.hpp"
 #include "net/http_client.hpp"
+#include "net/internet_radio.hpp"
 #include "net/mdns_responder.hpp"
 #include "net/media_receivers.hpp"
 #include "net/mqtt_client.hpp"
@@ -65,7 +66,7 @@
 
 namespace {
 
-constexpr const char* kFirmwareVersion = "1.6.50";
+constexpr const char* kFirmwareVersion = "1.6.51";
 constexpr const char* kPostOtaWizardPath = "/data/local/openstation/post_ota_wizard.ver";
 constexpr const char* kLastBootedFwPath = "/data/local/openstation/.last_booted_fw_ver";
 constexpr const char* kVolumeTargetPath = "/data/local/openstation/volume_target";
@@ -2000,11 +2001,166 @@ int main(int argc, char** argv) {
         }
     };
 
+    SpotifyMusic spotify_music(g_stop);
+    InternetRadio internet_radio(g_stop);
+
+    auto current_radio_station_id = [&]() -> std::string {
+        std::lock_guard<std::mutex> lk(music_mu);
+        if (music_state.source == "radio" && music_state.track_id.rfind("radio:", 0) == 0) {
+            return music_state.track_id.substr(6);
+        }
+        return internet_radio.last_station_id();
+    };
+
+    auto trigger_radio_station_play = [&](const RadioStation& st,
+                                          bool open_ui,
+                                          bool set_provider_flag,
+                                          bool wait_ready,
+                                          MusicPlaybackState* out_snap) -> bool {
+        internet_radio.set_last_played(st);
+        if (set_provider_flag) spotify_music.set_provider("radio");
+        spotify_music.pause_if_playing();
+        if (!ensure_launcher_service_udp(8086)) return false;
+
+        uint64_t prev_seq = 0;
+        std::string prev_tid;
+        {
+            std::lock_guard<std::mutex> lk(music_mu);
+            prev_seq = music_state.seq;
+            prev_tid = music_state.track_id;
+        }
+
+        json::Value payload = json::Value::make_obj();
+        payload["cmd"] = json::Value::make_str("radio_play");
+        payload["id"] = json::Value::make_str(st.id);
+        payload["name"] = json::Value::make_str(st.name);
+        payload["genre"] = json::Value::make_str(st.genre);
+        payload["url"] = json::Value::make_str(st.url);
+        payload["codec"] = json::Value::make_str(st.codec);
+        payload["bitrate"] = json::Value::make_int(st.bitrate);
+        payload["favorite"] = json::Value::make_bool(st.favorite);
+        payload["openUi"] = json::Value::make_bool(open_ui);
+        if (!send_udp_json(8086, payload.dump(-1))) return false;
+
+        if (wait_ready) {
+            const std::string expect_tid = "radio:" + st.id;
+            auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(3000);
+            uint64_t seen_seq = prev_seq;
+            bool saw_buf = false;
+            while (!g_stop.load() && std::chrono::steady_clock::now() < deadline) {
+                MusicPlaybackState cur;
+                {
+                    std::lock_guard<std::mutex> lk(music_mu);
+                    cur = music_state;
+                }
+                if (cur.seq > seen_seq) {
+                    seen_seq = cur.seq;
+                    if (cur.source == "radio" && cur.buffering) {
+                        saw_buf = true;
+                    } else if (!cur.error.empty() && cur.source == "radio") {
+                        break;
+                    } else if (cur.source == "radio" && cur.playing &&
+                               (saw_buf || cur.track_id == expect_tid || cur.track_id != prev_tid)) {
+                        break;
+                    }
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds(60));
+            }
+        }
+        if (out_snap) {
+            std::lock_guard<std::mutex> lk(music_mu);
+            *out_snap = music_state;
+        }
+        return true;
+    };
+
+    auto resolve_radio_target = [&](const std::string& id,
+                                    const std::string& url,
+                                    const std::string& name,
+                                    const std::string& genre,
+                                    const std::string& query,
+                                    bool allow_online_search,
+                                    RadioStation& out_st,
+                                    std::string& out_err) -> bool {
+        if (!url.empty()) {
+            if (!InternetRadio::is_valid_stream_url(url)) {
+                out_err = "Некорректный URL потока (нужен http:// или https://)";
+                return false;
+            }
+            if (auto known = internet_radio.find_by_url(url)) {
+                out_st = *known;
+                if (!name.empty()) out_st.name = name;
+                if (!genre.empty()) out_st.genre = genre;
+                return true;
+            }
+            out_st = RadioStation{};
+            out_st.id = id.empty() ? "adhoc_url" : id;
+            out_st.name = name.empty() ? "Интернет-радио" : name;
+            out_st.genre = genre.empty() ? "Эфир" : genre;
+            out_st.url = url;
+            out_st.codec = "STREAM";
+            return true;
+        }
+        if (!id.empty()) {
+            if (auto found = internet_radio.get_station(id)) {
+                out_st = *found;
+                return true;
+            }
+            out_err = "Станция не найдена";
+            return false;
+        }
+        if (!query.empty()) {
+            if (auto local = internet_radio.match_local_station(query)) {
+                out_st = *local;
+                return true;
+            }
+            if (allow_online_search) {
+                auto found = internet_radio.search_online(query, "", 8);
+                if (!found.empty()) {
+                    out_st = found.front();
+                    return true;
+                }
+            }
+            out_err = "Радиостанция по запросу не найдена";
+            return false;
+        }
+        if (auto def = internet_radio.default_station()) {
+            out_st = *def;
+            return true;
+        }
+        out_err = "Нет доступных радиостанций";
+        return false;
+    };
+
     AssistantCallbacks acb;
     acb.quick_command = [&](const QuickAction& action) {
         const auto command = action.command;
         if (command == QuickCommand::Home) {
             uinput.send_android_action("home");
+            return;
+        }
+        if (command == QuickCommand::RadioPlay) {
+            RadioStation st;
+            std::string err;
+            if (resolve_radio_target("", "", "", "", action.query, true, st, err)) {
+                trigger_radio_station_play(st, false, true, false, nullptr);
+            }
+            return;
+        }
+        if (command == QuickCommand::RadioNext || command == QuickCommand::RadioPrev) {
+            const int delta = (command == QuickCommand::RadioNext) ? 1 : -1;
+            if (auto next_st = internet_radio.adjacent_station(current_radio_station_id(), delta, false)) {
+                trigger_radio_station_play(*next_st, false, true, false, nullptr);
+            }
+            return;
+        }
+        if (command == QuickCommand::RadioStop) {
+            if (is_udp_port_bound(8086)) {
+                auto payload = json::Value::make_obj();
+                payload["cmd"] = json::Value::make_str("radio_action");
+                payload["action"] = json::Value::make_str("STOP");
+                send_udp_json(8086, payload.dump(-1));
+            }
             return;
         }
         if (command == QuickCommand::YouTube || command == QuickCommand::YouTubeSearch) {
@@ -3408,6 +3564,126 @@ int main(int argc, char** argv) {
             return res;
         }
 
+        if (name == "radio_control") {
+            const std::string act = args.get("action") ? args.get("action")->as_str("play") : "play";
+            const std::string query = args.get("query") ? args.get("query")->as_str() : "";
+            const std::string url = args.get("url") ? args.get("url")->as_str() : "";
+            const bool open_ui = args.get("open_ui") ? args.get("open_ui")->as_bool(false) : false;
+
+            if (act == "open") {
+                const bool udp_ok = ensure_launcher_service_udp(8086);
+                Value payload = Value::make_obj();
+                payload["cmd"] = Value::make_str("launch_radio");
+                bool sent = udp_ok && send_udp_json(8086, payload.dump(-1));
+                if (!sent) {
+                    sent = spawn_detached({"/system/bin/am", "start", "-n", "com.openstation.launcher/.RadioActivity"});
+                }
+                res["ok"] = Value::make_bool(sent);
+                res["action"] = Value::make_str("open");
+                res["stopSession"] = Value::make_bool(true);
+                return res;
+            }
+
+            if (act == "list") {
+                const auto all = internet_radio.list_stations();
+                Value arr = Value::make_arr();
+                for (size_t i = 0; i < all.size() && i < 25; ++i) {
+                    Value item = Value::make_obj();
+                    item["id"] = Value::make_str(all[i].id);
+                    item["name"] = Value::make_str(all[i].name);
+                    item["genre"] = Value::make_str(all[i].genre);
+                    item["favorite"] = Value::make_bool(all[i].favorite);
+                    arr.push(std::move(item));
+                }
+                res["ok"] = Value::make_bool(true);
+                res["stations"] = std::move(arr);
+                return res;
+            }
+
+            if (act == "search") {
+                std::vector<RadioStation> matches;
+                if (auto local = internet_radio.match_local_station(query)) {
+                    matches.push_back(*local);
+                }
+                if (matches.empty() || !query.empty()) {
+                    auto online = internet_radio.search_online(query, "", 8);
+                    for (auto& st : online) {
+                        matches.push_back(std::move(st));
+                        if (matches.size() >= 10) break;
+                    }
+                }
+                Value arr = Value::make_arr();
+                for (const auto& st : matches) arr.push(st.to_json());
+                res["ok"] = Value::make_bool(!arr.arr_val.empty());
+                res["query"] = Value::make_str(query);
+                res["stations"] = std::move(arr);
+                return res;
+            }
+
+            if (act == "pause" || act == "stop") {
+                const bool sent = is_udp_port_bound(8086) && [&]() {
+                    Value payload = Value::make_obj();
+                    payload["cmd"] = Value::make_str("radio_action");
+                    payload["action"] = Value::make_str(act == "pause" ? "PAUSE" : "STOP");
+                    return send_udp_json(8086, payload.dump(-1));
+                }();
+                res["ok"] = Value::make_bool(sent);
+                res["action"] = Value::make_str(act);
+                res["stopSession"] = Value::make_bool(true);
+                return res;
+            }
+
+            if (act == "next" || act == "prev" || act == "previous") {
+                const int delta = (act == "next") ? 1 : -1;
+                auto target = internet_radio.adjacent_station(current_radio_station_id(), delta, false);
+                if (!target.has_value()) {
+                    res["ok"] = Value::make_bool(false);
+                    res["error"] = Value::make_str("Нет доступных радиостанций");
+                    return res;
+                }
+                MusicPlaybackState snap;
+                const bool ok = trigger_radio_station_play(*target, open_ui, true, true, &snap);
+                res["ok"] = Value::make_bool(ok && snap.error.empty());
+                res["action"] = Value::make_str(act);
+                res["station"] = target->to_json();
+                res["playing"] = Value::make_bool(snap.playing);
+                res["sourceLabel"] = Value::make_str(target->name);
+                if (!snap.title.empty()) res["title"] = Value::make_str(snap.title);
+                if (!snap.artist.empty()) res["artist"] = Value::make_str(snap.artist);
+                if (!snap.error.empty()) res["error"] = Value::make_str(snap.error);
+                res["silent"] = Value::make_bool(true);
+                res["stopSession"] = Value::make_bool(true);
+                return res;
+            }
+
+            // Default: play
+            RadioStation target;
+            std::string err;
+            if (!resolve_radio_target("", url, "", "", query, true, target, err)) {
+                res["ok"] = Value::make_bool(false);
+                res["error"] = Value::make_str(err);
+                return res;
+            }
+            MusicPlaybackState snap;
+            const bool launched = trigger_radio_station_play(target, open_ui, true, true, &snap);
+            const bool has_err = !launched || (!snap.error.empty() && snap.source == "radio");
+            res["ok"] = Value::make_bool(!has_err);
+            res["action"] = Value::make_str("play");
+            res["station"] = target.to_json();
+            res["playing"] = Value::make_bool(snap.playing);
+            res["buffering"] = Value::make_bool(snap.buffering);
+            res["sourceLabel"] = Value::make_str(target.name);
+            if (!snap.title.empty()) res["title"] = Value::make_str(snap.title);
+            if (!snap.artist.empty()) res["artist"] = Value::make_str(snap.artist);
+            if (!launched && snap.error.empty()) {
+                res["error"] = Value::make_str("Сервис воспроизведения недоступен");
+            } else if (!snap.error.empty()) {
+                res["error"] = Value::make_str(snap.error);
+            }
+            res["stopSession"] = Value::make_bool(true);
+            return res;
+        }
+
         if (name == "manage_apps") {
             std::string act = args.get("action") ? args.get("action")->as_str("list") : "list";
             if (act == "list") {
@@ -3979,6 +4255,7 @@ fi
             }
         }
         root["music"] = get_music_json();
+        root["radioRevision"] = Value::make_int(static_cast<int64_t>(internet_radio.revision()));
         root["timers"] = timers.list_timers_json();
         root["wyoming"] = wyoming.get_status_json();
         root["mqtt"] = mqtt.get_status_json();
@@ -4030,7 +4307,6 @@ fi
 
     ::unlink("/data/local/openstation/openstationd.ready");
     MediaReceiverManager media_receivers(g_stop);
-    SpotifyMusic spotify_music(g_stop);
     const bool http_started = http.start(
         start_cfg.web_port,
         [&](const HttpRequest& req) -> HttpResponse {
@@ -4082,7 +4358,7 @@ fi
                     if (json::Parser::parse(req.body, input)) {
                         const auto* action = input.get("action");
                         if (action && (action->as_str() == "play" || action->as_str() == "resume"))
-                            send_udp_json(8086, "{\"cmd\":\"action\",\"action\":\"PAUSE\"}");
+                            send_udp_json(8086, "{\"cmd\":\"music_action\",\"action\":\"PAUSE_ALL\"}");
                     }
                 }
                 return response;
@@ -4092,6 +4368,154 @@ fi
             }
             if (req.path == "/api/music/receivers" && req.method == "POST") {
                 return media_receivers.handle_post(req, {});
+            }
+            if (req.method == "GET" && req.path == "/api/radio/state") {
+                json::Value out = internet_radio.to_state_json();
+                out["ok"] = json::Value::make_bool(true);
+                out["music"] = get_music_json();
+                return HttpResponse::json(out.dump(-1));
+            }
+            if (req.method == "GET" && req.path == "/api/radio/search") {
+                const std::string q = url_decode_str(get_query_param(req.query, "q"));
+                const std::string tag = url_decode_str(get_query_param(req.query, "tag"));
+                int limit = 24;
+                const std::string lim_s = get_query_param(req.query, "limit");
+                if (!lim_s.empty()) limit = std::clamp(atoi(lim_s.c_str()), 1, 40);
+                auto online = internet_radio.search_online(q, tag, limit);
+                json::Value out = json::Value::make_obj();
+                out["ok"] = json::Value::make_bool(true);
+                out["query"] = json::Value::make_str(q);
+                out["tag"] = json::Value::make_str(tag);
+                json::Value arr = json::Value::make_arr();
+                for (const auto& st : online) arr.push(st.to_json());
+                out["stations"] = std::move(arr);
+                return HttpResponse::json(out.dump(-1));
+            }
+            if (req.method == "POST" && req.path == "/api/radio/play") {
+                json::Value v;
+                if (!req.body.empty() && (!json::Parser::parse(req.body, v) || !v.is_obj())) {
+                    return HttpResponse::json("{\"ok\":false,\"error\":\"invalid json\"}", 400);
+                }
+                if (!v.is_obj()) v = json::Value::make_obj();
+                const std::string id = v.get("id") ? v.get("id")->as_str() : "";
+                const std::string url = v.get("url") ? v.get("url")->as_str() : "";
+                const std::string name = v.get("name") ? v.get("name")->as_str() : "";
+                const std::string genre = v.get("genre") ? v.get("genre")->as_str() : "";
+                const std::string query = v.get("query") ? v.get("query")->as_str() : "";
+                const bool open_ui = v.get("openUi") ? v.get("openUi")->as_bool(false) : false;
+                const bool wait_ready = v.get("wait") ? v.get("wait")->as_bool(false) : false;
+
+                RadioStation target;
+                std::string err;
+                if (!resolve_radio_target(id, url, name, genre, query, true, target, err)) {
+                    json::Value e = json::Value::make_obj();
+                    e["ok"] = json::Value::make_bool(false);
+                    e["error"] = json::Value::make_str(err);
+                    return HttpResponse::json(e.dump(-1), 400);
+                }
+                MusicPlaybackState snap;
+                const bool sent = trigger_radio_station_play(target, open_ui, false, wait_ready, &snap);
+                json::Value out = json::Value::make_obj();
+                out["ok"] = json::Value::make_bool(sent);
+                out["station"] = target.to_json();
+                if (!sent) out["error"] = json::Value::make_str("StationAudioService (UDP 8086) did not respond");
+                if (wait_ready) out["music"] = snap.to_json();
+                return HttpResponse::json(out.dump(-1), sent ? 200 : 503);
+            }
+            if (req.method == "POST" && req.path == "/api/radio/command") {
+                json::Value v;
+                if (!json::Parser::parse(req.body, v) || !v.is_obj()) {
+                    return HttpResponse::json("{\"ok\":false,\"error\":\"invalid json\"}", 400);
+                }
+                std::string act = v.get("action") ? v.get("action")->as_str() : "";
+                for (char& ch : act) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+                const bool favorites_only = v.get("favoritesOnly") ? v.get("favoritesOnly")->as_bool(false) : false;
+
+                if (act == "next" || act == "prev" || act == "previous") {
+                    const int delta = (act == "next") ? 1 : -1;
+                    auto next_st = internet_radio.adjacent_station(current_radio_station_id(), delta, favorites_only);
+                    if (!next_st.has_value()) {
+                        return HttpResponse::json("{\"ok\":false,\"error\":\"Нет доступных радиостанций\"}", 404);
+                    }
+                    const bool sent = trigger_radio_station_play(*next_st, false, false, false, nullptr);
+                    json::Value out = json::Value::make_obj();
+                    out["ok"] = json::Value::make_bool(sent);
+                    out["station"] = next_st->to_json();
+                    return HttpResponse::json(out.dump(-1), sent ? 200 : 503);
+                }
+                if (act == "open") {
+                    const bool sent = ensure_launcher_service_udp(8086) && send_udp_json(8086, "{\"cmd\":\"launch_radio\"}");
+                    return HttpResponse::json(sent ? "{\"ok\":true}" : "{\"ok\":false}", sent ? 200 : 503);
+                }
+                if (act == "play" || act == "resume" || act == "toggle") {
+                    bool radio_loaded = false;
+                    {
+                        std::lock_guard<std::mutex> lk(music_mu);
+                        radio_loaded = (music_state.source == "radio" && (music_state.playing || music_state.paused));
+                    }
+                    if (!radio_loaded && (act == "play" || act == "resume" || act == "toggle")) {
+                        if (auto def = internet_radio.default_station()) {
+                            const bool sent = trigger_radio_station_play(*def, false, false, false, nullptr);
+                            json::Value out = json::Value::make_obj();
+                            out["ok"] = json::Value::make_bool(sent);
+                            out["station"] = def->to_json();
+                            return HttpResponse::json(out.dump(-1), sent ? 200 : 503);
+                        }
+                    }
+                }
+                std::string upper_act;
+                if (act == "play" || act == "resume") upper_act = "RESUME";
+                else if (act == "pause") upper_act = "PAUSE";
+                else if (act == "toggle" || act == "play_pause") upper_act = "PLAY_PAUSE";
+                else if (act == "stop") upper_act = "STOP";
+                else {
+                    return HttpResponse::json("{\"ok\":false,\"error\":\"unknown radio action\"}", 400);
+                }
+                json::Value payload = json::Value::make_obj();
+                payload["cmd"] = json::Value::make_str("radio_action");
+                payload["action"] = json::Value::make_str(upper_act);
+                const bool sent = ensure_launcher_service_udp(8086) && send_udp_json(8086, payload.dump(-1));
+                return HttpResponse::json(sent ? "{\"ok\":true}" : "{\"ok\":false}", sent ? 200 : 503);
+            }
+            if (req.method == "POST" && req.path == "/api/radio/stations") {
+                json::Value v;
+                if (!json::Parser::parse(req.body, v) || !v.is_obj()) {
+                    return HttpResponse::json("{\"ok\":false,\"error\":\"invalid json\"}", 400);
+                }
+                const std::string act = v.get("action") ? v.get("action")->as_str() : "";
+                std::string err;
+                bool ok_res = false;
+                std::string affected_id;
+                if (act == "add") {
+                    const std::string name = v.get("name") ? v.get("name")->as_str() : "";
+                    const std::string url = v.get("url") ? v.get("url")->as_str() : "";
+                    const std::string genre = v.get("genre") ? v.get("genre")->as_str() : "";
+                    const std::string codec = v.get("codec") ? v.get("codec")->as_str() : "";
+                    const int bitrate = v.get("bitrate") ? v.get("bitrate")->as_int(0) : 0;
+                    const bool fav = v.get("favorite") ? v.get("favorite")->as_bool(true) : true;
+                    ok_res = internet_radio.add_custom_station(name, url, genre, affected_id, err, fav, codec, bitrate);
+                } else if (act == "delete" || act == "remove") {
+                    affected_id = v.get("id") ? v.get("id")->as_str() : "";
+                    ok_res = internet_radio.remove_station(affected_id, err);
+                } else if (act == "favorite") {
+                    affected_id = v.get("id") ? v.get("id")->as_str() : "";
+                    const bool fav = v.get("favorite") ? v.get("favorite")->as_bool(true) : true;
+                    ok_res = internet_radio.set_favorite(affected_id, fav, err);
+                } else if (act == "reset_defaults") {
+                    ok_res = internet_radio.reset_defaults(err);
+                } else {
+                    err = "unknown stations action";
+                }
+                if (!ok_res) {
+                    json::Value e = json::Value::make_obj();
+                    e["ok"] = json::Value::make_bool(false);
+                    e["error"] = json::Value::make_str(err);
+                    return HttpResponse::json(e.dump(-1), 400);
+                }
+                json::Value out = internet_radio.to_state_json();
+                out["ok"] = json::Value::make_bool(true);
+                if (!affected_id.empty()) out["id"] = json::Value::make_str(affected_id);
+                return HttpResponse::json(out.dump(-1));
             }
             if (req.method == "POST" && req.path == "/api/config") {
                 json::Value v;

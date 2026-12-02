@@ -60,6 +60,7 @@ if(ANDROID)
         src/net/media_receivers.cpp
         src/net/mqtt_client.cpp
         src/net/http_client.cpp
+        src/net/internet_radio.cpp
         src/net/spotify_music.cpp
         src/net/web_tools.cpp
         src/ota/ota_manager.cpp
@@ -215,5 +216,12 @@ if(OPENSTATION_BUILD_TESTS)
             src/net/http_client.cpp
         )
         target_link_libraries(dsp_plugin_test PRIVATE mbedtls mbedx509 mbedcrypto Threads::Threads)
+
+        openstation_add_test(internet_radio_test
+            tests/internet_radio_test.cpp
+            src/net/internet_radio.cpp
+            src/net/http_client.cpp
+        )
+        target_link_libraries(internet_radio_test PRIVATE mbedtls mbedx509 mbedcrypto Threads::Threads)
     endif()
 endif()

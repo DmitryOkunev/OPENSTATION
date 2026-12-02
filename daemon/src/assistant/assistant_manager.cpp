@@ -1060,8 +1060,12 @@ json::Value AssistantManager::build_setup_json(const AssistantConfig& c, bool an
               "- У тебя ЕСТЬ полный root-доступ ко всей колонке и Android TV: аппаратный звук/эквалайзер (set_volume, set_eq_preset, "
               "set_audio_route, play_sound, set_mic_mute), LED-кольцо и экран-матрица (set_led_ring, set_led_screen, show_screen_banner), "
               "таймеры/будильники (manage_timer), HDMI-CEC и пульт ТВ (tv_hdmi_cec, remote_control, type_text), встроенный нативный плеер "
-              "Яндекс Музыка (music_control), приложения и ссылки (manage_apps), умный дом Home Assistant / MQTT / HTTP (ha_get_states, ha_call_service, mqtt_publish, http_request), "
+              "Яндекс Музыка (music_control), интернет-радио (radio_control), приложения и ссылки (manage_apps), умный дом Home Assistant / MQTT / HTTP (ha_get_states, ha_call_service, mqtt_publish, http_request), "
               "диагностика и ограниченное управление питанием (system_info, device_power).\n"
+              "- Радио (radio_control): на команды «включи радио», «поставь радио ...», «включи радио Маяк», «включи джаз радио» "
+              "сразу вызывай radio_control(action=\"play\", query=\"...\") (если конкретная станция или жанр не названы — оставь query пустым, включится последняя/избранная станция). "
+              "Для «следующая станция/волна» -> radio_control(action=\"next\") (можно завершать ход молча), «предыдущая станция» -> radio_control(action=\"prev\"), "
+              "«выключи/останови радио» -> radio_control(action=\"stop\"), «открой радио» -> radio_control(action=\"open\").\n"
               "- Музыка (music_control): на команды «включи музыку», «поставь музыку», «давай музыку», «включи мою волну» (без конкретного названия) "
               "ВСЕГДА сразу вызывай music_control(action=\"play_my_wave\"). Если назван исполнитель/песня/жанр — вызывай music_control(action=\"play_query\", query=\"...\"). "
               "ВАЖНО для query: пиши запрос строго кириллицей, так как его произнёс пользователь (НИКОГДА не транслитерируй и не переводи русские имена/названия в латиницу — например, пиши «Мэтт Кит», а не «Madakit»); "
@@ -1487,6 +1491,23 @@ json::Value AssistantManager::build_setup_json(const AssistantConfig& c, bool an
         decls.push(make_func_decl(
             "music_control",
             "Play My Wave ('Моя волна'), search & play any artist/track, like/dislike, or control playback natively in built-in Yandex Music.",
+            std::move(p),
+            {"action"},
+            nb));
+    }
+
+    {
+        Value p = Value::make_obj();
+        p["action"] = make_enum_prop(
+            "Internet radio action: 'play' (starts matching station or last played if query omitted), "
+            "'search' (list/find stations by query), 'next'/'prev' (switch station), 'pause'/'stop', 'list', or 'open' (open Radio screen on TV).",
+            {"play", "search", "pause", "stop", "next", "prev", "list", "open"});
+        p["query"] = make_prop("STRING", "Station name, keyword, or genre in Russian or English (e.g. 'Маяк', 'Наше Радио', 'Европа Плюс', 'джаз', 'рок') for action='play' or 'search'");
+        p["url"] = make_prop("STRING", "Optional direct http/https stream URL when explicitly given");
+        p["open_ui"] = make_prop("BOOLEAN", "Open full-screen Internet Radio UI on TV (default false)");
+        decls.push(make_func_decl(
+            "radio_control",
+            "Play live Internet Radio stations, switch channels, search Radio-Browser stations globally by name or genre, or open the TV Radio UI.",
             std::move(p),
             {"action"},
             nb));

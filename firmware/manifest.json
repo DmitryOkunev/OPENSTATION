@@ -1,46 +1,46 @@
 {
-    "name":  "OpenStation Max",
-    "device":  "yandexstation_2",
-    "version":  "1.6.50",
-    "autonomous":  true,
-    "changelog":  "Исправлены гонки потоков и надёжность демона (wyoming_server, http_ws_server, mqtt_client, spotify_music, стартап input-монитора и восстановление assistant_manager/tls_ws_client), добавлен passthrough /vendor/etc/hardvol_ti.xml для ранних плат TI TAS5825M; исправлены крэш обложек coverCache, утечки BLE/Visualizer/MarketInstallReceiver и отмена установки в лаунчере; исправлен сбой base_manifest.json в flash_service_port.ps1, коды pnputil 259/3010 и устаревшие версии в tools_version.txt и FLASH_OPENSTATION.bat.",
-    "buildTimeUtc":  "2026-12-02T02:44:27Z",
-    "files":  {
-                  "daemon":  {
-                                 "fileName":  "openstationd",
-                                 "size":  4148992,
-                                 "sha256":  "f942286d9f8c04260820413d2a502d7c16a1943411f9486a3c0179f0e9b0372c",
-                                 "url":  "https://github.com/Olegu621/OPENSTATION/releases/download/v1.6.50/openstationd"
-                             },
-                  "bootlogod":  {
-                                    "fileName":  "bootlogod",
-                                    "size":  657728,
-                                    "sha256":  "a79b0aa3be9d9c902d05b9fa71a2931678f7f97a34e8eb9fd94431f2f4fd4e14",
-                                    "url":  "https://github.com/Olegu621/OPENSTATION/releases/download/v1.6.50/bootlogod"
-                                },
-                  "launcher":  {
-                                   "fileName":  "OpenStationLauncher.apk",
-                                   "size":  30258572,
-                                   "sha256":  "28c05c73013b3f6636746e0315fa3627920d6420ec1cbd34e906924fdcc4af06",
-                                   "url":  "https://github.com/Olegu621/OPENSTATION/releases/download/v1.6.50/OpenStationLauncher.apk"
-                               },
-                  "ime":  {
-                              "fileName":  "OpenStationIME.apk",
-                              "size":  821410,
-                              "sha256":  "acc557e5cfe6a360dd9f0094b869313837a5c4a50b7dcbec5e62d67deb6f1e8f",
-                              "url":  "https://github.com/Olegu621/OPENSTATION/releases/download/v1.6.50/OpenStationIME.apk"
-                          },
-                  "bootanimation":  {
-                                        "fileName":  "bootanimation.zip",
-                                        "size":  6708019,
-                                        "sha256":  "3e9035ffae9cfa21aaab9cd413562bfa6980479e304dd0f511f7b8e248e07bdf",
-                                        "url":  "https://github.com/Olegu621/OPENSTATION/releases/download/v1.6.50/bootanimation.zip"
-                                    },
-                  "bootlogo":  {
-                                   "fileName":  "logo.img",
-                                   "size":  2252608,
-                                   "sha256":  "349bfd8074c83e7ddc8ef51bc88b9d3d93a3118871e1442866f1e82f17ffc444",
-                                   "url":  "https://github.com/Olegu621/OPENSTATION/releases/download/v1.6.50/logo.img"
-                               }
-              }
+  "name": "OpenStation Max",
+  "device": "yandexstation_2",
+  "version": "1.6.51",
+  "autonomous": true,
+  "changelog": "Добавлено полноценное Интернет-радио: 24 проверенных российских и мировых пресета с живыми ICY-названиями треков на LED-экране, ТВ и в WebUI, поиск по каталогу Radio-Browser (30 000+ станций), свои HTTP/HTTPS/M3U/PLS/M3U8 потоки и избранное, экран «Радио» в лаунчере с навигацией с пульта, вкладка «Радио» в WebUI, голосовое управление через инструмент radio_control и офлайн-команды.",
+  "buildTimeUtc": "2026-12-02T04:40:07Z",
+  "files": {
+    "daemon": {
+      "fileName": "openstationd",
+      "size": 4305072,
+      "sha256": "1d96d46a012d63bad649aa2f16339d31e072a8591fb64503eae922d18022b157",
+      "url": "https://github.com/Olegu621/OPENSTATION/releases/download/v1.6.51/openstationd"
+    },
+    "bootlogod": {
+      "fileName": "bootlogod",
+      "size": 657728,
+      "sha256": "a79b0aa3be9d9c902d05b9fa71a2931678f7f97a34e8eb9fd94431f2f4fd4e14",
+      "url": "https://github.com/Olegu621/OPENSTATION/releases/download/v1.6.51/bootlogod"
+    },
+    "launcher": {
+      "fileName": "OpenStationLauncher.apk",
+      "size": 30301496,
+      "sha256": "c25c86ba8948578c6b8540cc6f40b80b878d781ba06133d40e5f711675e201e0",
+      "url": "https://github.com/Olegu621/OPENSTATION/releases/download/v1.6.51/OpenStationLauncher.apk"
+    },
+    "ime": {
+      "fileName": "OpenStationIME.apk",
+      "size": 821410,
+      "sha256": "acc557e5cfe6a360dd9f0094b869313837a5c4a50b7dcbec5e62d67deb6f1e8f",
+      "url": "https://github.com/Olegu621/OPENSTATION/releases/download/v1.6.51/OpenStationIME.apk"
+    },
+    "bootanimation": {
+      "fileName": "bootanimation.zip",
+      "size": 6708019,
+      "sha256": "3e9035ffae9cfa21aaab9cd413562bfa6980479e304dd0f511f7b8e248e07bdf",
+      "url": "https://github.com/Olegu621/OPENSTATION/releases/download/v1.6.51/bootanimation.zip"
+    },
+    "bootlogo": {
+      "fileName": "logo.img",
+      "size": 2252608,
+      "sha256": "349bfd8074c83e7ddc8ef51bc88b9d3d93a3118871e1442866f1e82f17ffc444",
+      "url": "https://github.com/Olegu621/OPENSTATION/releases/download/v1.6.51/logo.img"
+    }
+  }
 }

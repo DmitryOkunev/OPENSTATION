@@ -421,9 +421,20 @@
 
   function applyMusicState(m) {
     m = m || {};
+    const isRadio = m.sourceType === "radio";
     const qb = $("btnQuickMusic");
     if (qb) {
-      if (m.playing && m.title) {
+      if (isRadio && (m.playing || m.buffering)) {
+        const lbl = m.sourceLabel || m.title || "Радио";
+        const shortT = lbl.length > 22 ? lbl.slice(0, 21) + "…" : lbl;
+        setSpriteText(qb, "antenna", shortT);
+        qb.classList.add("btn-accent");
+      } else if (isRadio && m.paused) {
+        const lbl = m.sourceLabel || "Радио";
+        const shortT = lbl.length > 20 ? lbl.slice(0, 19) + "…" : lbl;
+        setSpriteText(qb, "pause", shortT);
+        qb.classList.remove("btn-accent");
+      } else if (m.playing && m.title) {
         const shortT = m.title.length > 22 ? m.title.slice(0, 21) + "…" : m.title;
         setSpriteText(qb, "note", shortT);
         qb.classList.add("btn-accent");
@@ -481,22 +492,33 @@
       lk.classList.toggle("liked", !!m.liked);
     }
 
-    document.querySelectorAll('[data-mini="title"]').forEach((e) => { e.textContent = m.title || "Моя волна"; });
-    document.querySelectorAll('[data-mini="artist"]').forEach((e) => { e.textContent = m.artist || (m.sourceLabel || "Яндекс Музыка"); });
+    document.querySelectorAll('[data-mini="title"]').forEach((e) => {
+      e.textContent = m.title || (isRadio ? (m.sourceLabel || "Интернет-радио") : "Моя волна");
+    });
+    document.querySelectorAll('[data-mini="artist"]').forEach((e) => {
+      e.textContent = m.artist || (m.sourceLabel || "Яндекс Музыка");
+    });
     if (safeCov) {
       document.querySelectorAll('[data-mini="cover"]').forEach((e) => {
         if (e.src !== safeCov) e.src = safeCov;
       });
+    } else if (isRadio) {
+      document.querySelectorAll('[data-mini="cover"]').forEach((e) => {
+        if (e.getAttribute("src") !== "/sprites/antenna.svg") e.src = "/sprites/antenna.svg";
+      });
     }
     const playPath = m.playing ? "M6 5h4v14H6zM14 5h4v14h-4z" : "M7 4l13 8-13 8z";
     document.querySelectorAll('[data-mini="play"] path').forEach((e) => e.setAttribute("d", playPath));
-    const pct = m.durationMs > 0 ? Math.min(100, (100 * (m.positionMs || 0)) / m.durationMs) : 0;
+    const pct = isRadio ? (m.playing ? 100 : 0) : (m.durationMs > 0 ? Math.min(100, (100 * (m.positionMs || 0)) / m.durationMs) : 0);
     document.querySelectorAll('[data-mini="progress"]').forEach((e) => { e.style.width = pct.toFixed(1) + "%"; });
-    document.body.classList.toggle("no-track", !m.title);
+    document.body.classList.toggle("no-track", !m.title && !(isRadio && m.playing));
 
-    if ("hasAuth" in m) {
+    if (!isRadio && "hasAuth" in m) {
       if ($("musicLoginCard")) $("musicLoginCard").hidden = !!m.hasAuth;
       if ($("musicMain")) $("musicMain").hidden = !m.hasAuth;
+    }
+    if (typeof applyRadioPlaybackState === "function") {
+      applyRadioPlaybackState(m);
     }
   }
 
@@ -1011,6 +1033,7 @@
 
     applyAliceBanner(ast.state || "idle", ast, cfg.assistant);
     applyMusicState(d.music || {});
+    if (typeof handleRadioRevision === "function") handleRadioRevision(d.radioRevision);
     renderTimers(d);
     applyBootanimState(d.bootanim || {});
     applyOtaState(d.ota || {}, d.firmwareVersion);
@@ -1670,6 +1693,10 @@
       const m = state?.music || {};
       if (m.playing || m.paused) {
         sendMusicCmd({ cmd: "music_action", action: "PLAY_PAUSE" });
+      } else if (currentMusicProvider === "radio") {
+        api("/api/radio/command", "POST", { action: "play" })
+          .then(() => showToast("Включаем радио..."))
+          .catch((e) => showToast("Ошибка радио: " + e.message, true));
       } else {
         sendMusicCmd({ cmd: "play_my_wave", mood: "any", openUi: false }, "Запускаем Мою волну...");
       }
@@ -4010,8 +4037,368 @@
   let currentMusicProvider = "yandex";
   let providerChoice = 0;
   let providerWrites = Promise.resolve();
-  const spotifyDeepLink = new URLSearchParams(location.search).get("music") === "spotify";
+  const musicDeepLink = new URLSearchParams(location.search).get("music");
+  const spotifyDeepLink = musicDeepLink === "spotify";
+  const radioDeepLink = musicDeepLink === "radio";
   let openSpotifyFromLink = spotifyDeepLink;
+  let openRadioFromLink = radioDeepLink;
+
+  let radioStations = [];
+  let radioOnlineStations = [];
+  let radioHiddenPresetsCount = 0;
+  let radioLastStationId = "";
+  let radioGenre = "all";
+  let radioRevision = -1;
+  let radioLoaded = false;
+
+  function renderRadioList() {
+    const box = $("radioStationList");
+    if (!box) return;
+    const m = state?.music || {};
+    const activeId = (m.sourceType === "radio" && typeof m.trackId === "string" && m.trackId.startsWith("radio:"))
+      ? m.trackId.slice(6)
+      : "";
+    const filterQ = ($("radioSearchInput")?.value || "").trim().toLowerCase();
+
+    let items = [];
+    if (radioGenre === "online") {
+      items = radioOnlineStations;
+    } else {
+      items = radioStations.filter((st) => {
+        if (radioGenre === "fav" && !st.favorite) return false;
+        if (radioGenre !== "all" && radioGenre !== "fav" &&
+            (st.genre || "").toLowerCase() !== radioGenre.toLowerCase()) return false;
+        if (filterQ) {
+          const hay = `${st.name || ""} ${st.genre || ""} ${st.codec || ""}`.toLowerCase();
+          if (!hay.includes(filterQ)) return false;
+        }
+        return true;
+      });
+    }
+
+    box.textContent = "";
+    if (!items.length) {
+      const empty = document.createElement("div");
+      empty.className = "hint";
+      empty.textContent = radioGenre === "online"
+        ? "Введите название или жанр и нажмите «Найти в мире»."
+        : "В этом фильтре пока нет станций.";
+      box.appendChild(empty);
+    } else {
+      for (const st of items) {
+        const row = document.createElement("div");
+        const isCurrent = activeId && st.id === activeId;
+        row.className = "radio-item" + (isCurrent ? " active" : "");
+
+        const info = document.createElement("div");
+        info.className = "radio-item-info";
+        const nameEl = document.createElement("div");
+        nameEl.className = "radio-item-name";
+        nameEl.textContent = (st.favorite ? "★ " : "") + (st.name || "Без названия");
+        const metaEl = document.createElement("div");
+        metaEl.className = "radio-item-meta";
+        const parts = [];
+        if (st.genre) parts.push(st.genre);
+        if (st.codec) parts.push(st.bitrate > 0 ? `${st.codec} ${st.bitrate}k` : st.codec);
+        if (st.country) parts.push(st.country);
+        if (isCurrent && m.playing) parts.push("в эфире");
+        metaEl.textContent = parts.join(" · ");
+        info.appendChild(nameEl);
+        info.appendChild(metaEl);
+
+        const acts = document.createElement("div");
+        acts.className = "radio-item-actions";
+
+        const favBtn = document.createElement("button");
+        favBtn.type = "button";
+        favBtn.className = "radio-icon-btn" + (st.favorite ? " fav" : "");
+        favBtn.textContent = radioGenre === "online" ? "+ Мои" : (st.favorite ? "★" : "☆");
+        favBtn.title = radioGenre === "online" ? "Сохранить станцию" : "Избранное";
+        favBtn.addEventListener("click", (ev) => {
+          ev.stopPropagation();
+          toggleRadioStationFavorite(st, radioGenre === "online");
+        });
+        acts.appendChild(favBtn);
+
+        if (radioGenre !== "online") {
+          const delBtn = document.createElement("button");
+          delBtn.type = "button";
+          delBtn.className = "radio-icon-btn";
+          delBtn.textContent = "×";
+          delBtn.title = st.custom ? "Удалить станцию" : "Скрыть встроенную станцию";
+          delBtn.addEventListener("click", (ev) => {
+            ev.stopPropagation();
+            removeRadioStation(st);
+          });
+          acts.appendChild(delBtn);
+        }
+
+        row.appendChild(info);
+        row.appendChild(acts);
+        row.addEventListener("click", () => playRadioStation(st));
+        box.appendChild(row);
+      }
+    }
+
+    if ($("radioCatalogMeta")) {
+      $("radioCatalogMeta").textContent = radioGenre === "online"
+        ? `Найдено в мире: ${radioOnlineStations.length}`
+        : `Станций в каталоге: ${radioStations.length}`;
+    }
+    if ($("btnRadioResetDefaults")) {
+      $("btnRadioResetDefaults").hidden = radioHiddenPresetsCount <= 0;
+    }
+  }
+
+  function applyRadioPlaybackState(m) {
+    m = m || {};
+    const isRadio = m.sourceType === "radio";
+    const stEl = $("radioNowStation");
+    const trEl = $("radioNowTrack");
+    const ban = $("radioStatusBanner");
+    const btnT = $("btnRadioToggle");
+    const btnF = $("btnRadioFav");
+
+    if (stEl) {
+      stEl.textContent = isRadio ? (m.sourceLabel || "Интернет-радио") : "Интернет-радио";
+    }
+    if (trEl) {
+      if (!isRadio) {
+        trEl.textContent = "Выберите станцию из списка или найдите в мире";
+      } else if (m.error) {
+        trEl.textContent = m.error;
+      } else if (m.buffering) {
+        trEl.textContent = "Подключение к потоку...";
+      } else if (m.title) {
+        trEl.textContent = (m.artist && m.artist !== m.sourceLabel) ? `${m.artist} — ${m.title}` : m.title;
+      } else {
+        trEl.textContent = "Прямой эфир";
+      }
+    }
+    if (ban) {
+      if (isRadio && m.error) {
+        setSpriteText(ban, "warn", m.error);
+        ban.className = "status-banner warn";
+      } else if (isRadio && m.buffering) {
+        setSpriteText(ban, "hourglass", `Буферизация: ${m.sourceLabel || "Радио"}...`);
+        ban.className = "status-banner warn";
+      } else if (isRadio && m.playing) {
+        const codec = m.codecLabel ? ` · ${m.codecLabel}` : "";
+        setSpriteText(ban, "antenna", `В эфире: ${m.sourceLabel || "Радио"}${codec}`);
+        ban.className = "status-banner ok";
+      } else if (isRadio && m.paused) {
+        setSpriteText(ban, "pause", `Пауза: ${m.sourceLabel || "Радио"}`);
+        ban.className = "status-banner";
+      } else {
+        ban.textContent = "Готово · выберите станцию или скажите «Алиса, включи радио»";
+        ban.className = "status-banner";
+      }
+    }
+    if (btnT) {
+      const playing = isRadio && (m.playing || m.buffering);
+      setSpriteText(btnT, playing ? "pause" : "play", playing ? "Пауза" : "Играть");
+    }
+    if (btnF) {
+      const liked = isRadio && !!m.liked;
+      btnF.textContent = liked ? "★" : "☆";
+      btnF.classList.toggle("btn-accent", liked);
+    }
+    if (currentMusicProvider === "radio" && radioLoaded) {
+      renderRadioList();
+    }
+  }
+
+  async function loadRadioState() {
+    try {
+      const data = await api("/api/radio/state");
+      radioStations = Array.isArray(data.stations) ? data.stations : [];
+      radioLastStationId = data.lastStationId || "";
+      radioHiddenPresetsCount = Number(data.hiddenPresetsCount || 0);
+      if (typeof data.revision === "number") radioRevision = data.revision;
+      radioLoaded = true;
+      renderRadioList();
+      if (data.music) applyRadioPlaybackState(data.music);
+    } catch (e) {
+      if ($("radioStatusBanner")) {
+        setSpriteText($("radioStatusBanner"), "warn", "Ошибка загрузки списка радио: " + e.message);
+      }
+    }
+  }
+
+  function handleRadioRevision(rev) {
+    if (typeof rev !== "number" || rev <= 0) return;
+    if (rev !== radioRevision) {
+      radioRevision = rev;
+      if (currentMusicProvider === "radio") loadRadioState();
+      else radioLoaded = false;
+    }
+  }
+
+  async function playRadioStation(st) {
+    try {
+      const res = await api("/api/radio/play", "POST", {
+        id: st.id || "",
+        url: st.url,
+        name: st.name,
+        genre: st.genre || ""
+      });
+      if (!res.ok) throw new Error(res.error || "Ошибка запуска");
+      showToast("Радио: " + (st.name || "поток"));
+    } catch (e) {
+      showToast("Ошибка радио: " + e.message, true);
+    }
+  }
+
+  async function sendRadioCommand(action) {
+    try {
+      const res = await api("/api/radio/command", "POST", { action });
+      if (res && res.ok === false) throw new Error(res.error || "Сервис не ответил");
+    } catch (e) {
+      showToast("Ошибка радио: " + e.message, true);
+    }
+  }
+
+  async function toggleRadioStationFavorite(st, addOnline) {
+    try {
+      const body = addOnline
+        ? {
+            action: "add",
+            name: st.name,
+            url: st.url,
+            genre: st.genre || "Мир",
+            codec: st.codec || "",
+            bitrate: st.bitrate || 0,
+            favorite: true
+          }
+        : {
+            action: "favorite",
+            id: st.id,
+            favorite: !st.favorite
+          };
+      const res = await api("/api/radio/stations", "POST", body);
+      radioStations = Array.isArray(res.stations) ? res.stations : radioStations;
+      radioHiddenPresetsCount = Number(res.hiddenPresetsCount || 0);
+      if (typeof res.revision === "number") radioRevision = res.revision;
+      renderRadioList();
+      showToast(addOnline ? `Сохранено: ${st.name}` : (!st.favorite ? `В избранном: ${st.name}` : "Убрано из избранного"));
+    } catch (e) {
+      showToast("Ошибка радио: " + e.message, true);
+    }
+  }
+
+  async function removeRadioStation(st) {
+    try {
+      const res = await api("/api/radio/stations", "POST", { action: "delete", id: st.id });
+      radioStations = Array.isArray(res.stations) ? res.stations : radioStations;
+      radioHiddenPresetsCount = Number(res.hiddenPresetsCount || 0);
+      if (typeof res.revision === "number") radioRevision = res.revision;
+      renderRadioList();
+      showToast(st.custom ? "Станция удалена" : "Встроенная станция скрыта");
+    } catch (e) {
+      showToast("Ошибка удаления: " + e.message, true);
+    }
+  }
+
+  async function searchRadioOnline() {
+    const q = ($("radioSearchInput")?.value || "").trim();
+    const onlineBtn = $("radioGenreFilter")?.querySelector('[data-genre="online"]');
+    if (onlineBtn) {
+      radioGenre = "online";
+      $("radioGenreFilter").querySelectorAll("[data-genre]").forEach((b) => {
+        b.classList.toggle("active", b.dataset.genre === "online");
+      });
+    }
+    if ($("radioCatalogMeta")) $("radioCatalogMeta").textContent = "Поиск в Radio-Browser...";
+    try {
+      const data = await api(`/api/radio/search?q=${encodeURIComponent(q)}&limit=30`);
+      radioOnlineStations = Array.isArray(data.stations) ? data.stations : [];
+      renderRadioList();
+    } catch (e) {
+      showToast("Ошибка поиска Radio-Browser: " + e.message, true);
+    }
+  }
+
+  async function addCustomRadioStation() {
+    const name = ($("radioAddName")?.value || "").trim();
+    const genre = ($("radioAddGenre")?.value || "").trim();
+    const url = ($("radioAddUrl")?.value || "").trim();
+    if (!name || !url) {
+      showToast("Укажите название и URL потока", true);
+      return;
+    }
+    try {
+      const res = await api("/api/radio/stations", "POST", { action: "add", name, genre, url, favorite: true });
+      radioStations = Array.isArray(res.stations) ? res.stations : radioStations;
+      if (typeof res.revision === "number") radioRevision = res.revision;
+      if ($("radioAddName")) $("radioAddName").value = "";
+      if ($("radioAddGenre")) $("radioAddGenre").value = "";
+      if ($("radioAddUrl")) $("radioAddUrl").value = "";
+      if (radioGenre === "online") {
+        radioGenre = "all";
+        $("radioGenreFilter")?.querySelectorAll("[data-genre]").forEach((b) => {
+          b.classList.toggle("active", b.dataset.genre === "all");
+        });
+      }
+      renderRadioList();
+      showToast(`Станция добавлена: ${name}`);
+    } catch (e) {
+      showToast("Не удалось добавить: " + e.message, true);
+    }
+  }
+
+  if ($("btnRadioPrev")) $("btnRadioPrev").addEventListener("click", () => sendRadioCommand("prev"));
+  if ($("btnRadioToggle")) $("btnRadioToggle").addEventListener("click", () => sendRadioCommand("toggle"));
+  if ($("btnRadioStop")) $("btnRadioStop").addEventListener("click", () => sendRadioCommand("stop"));
+  if ($("btnRadioNext")) $("btnRadioNext").addEventListener("click", () => sendRadioCommand("next"));
+  if ($("btnRadioTv")) $("btnRadioTv").addEventListener("click", () => sendRadioCommand("open"));
+  if ($("btnRadioFav")) {
+    $("btnRadioFav").addEventListener("click", () => {
+      const m = state?.music || {};
+      const activeId = (m.sourceType === "radio" && typeof m.trackId === "string" && m.trackId.startsWith("radio:"))
+        ? m.trackId.slice(6)
+        : radioLastStationId;
+      const st = radioStations.find((s) => s.id === activeId);
+      if (st) toggleRadioStationFavorite(st, false);
+    });
+  }
+  if ($("radioGenreFilter")) {
+    $("radioGenreFilter").addEventListener("click", (ev) => {
+      const btn = ev.target.closest("[data-genre]");
+      if (!btn) return;
+      radioGenre = btn.dataset.genre || "all";
+      $("radioGenreFilter").querySelectorAll("[data-genre]").forEach((b) => {
+        b.classList.toggle("active", b === btn);
+      });
+      if (radioGenre === "online" && radioOnlineStations.length === 0) {
+        searchRadioOnline();
+      } else {
+        renderRadioList();
+      }
+    });
+  }
+  if ($("radioSearchInput")) {
+    $("radioSearchInput").addEventListener("input", () => {
+      if (radioGenre !== "online") renderRadioList();
+    });
+    $("radioSearchInput").addEventListener("keydown", (ev) => {
+      if (ev.key === "Enter") searchRadioOnline();
+    });
+  }
+  if ($("btnRadioOnlineSearch")) $("btnRadioOnlineSearch").addEventListener("click", searchRadioOnline);
+  if ($("btnRadioAdd")) $("btnRadioAdd").addEventListener("click", addCustomRadioStation);
+  if ($("btnRadioResetDefaults")) {
+    $("btnRadioResetDefaults").addEventListener("click", async () => {
+      try {
+        const res = await api("/api/radio/stations", "POST", { action: "reset_defaults" });
+        radioStations = Array.isArray(res.stations) ? res.stations : radioStations;
+        radioHiddenPresetsCount = Number(res.hiddenPresetsCount || 0);
+        renderRadioList();
+        showToast("Встроенные станции восстановлены");
+      } catch (e) {
+        showToast("Ошибка: " + e.message, true);
+      }
+    });
+  }
 
   function setSpotifyFrameVisibility() {
     const frame = $("musicSpotify");
@@ -4023,13 +4410,17 @@
   }
 
   function renderMusicProvider(provider) {
-    currentMusicProvider = provider === "spotify" ? "spotify" : "yandex";
+    currentMusicProvider = provider === "spotify" ? "spotify" : (provider === "radio" ? "radio" : "yandex");
     const spotify = currentMusicProvider === "spotify";
+    const radio = currentMusicProvider === "radio";
     $("tab-music").classList.toggle("spotify-selected", spotify);
-    $("musicYandexLogin").hidden = spotify;
+    $("tab-music").classList.toggle("radio-selected", radio);
+    $("musicYandexLogin").hidden = spotify || radio;
     const frame = $("musicSpotify");
     frame.hidden = !spotify;
     if (spotify && !frame.hasAttribute("src")) frame.src = "/spotify.html";
+    if ($("musicRadio")) $("musicRadio").hidden = !radio;
+    if (radio && !radioLoaded) loadRadioState();
     $("musicProvider").querySelectorAll("[data-provider]").forEach((btn) => {
       const active = btn.dataset.provider === currentMusicProvider;
       btn.classList.toggle("active", active);
@@ -4042,6 +4433,11 @@
     if (openSpotifyFromLink) {
       openSpotifyFromLink = false;
       renderMusicProvider("spotify");
+      return;
+    }
+    if (openRadioFromLink) {
+      openRadioFromLink = false;
+      renderMusicProvider("radio");
       return;
     }
     const choice = providerChoice;
@@ -4077,7 +4473,7 @@
   async function init() {
     let savedTab = null;
     try { savedTab = localStorage.getItem("os_tab"); } catch {}
-    switchTab(openSpotifyFromLink ? "music" : (savedTab || "music"));
+    switchTab((openSpotifyFromLink || openRadioFromLink) ? "music" : (savedTab || "music"));
     try {
       const s = await api("/api/status");
       setConn(true);

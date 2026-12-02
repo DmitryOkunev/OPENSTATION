@@ -226,8 +226,14 @@ class YandexMusicActivity : Activity() {
             player()?.setOAuthToken(tok, autoResumeMyWave = false)
         }
         val tab = intent?.getStringExtra("tab")
-        explicitYandex = !tok.isNullOrBlank() || !tab.isNullOrBlank() || intent?.getBooleanExtra("open_login", false) == true
-        if (explicitYandex) selectProvider("yandex", persist = false)
+        val explicitProvider = intent?.getStringExtra("provider")?.trim()?.lowercase()
+        val hasProv = explicitProvider == "yandex" || explicitProvider == "spotify"
+        explicitYandex = hasProv || !tok.isNullOrBlank() || !tab.isNullOrBlank() || intent?.getBooleanExtra("open_login", false) == true
+        if (hasProv) {
+            selectProvider(explicitProvider!!, persist = true)
+        } else if (explicitYandex) {
+            selectProvider("yandex", persist = false)
+        }
         if (!tab.isNullOrBlank() && tab in listOf("wave", "search", "collection", "auth")) {
             switchTab(tab)
         }
@@ -426,6 +432,14 @@ class YandexMusicActivity : Activity() {
             isSelected = true
         }
         spotifyProvider = makeTextPill("Spotify") { selectProvider("spotify", persist = true) }
+        val radioProvider = makeTextPill("Радио") {
+            try {
+                startActivity(Intent(this, RadioActivity::class.java).apply {
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+                })
+                finish()
+            } catch (_: Throwable) {}
+        }
         tvAcctBadge = makeTextPill("Проверка...") { switchTab("auth") }.apply {
             textSize = 11.5f
             setPadding(dp(10), dp(4), dp(10), dp(4))
@@ -435,6 +449,7 @@ class YandexMusicActivity : Activity() {
         }
         brandCol.addView(yandexProvider)
         brandCol.addView(spotifyProvider)
+        brandCol.addView(radioProvider)
         brandCol.addView(tvAcctBadge)
 
         val tabsRow = LinearLayout(this).apply {

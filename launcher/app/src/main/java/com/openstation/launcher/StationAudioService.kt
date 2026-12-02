@@ -99,6 +99,8 @@ class StationAudioService : Service() {
     private lateinit var audioManager: AudioManager
     lateinit var musicPlayer: YandexMusicPlayer
         private set
+    lateinit var radioPlayer: RadioPlayer
+        private set
     private var udpSocket: DatagramSocket? = null
     private var specUdpSocket: DatagramSocket? = null
     private var dynProc: DynamicsProcessing? = null
@@ -214,6 +216,9 @@ class StationAudioService : Service() {
         instance = this
         audioManager = getSystemService(AudioManager::class.java)
         musicPlayer = YandexMusicPlayer(this)
+        radioPlayer = RadioPlayer(this) { act -> handleRadioTransport(act) }
+        musicPlayer.onActivationRequested = { radioPlayer.stopSilently() }
+        radioPlayer.onActivationRequested = { musicPlayer.yieldToOtherPlayer() }
         AliceOrbFrames.preloadAsync(this)
         overlayManager = AliceOverlayManager(this).apply {
             setLauncherForeground(isLauncherForeground)
@@ -304,6 +309,7 @@ class StationAudioService : Service() {
         try { specUdpSocket?.close() } catch (_: Throwable) {}
         specUdpSocket = null
         try { musicPlayer.release() } catch (_: Throwable) {}
+        try { radioPlayer.release() } catch (_: Throwable) {}
         releaseEffects()
         synchronized(visualizerLock) {
             try { visualizer?.release() } catch (_: Throwable) {}
@@ -642,6 +648,30 @@ class StationAudioService : Service() {
                 "launch_music" -> {
                     openYandexMusicActivity(obj.optString("tab", ""), obj.optBoolean("openLogin", false))
                 }
+                "launch_radio" -> {
+                    openRadioActivity()
+                }
+                "radio_play" -> {
+                    val st = RadioPlayer.Station(
+                        id = obj.optString("id", ""),
+                        name = obj.optString("name", "Интернет-радио"),
+                        genre = obj.optString("genre", "Эфир"),
+                        url = obj.optString("url", ""),
+                        codec = obj.optString("codec", "STREAM"),
+                        bitrate = obj.optInt("bitrate", 0),
+                        favorite = obj.optBoolean("favorite", false)
+                    )
+                    if (st.url.isNotBlank()) {
+                        radioPlayer.playStation(st)
+                    }
+                    if (obj.optBoolean("openUi", false)) {
+                        openRadioActivity()
+                    }
+                }
+                "radio_action" -> {
+                    val act = obj.optString("action", "")
+                    if (act.isNotEmpty()) handleRadioTransport(act)
+                }
                 "play_my_wave" -> {
                     val mood = obj.optString("mood", "any")
                     val seed = obj.optString("seed", "")
@@ -665,6 +695,7 @@ class StationAudioService : Service() {
                 "music_duck" -> {
                     val duck = obj.optBoolean("duck", false)
                     musicPlayer.setDuck(duck)
+                    radioPlayer.setDuck(duck)
                 }
                 "music_action" -> {
                     val act = obj.optString("action", "")
@@ -799,6 +830,19 @@ class StationAudioService : Service() {
         }
     }
 
+    private fun openRadioActivity() {
+        handler.post {
+            try {
+                val i = Intent(this, RadioActivity::class.java).apply {
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+                }
+                startActivity(i)
+            } catch (t: Throwable) {
+                Log.w(TAG, "Cannot launch RadioActivity: ${t.message}")
+            }
+        }
+    }
+
     private fun openYouTube(query: String, play: Boolean) {
         val packages = listOf("org.smarttube.stable", "org.smarttube.beta", "com.liskovsoft.smartyoutubetv2.tv")
         for (pkg in packages) {
@@ -824,8 +868,62 @@ class StationAudioService : Service() {
         }
     }
 
+    private fun handleRadioTransport(rawAction: String) {
+        val act = rawAction.trim().uppercase()
+        when (act) {
+            "PLAY", "PLAY_PAUSE", "TOGGLE" -> radioPlayer.togglePlayPause()
+            "RESUME", "PLAY_ONLY" -> radioPlayer.resume()
+            "PAUSE" -> radioPlayer.pause()
+            "STOP" -> radioPlayer.stop()
+            "MOVE_FORWARD", "NEXT" -> {
+                thread(name = "RadioNext", isDaemon = true) {
+                    postJsonToDaemon("/api/radio/command", JSONObject().put("action", "next"))
+                }
+            }
+            "MOVE_BACKWARD", "PREV", "PREVIOUS" -> {
+                thread(name = "RadioPrev", isDaemon = true) {
+                    postJsonToDaemon("/api/radio/command", JSONObject().put("action", "prev"))
+                }
+            }
+            "LIKE" -> {
+                val sid = radioPlayer.currentStationId()
+                if (sid.isNotBlank()) {
+                    val wasFav = radioPlayer.getSnapshot().currentTrack?.liked ?: false
+                    val nextFav = !wasFav
+                    radioPlayer.updateFavoriteState(sid, nextFav)
+                    thread(name = "RadioFav", isDaemon = true) {
+                        postJsonToDaemon(
+                            "/api/radio/stations",
+                            JSONObject().put("action", "favorite").put("id", sid).put("favorite", nextFav)
+                        )
+                    }
+                }
+            }
+            else -> Log.w(TAG, "Unknown radio_action: $rawAction")
+        }
+    }
+
+    fun activeMusicSnapshot(): YmPlayerSnapshot =
+        if (radioPlayer.isActiveOwner()) radioPlayer.getSnapshot() else musicPlayer.getSnapshot()
+
+    fun dispatchMusicAction(rawAction: String) = handleMusicAction(rawAction)
+
     private fun handleMusicAction(rawAction: String) {
-        when (rawAction.trim().uppercase()) {
+        val act = rawAction.trim().uppercase()
+        if (act == "PAUSE_ALL") {
+            musicPlayer.pause()
+            radioPlayer.pause()
+            return
+        }
+        if (radioPlayer.isActiveOwner() && act in setOf(
+                "PLAY", "PLAY_PAUSE", "TOGGLE", "RESUME", "PLAY_ONLY", "PAUSE", "STOP",
+                "MOVE_FORWARD", "NEXT", "MOVE_BACKWARD", "PREV", "PREVIOUS", "LIKE"
+            )
+        ) {
+            handleRadioTransport(act)
+            return
+        }
+        when (act) {
             "PLAY", "PLAY_PAUSE", "TOGGLE" -> musicPlayer.togglePlayPause()
             "RESUME", "PLAY_ONLY" -> musicPlayer.play()
             "PAUSE" -> musicPlayer.pause()
@@ -1034,6 +1132,10 @@ class StationAudioService : Service() {
     private fun launchPackage(pkg: String) {
         if (StationAppsPolicy.isMarketPackage(pkg)) {
             openMarketActivity()
+            return
+        }
+        if (StationAppsPolicy.isRadioPackage(pkg)) {
+            openRadioActivity()
             return
         }
         if (pkg == StationAppsPolicy.PKG_VIRTUAL_MUSIC_API || pkg == StationAppsPolicy.PKG_YANDEX_MUSIC) {

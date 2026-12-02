@@ -25,6 +25,13 @@ int main() {
     assert(quick_command_from_transcript("найди на ютуби джаз").query == "джаз");
     const auto play = quick_command_from_transcript("включи на youtube северное сияние");
     assert(play.command == QuickCommand::YouTube && play.query == "северное сияние");
+    assert(quick_command_from_transcript("включи радио").command == QuickCommand::RadioPlay);
+    assert(quick_command_from_transcript("включи радио").query.empty());
+    const auto r_named = quick_command_from_transcript("включи радио маяк");
+    assert(r_named.command == QuickCommand::RadioPlay && r_named.query == "маяк");
+    assert(quick_command_from_transcript("следующая радиостанция").command == QuickCommand::RadioNext);
+    assert(quick_command_from_transcript("предыдущая станция").command == QuickCommand::RadioPrev);
+    assert(quick_command_from_transcript("выключи радио").command == QuickCommand::RadioStop);
 
     QuietSpeech voiced, unvoiced, silence, noise_floor;
     std::array<int16_t, 320> frame{};

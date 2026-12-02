@@ -7,8 +7,10 @@ package com.openstation.launcher
 object StationAppsPolicy {
     const val PKG_OPENSTATION_APPS = "__openstation_apps__"
     const val PKG_YANDEX_MUSIC = "__ym__"
+    const val PKG_RADIO = "__radio__"
     const val PKG_VIRTUAL_MARKET_API = "com.openstation.market"
     const val PKG_VIRTUAL_MUSIC_API = "com.openstation.music"
+    const val PKG_VIRTUAL_RADIO_API = "com.openstation.radio"
     const val MARKET_LABEL = "Маркет приложений"
     const val MARKET_SUBTITLE = "OPENSTATION APPS · APK"
 
@@ -22,6 +24,11 @@ object StationAppsPolicy {
         return NON_HIDEABLE_MARKET_IDS.contains(pkg.trim())
     }
 
+    fun isRadioPackage(pkg: String?): Boolean {
+        val trimmed = pkg?.trim() ?: return false
+        return trimmed == PKG_RADIO || trimmed == PKG_VIRTUAL_RADIO_API
+    }
+
     fun shouldSkipDiscoveredPackage(pkg: String?, launcherPackage: String): Boolean {
         if (pkg.isNullOrBlank()) return true
         val trimmed = pkg.trim()
@@ -29,6 +36,7 @@ object StationAppsPolicy {
             trimmed == "com.openstation.ime" ||
             trimmed == PKG_VIRTUAL_MARKET_API ||
             trimmed == PKG_VIRTUAL_MUSIC_API ||
+            trimmed == PKG_VIRTUAL_RADIO_API ||
             trimmed.startsWith("com.yandex.") ||
             trimmed.startsWith("ru.yandex.")
     }

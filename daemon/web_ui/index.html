@@ -104,6 +104,7 @@
         <div class="seg-group music-provider-switch" id="musicProvider" aria-label="Музыкальный сервис">
           <button class="seg active" type="button" data-provider="yandex" aria-pressed="true">Яндекс Музыка</button>
           <button class="seg" type="button" data-provider="spotify" aria-pressed="false">Spotify</button>
+          <button class="seg" type="button" data-provider="radio" aria-pressed="false">Радио</button>
         </div>
         <div id="musicYandexLogin">
         <div class="card login-card" id="musicLoginCard" hidden style="margin-bottom:18px;">
@@ -129,6 +130,68 @@
           </div>
         </div>
         <iframe id="musicSpotify" title="Плеер и каталог Spotify" hidden></iframe>
+        <div id="musicRadio" hidden>
+          <div class="card radio-card">
+            <div class="radio-hero-head">
+              <div style="min-width:0;flex:1;">
+                <h2 class="radio-now-title" id="radioNowStation">Интернет-радио</h2>
+                <div class="radio-now-sub" id="radioNowTrack">Выберите станцию из списка или найдите в мире</div>
+              </div>
+              <div class="radio-transport">
+                <button class="btn btn-sm" id="btnRadioPrev" type="button" title="Предыдущая станция"><img class="sp-ico" src="/sprites/prev.svg" alt="" aria-hidden="true" /></button>
+                <button class="btn btn-sm btn-accent" id="btnRadioToggle" type="button"><img class="sp-ico" src="/sprites/play.svg" alt="" aria-hidden="true" /> Играть</button>
+                <button class="btn btn-sm" id="btnRadioStop" type="button">Стоп</button>
+                <button class="btn btn-sm" id="btnRadioNext" type="button" title="Следующая станция"><img class="sp-ico" src="/sprites/next.svg" alt="" aria-hidden="true" /></button>
+                <button class="btn btn-sm" id="btnRadioFav" type="button" title="В избранное">☆</button>
+                <button class="btn btn-sm" id="btnRadioTv" type="button"><img class="sp-ico" src="/sprites/tv.svg" alt="" aria-hidden="true" /> ТВ</button>
+              </div>
+            </div>
+            <div class="status-banner" id="radioStatusBanner">Выберите радиостанцию · «Алиса, включи радио Маяк»</div>
+
+            <div class="seg-group radio-pills" id="radioGenreFilter" aria-label="Жанры радио">
+              <button class="seg active" type="button" data-genre="all">Все</button>
+              <button class="seg" type="button" data-genre="fav">★ Избранное</button>
+              <button class="seg" type="button" data-genre="Поп">Поп</button>
+              <button class="seg" type="button" data-genre="Рок">Рок</button>
+              <button class="seg" type="button" data-genre="Электроника">Электроника</button>
+              <button class="seg" type="button" data-genre="Джаз">Джаз</button>
+              <button class="seg" type="button" data-genre="Чилл">Чилл</button>
+              <button class="seg" type="button" data-genre="Ретро">Ретро</button>
+              <button class="seg" type="button" data-genre="Шансон">Шансон</button>
+              <button class="seg" type="button" data-genre="Новости">Новости</button>
+              <button class="seg" type="button" data-genre="Свои">Свои</button>
+              <button class="seg" type="button" data-genre="online"><img class="sp-ico" src="/sprites/globe.svg" alt="" aria-hidden="true" /> Мир (поиск)</button>
+            </div>
+
+            <div class="input-send-row" style="margin-bottom: 12px;">
+              <input type="text" id="radioSearchInput" placeholder="Фильтр по названию или поиск в каталоге Radio-Browser..." />
+              <button class="btn btn-sm btn-accent" id="btnRadioOnlineSearch" type="button"><img class="sp-ico" src="/sprites/search.svg" alt="" aria-hidden="true" /> Найти в мире</button>
+            </div>
+
+            <div class="radio-list" id="radioStationList">
+              <div class="hint">Загрузка каталога радиостанций...</div>
+            </div>
+
+            <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;margin-top:10px;">
+              <span class="hint" id="radioCatalogMeta"></span>
+              <button class="btn btn-sm" id="btnRadioResetDefaults" type="button" hidden>Вернуть скрытые встроенные</button>
+            </div>
+
+            <details class="adv-details" style="margin-top: 12px;">
+              <summary>+ Добавить свою радиостанцию / поток (HTTP / HTTPS / M3U / PLS / M3U8)</summary>
+              <div class="adv-details-body">
+                <div class="grid-2-tight">
+                  <div class="form-row"><label for="radioAddName">Название</label><input type="text" id="radioAddName" placeholder="Моё радио" maxlength="96" /></div>
+                  <div class="form-row"><label for="radioAddGenre">Жанр (необязательно)</label><input type="text" id="radioAddGenre" placeholder="Чилл" maxlength="40" /></div>
+                </div>
+                <div class="input-send-row" style="margin-top: 8px;">
+                  <input type="url" id="radioAddUrl" placeholder="https://example.org/stream.mp3" />
+                  <button class="btn btn-sm btn-accent" id="btnRadioAdd" type="button">Добавить</button>
+                </div>
+              </div>
+            </details>
+          </div>
+        </div>
         <div class="grid-2" id="musicYandexGrid">
           <div class="stack" id="musicMain">
             <!-- LIQUID GLASS MUSIC PLAYER -->
@@ -1228,7 +1291,7 @@
             </div>
           </div>
           <div class="wizard-header-actions">
-            <span class="badge ok" id="wizFwBadge">v1.6.50</span>
+            <span class="badge ok" id="wizFwBadge">v1.6.51</span>
             <button class="btn btn-sm" id="btnWizClose" type="button" title="Свернуть мастер" aria-label="Свернуть мастер"><img class="sp-ico sp-ico-btn" src="/sprites/close.svg" alt="" aria-hidden="true" /></button>
           </div>
         </div>

@@ -61,6 +61,10 @@ class StationAppsPolicyTest {
         assertEquals(listOf(market, music, app), visible)
         assertTrue(StationAppsPolicy.shouldSkipDiscoveredPackage("com.openstation.launcher", "com.openstation.launcher"))
         assertTrue(StationAppsPolicy.shouldSkipDiscoveredPackage("com.openstation.market", "com.openstation.launcher"))
+        assertTrue(StationAppsPolicy.shouldSkipDiscoveredPackage("com.openstation.radio", "com.openstation.launcher"))
+        assertTrue(StationAppsPolicy.isRadioPackage(StationAppsPolicy.PKG_RADIO))
+        assertTrue(StationAppsPolicy.isRadioPackage(StationAppsPolicy.PKG_VIRTUAL_RADIO_API))
+        assertFalse(StationAppsPolicy.isRadioPackage("org.smarttube.stable"))
         assertTrue(StationAppsPolicy.shouldSkipDiscoveredPackage("com.openstation.ime", "com.openstation.launcher"))
         assertFalse(StationAppsPolicy.shouldSkipDiscoveredPackage("org.smarttube.stable", "com.openstation.launcher"))
     }

@@ -6,8 +6,8 @@
 #>
 [CmdletBinding()]
 param(
-    [string]$Version = "1.6.50",
-    [string]$Changelog = "Исправлены гонки потоков и надёжность демона (wyoming_server, http_ws_server, mqtt_client, spotify_music, стартап input-монитора и восстановление assistant_manager/tls_ws_client), добавлен passthrough /vendor/etc/hardvol_ti.xml для ранних плат TI TAS5825M; исправлены крэш обложек coverCache, утечки BLE/Visualizer/MarketInstallReceiver и отмена установки в лаунчере; исправлен сбой base_manifest.json в flash_service_port.ps1, коды pnputil 259/3010 и устаревшие версии в tools_version.txt и FLASH_OPENSTATION.bat.",
+    [string]$Version = "1.6.51",
+    [string]$Changelog = "Добавлено полноценное Интернет-радио: 24 проверенных российских и мировых пресета с живыми ICY-названиями треков на LED-экране, ТВ и в WebUI, поиск по каталогу Radio-Browser (30 000+ станций), свои HTTP/HTTPS/M3U/PLS/M3U8 потоки и избранное, экран «Радио» в лаунчере с навигацией с пульта, вкладка «Радио» в WebUI, голосовое управление через инструмент radio_control и офлайн-команды.",
     [switch]$Clean,
     [switch]$RebuildIme
 )

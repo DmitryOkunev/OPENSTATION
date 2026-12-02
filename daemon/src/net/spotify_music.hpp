@@ -15,6 +15,7 @@ public:
     explicit SpotifyMusic(const std::atomic<bool>& shutdown);
     HttpResponse handle(const HttpRequest& request);
     void pause_if_playing();
+    void set_provider(const std::string& provider);
 
 private:
     using Clock = std::chrono::steady_clock;

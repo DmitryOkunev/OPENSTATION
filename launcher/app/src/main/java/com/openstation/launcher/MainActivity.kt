@@ -76,6 +76,7 @@ class MainActivity : Activity() {
     companion object {
         private const val PKG_OPENSTATION_APPS = StationAppsPolicy.PKG_OPENSTATION_APPS
         private const val PKG_YANDEX_MUSIC = StationAppsPolicy.PKG_YANDEX_MUSIC
+        private const val PKG_RADIO = StationAppsPolicy.PKG_RADIO
 
         @Volatile
         private var activeInstance: MainActivity? = null
@@ -1762,7 +1763,7 @@ class MainActivity : Activity() {
             layoutParams = LinearLayout.LayoutParams(0, 1, 1f)
         })
         btnHomeOpen = makeTextIconPill(R.drawable.ic_open_external, "Полный плеер", gold = false) {
-            launchYandexMusic()
+            if (latestMusicSnap.sourceType == "radio") launchRadio() else launchYandexMusic()
         }.apply {
             layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(34))
         }
@@ -2859,12 +2860,21 @@ class MainActivity : Activity() {
             isVirtual = true,
             subtitle = "Яндекс Музыка · Spotify"
         )
+        val radioEntry = AppEntry(
+            pkg = PKG_RADIO,
+            label = "Радио",
+            icon = getDrawable(R.drawable.ic_radio_app) ?: applicationInfo.loadIcon(pm),
+            intent = Intent(this, RadioActivity::class.java),
+            leanback = true,
+            isVirtual = true,
+            subtitle = "Онлайн-радиостанции"
+        )
 
         val savedOrder = getSavedAppOrder()
         val hiddenSet = getHiddenAppPackages()
         val visible = StationAppsPolicy.buildVisibleEntries(
             marketEntry = appsEntry,
-            extraPinnedAfterMarket = listOf(ymEntry),
+            extraPinnedAfterMarket = listOf(ymEntry, radioEntry),
             installedEntries = baseEntries,
             savedOrder = savedOrder,
             hiddenPackages = hiddenSet,
@@ -3086,6 +3096,10 @@ class MainActivity : Activity() {
             launchYandexMusic(sourceView)
             return
         }
+        if (app.pkg == PKG_RADIO) {
+            launchRadio(sourceView)
+            return
+        }
         launchWithGlassTransition(sourceView) {
             try {
                 app.intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
@@ -3104,6 +3118,10 @@ class MainActivity : Activity() {
         }
         if (pkg == PKG_YANDEX_MUSIC) {
             launchYandexMusic()
+            return
+        }
+        if (pkg == PKG_RADIO) {
+            launchRadio()
             return
         }
         launchWithGlassTransition(null) {
@@ -3429,9 +3447,13 @@ class MainActivity : Activity() {
                             lastTelemetryText = telKey
                             SpriteIcons.setBadge(tvStationTelemetry, R.drawable.ic_sp_dot_ok, telStr, 10, 5)
                         }
-                        val svcSnap = StationAudioService.instance?.musicPlayer?.getSnapshot()
+                        val svcSnap = StationAudioService.instance?.activeMusicSnapshot()
                         if (svcSnap != null) {
-                            if (svcSnap.seq != latestMusicSnap.seq || svcSnap.playing != latestMusicSnap.playing) {
+                            if (svcSnap.seq != latestMusicSnap.seq ||
+                                svcSnap.playing != latestMusicSnap.playing ||
+                                svcSnap.sourceType != latestMusicSnap.sourceType ||
+                                svcSnap.currentTrack?.id != latestMusicSnap.currentTrack?.id
+                            ) {
                                 renderMusicSnapshot(svcSnap)
                             }
                         } else if (daemonMusic != null && daemonMusic.optLong("seq", 0L) > 0L) {
@@ -3555,12 +3577,12 @@ class MainActivity : Activity() {
     // MUSIC SNAPSHOT SYNC
     // -----------------------------------------------------------------------------------------
     private fun refreshMusicSnapshotFromService() {
-        val p = StationAudioService.instance?.musicPlayer
-        if (p != null) {
-            renderMusicSnapshot(p.getSnapshot())
+        val svc = StationAudioService.instance
+        if (svc != null) {
+            renderMusicSnapshot(svc.activeMusicSnapshot())
         } else {
             handler.postDelayed({
-                StationAudioService.instance?.musicPlayer?.let { renderMusicSnapshot(it.getSnapshot()) }
+                StationAudioService.instance?.let { renderMusicSnapshot(it.activeMusicSnapshot()) }
             }, 350L)
         }
     }
@@ -3579,7 +3601,9 @@ class MainActivity : Activity() {
         } else {
             ivHomeCover.scaleType = ImageView.ScaleType.FIT_CENTER
             ivHomeCover.background = null
-            ivHomeCover.setImageResource(R.drawable.sprite_ym_emblem)
+            ivHomeCover.setImageResource(
+                if (latestMusicSnap.sourceType == "radio") R.drawable.ic_radio_app else R.drawable.sprite_ym_emblem
+            )
             viewHomeCoverBorder.visibility = View.GONE
         }
         if (::screensaverOverlay.isInitialized && screensaverOverlay.isOpen) {
@@ -3643,6 +3667,11 @@ class MainActivity : Activity() {
         }
 
         if (currentPage == 1 || forceViews) {
+            if (homeCoverBitmap == null) {
+                ivHomeCover.setImageResource(
+                    if (snap.sourceType == "radio") R.drawable.ic_radio_app else R.drawable.sprite_ym_emblem
+                )
+            }
             tvHomeSourceBadge.text = snap.sourceLabel.uppercase(Locale.getDefault())
 
             tvHomeCodecBadge.visibility = View.GONE
@@ -3657,6 +3686,11 @@ class MainActivity : Activity() {
                 snap.buffering -> {
                     SpriteIcons.setBadge(tvHomeAuthBadge, 0, "Загрузка потока...")
                     tvHomeAuthBadge.setTextColor(Color.parseColor("#CBD5E1"))
+                }
+                snap.sourceType == "radio" -> {
+                    val liveLbl = if (snap.playing) "РАДИО · В ЭФИРЕ" else "РАДИО · ПАУЗА"
+                    SpriteIcons.setBadge(tvHomeAuthBadge, R.drawable.ic_sp_dot_ok, liveLbl, 10, 5)
+                    tvHomeAuthBadge.setTextColor(Color.parseColor("#7DD3FC"))
                 }
                 snap.account.loggedIn -> {
                     val nm = snap.account.login.ifBlank { snap.account.fullName.ifBlank { "OK" } }
@@ -3673,10 +3707,19 @@ class MainActivity : Activity() {
             if (tr != null) {
                 tvHomeTrackTitle.text = tr.title
                 tvHomeTrackArtist.text = if (tr.album.isNotBlank()) "${tr.artists}  ·  ${tr.album}" else tr.artists
-                val dur = maxOf(snap.durationMs, tr.durationMs)
-                val pos = snap.positionMs.coerceAtLeast(0L)
-                pbHomeTrack.progress = if (dur > 0L) ((pos * 1000L) / dur).toInt().coerceIn(0, 1000) else 0
-                tvHomeTrackTime.text = "${formatTimeMs(pos)} / ${formatTimeMs(dur)}"
+                if (snap.sourceType == "radio") {
+                    pbHomeTrack.progress = if (snap.playing) 1000 else 0
+                    tvHomeTrackTime.text = if (snap.codecLabel.isNotBlank()) {
+                        "ПРЯМОЙ ЭФИР · ${snap.codecLabel}"
+                    } else {
+                        "ПРЯМОЙ ЭФИР"
+                    }
+                } else {
+                    val dur = maxOf(snap.durationMs, tr.durationMs)
+                    val pos = snap.positionMs.coerceAtLeast(0L)
+                    pbHomeTrack.progress = if (dur > 0L) ((pos * 1000L) / dur).toInt().coerceIn(0, 1000) else 0
+                    tvHomeTrackTime.text = "${formatTimeMs(pos)} / ${formatTimeMs(dur)}"
+                }
 
                 if (forceViews || lastTrackLiked != tr.liked) {
                     lastTrackLiked = tr.liked
@@ -3741,17 +3784,26 @@ class MainActivity : Activity() {
     }
 
     private fun sendMusicAction(action: String) {
-        val p = StationAudioService.instance?.musicPlayer
-        if (p != null) {
-            when (action) {
-                "PLAY_PAUSE" -> p.togglePlayPause()
-                "NEXT" -> p.next()
-                "PREV" -> p.prev()
-                "LIKE" -> p.toggleLikeCurrent()
-            }
+        val svc = StationAudioService.instance
+        if (svc != null) {
+            svc.dispatchMusicAction(action)
             return
         }
         sendMusicServiceCmd("action", action)
+    }
+
+    private fun launchRadio(sourceView: View? = null) {
+        launchWithGlassTransition(sourceView) {
+            try {
+                val i = Intent(this, RadioActivity::class.java).apply {
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+                }
+                startActivity(i)
+                overridePendingTransition(android.R.anim.fade_in, android.R.anim.fade_out)
+            } catch (t: Throwable) {
+                Toast.makeText(this, "Не удалось открыть Радио: ${t.message}", Toast.LENGTH_SHORT).show()
+            }
+        }
     }
 
     private fun launchYandexMusic(sourceView: View? = null) {
@@ -5934,6 +5986,7 @@ class MainActivity : Activity() {
         for (pkg in hidden) {
             val lbl = when (pkg) {
                 PKG_YANDEX_MUSIC -> "Музыка"
+                PKG_RADIO -> "Радио"
                 else -> try { pm.getApplicationLabel(pm.getApplicationInfo(pkg, 0)).toString() } catch (_: Throwable) { pkg }
             }
             val row = makeTextIconPill(R.drawable.ic_yaos_apps, "Вернуть: $lbl", gold = false) {
@@ -6040,6 +6093,10 @@ class MainActivity : Activity() {
             details.add("Модуль" to "Нативный Hi-Fi плеер Яндекс Музыки")
             details.add("Версия" to fwVer)
             details.add("Режим" to "Винил · Моя волна · DSP 10-band")
+        } else if (app.pkg == PKG_RADIO) {
+            details.add("Модуль" to "Встроенный плеер Интернет-радио")
+            details.add("Версия" to fwVer)
+            details.add("Режим" to "ICY метаданные · Каталог Radio-Browser · Свои URL")
         } else {
             try {
                 val pi = packageManager.getPackageInfo(app.pkg, 0)

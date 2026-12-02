@@ -1,6 +1,6 @@
 # OpenStation Max (`yandexstation_2`) — Полный гайд и контекст для агента
 
-> Актуальное состояние репозитория: **v1.6.50** (`versionCode = 58`), ветка `main`
+> Актуальное состояние репозитория: **v1.6.51** (`versionCode = 59`), ветка `main`
 > Репозиторий: `C:\Users\admin\.gemini\antigravity\scratch\OPENSTATION`
 
 ---

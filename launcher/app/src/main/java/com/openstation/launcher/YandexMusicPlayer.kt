@@ -75,6 +75,10 @@ class YandexMusicPlayer(private val context: Context) {
     private var savedPausedPosMs = 0L
     private var savedPausedTrackId = ""
     private var released = false
+    @Volatile
+    private var yieldedToExternal = false
+    @Volatile
+    var onActivationRequested: (() -> Unit)? = null
 
     private val progressTicker = object : Runnable {
         override fun run() {
@@ -368,6 +372,7 @@ class YandexMusicPlayer(private val context: Context) {
     }
 
     fun playMyWave(moodKey: String = "any", extraSeed: String = "", openUiOnAuthNeeded: Boolean = true) {
+        activatePlayer()
         submitWorker {
             val mood = YmWaveMood.fromKey(moodKey)
             val seeds = ArrayList<String>()
@@ -436,6 +441,7 @@ class YandexMusicPlayer(private val context: Context) {
             playMyWave("any", "", openUiOnAuthNeeded)
             return
         }
+        activatePlayer()
         submitWorker {
             synchronized(lock) {
                 lastError = ""
@@ -472,6 +478,7 @@ class YandexMusicPlayer(private val context: Context) {
     }
 
     fun playQueueIndex(index: Int) {
+        activatePlayer()
         submitWorker {
             val valid = synchronized(lock) { index in queue.indices }
             if (valid) startTrackAtLocked(index)
@@ -480,6 +487,7 @@ class YandexMusicPlayer(private val context: Context) {
 
     fun playTrackList(tracks: List<YmTrack>, startIndex: Int, srcType: String, srcLabel: String) {
         if (tracks.isEmpty()) return
+        activatePlayer()
         submitWorker {
             val idx = startIndex.coerceIn(0, tracks.size - 1)
             synchronized(lock) {
@@ -496,6 +504,7 @@ class YandexMusicPlayer(private val context: Context) {
     }
 
     fun playLikedTracks(openUiOnAuthNeeded: Boolean = true) {
+        activatePlayer()
         submitWorker {
             synchronized(lock) {
                 lastError = ""
@@ -534,6 +543,7 @@ class YandexMusicPlayer(private val context: Context) {
     }
 
     fun playChartTracks() {
+        activatePlayer()
         submitWorker {
             synchronized(lock) {
                 lastError = ""
@@ -609,7 +619,33 @@ class YandexMusicPlayer(private val context: Context) {
         }
     }
 
+    private fun activatePlayer() {
+        yieldedToExternal = false
+        onActivationRequested?.invoke()
+    }
+
+    fun yieldToOtherPlayer() {
+        yieldedToExternal = true
+        cancelPauseRelease()
+        playTokenGen.incrementAndGet()
+        stopProgressTicker()
+        submitWorker {
+            synchronized(lock) {
+                releaseMediaPlayerLocked()
+                abandonFocusLocked()
+                isPlaying = false
+                isPaused = false
+                isBuffering = false
+                savedPausedPosMs = 0L
+                savedPausedTrackId = ""
+                mediaSession?.isActive = false
+                updateMediaSessionLocked()
+            }
+        }
+    }
+
     fun play() {
+        activatePlayer()
         cancelPauseRelease()
         submitWorker {
             var resumeIdx = -1
@@ -1149,6 +1185,7 @@ class YandexMusicPlayer(private val context: Context) {
     }
 
     fun emitSnapshot(forceDaemon: Boolean) {
+        if (released || yieldedToExternal) return
         snapshotSeq.incrementAndGet()
         val snap = getSnapshot()
         val jsonStr = snap.toJson().toString()

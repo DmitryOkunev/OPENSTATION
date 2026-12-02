@@ -6,7 +6,7 @@
 
 namespace openstation {
 
-enum class QuickCommand { None, Louder, Quieter, Next, Previous, Play, Pause, Stop, VideoNext, VideoPrevious, VideoStop, Seek, Home, YouTube, YouTubeSearch };
+enum class QuickCommand { None, Louder, Quieter, Next, Previous, Play, Pause, Stop, VideoNext, VideoPrevious, VideoStop, Seek, Home, YouTube, YouTubeSearch, RadioPlay, RadioNext, RadioPrev, RadioStop };
 
 struct QuickAction {
     QuickCommand command = QuickCommand::None;
@@ -47,6 +47,15 @@ inline constexpr QuickPhrase kQuickPhrases[] = {
     {"открой ютуб", QuickCommand::YouTube},
     {"открой youtube", QuickCommand::YouTube},
     {"открой смарттуб", QuickCommand::YouTube},
+    {"включи радио", QuickCommand::RadioPlay},
+    {"поставь радио", QuickCommand::RadioPlay},
+    {"вруби радио", QuickCommand::RadioPlay},
+    {"следующая радиостанция", QuickCommand::RadioNext},
+    {"следующая станция", QuickCommand::RadioNext},
+    {"предыдущая радиостанция", QuickCommand::RadioPrev},
+    {"предыдущая станция", QuickCommand::RadioPrev},
+    {"выключи радио", QuickCommand::RadioStop},
+    {"останови радио", QuickCommand::RadioStop},
 };
 
 inline bool take_prefix(std::string_view& text, std::string_view prefix) {
@@ -118,6 +127,12 @@ inline QuickAction quick_command_from_transcript(std::string_view transcript) {
     if (const int seconds = quick_seek_seconds(transcript); seconds != 0)
         return {QuickCommand::Seek, seconds, {}};
     auto query = transcript;
+    if ((take_prefix(query, "включи радио ") || take_prefix(query, "поставь радио ") ||
+         take_prefix(query, "вруби радио ")) &&
+        !query.empty() && query.size() <= 120) {
+        return {QuickCommand::RadioPlay, 0, std::string(query)};
+    }
+    query = transcript;
     const bool play_video = take_prefix(query, "включи на ");
     if ((play_video || take_prefix(query, "найди на ")) &&
         (take_prefix(query, "ютубе ") || take_prefix(query, "ютуби ") || take_prefix(query, "youtube ")) &&
