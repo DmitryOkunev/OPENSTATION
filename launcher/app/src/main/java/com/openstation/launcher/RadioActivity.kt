@@ -96,7 +96,7 @@ class RadioActivity : Activity() {
     private val filterPills = LinkedHashMap<String, TextView>()
     private lateinit var searchBarRow: LinearLayout
     private lateinit var etOnlineSearch: EditText
-    private lateinit var listView: ListView
+    private lateinit var listView: StationListView
     private lateinit var tvListStatus: TextView
 
     private var activeFilter = "all"
@@ -384,7 +384,7 @@ class RadioActivity : Activity() {
         }
         rightCard.addView(tvListStatus)
 
-        listView = ListView(this).apply {
+        listView = StationListView(this).apply {
             dividerHeight = dp(6)
             divider = null
             itemsCanFocus = true
@@ -526,6 +526,7 @@ class RadioActivity : Activity() {
             visibleStations.isEmpty() -> "В этой категории пока нет станций"
             else -> "Станций: ${visibleStations.size}"
         }
+        listView.clearPendingFocus()
         adapter?.notifyDataSetChanged()
     }
 
@@ -760,6 +761,139 @@ class RadioActivity : Activity() {
         }
     }
 
+    private class RowHolder(
+        val titleCol: LinearLayout,
+        val tvTitle: TextView,
+        val tvSub: TextView,
+        val btnStar: TextView
+    ) {
+        var station: StationItem? = null
+        var isOnline: Boolean = false
+    }
+
+    private inner class StationListView(context: Context) : ListView(context) {
+        private var pendingFocusPos: Int = -1
+        private var pendingFocusStar: Boolean = false
+        private var holdingFocusForRelayout: Boolean = false
+
+        fun clearPendingFocus() {
+            pendingFocusPos = -1
+            if (holdingFocusForRelayout) {
+                holdingFocusForRelayout = false
+                isFocusable = false
+                descendantFocusability = ViewGroup.FOCUS_AFTER_DESCENDANTS
+            }
+        }
+
+        private fun holderOf(row: View?): RowHolder? = row?.tag as? RowHolder
+
+        private fun isStarView(focused: View?): Boolean {
+            if (focused == null) return false
+            val pos = try {
+                getPositionForView(focused)
+            } catch (_: Throwable) {
+                INVALID_POSITION
+            }
+            if (pos == INVALID_POSITION) return false
+            val row = getChildAt(pos - firstVisiblePosition) ?: return false
+            return holderOf(row)?.btnStar === focused
+        }
+
+        private fun resolveCurrentPos(): Int {
+            if (pendingFocusPos in 0 until count) return pendingFocusPos
+            val focused = findFocus() ?: return INVALID_POSITION
+            return try {
+                getPositionForView(focused)
+            } catch (_: Throwable) {
+                INVALID_POSITION
+            }
+        }
+
+        private fun focusRowChild(pos: Int, wantStar: Boolean): Boolean {
+            val childIdx = pos - firstVisiblePosition
+            val row = getChildAt(childIdx) ?: return false
+            val holder = holderOf(row) ?: return false
+            val target = if (wantStar) holder.btnStar else holder.titleCol
+            return target.requestFocus()
+        }
+
+        override fun layoutChildren() {
+            super.layoutChildren()
+            val pos = pendingFocusPos
+            val wantStar = pendingFocusStar
+            if (holdingFocusForRelayout) {
+                holdingFocusForRelayout = false
+                isFocusable = false
+                descendantFocusability = ViewGroup.FOCUS_AFTER_DESCENDANTS
+            }
+            if (pos in 0 until count) {
+                pendingFocusPos = -1
+                focusRowChild(pos, wantStar)
+            }
+        }
+
+        override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+            if (event.action == KeyEvent.ACTION_DOWN) {
+                val countNow = count
+                if (countNow > 0 && hasFocus()) {
+                    val curFocused = findFocus()
+                    val wantStar = if (pendingFocusPos in 0 until countNow) pendingFocusStar else isStarView(curFocused)
+                    val curPos = resolveCurrentPos()
+                    when (event.keyCode) {
+                        KeyEvent.KEYCODE_DPAD_DOWN -> {
+                            if (curPos in 0 until countNow) {
+                                if (curPos >= countNow - 1) return true
+                                moveVerticalTo(curPos + 1, goingDown = true, wantStar = wantStar)
+                                return true
+                            }
+                        }
+                        KeyEvent.KEYCODE_DPAD_UP -> {
+                            if (curPos in 1 until countNow) {
+                                moveVerticalTo(curPos - 1, goingDown = false, wantStar = wantStar)
+                                return true
+                            }
+                        }
+                    }
+                }
+            }
+            return super.dispatchKeyEvent(event)
+        }
+
+        private fun moveVerticalTo(targetPos: Int, goingDown: Boolean, wantStar: Boolean) {
+            val childIdx = targetPos - firstVisiblePosition
+            val existing = if (childIdx in 0 until childCount) getChildAt(childIdx) else null
+            val viewTop = paddingTop
+            val viewBottom = height - paddingBottom
+            if (existing != null && existing.top >= viewTop && existing.bottom <= viewBottom) {
+                pendingFocusPos = -1
+                if (focusRowChild(targetPos, wantStar)) return
+            }
+
+            // Target row is not attached yet or is partially clipped at top/bottom.
+            // Pre-position it cleanly inside the viewport and focus its child once laid out,
+            // so each D-pad press advances strictly 1 station without double-press edge stalls.
+            pendingFocusPos = targetPos
+            pendingFocusStar = wantStar
+            val rowHeight = (existing?.height ?: getChildAt(0)?.height ?: dp(68)).coerceAtLeast(1)
+            val desiredTop = if (goingDown) {
+                (viewBottom - rowHeight).coerceAtLeast(viewTop)
+            } else {
+                viewTop
+            }
+            setSelectionFromTop(targetPos, desiredTop)
+            holdingFocusForRelayout = true
+            descendantFocusability = ViewGroup.FOCUS_BEFORE_DESCENDANTS
+            isFocusable = true
+            if (!isFocused) requestFocus()
+        }
+    }
+
+    private fun applyRowChildFocusStyle(view: View, hasFocus: Boolean, normalColor: String, focusedColor: String) {
+        val bg = view.background as? GradientDrawable ?: return
+        bg.setStroke(dp(if (hasFocus) 2 else 0), Color.parseColor(if (hasFocus) "#FFFFFF" else "#00000000"))
+        bg.setColor(Color.parseColor(if (hasFocus) focusedColor else normalColor))
+    }
+
     private inner class StationAdapter : BaseAdapter() {
         override fun getCount(): Int = visibleStations.size
         override fun getItem(position: Int): Any = visibleStations[position]
@@ -771,46 +905,87 @@ class RadioActivity : Activity() {
             val isCurrent = (lastSnapshot.sourceType == "radio" && lastSnapshot.currentTrack?.id == activeTid)
             val isOnlineSearch = (activeFilter == "online")
 
-            val row = (convertView as? LinearLayout) ?: LinearLayout(this@RadioActivity).apply {
-                orientation = LinearLayout.HORIZONTAL
-                gravity = Gravity.CENTER_VERTICAL
-                setPadding(dp(12), dp(10), dp(12), dp(10))
-                layoutParams = ViewGroup.LayoutParams(-1, -2)
-            }
-            row.removeAllViews()
+            val row: LinearLayout
+            val holder: RowHolder
+            if (convertView is LinearLayout && convertView.tag is RowHolder) {
+                row = convertView
+                holder = convertView.tag as RowHolder
+            } else {
+                row = LinearLayout(this@RadioActivity).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                    setPadding(dp(12), dp(10), dp(12), dp(10))
+                    layoutParams = ViewGroup.LayoutParams(-1, -2)
+                }
+                val tvTitle = TextView(this@RadioActivity).apply {
+                    textSize = 15f
+                    setTextColor(Color.WHITE)
+                    maxLines = 1
+                    ellipsize = TextUtils.TruncateAt.END
+                }
+                val tvSub = TextView(this@RadioActivity).apply {
+                    textSize = 12f
+                    maxLines = 1
+                    ellipsize = TextUtils.TruncateAt.END
+                }
+                val titleCol = LinearLayout(this@RadioActivity).apply {
+                    orientation = LinearLayout.VERTICAL
+                    isFocusable = true
+                    isClickable = true
+                    setPadding(dp(4), dp(2), dp(8), dp(2))
+                    background = GradientDrawable().apply {
+                        cornerRadius = dp(10).toFloat()
+                        setColor(Color.TRANSPARENT)
+                    }
+                    layoutParams = LinearLayout.LayoutParams(0, -2, 1f).apply { marginEnd = dp(8) }
+                    addView(tvTitle)
+                    addView(tvSub)
+                }
+                val btnStar = TextView(this@RadioActivity).apply {
+                    setPadding(dp(10), dp(6), dp(10), dp(6))
+                    isFocusable = true
+                    isClickable = true
+                    background = GradientDrawable().apply {
+                        cornerRadius = dp(10).toFloat()
+                        setColor(Color.parseColor("#18FFFFFF"))
+                    }
+                }
+                row.addView(titleCol)
+                row.addView(btnStar)
 
-            row.background = GradientDrawable().apply {
-                cornerRadius = dp(14).toFloat()
+                holder = RowHolder(titleCol, tvTitle, tvSub, btnStar)
+                row.tag = holder
+
+                titleCol.setOnFocusChangeListener { v, hasFocus ->
+                    applyRowChildFocusStyle(v, hasFocus, "#00000000", "#1AFFFFFF")
+                }
+                titleCol.setOnClickListener {
+                    holder.station?.let { playStationItem(it) }
+                }
+                btnStar.setOnFocusChangeListener { v, hasFocus ->
+                    applyRowChildFocusStyle(v, hasFocus, "#18FFFFFF", "#2EFFFFFF")
+                }
+                btnStar.setOnClickListener {
+                    val item = holder.station ?: return@setOnClickListener
+                    toggleFavoriteStation(item, addIfOnline = holder.isOnline)
+                }
+            }
+
+            holder.station = st
+            holder.isOnline = isOnlineSearch
+
+            (row.background as? GradientDrawable ?: GradientDrawable().also {
+                it.cornerRadius = dp(14).toFloat()
+                row.background = it
+            }).apply {
                 setColor(Color.parseColor(if (isCurrent) "#2B38BDF8" else "#16FFFFFF"))
                 setStroke(dp(1), Color.parseColor(if (isCurrent) "#7DD3FC" else "#1EFFFFFF"))
             }
 
-            val titleCol = LinearLayout(this@RadioActivity).apply {
-                orientation = LinearLayout.VERTICAL
-                isFocusable = true
-                isClickable = true
-                setPadding(dp(4), dp(2), dp(8), dp(2))
-                background = GradientDrawable().apply {
-                    cornerRadius = dp(10).toFloat()
-                    setColor(Color.TRANSPARENT)
-                }
-                setOnFocusChangeListener { v, hasFocus ->
-                    val bg = v.background as? GradientDrawable ?: return@setOnFocusChangeListener
-                    bg.setStroke(dp(if (hasFocus) 2 else 0), Color.parseColor(if (hasFocus) "#FFFFFF" else "#00000000"))
-                    bg.setColor(Color.parseColor(if (hasFocus) "#1AFFFFFF" else "#00000000"))
-                }
-                setOnClickListener { playStationItem(st) }
-                layoutParams = LinearLayout.LayoutParams(0, -2, 1f).apply { marginEnd = dp(8) }
-            }
-            val tvTitle = TextView(this@RadioActivity).apply {
-                val star = if (st.favorite) "★ " else ""
-                text = star + st.name
-                textSize = 15f
-                setTextColor(Color.WHITE)
-                typeface = Typeface.create("sans-serif-medium", if (isCurrent) Typeface.BOLD else Typeface.NORMAL)
-                maxLines = 1
-                ellipsize = TextUtils.TruncateAt.END
-            }
+            val star = if (st.favorite) "★ " else ""
+            holder.tvTitle.text = star + st.name
+            holder.tvTitle.typeface = Typeface.create("sans-serif-medium", if (isCurrent) Typeface.BOLD else Typeface.NORMAL)
+
             val subParts = ArrayList<String>()
             if (st.genre.isNotBlank()) subParts.add(st.genre)
             if (st.codec.isNotBlank()) {
@@ -818,33 +993,15 @@ class RadioActivity : Activity() {
             }
             if (st.country.isNotBlank()) subParts.add(st.country)
             if (isCurrent && lastSnapshot.playing) subParts.add("● В ЭФИРЕ")
-            val tvSub = TextView(this@RadioActivity).apply {
-                text = subParts.joinToString(" · ")
-                textSize = 12f
-                setTextColor(Color.parseColor(if (isCurrent) "#7DD3FC" else "#94A3B8"))
-                maxLines = 1
-                ellipsize = TextUtils.TruncateAt.END
-            }
-            titleCol.addView(tvTitle)
-            titleCol.addView(tvSub)
-            row.addView(titleCol)
+            holder.tvSub.text = subParts.joinToString(" · ")
+            holder.tvSub.setTextColor(Color.parseColor(if (isCurrent) "#7DD3FC" else "#94A3B8"))
 
-            val btnStar = TextView(this@RadioActivity).apply {
-                text = if (isOnlineSearch) "+ В мои" else if (st.favorite) "★" else "☆"
-                textSize = if (isOnlineSearch) 12f else 18f
-                setTextColor(Color.parseColor(if (st.favorite || isOnlineSearch) "#FBBF24" else "#94A3B8"))
-                setPadding(dp(10), dp(6), dp(10), dp(6))
-                isFocusable = true
-                isClickable = true
-                background = GradientDrawable().apply {
-                    cornerRadius = dp(10).toFloat()
-                    setColor(Color.parseColor("#18FFFFFF"))
-                }
-                setOnClickListener {
-                    toggleFavoriteStation(st, addIfOnline = isOnlineSearch)
-                }
-            }
-            row.addView(btnStar)
+            holder.btnStar.text = if (isOnlineSearch) "+ В мои" else if (st.favorite) "★" else "☆"
+            holder.btnStar.textSize = if (isOnlineSearch) 12f else 18f
+            holder.btnStar.setTextColor(Color.parseColor(if (st.favorite || isOnlineSearch) "#FBBF24" else "#94A3B8"))
+
+            applyRowChildFocusStyle(holder.titleCol, holder.titleCol.hasFocus(), "#00000000", "#1AFFFFFF")
+            applyRowChildFocusStyle(holder.btnStar, holder.btnStar.hasFocus(), "#18FFFFFF", "#2EFFFFFF")
             return row
         }
     }

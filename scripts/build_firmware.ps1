@@ -6,8 +6,8 @@
 #>
 [CmdletBinding()]
 param(
-    [string]$Version = "1.6.53",
-    [string]$Changelog = "Исправлена установка, автоактивация и видимость виртуальной клавиатуры OpenStationIME (поддержка показа при подключённом пульте + пункт «Клавиатура» в настройках ТВ и веб-пульте); добавлен спящий режим и пробуждение по кнопке питания пульта (с паузой медиа, отключением подсветки/матрицы в сне и HDMI-CEC standby/wake); в OpenStation Market добавлены VPN-клиенты (AmneziaVPN, AmneziaWG, WireGuard, v2rayNG, Hiddify, NekoBox, ByeByeDPI, OpenVPN), KinoTrend и FreezeYou! с автоматической выдачей всех разрешений и Device Owner.",
+    [string]$Version = "1.6.54",
+    [string]$Changelog = "Исправлена навигация с пульта (D-pad): плавное перелистывание списка радиостанций по одному нажатию у нижней и верхней границ окна в RadioActivity, фокус-подсветка кнопки избранного и свободный возврат фокуса влево на кнопку «Моя волна» в мини-плеере.",
     [switch]$Clean,
     [switch]$RebuildIme
 )

@@ -861,8 +861,7 @@ class MainActivity : Activity() {
                                 }
                             } else if (currentPage == 1) {
                                 val next = if (cur == null || cur === tvStatusLine || cur === tvTopWeather ||
-                                    (::btnHomeWave.isInitialized && cur === btnHomeWave) ||
-                                    (::btnHomePrev.isInitialized && cur === btnHomePrev.root)
+                                    (::btnHomeWave.isInitialized && cur === btnHomeWave)
                                 ) {
                                     null
                                 } else {
