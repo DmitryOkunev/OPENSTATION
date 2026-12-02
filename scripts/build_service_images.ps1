@@ -326,12 +326,16 @@ try {
     $defaultCfgJson = (($defaultCfgObj | ConvertTo-Json -Depth 6) -replace "`r`n", "`n") + "`n"
     [System.IO.File]::WriteAllText((Join-Path $StageDir "config.default.json"), $defaultCfgJson, [System.Text.UTF8Encoding]::new($false))
 
-    # Разрешение RECORD_AUDIO по умолчанию для предустановленного OpenStationLauncher в /system/app/
+    # Разрешения по умолчанию для предустановленного OpenStationLauncher в /system/app/
     $defaultPermsXml = @'
 <?xml version='1.0' encoding='utf-8' standalone='yes' ?>
 <exceptions>
     <exception package="com.openstation.launcher">
         <permission name="android.permission.RECORD_AUDIO" fixed="false"/>
+        <permission name="android.permission.ACCESS_FINE_LOCATION" fixed="false"/>
+        <permission name="android.permission.ACCESS_COARSE_LOCATION" fixed="false"/>
+        <permission name="android.permission.READ_EXTERNAL_STORAGE" fixed="false"/>
+        <permission name="android.permission.WRITE_EXTERNAL_STORAGE" fixed="false"/>
     </exception>
 </exceptions>
 '@ -replace "`r`n", "`n"
@@ -727,9 +731,14 @@ try {
         pm grant com.openstation.launcher android.permission.RECORD_AUDIO 2>/dev/null || true
         pm grant com.openstation.launcher android.permission.ACCESS_FINE_LOCATION 2>/dev/null || true
         pm grant com.openstation.launcher android.permission.ACCESS_COARSE_LOCATION 2>/dev/null || true
+        pm grant com.openstation.launcher android.permission.READ_EXTERNAL_STORAGE 2>/dev/null || true
+        pm grant com.openstation.launcher android.permission.WRITE_EXTERNAL_STORAGE 2>/dev/null || true
         appops set com.openstation.launcher RECORD_AUDIO allow 2>/dev/null || true
         appops set com.openstation.launcher FINE_LOCATION allow 2>/dev/null || true
         appops set com.openstation.launcher COARSE_LOCATION allow 2>/dev/null || true
+        appops set com.openstation.launcher READ_EXTERNAL_STORAGE allow 2>/dev/null || true
+        appops set com.openstation.launcher WRITE_EXTERNAL_STORAGE allow 2>/dev/null || true
+        appops set com.openstation.launcher REQUEST_INSTALL_PACKAGES allow 2>/dev/null || true
         appops set com.openstation.launcher SYSTEM_ALERT_WINDOW allow 2>/dev/null || true
         ime enable com.openstation.ime/.OpenStationImeService 2>/dev/null || true
         cur_ime=$(settings get secure default_input_method 2>/dev/null | tr -d '\r\n')

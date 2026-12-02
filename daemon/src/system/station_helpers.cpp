@@ -474,7 +474,7 @@ std::string read_first_line(const char* path) {
     return out;
 }
 
-ShellResult run_argv_with_timeout(const std::vector<std::string>& args, int timeout_sec, size_t max_bytes) {
+ShellResult run_argv_with_timeout(const std::vector<std::string>& args, int timeout_sec, size_t max_bytes, int stdin_fd) {
     ShellResult sr;
     if (args.empty()) {
         sr.output = "empty argv";
@@ -496,10 +496,17 @@ ShellResult run_argv_with_timeout(const std::vector<std::string>& args, int time
 
     if (pid == 0) {
         setpgid(0, 0);
-        int devnull = open("/dev/null", O_RDONLY);
-        if (devnull >= 0) {
-            dup2(devnull, STDIN_FILENO);
-            if (devnull > 2) ::close(devnull);
+        if (stdin_fd >= 0) {
+            if (stdin_fd != STDIN_FILENO) {
+                dup2(stdin_fd, STDIN_FILENO);
+                ::close(stdin_fd);
+            }
+        } else {
+            int devnull = open("/dev/null", O_RDONLY);
+            if (devnull >= 0) {
+                dup2(devnull, STDIN_FILENO);
+                if (devnull > 2) ::close(devnull);
+            }
         }
         dup2(pipefd[1], STDOUT_FILENO);
         dup2(pipefd[1], STDERR_FILENO);
@@ -518,7 +525,7 @@ ShellResult run_argv_with_timeout(const std::vector<std::string>& args, int time
     int fl = fcntl(pipefd[0], F_GETFL, 0);
     if (fl >= 0) fcntl(pipefd[0], F_SETFL, fl | O_NONBLOCK);
 
-    int tsec = std::clamp(timeout_sec, 1, 120);
+    int tsec = std::clamp(timeout_sec, 1, 300);
     auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(tsec);
     std::string raw;
     raw.reserve(4096);
@@ -728,6 +735,96 @@ json::Value probe_gemini_live_json(const std::string& api_key_in,
     res["code"] = Value::make_int(last_code);
     res["error"] = Value::make_str(last_err);
     return res;
+}
+
+ApkInstallOutcome install_apk_file(const std::string& apk_path, const std::string& expected_pkg, int timeout_sec) {
+    struct stat st {};
+    if (stat(apk_path.c_str(), &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 256) {
+        return {false, false, "APK file not found or invalid"};
+    }
+    const int eff_timeout = std::clamp(timeout_sec, 30, 300);
+    const std::string size_str = std::to_string(static_cast<long long>(st.st_size));
+
+    auto run_stream_attempt = [&](const std::vector<std::string>& args) -> ShellResult {
+        const int fd = open(apk_path.c_str(), O_RDONLY | O_CLOEXEC);
+        if (fd < 0) {
+            return {-1, false, std::string("open() failed: ") + strerror(errno)};
+        }
+        ShellResult res = run_argv_with_timeout(args, eff_timeout, 8192, fd);
+        ::close(fd);
+        return res;
+    };
+
+    auto is_permanent_error = [](const std::string& out) -> bool {
+        return out.find("INSTALL_FAILED_UPDATE_INCOMPATIBLE") != std::string::npos ||
+               out.find("INSTALL_PARSE_FAILED_INCONSISTENT_CERTIFICATES") != std::string::npos ||
+               out.find("signatures do not match") != std::string::npos ||
+               out.find("INSTALL_FAILED_VERSION_DOWNGRADE") != std::string::npos ||
+               out.find("INSTALL_FAILED_INSUFFICIENT_STORAGE") != std::string::npos ||
+               out.find("INSTALL_FAILED_OLDER_SDK") != std::string::npos ||
+               out.find("INSTALL_FAILED_INVALID_APK") != std::string::npos ||
+               out.find("INSTALL_FAILED_NO_MATCHING_ABIS") != std::string::npos;
+    };
+
+    // 1. Stream APK over stdin with explicit -S <bytes> and --user 0 so system_server never
+    //    needs direct SELinux/sdcardfs access to /storage/emulated/0/Download or app private files.
+    ShellResult sr = run_stream_attempt(
+        {"/system/bin/pm", "install", "--user", "0", "-r", "-g", "-d", "-S", size_str});
+
+    auto has_success = [](const ShellResult& r) -> bool {
+        return r.output.find("Success") != std::string::npos;
+    };
+
+    if (!sr.timed_out && !has_success(sr) && !is_permanent_error(sr.output)) {
+        if (sr.output.find("Unknown option -S") == std::string::npos &&
+            sr.output.find("Invalid size") == std::string::npos) {
+            // Some APKs fail permission auto-grant (-g); retry without -g
+            ShellResult r2 = run_stream_attempt(
+                {"/system/bin/pm", "install", "--user", "0", "-r", "-d", "-S", size_str});
+            if (has_success(r2) || r2.timed_out || is_permanent_error(r2.output)) {
+                sr = std::move(r2);
+            }
+        }
+        if (!sr.timed_out && !has_success(sr) && !is_permanent_error(sr.output)) {
+            // Fallback to direct path mode if -S streaming is unsupported on an older ROM
+            ShellResult r3 = run_argv_with_timeout(
+                {"/system/bin/pm", "install", "--user", "0", "-r", "-g", "-d", apk_path}, eff_timeout);
+            if (!r3.timed_out && !has_success(r3) && !is_permanent_error(r3.output)) {
+                ShellResult r4 = run_argv_with_timeout(
+                    {"/system/bin/pm", "install", "--user", "0", "-r", "-d", apk_path}, eff_timeout);
+                if (has_success(r4) || r4.timed_out || !r4.output.empty()) {
+                    r3 = std::move(r4);
+                }
+            }
+            if (has_success(r3) || r3.timed_out || !r3.output.empty()) {
+                sr = std::move(r3);
+            }
+        }
+    }
+
+    if (sr.timed_out || !has_success(sr)) {
+        return {false, sr.timed_out, sr.output};
+    }
+
+    // 2. Verify the package is actually registered for user 0 (recovering via install-existing if needed)
+    if (!expected_pkg.empty()) {
+        ShellResult pcheck = run_argv_with_timeout(
+            {"/system/bin/pm", "path", "--user", "0", expected_pkg}, 8);
+        if (pcheck.exit_code != 0 || pcheck.output.find("package:") == std::string::npos) {
+            ShellResult existing = run_argv_with_timeout(
+                {"/system/bin/cmd", "package", "install-existing", "--user", "0", expected_pkg}, 12);
+            pcheck = run_argv_with_timeout(
+                {"/system/bin/pm", "path", "--user", "0", expected_pkg}, 8);
+            if (pcheck.exit_code != 0 || pcheck.output.find("package:") == std::string::npos) {
+                std::string diag = "pm install returned Success, but package is missing for user 0";
+                if (!existing.output.empty()) diag += "\n" + trim_ws_copy(existing.output);
+                if (!sr.output.empty()) diag += "\n" + trim_ws_copy(sr.output);
+                return {false, false, diag};
+            }
+        }
+    }
+
+    return {true, false, sr.output};
 }
 
 } // namespace openstation

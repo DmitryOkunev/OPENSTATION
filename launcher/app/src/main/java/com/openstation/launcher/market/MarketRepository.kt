@@ -155,7 +155,7 @@ object MarketRepository {
             val pkg = pi.packageName ?: continue
             val sysFlag = (ai.flags and ApplicationInfo.FLAG_SYSTEM) != 0
             val updatedSys = (ai.flags and ApplicationInfo.FLAG_UPDATED_SYSTEM_APP) != 0
-            if (!includeSystem && sysFlag && !updatedSys && pkg != context.packageName) {
+            if (!includeSystem && ((sysFlag && !updatedSys) || PROTECTED_PACKAGES.contains(pkg))) {
                 continue
             }
             if (!includeSystem && (pkg.startsWith("com.android.cts") || pkg.startsWith("com.google.android.overlay"))) {

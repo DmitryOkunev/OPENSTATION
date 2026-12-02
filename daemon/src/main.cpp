@@ -66,7 +66,7 @@
 
 namespace {
 
-constexpr const char* kFirmwareVersion = "1.6.51";
+constexpr const char* kFirmwareVersion = "1.6.52";
 constexpr const char* kPostOtaWizardPath = "/data/local/openstation/post_ota_wizard.ver";
 constexpr const char* kLastBootedFwPath = "/data/local/openstation/.last_booted_fw_ver";
 constexpr const char* kVolumeTargetPath = "/data/local/openstation/volume_target";
@@ -283,9 +283,20 @@ int main(int argc, char** argv) {
                 run_argv_with_timeout({"/system/bin/pm", "grant", "com.openstation.launcher", "android.permission.RECORD_AUDIO"}, 5);
                 run_argv_with_timeout({"/system/bin/pm", "grant", "com.openstation.launcher", "android.permission.ACCESS_FINE_LOCATION"}, 5);
                 run_argv_with_timeout({"/system/bin/pm", "grant", "com.openstation.launcher", "android.permission.ACCESS_COARSE_LOCATION"}, 5);
+                run_argv_with_timeout({"/system/bin/pm", "grant", "com.openstation.launcher", "android.permission.READ_EXTERNAL_STORAGE"}, 5);
+                run_argv_with_timeout({"/system/bin/pm", "grant", "com.openstation.launcher", "android.permission.WRITE_EXTERNAL_STORAGE"}, 5);
                 run_argv_with_timeout({"/system/bin/appops", "set", "com.openstation.launcher", "RECORD_AUDIO", "allow"}, 5);
                 run_argv_with_timeout({"/system/bin/appops", "set", "com.openstation.launcher", "FINE_LOCATION", "allow"}, 5);
                 run_argv_with_timeout({"/system/bin/appops", "set", "com.openstation.launcher", "COARSE_LOCATION", "allow"}, 5);
+                run_argv_with_timeout({"/system/bin/appops", "set", "com.openstation.launcher", "READ_EXTERNAL_STORAGE", "allow"}, 5);
+                run_argv_with_timeout({"/system/bin/appops", "set", "com.openstation.launcher", "WRITE_EXTERNAL_STORAGE", "allow"}, 5);
+                run_argv_with_timeout({"/system/bin/appops", "set", "com.openstation.launcher", "REQUEST_INSTALL_PACKAGES", "allow"}, 5);
+                run_argv_with_timeout({"/system/bin/appops", "set", "com.openstation.launcher", "SYSTEM_ALERT_WINDOW", "allow"}, 5);
+                ShellResult inm = run_argv_with_timeout({"/system/bin/settings", "get", "secure", "install_non_market_apps"}, 4);
+                if (trim_ws_copy(inm.output) != "1") {
+                    run_argv_with_timeout({"/system/bin/settings", "put", "secure", "install_non_market_apps", "1"}, 4);
+                    run_argv_with_timeout({"/system/bin/settings", "put", "global", "install_non_market_apps", "1"}, 4);
+                }
                 ShellResult loc = run_argv_with_timeout({"/system/bin/settings", "get", "secure", "location_mode"}, 4);
                 const std::string cur_loc = trim_ws_copy(loc.output);
                 if (cur_loc.empty() || cur_loc == "0" || cur_loc == "null") {
@@ -5748,8 +5759,7 @@ fi
                 send_udp_json(8086, payload.dump(-1));
                 return HttpResponse::json("{\"ok\":true}");
             }
-            auto finalize_pm_mutation = [&](const ShellResult& sr) {
-                bool ok = sr.output.find("Success") != std::string::npos;
+            auto finalize_pm_outcome = [&](bool ok, bool timed_out, const std::string& output) {
                 if (ok) {
                     {
                         std::lock_guard<std::mutex> lk(apps_mu);
@@ -5764,8 +5774,14 @@ fi
                 }
                 json::Value out = json::Value::make_obj();
                 out["ok"] = json::Value::make_bool(ok);
-                out["output"] = json::Value::make_str(sr.timed_out ? (sr.output + "\n[timeout]") : sr.output);
+                out["output"] = json::Value::make_str(timed_out ? (output + "\n[timeout]") : output);
                 return HttpResponse::json(out.dump(-1), ok ? 200 : 400);
+            };
+            auto finalize_pm_mutation = [&](const ShellResult& sr) {
+                return finalize_pm_outcome(
+                    sr.output.find("Success") != std::string::npos,
+                    sr.timed_out,
+                    sr.output);
             };
             if (req.method == "POST" && req.path == "/api/apps/install") {
                 const bool has_file = !req.body_file.empty();
@@ -5800,9 +5816,9 @@ fi
                         return HttpResponse::json("{\"ok\":false,\"error\":\"Invalid APK file (expected ZIP/APK archive)\"}", 400);
                     }
                 }
-                ShellResult sr = run_argv_with_timeout({"/system/bin/pm", "install", "-r", "-g", "-d", apk_path}, 90);
+                ApkInstallOutcome res = install_apk_file(apk_path, "", 210);
                 unlink(apk_path.c_str());
-                return finalize_pm_mutation(sr);
+                return finalize_pm_outcome(res.ok, res.timed_out, res.output);
             }
             if (req.method == "POST" && req.path == "/api/apps/install_path") {
                 json::Value v;
@@ -5811,6 +5827,11 @@ fi
                 }
                 std::string raw_path = v.get("path")->as_str();
                 bool delete_after = v.get("deleteAfter") && v.get("deleteAfter")->is_bool() && v.get("deleteAfter")->as_bool();
+                std::string expected_pkg;
+                if (const auto* pk = v.get("package"); pk && pk->is_str()) {
+                    const std::string cand = trim_ws_copy(pk->as_str());
+                    if (is_valid_package_name(cand)) expected_pkg = cand;
+                }
                 if (raw_path.empty() || raw_path.size() > 512 || raw_path.find("..") != std::string::npos) {
                     return HttpResponse::json("{\"ok\":false,\"error\":\"invalid APK path\"}", 400);
                 }
@@ -5863,11 +5884,11 @@ fi
                 } else {
                     return HttpResponse::json("{\"ok\":false,\"error\":\"Unable to read APK file\"}", 403);
                 }
-                ShellResult sr = run_argv_with_timeout({"/system/bin/pm", "install", "-r", "-g", "-d", can_path}, 90);
+                ApkInstallOutcome res = install_apk_file(can_path, expected_pkg, 210);
                 if (delete_after) {
                     unlink(can_path.c_str());
                 }
-                return finalize_pm_mutation(sr);
+                return finalize_pm_outcome(res.ok, res.timed_out, res.output);
             }
             if (req.method == "POST" && req.path == "/api/apps/uninstall") {
                 json::Value v;

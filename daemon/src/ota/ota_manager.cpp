@@ -640,10 +640,17 @@ void apply_post_install_pkg_setup(const std::string& pkg_name) {
             "pm grant com.openstation.launcher android.permission.RECORD_AUDIO 2>/dev/null || true; "
             "pm grant com.openstation.launcher android.permission.ACCESS_FINE_LOCATION 2>/dev/null || true; "
             "pm grant com.openstation.launcher android.permission.ACCESS_COARSE_LOCATION 2>/dev/null || true; "
+            "pm grant com.openstation.launcher android.permission.READ_EXTERNAL_STORAGE 2>/dev/null || true; "
+            "pm grant com.openstation.launcher android.permission.WRITE_EXTERNAL_STORAGE 2>/dev/null || true; "
             "appops set com.openstation.launcher RECORD_AUDIO allow 2>/dev/null || true; "
             "appops set com.openstation.launcher FINE_LOCATION allow 2>/dev/null || true; "
             "appops set com.openstation.launcher COARSE_LOCATION allow 2>/dev/null || true; "
+            "appops set com.openstation.launcher READ_EXTERNAL_STORAGE allow 2>/dev/null || true; "
+            "appops set com.openstation.launcher WRITE_EXTERNAL_STORAGE allow 2>/dev/null || true; "
+            "appops set com.openstation.launcher REQUEST_INSTALL_PACKAGES allow 2>/dev/null || true; "
             "appops set com.openstation.launcher SYSTEM_ALERT_WINDOW allow 2>/dev/null || true; "
+            "settings put secure install_non_market_apps 1 2>/dev/null || true; "
+            "settings put global install_non_market_apps 1 2>/dev/null || true; "
             "cmd package set-home-activity com.openstation.launcher/.MainActivity 2>/dev/null || "
             "pm set-home-activity com.openstation.launcher/.MainActivity 2>/dev/null || true; "
             "am start -a android.intent.action.MAIN -c android.intent.category.HOME -n com.openstation.launcher/.MainActivity",
@@ -1872,17 +1879,19 @@ void OtaManager::run_install_sync(bool force) {
     script += "/data/local/openstation/openstationd --daemon </dev/null >/data/local/openstation/boot.log 2>&1\n";
     script += "LAUNCH_OK=0\n";
     script += "i=0\n";
-    script += "while [ $i -lt 15 ]; do\n";
+    script += "echo 'Waiting up to 60s for openstationd readiness...'\n";
+    script += "while [ $i -lt 60 ]; do\n";
     script += "  if pidof openstationd >/dev/null 2>&1 && [ -s /data/local/openstation/openstationd.ready ]; then LAUNCH_OK=1; break; fi\n";
     script += "  i=$((i+1))\n";
     script += "  sleep 1\n";
     script += "done\n";
     script += "if [ \"$LAUNCH_OK\" = 1 ]; then\n";
+    script += "  echo \"openstationd ready in ${i}s\"\n";
     script += "  sleep 2\n";
     script += "  pidof openstationd >/dev/null 2>&1 || LAUNCH_OK=0\n";
     script += "fi\n";
     script += "if [ \"$LAUNCH_OK\" = 0 ]; then\n";
-    script += "  echo 'New openstationd failed health check; attempting automatic rollback to openstationd.prev'\n";
+    script += "  echo 'New openstationd failed health check within 60s; attempting automatic rollback to openstationd.prev'\n";
     script += "  killall openstationd 2>/dev/null || true\n";
     script += "  sleep 1\n";
     script += "  killall -9 openstationd 2>/dev/null || true\n";
@@ -1897,12 +1906,12 @@ void OtaManager::run_install_sync(bool force) {
     if (need_launcher) {
         script += "if [ \"$LAUNCH_OK\" = 1 ]; then\n";
         script += "  LAUNCHER_APK=/data/local/openstation/ota_tmp/OpenStationLauncher.apk\n";
-        script += "  PM_OUT=$(/system/bin/pm install -r -g -d \"$LAUNCHER_APK\" 2>&1) || true\n";
+        script += "  PM_OUT=$(/system/bin/pm install --user 0 -r -g -d \"$LAUNCHER_APK\" 2>&1) || true\n";
         script += "  echo \"$PM_OUT\"\n";
         script += "  case \"$PM_OUT\" in\n";
         script += "    *INSTALL_FAILED_UPDATE_INCOMPATIBLE*|*INCONSISTENT_CERTIFICATES*|*\"signatures do not match\"*)\n";
         script += "      /system/bin/pm uninstall com.openstation.launcher 2>&1 || true\n";
-        script += "      PM_OUT=$(/system/bin/pm install -g -d \"$LAUNCHER_APK\" 2>&1) || true\n";
+        script += "      PM_OUT=$(/system/bin/pm install --user 0 -g -d \"$LAUNCHER_APK\" 2>&1) || true\n";
         script += "      echo \"$PM_OUT\"\n";
         script += "      ;;\n";
         script += "  esac\n";
@@ -1910,10 +1919,17 @@ void OtaManager::run_install_sync(bool force) {
         script += "  pm grant com.openstation.launcher android.permission.RECORD_AUDIO 2>/dev/null || true\n";
         script += "  pm grant com.openstation.launcher android.permission.ACCESS_FINE_LOCATION 2>/dev/null || true\n";
         script += "  pm grant com.openstation.launcher android.permission.ACCESS_COARSE_LOCATION 2>/dev/null || true\n";
+        script += "  pm grant com.openstation.launcher android.permission.READ_EXTERNAL_STORAGE 2>/dev/null || true\n";
+        script += "  pm grant com.openstation.launcher android.permission.WRITE_EXTERNAL_STORAGE 2>/dev/null || true\n";
         script += "  appops set com.openstation.launcher RECORD_AUDIO allow 2>/dev/null || true\n";
         script += "  appops set com.openstation.launcher FINE_LOCATION allow 2>/dev/null || true\n";
         script += "  appops set com.openstation.launcher COARSE_LOCATION allow 2>/dev/null || true\n";
+        script += "  appops set com.openstation.launcher READ_EXTERNAL_STORAGE allow 2>/dev/null || true\n";
+        script += "  appops set com.openstation.launcher WRITE_EXTERNAL_STORAGE allow 2>/dev/null || true\n";
+        script += "  appops set com.openstation.launcher REQUEST_INSTALL_PACKAGES allow 2>/dev/null || true\n";
         script += "  appops set com.openstation.launcher SYSTEM_ALERT_WINDOW allow 2>/dev/null || true\n";
+        script += "  settings put secure install_non_market_apps 1 2>/dev/null || true\n";
+        script += "  settings put global install_non_market_apps 1 2>/dev/null || true\n";
         script += "  cmd package set-home-activity com.openstation.launcher/.MainActivity 2>/dev/null || pm set-home-activity com.openstation.launcher/.MainActivity 2>/dev/null || true\n";
         script += "fi\n";
     }
@@ -1929,7 +1945,7 @@ void OtaManager::run_install_sync(bool force) {
         script += "am start -a android.intent.action.MAIN -c android.intent.category.HOME -n com.openstation.launcher/.MainActivity\n";
     script += "if [ \"$LAUNCH_OK\" = 1 ]; then\n";
     script += "  rm -rf /data/local/openstation/ota_tmp\n";
-    script += "  rm -f /data/local/openstation/ota_apply.sh\n";
+    script += "  rm -f /data/local/openstation/ota_apply.sh /data/local/openstation/ota_apply.failed.sh /data/local/openstation/openstationd.prev\n";
     if (reboot_after_apply) {
         script += "  sync && sleep 2 && /system/bin/reboot\n";
     }

@@ -19,8 +19,8 @@ using System.Windows.Media;
 [assembly: AssemblyTitle("OpenStation Max Installer")]
 [assembly: AssemblyDescription("One-Click Installer powered by yasta_flasher engine")]
 [assembly: AssemblyProduct("OpenStation Max")]
-[assembly: AssemblyVersion("1.6.51.0")]
-[assembly: AssemblyFileVersion("1.6.51.0")]
+[assembly: AssemblyVersion("1.6.52.0")]
+[assembly: AssemblyFileVersion("1.6.52.0")]
 
 namespace OpenStationFlasher
 {
@@ -94,7 +94,7 @@ namespace OpenStationFlasher
                 }
             }
             catch { }
-            return "v1.6.51";
+            return "v1.6.52";
         }
         private const string GITHUB_LATEST_API = "https://api.github.com/repos/Olegu621/OPENSTATION/releases/latest";
 

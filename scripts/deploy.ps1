@@ -449,7 +449,7 @@ bc=$(getprop sys.boot_completed | tr -d '\r')
     throw "Таймаут ожидания готовности Android (sys.boot_completed=1, system_server, settings, pm) ($TimeoutSec сек)"
 }
 
-Write-Host "=== OpenStation Max v1.6.51 Deploy ===" -ForegroundColor Cyan
+Write-Host "=== OpenStation Max v1.6.52 Deploy ===" -ForegroundColor Cyan
 $pureDirectSsh = ($Transport -eq "ssh") -and (-not [string]::IsNullOrWhiteSpace($SshHost)) -and ($SshHost -notin @("127.0.0.1", "localhost")) -and (-not $DeviceSerial)
 try {
     $AdbPath = Resolve-AdbExecutable -Requested $AdbPath
@@ -1885,7 +1885,7 @@ if (-not $manifestPushed) {
     $genMf = [ordered]@{
         name         = "OpenStation Max"
         device       = "yandexstation_2"
-        version      = "1.6.51"
+        version      = "1.6.52"
         autonomous   = $true
         buildTimeUtc = [DateTime]::UtcNow.ToString("yyyy-MM-ddTHH:mm:ssZ")
         files        = $genFiles
@@ -1919,9 +1919,14 @@ rm -f /data/local/tmp/OpenStationIME.apk /data/local/tmp/OpenStationLauncher.apk
 pm grant com.openstation.launcher android.permission.RECORD_AUDIO 2>/dev/null || true
 pm grant com.openstation.launcher android.permission.ACCESS_FINE_LOCATION 2>/dev/null || true
 pm grant com.openstation.launcher android.permission.ACCESS_COARSE_LOCATION 2>/dev/null || true
+pm grant com.openstation.launcher android.permission.READ_EXTERNAL_STORAGE 2>/dev/null || true
+pm grant com.openstation.launcher android.permission.WRITE_EXTERNAL_STORAGE 2>/dev/null || true
 appops set com.openstation.launcher RECORD_AUDIO allow 2>/dev/null || true
 appops set com.openstation.launcher FINE_LOCATION allow 2>/dev/null || true
 appops set com.openstation.launcher COARSE_LOCATION allow 2>/dev/null || true
+appops set com.openstation.launcher READ_EXTERNAL_STORAGE allow 2>/dev/null || true
+appops set com.openstation.launcher WRITE_EXTERNAL_STORAGE allow 2>/dev/null || true
+appops set com.openstation.launcher REQUEST_INSTALL_PACKAGES allow 2>/dev/null || true
 appops set com.openstation.launcher SYSTEM_ALERT_WINDOW allow 2>/dev/null || true
 ime enable com.openstation.ime/.OpenStationImeService
 ime set com.openstation.ime/.OpenStationImeService
@@ -1982,7 +1987,7 @@ if ($checkText -match 'inet\s+(\d+\.\d+\.\d+\.\d+)/') {
 
 Write-Host ""
 Write-Host "========================================================================" -ForegroundColor Green
-Write-Host "  OpenStation Max v1.6.51 УСПЕШНО ПРОШИТА!" -ForegroundColor Green
+Write-Host "  OpenStation Max v1.6.52 УСПЕШНО ПРОШИТА!" -ForegroundColor Green
 Write-Host "  Веб-пульт и Мастер: http://${stationIp}:8080/#wizard" -ForegroundColor Cyan
 Write-Host "  mDNS в локальной сети: http://station-max.local:8080" -ForegroundColor Cyan
 Write-Host "  Wi-Fi ADB: adb connect ${stationIp}:5555" -ForegroundColor Cyan

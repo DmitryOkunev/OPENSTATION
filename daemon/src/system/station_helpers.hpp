@@ -77,9 +77,16 @@ struct ShellResult {
     std::string output;
 };
 
-ShellResult run_argv_with_timeout(const std::vector<std::string>& args, int timeout_sec, size_t max_bytes = 8192);
+struct ApkInstallOutcome {
+    bool ok = false;
+    bool timed_out = false;
+    std::string output;
+};
+
+ShellResult run_argv_with_timeout(const std::vector<std::string>& args, int timeout_sec, size_t max_bytes = 8192, int stdin_fd = -1);
 ShellResult run_shell_with_timeout(const std::string& command, int timeout_sec, size_t max_bytes = 8192);
 std::string run_cmd_capture(const char* cmd);
+ApkInstallOutcome install_apk_file(const std::string& apk_path, const std::string& expected_pkg = {}, int timeout_sec = 210);
 
 std::string trim_ws_copy(const std::string& s);
 bool is_valid_dns_host(const std::string& host);
