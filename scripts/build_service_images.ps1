@@ -962,19 +962,21 @@ chmod 755 "$RC_TGT"
 chcon u:object_r:rc_local_exec:s0 "$RC_TGT" 2>/dev/null || true
 rm -f "$BUILD/rc_local.tmp"
 
-# Перевести audio-hal hardvol_sy.xml в passthrough-режим (громкостью и балансом SY6045S управляет openstationd)
-if [ -f "$MNT/etc/hardvol_sy.xml" ]; then
-    cat <<'EOF' > "$MNT/etc/hardvol_sy.xml.tmp"
+# Перевести audio-hal hardvol XML в passthrough-режим (громкостью и балансом SY6045S/TAS5825M управляет openstationd)
+for hv in hardvol_sy.xml hardvol_ti.xml; do
+    if [ -f "$MNT/etc/$hv" ]; then
+        cat <<'EOF' > "$MNT/etc/${hv}.tmp"
 <?xml version="1.0" encoding="UTF-8"?>
-<!-- OPENSTATION_PASSTHROUGH: OpenStation Max daemon drives SY6045S/ES8156 curve + trims -->
+<!-- OPENSTATION_PASSTHROUGH: OpenStation Max daemon drives SY6045S/TAS5825M/ES8156 curve + trims -->
 <hardvol>
 </hardvol>
 EOF
-    chown 0:0 "$MNT/etc/hardvol_sy.xml.tmp"
-    chmod 644 "$MNT/etc/hardvol_sy.xml.tmp"
-    mv -f "$MNT/etc/hardvol_sy.xml.tmp" "$MNT/etc/hardvol_sy.xml"
-    chcon u:object_r:vendor_configs_file:s0 "$MNT/etc/hardvol_sy.xml" 2>/dev/null || true
-fi
+        chown 0:0 "$MNT/etc/${hv}.tmp"
+        chmod 644 "$MNT/etc/${hv}.tmp"
+        mv -f "$MNT/etc/${hv}.tmp" "$MNT/etc/$hv"
+        chcon u:object_r:vendor_configs_file:s0 "$MNT/etc/$hv" 2>/dev/null || true
+    fi
+done
 
 # Установка автономного post-script проверки и авто-ремонта misc (/vendor/bin/post_fix_misc.sh)
 if [ -f "$BUILD/payload/meta/post_fix_misc.sh" ]; then

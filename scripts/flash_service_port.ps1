@@ -269,7 +269,7 @@ function Resolve-RomReleaseZipDownload {
     } catch {}
 
     if (-not $dlUrl) {
-        if (-not $fileName) { $fileName = "OpenStationMax-ROM-v1.6.49.zip" }
+        if (-not $fileName) { $fileName = "OpenStationMax-ROM-v1.6.50.zip" }
         $dlUrl = "https://github.com/$Repo/releases/latest/download/$fileName"
     }
     if (-not $resolvedSha256 -and $ExpectedSha256 -and ($fileName -eq $ExpectedFileName)) {
@@ -404,7 +404,7 @@ if ($RomDir) {
 
     $foundZip = $zipCandidates | Select-Object -First 1
     if (-not $foundZip) {
-        $expName = if ($RepoManifest -and $RepoManifest.archive) { [string]$RepoManifest.archive.fileName } else { "OpenStationMax-ROM-v1.2.0.zip" }
+        $expName = if ($RepoManifest -and $RepoManifest.archive) { [string]$RepoManifest.archive.fileName } else { "OpenStationMax-ROM-v1.6.50.zip" }
         $expSha = if ($RepoManifest -and $RepoManifest.archive) { [string]$RepoManifest.archive.sha256 } else { $null }
         $foundZip = Resolve-RomReleaseZipDownload -Repo $ReleaseRepo -DestDir $RepoDistDir -ExpectedFileName $expName -ExpectedSha256 $expSha
     }
@@ -580,16 +580,26 @@ function Expand-BasePartitionsWithPython {
     Write-Host ("Распаковка базовых разделов (boot/dtbo/odm/product) из {0}..." -f (Split-Path -Leaf $ZipPath)) -ForegroundColor Gray
     New-Item -ItemType Directory -Force -Path $TargetDir | Out-Null
     $pyBase = @'
-import hashlib, json, os, sys, zipfile
+import hashlib, os, sys, zipfile
 zp, out_dir = sys.argv[1], sys.argv[2]
+expected_archive_sha = "345cfcb654324fbaea5951ed8984e5dafd21e84acce4f63acc906cb0c5f81f19"
+expected_parts = {
+    "boot.img": (16777216, "d4d761b2dc1437a069363c5c8fa1415c4d286ead67bcbbc0ec7ab52a543c2261"),
+    "dtbo.img": (8388608, "29a07bd6132186d223dfae0f7be4a66aa22f05a00b5e3f4df40c63c4c939f4dd"),
+    "odm.img": (134217728, "5fe65b2dd1cadd01fc9220db62d95c587b1333c843dba2a32d39afa7e90c3cc4"),
+    "product.img": (134217728, "809ff747c9926910dc800741b6222d7465bac7e8742d8bd62860ad50ba0dbb03"),
+}
+arch_sha = hashlib.sha256()
+with open(zp, "rb") as src:
+    for block in iter(lambda: src.read(1024 * 1024), b""):
+        arch_sha.update(block)
+if arch_sha.hexdigest().lower() != expected_archive_sha:
+    raise RuntimeError("Контрольная сумма архива базовых разделов не совпала")
 with zipfile.ZipFile(zp, "r") as zf:
-    mf = json.loads(zf.read("base_manifest.json").decode("utf-8"))
-    parts = mf.get("partitions") or {}
-    for key in ("boot", "dtbo", "odm", "product"):
-        entry = parts[key]
-        fn = entry["fileName"]
-        exp_sz = int(entry["size"])
-        exp_sha = str(entry["sha256"]).lower()
+    names = set(zf.namelist())
+    if set(expected_parts.keys()) != names:
+        raise RuntimeError(f"Неожиданный состав архива base-partitions: {sorted(names)}")
+    for fn, (exp_sz, exp_sha) in expected_parts.items():
         data = zf.read(fn)
         if len(data) != exp_sz or hashlib.sha256(data).hexdigest().lower() != exp_sha:
             raise RuntimeError(f"Контрольная сумма {fn} не совпала")

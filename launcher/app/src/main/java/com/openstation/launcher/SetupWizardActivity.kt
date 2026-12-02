@@ -136,7 +136,7 @@ class SetupWizardActivity : Activity() {
     // Cached state from daemon
     private var curIp = ""
     private var curWifiSsid = ""
-    private var curFwVersion = "1.6.45"
+    private var curFwVersion = BuildConfig.VERSION_NAME
     private var curAgentMode = true
     private var curDnsMode = ""
     private var curDnsHost = ""
@@ -1679,7 +1679,7 @@ class SetupWizardActivity : Activity() {
                     val txt = conn.inputStream.bufferedReader().use { it.readText() }
                     val root = JSONObject(txt)
                     StationCapabilities.syncFromDaemonOnce()
-                    val fw = root.optString("firmwareVersion", "1.6.45")
+                    val fw = root.optString("firmwareVersion", BuildConfig.VERSION_NAME)
                     val miscRepairObj = root.optJSONObject("miscRepair")
                     val postOtaPending = root.optBoolean("postOtaWizardPending", false)
                     val postOtaVer = root.optString("postOtaWizardVersion", "").trim()

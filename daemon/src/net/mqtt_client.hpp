@@ -43,6 +43,7 @@ private:
 
     MqttConfig cfg_;
     mutable std::mutex cfg_mu_;
+    uint64_t cfg_gen_ = 0;
     std::atomic<bool> cfg_dirty_{false};
 
     CommandCallback cmd_cb_;

@@ -28,6 +28,7 @@ import android.widget.FrameLayout
 import android.widget.GridLayout
 import android.widget.HorizontalScrollView
 import android.widget.ImageView
+import com.openstation.launcher.market.MarketInstallReceiver
 import android.widget.LinearLayout
 import android.widget.ProgressBar
 import android.widget.ScrollView
@@ -111,6 +112,7 @@ class MarketActivity : Activity() {
     }
 
     override fun onDestroy() {
+        MarketInstallReceiver.activeCallback = null
         inspectExecutor.shutdownNow()
         super.onDestroy()
     }
@@ -1676,9 +1678,14 @@ class MarketActivity : Activity() {
     private fun startLocalApkInstall(apkFile: File, label: String, anchor: View?) {
         val cancelFlag = AtomicBoolean(false)
         activeTaskCancel = cancelFlag
-        activeTaskRunning = true
+        activeTaskRunning = false
 
         val (uiRoot, tvTitle, tvStage, pb, tvStats, btnAction) = buildProgressModalViews(label, cancelFlag)
+        btnAction.text = "Закрыть"
+        btnAction.setOnClickListener {
+            MarketInstallReceiver.activeCallback = null
+            closeModal()
+        }
         showModal(uiRoot, anchor, 540)
         btnAction.requestFocus()
 

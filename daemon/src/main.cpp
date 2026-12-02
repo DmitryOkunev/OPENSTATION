@@ -65,7 +65,7 @@
 
 namespace {
 
-constexpr const char* kFirmwareVersion = "1.6.49";
+constexpr const char* kFirmwareVersion = "1.6.50";
 constexpr const char* kPostOtaWizardPath = "/data/local/openstation/post_ota_wizard.ver";
 constexpr const char* kLastBootedFwPath = "/data/local/openstation/.last_booted_fw_ver";
 constexpr const char* kVolumeTargetPath = "/data/local/openstation/volume_target";
@@ -1239,7 +1239,16 @@ int main(int argc, char** argv) {
     });
     std::atomic<bool> remote_voice_held{false};
     std::atomic<bool> mic_muted_by_assistant{false};
+    std::mutex alert_cb_mu;
     std::function<bool()> try_stop_ringing_alert_cb;
+    auto invoke_try_stop_ringing_alert = [&]() -> bool {
+        std::function<bool()> cb;
+        {
+            std::lock_guard<std::mutex> lk(alert_cb_mu);
+            cb = try_stop_ringing_alert_cb;
+        }
+        return cb ? cb() : false;
+    };
     auto send_music_action = [&](const char* ym_action, const char* fallback_key) {
         bool ym_active = false;
         {
@@ -1272,7 +1281,7 @@ int main(int argc, char** argv) {
     auto execute_input_action = [&](const std::string& act, DaemonConfig& c) {
         if (act == "none" || act.empty()) return;
         if (act == "stop_alarm") {
-            if (try_stop_ringing_alert_cb && try_stop_ringing_alert_cb()) {
+            if (invoke_try_stop_ringing_alert()) {
                 leds.trigger_flash(0, 212, 255, 350);
                 leds.trigger_screen_text("СТОП", 0, 220, 255, 2000);
             }
@@ -1349,7 +1358,7 @@ int main(int argc, char** argv) {
             (ev == HwEventType::RotaryUp || ev == HwEventType::RotaryDown ||
              ev == HwEventType::JackPlugged || ev == HwEventType::JackUnplugged ||
              ev == HwEventType::RemoteAssistantRelease);
-        if (!is_passive_ev && try_stop_ringing_alert_cb && try_stop_ringing_alert_cb()) {
+        if (!is_passive_ev && invoke_try_stop_ringing_alert()) {
             leds.trigger_flash(0, 212, 255, 400);
             leds.trigger_screen_text("СТОП", 0, 220, 255, 2200);
             LOGI("Main", "Stopped ringing timer/alarm via hardware/remote button");
@@ -1710,10 +1719,13 @@ int main(int argc, char** argv) {
         }
         return true;
     };
-    try_stop_ringing_alert_cb = [&]() -> bool {
-        RingingAlarm stopped;
-        return stop_ringing_alarm(stopped);
-    };
+    {
+        std::lock_guard<std::mutex> lk(alert_cb_mu);
+        try_stop_ringing_alert_cb = [&]() -> bool {
+            RingingAlarm stopped;
+            return stop_ringing_alarm(stopped);
+        };
+    }
 
     auto alarm_tick = [&]() {
         auto steady_now = std::chrono::steady_clock::now();

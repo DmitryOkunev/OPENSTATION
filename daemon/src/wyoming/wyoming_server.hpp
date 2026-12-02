@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <deque>
 #include <functional>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -43,13 +44,23 @@ public:
     json::Value get_status_json() const;
 
 private:
+    struct ClientConn {
+        int fd = -1;
+        std::mutex send_mu;
+        std::atomic<bool> closed{false};
+        ~ClientConn();
+    };
+
     void accept_loop();
-    void handle_client(int cfd);
-    bool send_event(int fd, const std::string& type, const json::Value& data,
-                    const uint8_t* payload = nullptr, size_t payload_len = 0);
-    bool send_raw(int fd, const void* buf, size_t len);
-    void enqueue_event(int expected_fd, const std::string& type, const json::Value& data,
-                       const uint8_t* payload = nullptr, size_t payload_len = 0);
+    void handle_client(const std::shared_ptr<ClientConn>& conn);
+    static void shutdown_conn(const std::shared_ptr<ClientConn>& conn);
+    static bool send_event(const std::shared_ptr<ClientConn>& conn, const std::string& type,
+                           const json::Value& data, const uint8_t* payload = nullptr,
+                           size_t payload_len = 0);
+    static bool send_raw(int fd, const void* buf, size_t len);
+    void enqueue_event(const std::shared_ptr<ClientConn>& conn, const std::string& type,
+                       const json::Value& data, const uint8_t* payload = nullptr,
+                       size_t payload_len = 0);
     void tx_loop();
 
     WyomingConfig cfg_;
@@ -59,7 +70,7 @@ private:
     StateCallback state_cb_;
 
     int listen_fd_ = -1;
-    int client_fd_ = -1;
+    std::shared_ptr<ClientConn> client_conn_;
     mutable std::mutex client_mu_;
 
     std::atomic<bool> running_{false};
@@ -77,7 +88,7 @@ private:
     int tts_channels_ = 1;
 
     struct QueuedFrame {
-        int fd = -1;
+        std::shared_ptr<ClientConn> conn;
         std::vector<uint8_t> bytes;
         bool droppable = false;
     };

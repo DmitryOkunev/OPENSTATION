@@ -942,11 +942,11 @@ def boot_uboot_via_yasta(revision: str = "auto") -> bool:
     return False
 
 
-PINNED_ROM_VERSION = "1.6.49"
-PINNED_ROM_TAG = "v1.6.49"
-PINNED_ROM_NAME = "OpenStationMax-ROM-v1.6.49.zip"
-PINNED_ROM_SIZE = 740015268
-PINNED_ROM_SHA256 = "0e026eef23f6d1194651d5ac968bbc0a810ed375bd101d9862f0f80fe3a346b7"
+PINNED_ROM_VERSION = "1.6.50"
+PINNED_ROM_TAG = "v1.6.50"
+PINNED_ROM_NAME = "OpenStationMax-ROM-v1.6.50.zip"
+PINNED_ROM_SIZE = 727389748
+PINNED_ROM_SHA256 = "0de18cb1a3db4f0a22de34cbc554c25d330981eb57d9d954736b7eae52d1a789"
 
 
 def _parse_rom_manifest_files(manifest: dict) -> dict:
@@ -1060,7 +1060,7 @@ def _resolve_latest_rom_release() -> dict:
     raise RuntimeError("Не найден совместимый релиз ROM на GitHub")
 
 
-def download_latest_rom(dest_cache: str, base_pct: int = 8, span_pct: int = 20) -> str:
+def download_latest_rom(dest_cache: str, base_pct: int = 8, span_pct: int = 20, force_download: bool = False) -> str:
     """Download the latest verified ROM release (or pinned fallback) before extraction."""
     try:
         meta = _resolve_latest_rom_release()
@@ -1088,6 +1088,8 @@ def download_latest_rom(dest_cache: str, base_pct: int = 8, span_pct: int = 20) 
     extract_dir = os.path.join(dest_cache, f"rom_v{meta['version']}_verified")
     cached_manifest_path = os.path.join(extract_dir, "rom_manifest.json")
     try:
+        if force_download:
+            raise RuntimeError("forced download")
         if manifest_bytes is not None:
             if not os.path.isfile(cached_manifest_path):
                 raise RuntimeError("cache manifest missing")
@@ -1249,8 +1251,8 @@ def wait_for_usb_or_adb_reboot() -> None:
 
 ROM_FILES = {
     "vbmeta.img": (2097152, "9b5a0a3e9854d7ab67cf838e03a713063cbcb0727c253f6cb4bceaab3045efaa"),
-    "vendor.img": (536870912, "09eddc3990ffb4866527c4839ff4105401900cbf816541bb28741b7b481841ae"),
-    "system.img": (1551892480, "024c439d4b16c867db101c6ab1bb936d3cd962db08d91bbefda5a9821ba42284"),
+    "vendor.img": (536870912, "8a7e05224f70fd3d227d6baa59052aca27995d48e392ce65f8fc0f54f98115b6"),
+    "system.img": (1551892480, "ca373e74590937bf60ab403553c981a60d669bb548cb030d16f6fb5640bd3f21"),
 }
 
 BASE_PARTITION_FILES = {
@@ -1326,7 +1328,7 @@ def verify_rom(rom_dir):
 def verify_base_compatibility(rom_dir):
     manifest_path = os.path.join(rom_dir, "rom_manifest.json")
     if not os.path.isfile(manifest_path):
-        # verify_rom has already required exact hashes of the pinned 1.6.43 ROM.
+        # verify_rom has already required exact hashes of the pinned ROM.
         return
     with open(manifest_path, "r", encoding="utf-8-sig") as mf:
         manifest = json.load(mf)
@@ -1509,13 +1511,14 @@ def run_flash(args):
         raise RuntimeError("Не удалось подготовить станцию к записи. Данные выше помогут определить причину; запись не начата.")
 
     emit_progress(6, "Подготовка актуальной прошивки...")
-    rom_dir = args.rom_dir or ""
+    force_dl = bool(getattr(args, "download_latest", False))
+    rom_dir = "" if force_dl else (args.rom_dir or "")
     if rom_dir and not os.path.isdir(rom_dir):
         raise FileNotFoundError("Указанная папка прошивки не существует")
     if not rom_dir:
         cache_dir = os.path.join(os.environ.get("LOCALAPPDATA", SCRIPT_DIR),
                                  "OpenStation", "rom_cache")
-        rom_dir = download_latest_rom(cache_dir, base_pct=6, span_pct=18)
+        rom_dir = download_latest_rom(cache_dir, base_pct=6, span_pct=18, force_download=force_dl)
 
     for req in ("vbmeta.img", "vendor.img", "system.img"):
         fp = os.path.join(rom_dir, req)
@@ -1583,7 +1586,7 @@ def main():
     parser.add_argument("--flash", action="store_true", help="Прошить станцию полностью автоматически")
     parser.add_argument("--rom-dir", default="", help="Путь к локальной папке с vbmeta.img/vendor.img/system.img")
     parser.add_argument("--download-latest", action="store_true", help="Принудительно скачать свежий ROM с GitHub")
-    parser.add_argument("--keep-data", action="store_true", help="Не стирать пользовательские данные (data/cache)")
+    parser.add_argument("--keep-data", action="store_true", help="Не стирать пользовательские данные (включено по умолчанию)")
     parser.add_argument("--revision", default="auto", choices=["auto", "skip", "0008", "00052", "00053"])
     parser.add_argument("--usb-boot-step", default="", help=argparse.SUPPRESS)
     parser.add_argument("--usb-service", default="", help=argparse.SUPPRESS)

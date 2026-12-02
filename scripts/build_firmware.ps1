@@ -6,8 +6,8 @@
 #>
 [CmdletBinding()]
 param(
-    [string]$Version = "1.6.49",
-    [string]$Changelog = "Исправлена корневая причина пропадания звуковой карты AML-AUGESOUND (0:Loopback) после прошивки misc: добавлен jtag=disable в bootargs (освобождает gpio-503 для reset-пина SY6045S 2-002a), автоматический ремонт уже прошитого misc без авто-перезагрузки и мгновенное восстановление звука при старте openstationd по OTA; добавлена ранняя отвязка JTAG в rc_local.sh и уточнена диагностика аудио в WebUI.",
+    [string]$Version = "1.6.50",
+    [string]$Changelog = "Исправлены гонки потоков и надёжность демона (wyoming_server, http_ws_server, mqtt_client, spotify_music, стартап input-монитора и восстановление assistant_manager/tls_ws_client), добавлен passthrough /vendor/etc/hardvol_ti.xml для ранних плат TI TAS5825M; исправлены крэш обложек coverCache, утечки BLE/Visualizer/MarketInstallReceiver и отмена установки в лаунчере; исправлен сбой base_manifest.json в flash_service_port.ps1, коды pnputil 259/3010 и устаревшие версии в tools_version.txt и FLASH_OPENSTATION.bat.",
     [switch]$Clean,
     [switch]$RebuildIme
 )

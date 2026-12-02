@@ -322,7 +322,7 @@ class MainActivity : Activity() {
     private var latestMusicSnap = YmPlayerSnapshot()
 
     // Live daemon state
-    private var fwVer = "1.6.45"
+    private var fwVer = BuildConfig.VERSION_NAME
     private var ringMode = "music"
     private var micMuted = false
     private var outputRoute = "auto"
@@ -547,7 +547,6 @@ class MainActivity : Activity() {
         pageAnimator?.cancel()
         homeCoverGeneration++
         homeCoverExecutor.shutdownNow()
-        homeCoverBitmap?.recycle()
         homeCoverBitmap = null
         stationHeroBitmap?.recycle()
         stationHeroBitmap = null
@@ -3855,7 +3854,7 @@ class MainActivity : Activity() {
             instBtn?.isEnabled = false
             return
         }
-        val instVer = o.optString("installedVersion", "1.2.3")
+        val instVer = o.optString("installedVersion", BuildConfig.VERSION_NAME)
         val latVer = o.optString("latestVersion", "")
         val repo = o.optString("repo", "Olegu621/OPENSTATION")
         val st = o.optString("state", "idle")

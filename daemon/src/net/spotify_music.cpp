@@ -245,6 +245,7 @@ HttpResponse SpotifyMusic::handle(const HttpRequest& request) {
     if (request.path == "/api/music/spotify/logout") {
         std::lock_guard<std::mutex> lock(mutex_);
         if (!save(provider_, client_, "")) return error("Не удалось сохранить выход из аккаунта.", 500);
+        ++auth_epoch_;
         refresh_.clear();
         access_.clear();
         pending_state_.clear();
@@ -306,6 +307,11 @@ HttpResponse SpotifyMusic::finish(const std::string& state, const std::string& c
 }
 
 int SpotifyMusic::exchange(const std::string& client, const std::string& form, bool refresh) {
+    uint64_t start_epoch = 0;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        start_epoch = auth_epoch_;
+    }
     HttpClientRequest request;
     request.url = "https://accounts.spotify.com/api/token";
     request.method = "POST";
@@ -321,6 +327,7 @@ int SpotifyMusic::exchange(const std::string& client, const std::string& form, b
     if (response.status_code != 200) {
         if (refresh && response.status_code == 400 && str(result, "error") == "invalid_grant") {
             std::lock_guard<std::mutex> lock(mutex_);
+            if (auth_epoch_ != start_epoch) return 401;
             if (save(provider_, client_, "")) refresh_.clear();
             access_.clear();
             return 401;
@@ -331,6 +338,7 @@ int SpotifyMusic::exchange(const std::string& client, const std::string& form, b
     auto updated_refresh = str(result, "refresh_token");
     const int lifetime = field(result, "expires_in").as_int(0);
     std::lock_guard<std::mutex> lock(mutex_);
+    if (auth_epoch_ != start_epoch) return 401;
     if (updated_refresh.empty() && refresh) updated_refresh = refresh_;
     if (access.empty() || updated_refresh.empty() || lifetime <= 0) return 502;
     if ((client != client_ || updated_refresh != refresh_) && !save(provider_, client, updated_refresh))

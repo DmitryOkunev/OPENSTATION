@@ -346,24 +346,30 @@ class BleRemoteManager(private val context: Context) {
         }
     }
 
+    private fun stopReconnectInternal() {
+        reconnectActive = false
+        handler.removeCallbacks(reconnectTask)
+        connectSeq.incrementAndGet()
+        hidConnecting.set(false)
+        stopScan()
+        unregisterBondReceiver()
+        if (hidReceiverRegistered) {
+            try { context.unregisterReceiver(hidReceiver) } catch (_: Throwable) {}
+            hidReceiverRegistered = false
+        }
+        val adapter = getAdapter()
+        hidProxy?.let { p -> try { adapter?.closeProfileProxy(PROFILE_HID_HOST, p) } catch (_: Throwable) {} }
+        hidProxy = null
+        hidProxyRequested = false
+        connectedAddresses.clear()
+        hidConnectedAddress = null
+    }
+
     fun stopReconnect() {
-        handler.post {
-            reconnectActive = false
-            handler.removeCallbacks(reconnectTask)
-            connectSeq.incrementAndGet()
-            hidConnecting.set(false)
-            stopScan()
-            unregisterBondReceiver()
-            if (hidReceiverRegistered) {
-                try { context.unregisterReceiver(hidReceiver) } catch (_: Throwable) {}
-                hidReceiverRegistered = false
-            }
-            val adapter = getAdapter()
-            hidProxy?.let { p -> try { adapter?.closeProfileProxy(PROFILE_HID_HOST, p) } catch (_: Throwable) {} }
-            hidProxy = null
-            hidProxyRequested = false
-            connectedAddresses.clear()
-            hidConnectedAddress = null
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            stopReconnectInternal()
+        } else {
+            handler.post { stopReconnectInternal() }
         }
     }
 
@@ -1177,8 +1183,7 @@ class BleRemoteManager(private val context: Context) {
         handler.removeCallbacksAndMessages(null)
         val cleanup = {
             closeAllGatts()
-            stopScan()
-            unregisterBondReceiver()
+            stopReconnectInternal()
         }
         if (Looper.myLooper() == Looper.getMainLooper()) {
             cleanup()

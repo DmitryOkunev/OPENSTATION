@@ -79,6 +79,7 @@ void MqttClient::update_config(const MqttConfig& cfg) {
                    cfg_.discovery != cfg.discovery);
         if (changed) {
             cfg_ = cfg;
+            ++cfg_gen_;
         }
     }
     if (changed) {
@@ -374,26 +375,45 @@ void MqttClient::worker_loop() {
     };
 
     auto last_ping = std::chrono::steady_clock::now();
+    uint64_t active_gen = 0;
     while (running_.load()) {
         MqttConfig c;
+        uint64_t snap_gen = 0;
         {
             std::lock_guard<std::mutex> lk(cfg_mu_);
+            cfg_dirty_.store(false);
             c = cfg_;
+            snap_gen = cfg_gen_;
         }
-        cfg_dirty_.store(false);
+        if (active_gen != snap_gen && connected_.load()) {
+            disconnect_broker();
+            active_gen = 0;
+        }
 
         if (!c.enabled || c.host.empty()) {
             disconnect_broker();
+            active_gen = 0;
             sleep_interruptible(2000);
             continue;
         }
 
         if (!connected_.load()) {
             disconnect_broker();
+            active_gen = 0;
             if (!connect_broker(c)) {
                 sleep_interruptible(5000);
                 continue;
             }
+            bool stale = false;
+            {
+                std::lock_guard<std::mutex> lk(cfg_mu_);
+                stale = (cfg_gen_ != snap_gen);
+            }
+            if (stale) {
+                disconnect_broker();
+                continue;
+            }
+            active_gen = snap_gen;
             last_ping = std::chrono::steady_clock::now();
         }
 

@@ -1015,7 +1015,7 @@ class YandexMusicApi(private val context: Context) {
             norm.replace("%%", "${sizePx}x${sizePx}")
         }
         if (full.isBlank() || !full.contains("/")) return null
-        coverCache.get(full)?.let { return it }
+        coverCache.get(full)?.takeIf { !it.isRecycled }?.let { return it }
         return try {
             val conn = (URL(full).openConnection() as HttpURLConnection).apply {
                 connectTimeout = 6_000

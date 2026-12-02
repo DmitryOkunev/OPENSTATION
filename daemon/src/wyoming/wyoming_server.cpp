@@ -11,6 +11,21 @@
 
 namespace openstation {
 
+WyomingServer::ClientConn::~ClientConn() {
+    if (fd >= 0) {
+        ::close(fd);
+        fd = -1;
+    }
+}
+
+void WyomingServer::shutdown_conn(const std::shared_ptr<ClientConn>& conn) {
+    if (!conn) return;
+    conn->closed.store(true);
+    if (conn->fd >= 0) {
+        ::shutdown(conn->fd, SHUT_RDWR);
+    }
+}
+
 WyomingServer::~WyomingServer() {
     stop();
 }
@@ -71,13 +86,19 @@ void WyomingServer::stop() {
     if (listen_fd_ >= 0) {
         shutdown(listen_fd_, SHUT_RDWR);
     }
+    std::shared_ptr<ClientConn> conn;
     {
         std::lock_guard<std::mutex> lk(client_mu_);
-        if (client_fd_ >= 0) shutdown(client_fd_, SHUT_RDWR);
+        conn = client_conn_;
     }
+    shutdown_conn(conn);
     tx_cv_.notify_all();
     if (accept_thread_.joinable()) accept_thread_.join();
     if (tx_thread_.joinable()) tx_thread_.join();
+    {
+        std::lock_guard<std::mutex> lk(client_mu_);
+        client_conn_.reset();
+    }
     {
         std::lock_guard<std::mutex> tlk(tx_mu_);
         tx_q_.clear();
@@ -107,9 +128,9 @@ void WyomingServer::update_config(const WyomingConfig& cfg) {
     }
 }
 
-void WyomingServer::enqueue_event(int expected_fd, const std::string& type, const json::Value& data,
-                                  const uint8_t* payload, size_t payload_len) {
-    if (expected_fd < 0) return;
+void WyomingServer::enqueue_event(const std::shared_ptr<ClientConn>& conn, const std::string& type,
+                                  const json::Value& data, const uint8_t* payload, size_t payload_len) {
+    if (!conn || conn->closed.load() || conn->fd < 0) return;
     std::string data_str = data.is_obj() ? data.dump(-1) : "{}";
     json::Value hdr = json::Value::make_obj();
     hdr["type"] = json::Value::make_str(type);
@@ -122,7 +143,7 @@ void WyomingServer::enqueue_event(int expected_fd, const std::string& type, cons
     std::string line = hdr.dump(-1) + "\n";
 
     QueuedFrame frame;
-    frame.fd = expected_fd;
+    frame.conn = conn;
     frame.droppable = (type == "audio-chunk");
     frame.bytes.reserve(line.size() + (data_str != "{}" ? data_str.size() : 0) + payload_len);
     frame.bytes.insert(frame.bytes.end(), line.begin(), line.end());
@@ -161,15 +182,14 @@ void WyomingServer::tx_loop() {
             frame = std::move(tx_q_.front());
             tx_q_.pop_front();
         }
-        int cur_fd = -1;
-        {
-            std::lock_guard<std::mutex> lk(client_mu_);
-            cur_fd = client_fd_;
-        }
-        if (frame.fd >= 0 && frame.fd == cur_fd) {
-            if (!send_raw(frame.fd, frame.bytes.data(), frame.bytes.size())) {
-                std::lock_guard<std::mutex> lk(tx_mu_);
-                tx_q_.clear();
+        if (frame.conn && !frame.conn->closed.load() && frame.conn->fd >= 0) {
+            std::lock_guard<std::mutex> slk(frame.conn->send_mu);
+            if (!frame.conn->closed.load() && frame.conn->fd >= 0) {
+                if (!send_raw(frame.conn->fd, frame.bytes.data(), frame.bytes.size())) {
+                    shutdown_conn(frame.conn);
+                    std::lock_guard<std::mutex> lk(tx_mu_);
+                    tx_q_.clear();
+                }
             }
         }
     }
@@ -182,16 +202,16 @@ void WyomingServer::trigger_button_session(int duration_ms) {
         stream_started_tp_ = now;
         stream_until_ = now + std::chrono::milliseconds(duration_ms);
         last_voice_tp_ = now;
-        if (client_fd_ >= 0 && remote_run_pipeline_.load() && !streaming_active_.load()) {
+        if (client_conn_ && !client_conn_->closed.load() && remote_run_pipeline_.load() && !streaming_active_.load()) {
             json::Value pipe = json::Value::make_obj();
             pipe["start_stage"] = json::Value::make_str("asr");
             pipe["end_stage"] = json::Value::make_str("tts");
-            enqueue_event(client_fd_, "run-pipeline", pipe);
+            enqueue_event(client_conn_, "run-pipeline", pipe);
             json::Value astart = json::Value::make_obj();
             astart["rate"] = json::Value::make_int(16000);
             astart["width"] = json::Value::make_int(2);
             astart["channels"] = json::Value::make_int(1);
-            enqueue_event(client_fd_, "audio-start", astart);
+            enqueue_event(client_conn_, "audio-start", astart);
             audio_start_sent_ = true;
             streaming_active_.store(true);
         }
@@ -202,8 +222,8 @@ void WyomingServer::trigger_button_session(int duration_ms) {
 void WyomingServer::stop_session() {
     {
         std::lock_guard<std::mutex> lk(client_mu_);
-        if (client_fd_ >= 0 && audio_start_sent_) {
-            enqueue_event(client_fd_, "audio-stop", json::Value::make_obj());
+        if (client_conn_ && !client_conn_->closed.load() && audio_start_sent_) {
+            enqueue_event(client_conn_, "audio-stop", json::Value::make_obj());
         }
         audio_start_sent_ = false;
         streaming_active_.store(false);
@@ -226,7 +246,7 @@ void WyomingServer::feed_audio_16k(const int16_t* samples, size_t count, float r
     std::string notify_state;
     {
         std::lock_guard<std::mutex> lk(client_mu_);
-        if (client_fd_ < 0 || !remote_run_pipeline_.load()) return;
+        if (!client_conn_ || client_conn_->closed.load() || !remote_run_pipeline_.load()) return;
 
         auto now = std::chrono::steady_clock::now();
         bool want_stream = false;
@@ -260,12 +280,12 @@ void WyomingServer::feed_audio_16k(const int16_t* samples, size_t count, float r
                     pipe["start_stage"] = json::Value::make_str("asr");
                 }
                 pipe["end_stage"] = json::Value::make_str("tts");
-                enqueue_event(client_fd_, "run-pipeline", pipe);
+                enqueue_event(client_conn_, "run-pipeline", pipe);
                 json::Value astart = json::Value::make_obj();
                 astart["rate"] = json::Value::make_int(16000);
                 astart["width"] = json::Value::make_int(2);
                 astart["channels"] = json::Value::make_int(1);
-                enqueue_event(client_fd_, "audio-start", astart);
+                enqueue_event(client_conn_, "audio-start", astart);
                 audio_start_sent_ = true;
                 streaming_active_.store(true);
                 notify_state = "streaming";
@@ -274,10 +294,10 @@ void WyomingServer::feed_audio_16k(const int16_t* samples, size_t count, float r
             chunk["rate"] = json::Value::make_int(16000);
             chunk["width"] = json::Value::make_int(2);
             chunk["channels"] = json::Value::make_int(1);
-            enqueue_event(client_fd_, "audio-chunk", chunk,
+            enqueue_event(client_conn_, "audio-chunk", chunk,
                           reinterpret_cast<const uint8_t*>(samples), count * sizeof(int16_t));
         } else if (audio_start_sent_) {
-            enqueue_event(client_fd_, "audio-stop", json::Value::make_obj());
+            enqueue_event(client_conn_, "audio-stop", json::Value::make_obj());
             audio_start_sent_ = false;
             streaming_active_.store(false);
             notify_state = "thinking";
@@ -301,8 +321,9 @@ bool WyomingServer::send_raw(int fd, const void* buf, size_t len) {
     return true;
 }
 
-bool WyomingServer::send_event(int fd, const std::string& type, const json::Value& data,
-                               const uint8_t* payload, size_t payload_len) {
+bool WyomingServer::send_event(const std::shared_ptr<ClientConn>& conn, const std::string& type,
+                               const json::Value& data, const uint8_t* payload, size_t payload_len) {
+    if (!conn || conn->closed.load() || conn->fd < 0) return false;
     std::string data_str = data.is_obj() ? data.dump(-1) : "{}";
     json::Value hdr = json::Value::make_obj();
     hdr["type"] = json::Value::make_str(type);
@@ -313,10 +334,14 @@ bool WyomingServer::send_event(int fd, const std::string& type, const json::Valu
         hdr["payload_length"] = json::Value::make_int(static_cast<int64_t>(payload_len));
     }
     std::string line = hdr.dump(-1) + "\n";
-    if (!send_raw(fd, line.data(), line.size())) return false;
-    if (data_str != "{}" && !send_raw(fd, data_str.data(), data_str.size())) return false;
-    if (payload && payload_len > 0 && !send_raw(fd, payload, payload_len)) return false;
-    return true;
+    std::lock_guard<std::mutex> slk(conn->send_mu);
+    if (conn->closed.load() || conn->fd < 0) return false;
+    const bool ok =
+        send_raw(conn->fd, line.data(), line.size()) &&
+        (data_str == "{}" || send_raw(conn->fd, data_str.data(), data_str.size())) &&
+        (!payload || payload_len == 0 || send_raw(conn->fd, payload, payload_len));
+    if (!ok) shutdown_conn(conn);
+    return ok;
 }
 
 void WyomingServer::accept_loop() {
@@ -347,32 +372,42 @@ void WyomingServer::accept_loop() {
         inet_ntop(AF_INET, &caddr.sin_addr, ip, sizeof(ip));
         LOGI("Wyoming", "Home Assistant connected from %s", ip);
 
+        auto conn = std::make_shared<ClientConn>();
+        conn->fd = cfd;
+        std::shared_ptr<ClientConn> prev;
         {
             std::lock_guard<std::mutex> lk(client_mu_);
-            if (client_fd_ >= 0) ::close(client_fd_);
-            client_fd_ = cfd;
+            prev = std::move(client_conn_);
+            client_conn_ = conn;
             peer_addr_ = ip;
             audio_start_sent_ = false;
         }
+        shutdown_conn(prev);
+        prev.reset();
         client_connected_.store(true);
-        handle_client(cfd);
+        handle_client(conn);
         client_connected_.store(false);
         streaming_active_.store(false);
         remote_run_pipeline_.store(false);
         {
             std::lock_guard<std::mutex> lk(client_mu_);
-            if (client_fd_ == cfd) {
-                ::close(cfd);
-                client_fd_ = -1;
+            if (client_conn_ == conn) {
+                client_conn_.reset();
             }
             peer_addr_.clear();
+        }
+        shutdown_conn(conn);
+        {
+            std::lock_guard<std::mutex> tlk(tx_mu_);
+            tx_q_.clear();
         }
         if (state_cb_) state_cb_("idle");
         LOGI("Wyoming", "Client disconnected (%s)", ip);
     }
 }
 
-void WyomingServer::handle_client(int cfd) {
+void WyomingServer::handle_client(const std::shared_ptr<ClientConn>& conn) {
+    const int cfd = conn->fd;
     auto read_exact = [&](uint8_t* dst, size_t n) -> bool {
         size_t got = 0;
         while (got < n && running_.load()) {
@@ -446,8 +481,7 @@ void WyomingServer::handle_client(int cfd) {
             sat["has_vad"] = json::Value::make_bool(!c.always_stream);
             sat["supports_trigger"] = json::Value::make_bool(true);
             info["satellite"] = std::move(sat);
-            std::lock_guard<std::mutex> lk(client_mu_);
-            send_event(cfd, "info", info);
+            send_event(conn, "info", info);
         } else if (type == "run-satellite") {
             LOGI("Wyoming", "HA requested run-satellite");
             remote_run_pipeline_.store(true);
@@ -490,8 +524,7 @@ void WyomingServer::handle_client(int cfd) {
             LOGI("Wyoming", "TTS audio-stop");
             if (state_cb_) state_cb_("idle");
         } else if (type == "ping") {
-            std::lock_guard<std::mutex> lk(client_mu_);
-            send_event(cfd, "pong", json::Value::make_obj());
+            send_event(conn, "pong", json::Value::make_obj());
         }
     }
 }

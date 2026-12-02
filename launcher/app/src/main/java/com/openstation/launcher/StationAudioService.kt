@@ -106,6 +106,7 @@ class StationAudioService : Service() {
     private var legacyEq: Equalizer? = null
     private var legacyBass: BassBoost? = null
     private var visualizer: Visualizer? = null
+    private val visualizerLock = Any()
     private val handler = Handler(Looper.getMainLooper())
     private var wakeLock: PowerManager.WakeLock? = null
     private var overlayManager: AliceOverlayManager? = null
@@ -304,8 +305,11 @@ class StationAudioService : Service() {
         specUdpSocket = null
         try { musicPlayer.release() } catch (_: Throwable) {}
         releaseEffects()
-        try { visualizer?.release() } catch (_: Throwable) {}
-        visualizerActive = false
+        synchronized(visualizerLock) {
+            try { visualizer?.release() } catch (_: Throwable) {}
+            visualizer = null
+            visualizerActive = false
+        }
         super.onDestroy()
     }
 
@@ -1089,9 +1093,12 @@ class StationAudioService : Service() {
 
             try {
                 while (running) {
-                    if (visualizer == null) {
+                    var curVis: Visualizer? = synchronized(visualizerLock) { visualizer }
+                    if (curVis == null && running) {
+                        var createdVis: Visualizer? = null
                         try {
                             val v = Visualizer(0)
+                            createdVis = v
                             val cap = min(1024, Visualizer.getCaptureSizeRange()[1])
                             v.captureSize = cap
                             v.scalingMode = Visualizer.SCALING_MODE_NORMALIZED
@@ -1111,20 +1118,32 @@ class StationAudioService : Service() {
                                 binEnds[b] = b1
                             }
 
-                            visualizer = v
-                            fftBuf = ByteArray(cap)
-                            visualizerActive = true
+                            var attached = false
+                            synchronized(visualizerLock) {
+                                if (running) {
+                                    visualizer = v
+                                    fftBuf = ByteArray(cap)
+                                    visualizerActive = true
+                                    curVis = v
+                                    attached = true
+                                } else {
+                                    try { v.release() } catch (_: Throwable) {}
+                                    visualizerActive = false
+                                }
+                            }
+                            if (!attached) break
                             Log.i(TAG, "Audio Visualizer attached to session 0 (cap=$cap, enabled=$startActive)")
                         } catch (t: Throwable) {
+                            try { createdVis?.release() } catch (_: Throwable) {}
                             visualizerActive = false
                             try { Thread.sleep(3000) } catch (_: InterruptedException) {}
                             continue
                         }
                     }
 
-                    val v = visualizer
+                    val v = curVis
                     val fft = fftBuf
-                    if (v != null && fft != null) {
+                    if (v != null && fft != null && running) {
                         val audioLikelyActive = musicPlayer.getSnapshot().playing ||
                             audioManager.isMusicActive ||
                             LiveOrbState.assistantState != "idle"
@@ -1137,9 +1156,13 @@ class StationAudioService : Service() {
                                     silentTicks = 0
                                 } catch (t: Throwable) {
                                     Log.w(TAG, "Visualizer resume error: ${t.message}")
-                                    try { v.release() } catch (_: Throwable) {}
-                                    visualizer = null
-                                    visualizerActive = false
+                                    synchronized(visualizerLock) {
+                                        if (visualizer === v) {
+                                            try { v.release() } catch (_: Throwable) {}
+                                            visualizer = null
+                                        }
+                                        visualizerActive = false
+                                    }
                                     visEnabled = false
                                 }
                             } else {
@@ -1207,9 +1230,13 @@ class StationAudioService : Service() {
                             }
                         } catch (t: Throwable) {
                             Log.w(TAG, "Visualizer capture error: ${t.message}")
-                            try { v.release() } catch (_: Throwable) {}
-                            visualizer = null
-                            visualizerActive = false
+                            synchronized(visualizerLock) {
+                                if (visualizer === v) {
+                                    try { v.release() } catch (_: Throwable) {}
+                                    visualizer = null
+                                }
+                                visualizerActive = false
+                            }
                             visEnabled = false
                         }
                     }

@@ -31,6 +31,7 @@ private:
     const std::atomic<bool>& shutdown_;
     std::mutex mutex_;
     std::mutex token_refresh_mu_;
+    uint64_t auth_epoch_ = 0;
     std::string provider_ = "yandex";
     std::string client_;
     std::string refresh_;

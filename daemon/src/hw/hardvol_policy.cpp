@@ -337,14 +337,20 @@ echo "aloop_removed=$aloop_removed hw_found=$hw_found"
 }
 
 bool ensure_hardvol_passthrough_active(AlsaMixer& mixer) {
-    long woo_chk = 0;
-    if (!mixer.get_int("Woofer Master Playback Volume", woo_chk)) {
+    const std::string fam = mixer.codec_family();
+    long chk = 0;
+    const bool is_sy = (fam == "sy6045s") || mixer.get_int("Woofer Master Playback Volume", chk);
+    const bool is_ti = !is_sy && (fam == "ti_tas5825" ||
+                                  mixer.get_int("Tweeters DSP Playback Volume", chk) ||
+                                  mixer.get_int("Woofer DSP Playback Volume", chk));
+    if (!is_sy && !is_ti) {
         return false;
     }
 
-    const char* kXmlPath = "/vendor/etc/hardvol_sy.xml";
+    const char* xml_name = is_ti ? "hardvol_ti.xml" : "hardvol_sy.xml";
+    const std::string xml_path = std::string("/vendor/etc/") + xml_name;
     std::string cur;
-    if (FILE* f = fopen(kXmlPath, "rb")) {
+    if (FILE* f = fopen(xml_path.c_str(), "rb")) {
         char buf[1024];
         size_t n = 0;
         while ((n = fread(buf, 1, sizeof(buf), f)) > 0) {
@@ -360,40 +366,44 @@ bool ensure_hardvol_passthrough_active(AlsaMixer& mixer) {
         return false;
     }
 
-    LOGI("Audio", "Migrating %s to OPENSTATION_PASSTHROUGH so audio-hal never overwrites SY6045S curve...", kXmlPath);
-    const std::string cmd = R"SH(
+    LOGI("Audio", "Migrating %s to OPENSTATION_PASSTHROUGH so audio-hal never overwrites %s curve...",
+         xml_path.c_str(), is_ti ? "TAS5825M" : "SY6045S");
+    const std::string cmd = std::string("XML_NAME=\"") + xml_name + "\"\n" + R"SH(
+XML_PATH="/vendor/etc/$XML_NAME"
+BACKUP_PATH="/data/local/openstation/backup/$XML_NAME"
+PASS_TMP="/data/local/openstation/hardvol_passthrough.xml"
 mkdir -p /data/local/openstation/backup
-if [ -f /vendor/etc/hardvol_sy.xml ] && ! grep -q "OPENSTATION_" /vendor/etc/hardvol_sy.xml 2>/dev/null; then
-    if [ ! -f /data/local/openstation/backup/hardvol_sy.xml ] || grep -q "OPENSTATION_" /data/local/openstation/backup/hardvol_sy.xml 2>/dev/null; then
-        cp -f /vendor/etc/hardvol_sy.xml /data/local/openstation/backup/hardvol_sy.xml 2>/dev/null || true
-        chmod 644 /data/local/openstation/backup/hardvol_sy.xml 2>/dev/null || true
+if [ -f "$XML_PATH" ] && ! grep -q "OPENSTATION_" "$XML_PATH" 2>/dev/null; then
+    if [ ! -f "$BACKUP_PATH" ] || grep -q "OPENSTATION_" "$BACKUP_PATH" 2>/dev/null; then
+        cp -f "$XML_PATH" "$BACKUP_PATH" 2>/dev/null || true
+        chmod 644 "$BACKUP_PATH" 2>/dev/null || true
     fi
 fi
-cat <<'EOF' > /data/local/openstation/hardvol_passthrough.xml
+cat <<'EOF' > "$PASS_TMP"
 <?xml version="1.0" encoding="UTF-8"?>
-<!-- OPENSTATION_PASSTHROUGH: OpenStation Max daemon drives SY6045S/ES8156 curve + trims -->
+<!-- OPENSTATION_PASSTHROUGH: OpenStation Max daemon drives SY6045S/TAS5825M/ES8156 curve + trims -->
 <hardvol>
 </hardvol>
 EOF
-chmod 644 /data/local/openstation/hardvol_passthrough.xml 2>/dev/null || true
+chmod 644 "$PASS_TMP" 2>/dev/null || true
 
 applied=0
 if mount -o rw,remount /vendor 2>/dev/null || mount -o remount,rw /vendor 2>/dev/null; then
-    if cp -f /data/local/openstation/hardvol_passthrough.xml /vendor/etc/hardvol_sy.xml.tmp 2>/dev/null; then
-        chown 0:0 /vendor/etc/hardvol_sy.xml.tmp 2>/dev/null || true
-        chmod 644 /vendor/etc/hardvol_sy.xml.tmp 2>/dev/null || true
-        mv -f /vendor/etc/hardvol_sy.xml.tmp /vendor/etc/hardvol_sy.xml 2>/dev/null || true
-        chcon u:object_r:vendor_configs_file:s0 /vendor/etc/hardvol_sy.xml 2>/dev/null || true
-        restorecon /vendor/etc/hardvol_sy.xml 2>/dev/null || true
+    if cp -f "$PASS_TMP" "${XML_PATH}.tmp" 2>/dev/null; then
+        chown 0:0 "${XML_PATH}.tmp" 2>/dev/null || true
+        chmod 644 "${XML_PATH}.tmp" 2>/dev/null || true
+        mv -f "${XML_PATH}.tmp" "$XML_PATH" 2>/dev/null || true
+        chcon u:object_r:vendor_configs_file:s0 "$XML_PATH" 2>/dev/null || true
+        restorecon "$XML_PATH" 2>/dev/null || true
         sync
     fi
     mount -o ro,remount /vendor 2>/dev/null || mount -o remount,ro /vendor 2>/dev/null || true
-    grep -q "OPENSTATION_PASSTHROUGH" /vendor/etc/hardvol_sy.xml 2>/dev/null && applied=1
+    grep -q "OPENSTATION_PASSTHROUGH" "$XML_PATH" 2>/dev/null && applied=1
 fi
 
 if [ "$applied" -eq 0 ]; then
-    mount -o bind /data/local/openstation/hardvol_passthrough.xml /vendor/etc/hardvol_sy.xml 2>/dev/null || true
-    grep -q "OPENSTATION_PASSTHROUGH" /vendor/etc/hardvol_sy.xml 2>/dev/null && applied=2
+    mount -o bind "$PASS_TMP" "$XML_PATH" 2>/dev/null || true
+    grep -q "OPENSTATION_PASSTHROUGH" "$XML_PATH" 2>/dev/null && applied=2
 fi
 
 if [ "$applied" -ne 0 ]; then

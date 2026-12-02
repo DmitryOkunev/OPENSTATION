@@ -1691,7 +1691,6 @@ void AssistantManager::session_worker(uint64_t sid,
         while (session_alive.load() && running_.load()) {
             if (session_abort_.load()) {
                 ws.request_abort();
-                break;
             }
             std::this_thread::sleep_for(std::chrono::milliseconds(30));
         }
@@ -2049,6 +2048,7 @@ void AssistantManager::session_worker(uint64_t sid,
                     json::Value tr_msg = json::Value::make_obj();
                     tr_msg["toolResponse"] = std::move(tr_body);
                     if (!ws.send_text(tr_msg.dump(-1))) {
+                        set_error("Соединение с Gemini разорвалось при отправке ответа инструмента");
                         return false;
                     }
                     if (switch_voice_now || switch_persona_now) {
