@@ -5,6 +5,12 @@
     const t = u.trim();
     return /^(https?:\/\/|\/)/i.test(t) ? t : "";
   };
+  const isPostOtaValid = (d) => {
+    if (!d || !d.postOtaWizardPending) return false;
+    const pv = String(d.postOtaWizardVersion || "").replace(/^v/i, "").trim();
+    const fv = String(d.firmwareVersion || "").replace(/^v/i, "").trim();
+    return Boolean(pv && fv && pv === fv);
+  };
   let state = null;
   let ws = null;
   let wsReconnectTimer = null;
@@ -666,15 +672,15 @@
       } else if (st === "downloading" || st === "verifying" || st === "installing" || st === "restarting") {
         setSpriteText(ban, "download", ota.progressText || "Обновление прошивки...");
         ban.className = "status-banner live";
+      } else if (st === "error") {
+        setSpriteText(ban, "cross", ota.error || ota.lastError || ota.progressText || "Ошибка обновления");
+        ban.className = "status-banner err";
       } else if (st === "available" || ota.updateAvailable) {
         setSpriteText(ban, "sparkle", `Доступно обновление v${ota.latestVersion || "?"}${changedList}`);
         ban.className = "status-banner warn";
       } else if (st === "up_to_date") {
         setSpriteText(ban, "check", ota.progressText || ("Установлена последняя версия v" + instVer));
         ban.className = "status-banner ok";
-      } else if (st === "error") {
-        setSpriteText(ban, "cross", ota.error || ota.progressText || "Ошибка обновления");
-        ban.className = "status-banner err";
       } else {
         ban.textContent = `Установлена версия v${instVer}`;
         ban.className = "status-banner";
@@ -1042,9 +1048,13 @@
 
     if (otaPendingRestart && !d.ota?.busy && d.ota?.state !== "restarting") {
       otaPendingRestart = false;
-      showToast("Прошивка OpenStation Max v" + (d.firmwareVersion || "1.6.45") + " активна!");
-      if (d.postOtaWizardPending && $("wizardModal")?.style.display !== "flex") {
-        openWizard(1);
+      if (d.ota?.state === "error") {
+        showToast("Откат OTA: " + (d.ota.error || d.ota.lastError || "ошибка обновления"), true);
+      } else {
+        showToast("Прошивка OpenStation Max v" + (d.firmwareVersion || "1.6.45") + " активна!");
+        if (isPostOtaValid(d) && $("wizardModal")?.style.display !== "flex") {
+          openWizard(1);
+        }
       }
     }
     updateAliceLiveBox(ast.liveUserText || "", ast.liveModelText || "");
@@ -2406,7 +2416,7 @@
             if (msg.data?.state === "up_to_date" && msg.data?.progressPct === 100 && !msg.data?.updateAvailable && otaPendingRestart) {
               otaPendingRestart = false;
               showToast("Прошивка обновлена до v" + (msg.data.installedVersion || "1.6.45"));
-              if (state?.postOtaWizardPending && $("wizardModal")?.style.display !== "flex") {
+              if (isPostOtaValid(state) && $("wizardModal")?.style.display !== "flex") {
                 openWizard(1);
               }
             }
@@ -2889,7 +2899,7 @@
       $("wizFwBadge").textContent = `v${fw}`;
     }
     if ($("wizOtaBadge") && $("wizOtaBanner")) {
-      const postOta = !!d.postOtaWizardPending;
+      const postOta = isPostOtaValid(d);
       const postVer = d.postOtaWizardVersion || fw;
       $("wizOtaBadge").style.display = postOta ? "inline-flex" : "none";
       $("wizOtaBadge").textContent = `OTA v${postVer}`;
@@ -4491,7 +4501,7 @@
       setConn(true);
       applyTelemetry(s, true);
       const hs = parseWizardHashStep();
-      if (hs || s.postOtaWizardPending || (s.config?.setupCompleted === false && !sessionStorage.getItem("os_wiz_dismissed"))) {
+      if (hs || isPostOtaValid(s) || (s.config?.setupCompleted === false && !sessionStorage.getItem("os_wiz_dismissed"))) {
         openWizard(hs || 1);
       }
       loadApps();

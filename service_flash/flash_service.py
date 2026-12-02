@@ -942,11 +942,11 @@ def boot_uboot_via_yasta(revision: str = "auto") -> bool:
     return False
 
 
-PINNED_ROM_VERSION = "1.6.55"
-PINNED_ROM_TAG = "v1.6.55"
-PINNED_ROM_NAME = "OpenStationMax-ROM-v1.6.55.zip"
-PINNED_ROM_SIZE = 707257848
-PINNED_ROM_SHA256 = "06f3f33ed83ea6ee88b21b35c6f0c53aa5551799e25c3335d9b092899c17f470"
+PINNED_ROM_VERSION = "1.6.56"
+PINNED_ROM_TAG = "v1.6.56"
+PINNED_ROM_NAME = "OpenStationMax-ROM-v1.6.56.zip"
+PINNED_ROM_SIZE = 707490911
+PINNED_ROM_SHA256 = "920fe08011790398b5f80a119e344e821d4d15bb1d3360d5a701f54f74e1d9c4"
 
 
 def _parse_rom_manifest_files(manifest: dict) -> dict:
@@ -1251,8 +1251,8 @@ def wait_for_usb_or_adb_reboot() -> None:
 
 ROM_FILES = {
     "vbmeta.img": (2097152, "9b5a0a3e9854d7ab67cf838e03a713063cbcb0727c253f6cb4bceaab3045efaa"),
-    "vendor.img": (536870912, "6e270979a9c20d44c22b7d5bd0688c3442b4c2d6ad5f79da11f2b007b9267255"),
-    "system.img": (1551892480, "2de214c26eea3ba85bf8c2e4f2462be36b999f5d573cdee02a7bcdb14e68cdcb"),
+    "vendor.img": (536870912, "b9d54529110b7f0d189058439fdd904aab4bb8cfe6d703c51bc7cde4f53bab0e"),
+    "system.img": (1551892480, "58c32b04ce8c737ad1069443d0fea0394b5f18ab7822fdeddfc12659eb92bba0"),
 }
 
 BASE_PARTITION_FILES = {

@@ -338,6 +338,7 @@ class MainActivity : Activity() {
     private var lastQrIp: String? = null
     private var setupCompletedState: Boolean? = null
     private var wizardAutoOpenedThisRun = false
+    private var stalePostOtaDismissedThisRun = false
 
     // Cached formatters & diff keys to eliminate redundant main-thread allocations/relayouts
     private val ruLocale = Locale("ru")
@@ -3317,8 +3318,13 @@ class MainActivity : Activity() {
                     val astCfg = cfg?.optJSONObject("assistant")
 
                     fwVer = root.optString("firmwareVersion", fwVer).ifBlank { fwVer }
-                    val postOtaPending = root.optBoolean("postOtaWizardPending", false)
+                    val postOtaPendingRaw = root.optBoolean("postOtaWizardPending", false)
                     val postOtaVer = root.optString("postOtaWizardVersion", "").trim()
+                    val postOtaPending = OtaUiGuard.shouldLaunchUpdateComplete(postOtaPendingRaw, postOtaVer, fwVer)
+                    if (postOtaPendingRaw && !postOtaPending && !stalePostOtaDismissedThisRun) {
+                        stalePostOtaDismissedThisRun = true
+                        postAsync("http://127.0.0.1:8080/api/setup/dismiss_ota_wizard", "{}")
+                    }
                     val postOtaNotes = root.optString("postOtaChangelog", "").trim()
                     ringMode = ringCfg?.optString("mode", ringMode) ?: ringMode
                     micMuted = audioCfg?.optBoolean("micMuted", micMuted) ?: micMuted
@@ -3866,7 +3872,10 @@ class MainActivity : Activity() {
         if (otaState in setOf("downloading", "verifying", "installing", "restarting") && !isFinishing) {
             try {
                 otaDialog?.dismiss()
-                startActivity(Intent(this, OtaProgressActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP))
+                startActivity(Intent(this, OtaProgressActivity::class.java).apply {
+                    putExtra("targetVersion", cur.optString("latestVersion", ""))
+                    addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP)
+                })
             } catch (_: Exception) {}
         }
         val latestVer = cur.optString("latestVersion", "")
@@ -3917,6 +3926,9 @@ class MainActivity : Activity() {
         val pct = o.optInt("progressPct", 0)
         val ptxt = o.optString("progressText", "")
         val err = o.optString("error", "")
+        val lastErr = o.optString("lastError", "")
+        val effectiveErr = err.ifBlank { lastErr }
+        val launcherDaemonMismatch = OtaUiGuard.isVersionMismatch(BuildConfig.VERSION_NAME, instVer)
         val chArr = o.optJSONArray("changedComponents")
         val comps = buildString {
             if (chArr != null && chArr.length() > 0) {
@@ -3935,6 +3947,10 @@ class MainActivity : Activity() {
         }
         val sb = android.text.SpannableStringBuilder()
         sb.append("Установлена версия: v").append(instVer).append('\n')
+        if (launcherDaemonMismatch) {
+            sb.append("⚠ ТВ-лаунчер v").append(BuildConfig.VERSION_NAME)
+                .append(" отличается от службы v").append(instVer).append(" — требуется обновление\n")
+        }
         if (latVer.isNotBlank()) {
             sb.append("Доступно на GitHub (").append(repo).append("): v").append(latVer)
             if (comps.isNotBlank()) sb.append(" — ").append(comps)
@@ -3942,7 +3958,7 @@ class MainActivity : Activity() {
         }
         sb.append('\n')
         when {
-            st == "error" -> sb.append(SpriteIcons.makeInlineText(this, listOf(R.drawable.ic_sp_cross to " Ошибка: ${err.ifBlank { ptxt }}"), 14))
+            st == "error" -> sb.append(SpriteIcons.makeInlineText(this, listOf(R.drawable.ic_sp_cross to " Ошибка: ${effectiveErr.ifBlank { ptxt }}"), 14))
             busy -> sb.append(SpriteIcons.makeInlineText(this, listOf(R.drawable.ic_sp_hourglass to " $pct% — $ptxt"), 14))
             avail -> sb.append(SpriteIcons.makeInlineText(this, listOf(R.drawable.ic_sp_sparkle to " Доступно обновление! Ваши настройки, ключи и аккаунт сохранятся."), 14))
             st == "up_to_date" -> sb.append(SpriteIcons.makeInlineText(this, listOf(R.drawable.ic_sp_check to " ${ptxt.ifBlank { "Установлена актуальная версия" }}"), 14))
@@ -3956,10 +3972,11 @@ class MainActivity : Activity() {
         } else {
             clTv?.visibility = View.GONE
         }
-        instBtn?.isEnabled = !busy && (avail || st == "up_to_date")
+        instBtn?.isEnabled = !busy && (avail || st == "up_to_date" || launcherDaemonMismatch || (st == "error" && latVer.isNotBlank()))
         instBtn?.text = when {
             busy -> "Обновление ($pct%)..."
             avail && latVer.isNotBlank() -> "Установить v$latVer"
+            launcherDaemonMismatch -> "Восстановить / переустановить"
             else -> "Переустановить с GitHub"
         }
     }

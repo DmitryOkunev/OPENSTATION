@@ -385,20 +385,25 @@ try {
     [ -n "$ROM_VER" ] || ROM_VER="1.2.3"
 
     DATA_VER=""
-    if [ -x "$OS_DATA/openstationd" ]; then
+    if [ -x "$OS_DATA/openstationd" ] && [ -s "$OS_DATA/openstationd" ]; then
       DATA_VER=$(LD_LIBRARY_PATH="$OS_DATA/lib:/vendor/lib64:/system/lib64" "$OS_DATA/openstationd" --version 2>/dev/null | head -n 1 | sed 's/^openstationd[ ]*//' | tr -d ' \r\n')
     fi
 
     NEED_SEED_BIN=0
-    if [ ! -x "$OS_DATA/openstationd" ] || [ ! -s "$OS_DATA/openstationd" ]; then
+    if [ ! -x "$OS_DATA/openstationd" ] || [ ! -s "$OS_DATA/openstationd" ] || [ -z "$DATA_VER" ]; then
+      PREV_VER=""
       if [ -x "$OS_DATA/openstationd.prev" ] && [ -s "$OS_DATA/openstationd.prev" ]; then
+        PREV_VER=$(LD_LIBRARY_PATH="$OS_DATA/lib:/vendor/lib64:/system/lib64" "$OS_DATA/openstationd.prev" --version 2>/dev/null | head -n 1 | sed 's/^openstationd[ ]*//' | tr -d ' \r\n')
+      fi
+      if [ -n "$PREV_VER" ]; then
         cp -f "$OS_DATA/openstationd.prev" "$OS_DATA/openstationd.new"
         chmod 755 "$OS_DATA/openstationd.new"
         mv -f "$OS_DATA/openstationd.new" "$OS_DATA/openstationd"
       else
+        rm -f "$OS_DATA/openstationd.prev" 2>/dev/null || true
         NEED_SEED_BIN=1
       fi
-    elif [ -n "$DATA_VER" ] && ver_gt "$ROM_VER" "$DATA_VER"; then
+    elif ver_gt "$ROM_VER" "$DATA_VER"; then
       NEED_SEED_BIN=1
     fi
 

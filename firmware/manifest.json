@@ -1,46 +1,46 @@
 {
-  "name": "OpenStation Max",
-  "device": "yandexstation_2",
-  "version": "1.6.55",
-  "autonomous": true,
-  "changelog": "Исправлена работа физической кнопки-тумблера Mute на станции (синхронная реакция на положения замыкания/размыкания KEY_MICMUTE DOWN/UP, начальная синхронизация EVIOCGKEY при запуске, экранный индикатор «МИКР: ВЫКЛ/ВКЛ» и 5-кратное нажатие для Bluetooth).",
-  "buildTimeUtc": "2026-12-02T18:45:31Z",
-  "files": {
-    "daemon": {
-      "fileName": "openstationd",
-      "size": 4357200,
-      "sha256": "48c1383563604648bd9399067ea29d49b4636f2d72ac2187ad4828cbc586220d",
-      "url": "https://github.com/Olegu621/OPENSTATION/releases/download/v1.6.55/openstationd"
-    },
-    "bootlogod": {
-      "fileName": "bootlogod",
-      "size": 657728,
-      "sha256": "a79b0aa3be9d9c902d05b9fa71a2931678f7f97a34e8eb9fd94431f2f4fd4e14",
-      "url": "https://github.com/Olegu621/OPENSTATION/releases/download/v1.6.55/bootlogod"
-    },
-    "launcher": {
-      "fileName": "OpenStationLauncher.apk",
-      "size": 30309228,
-      "sha256": "d412580d83bf01df0cb99493288fadc4e2e86483c18f1b3717fd2f6c25efd9ba",
-      "url": "https://github.com/Olegu621/OPENSTATION/releases/download/v1.6.55/OpenStationLauncher.apk"
-    },
-    "ime": {
-      "fileName": "OpenStationIME.apk",
-      "size": 808538,
-      "sha256": "631c074e5ee4c80fd23d081de2504abc99113c655364efe6f12de4813825e433",
-      "url": "https://github.com/Olegu621/OPENSTATION/releases/download/v1.6.55/OpenStationIME.apk"
-    },
-    "bootanimation": {
-      "fileName": "bootanimation.zip",
-      "size": 6708019,
-      "sha256": "3e9035ffae9cfa21aaab9cd413562bfa6980479e304dd0f511f7b8e248e07bdf",
-      "url": "https://github.com/Olegu621/OPENSTATION/releases/download/v1.6.55/bootanimation.zip"
-    },
-    "bootlogo": {
-      "fileName": "logo.img",
-      "size": 2252608,
-      "sha256": "349bfd8074c83e7ddc8ef51bc88b9d3d93a3118871e1442866f1e82f17ffc444",
-      "url": "https://github.com/Olegu621/OPENSTATION/releases/download/v1.6.55/logo.img"
-    }
-  }
+    "name":  "OpenStation Max",
+    "device":  "yandexstation_2",
+    "version":  "1.6.56",
+    "autonomous":  true,
+    "changelog":  "Повышена надёжность OTA-обновления (тайм-аут готовности 90с, проверка реальной версии и хэша лаунчера, откат openstationd при сбое установки лаунчера, неблокирующий старт private DNS, защита от ложного экрана обновления и отображение причины отката).",
+    "buildTimeUtc":  "2026-12-02T21:19:51Z",
+    "files":  {
+                  "daemon":  {
+                                 "fileName":  "openstationd",
+                                 "size":  4368448,
+                                 "sha256":  "9d577a328b298d3a1e95c12e8e0d32e13c78ef494fa07412734baab8815e666a",
+                                 "url":  "https://github.com/Olegu621/OPENSTATION/releases/download/v1.6.56/openstationd"
+                             },
+                  "bootlogod":  {
+                                    "fileName":  "bootlogod",
+                                    "size":  657728,
+                                    "sha256":  "a79b0aa3be9d9c902d05b9fa71a2931678f7f97a34e8eb9fd94431f2f4fd4e14",
+                                    "url":  "https://github.com/Olegu621/OPENSTATION/releases/download/v1.6.56/bootlogod"
+                                },
+                  "launcher":  {
+                                   "fileName":  "OpenStationLauncher.apk",
+                                   "size":  30311472,
+                                   "sha256":  "71ed19331443b60a747c2f8bb2529470aca09dbd90608c7b65aa229d3ec90ba5",
+                                   "url":  "https://github.com/Olegu621/OPENSTATION/releases/download/v1.6.56/OpenStationLauncher.apk"
+                               },
+                  "ime":  {
+                              "fileName":  "OpenStationIME.apk",
+                              "size":  808538,
+                              "sha256":  "631c074e5ee4c80fd23d081de2504abc99113c655364efe6f12de4813825e433",
+                              "url":  "https://github.com/Olegu621/OPENSTATION/releases/download/v1.6.56/OpenStationIME.apk"
+                          },
+                  "bootanimation":  {
+                                        "fileName":  "bootanimation.zip",
+                                        "size":  6708019,
+                                        "sha256":  "3e9035ffae9cfa21aaab9cd413562bfa6980479e304dd0f511f7b8e248e07bdf",
+                                        "url":  "https://github.com/Olegu621/OPENSTATION/releases/download/v1.6.56/bootanimation.zip"
+                                    },
+                  "bootlogo":  {
+                                   "fileName":  "logo.img",
+                                   "size":  2252608,
+                                   "sha256":  "349bfd8074c83e7ddc8ef51bc88b9d3d93a3118871e1442866f1e82f17ffc444",
+                                   "url":  "https://github.com/Olegu621/OPENSTATION/releases/download/v1.6.56/logo.img"
+                               }
+              }
 }

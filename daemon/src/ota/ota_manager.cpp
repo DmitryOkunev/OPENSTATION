@@ -1,5 +1,6 @@
 #include "ota/ota_manager.hpp"
 #include "ota/apk_path.hpp"
+#include "ota/ota_health.hpp"
 #include "net/http_client.hpp"
 #include "system/station_helpers.hpp"
 #include "utils/logger.hpp"
@@ -33,6 +34,7 @@ constexpr const char* kSystemManifestPath = "/system/openstation/firmware_manife
 constexpr const char* kOtaTmpDir = "/data/local/openstation/ota_tmp";
 constexpr const char* kOtaApplyScriptPath = "/data/local/openstation/ota_apply.sh";
 constexpr const char* kPostOtaWizardPath = "/data/local/openstation/post_ota_wizard.ver";
+constexpr const char* kOtaLastErrorPath = "/data/local/openstation/ota_last_error.txt";
 constexpr const char* kPendingApksDir = "/data/local/openstation/pending_apks";
 constexpr const char* kApkRepairRebootMarkerPath = "/data/local/openstation/apk_repair_reboot_tried";
 constexpr const char* kBootAnimSystemPath = "/system/media/bootanimation.zip";
@@ -668,6 +670,11 @@ ApkInstallResult install_apk_with_sig_fallback(const std::string& apk_path,
     };
 
     bool ok = run_shell_capture("/system/bin/pm install --user 0 -r -g -d " + sh_apk, timeout_sec, rc, out);
+    if (!pm_ok(ok, rc, out) && !is_sig_mismatch_error(out)) {
+        rc = -1;
+        out.clear();
+        ok = run_shell_capture("/system/bin/pm install --user 0 -r -d " + sh_apk, timeout_sec, rc, out);
+    }
     if (pm_ok(ok, rc, out)) {
         ensure_user0(pkg_name);
         apply_post_install_pkg_setup(pkg_name);
@@ -683,6 +690,11 @@ ApkInstallResult install_apk_with_sig_fallback(const std::string& apk_path,
         rc = -1;
         out.clear();
         ok = run_shell_capture("/system/bin/pm install --user 0 -g -d " + sh_apk, timeout_sec, rc, out);
+        if (!pm_ok(ok, rc, out) && !is_sig_mismatch_error(out)) {
+            rc = -1;
+            out.clear();
+            ok = run_shell_capture("/system/bin/pm install --user 0 -d " + sh_apk, timeout_sec, rc, out);
+        }
         if (pm_ok(ok, rc, out)) {
             ensure_user0(pkg_name);
             apply_post_install_pkg_setup(pkg_name);
@@ -905,10 +917,24 @@ void OtaManager::start(const std::string& current_version,
         cfg_ = cfg;
         broadcast_cb_ = std::move(broadcast_cb);
         stop_req_.store(false);
-        state_ = "idle";
-        progress_pct_ = 0;
-        progress_text_.clear();
-        error_.clear();
+        std::string raw_last_err;
+        if (read_file_bytes(kOtaLastErrorPath, raw_last_err, 4096)) {
+            last_ota_error_ = openstation::parse_last_ota_error(raw_last_err);
+        } else {
+            last_ota_error_.clear();
+        }
+        if (!last_ota_error_.empty()) {
+            state_ = "error";
+            progress_pct_ = 0;
+            progress_text_ = last_ota_error_;
+            error_ = last_ota_error_;
+            LOGE("OTA", "Recovered OTA rollback error on boot: %s", last_ota_error_.c_str());
+        } else {
+            state_ = "idle";
+            progress_pct_ = 0;
+            progress_text_.clear();
+            error_.clear();
+        }
         refresh_local_hashes_locked();
     }
 
@@ -945,7 +971,7 @@ void OtaManager::start(const std::string& current_version,
         }
         if (!do_auto) return;
         if (op_active_.exchange(true)) return;
-        run_check_sync();
+        run_check_sync(/*auto_startup=*/true);
         op_active_.store(false);
     });
 }
@@ -1111,6 +1137,7 @@ json::Value OtaManager::get_status_json() const {
     o["progressPct"] = Value::make_int(progress_pct_);
     o["progressText"] = Value::make_str(progress_text_);
     o["error"] = Value::make_str(error_);
+    o["lastError"] = Value::make_str(last_ota_error_);
     o["lastCheckEpoch"] = Value::make_int(last_check_epoch_);
     o["localDaemonSha8"] = Value::make_str(local_daemon_sha_.size() >= 8 ? local_daemon_sha_.substr(0, 8) : "");
 
@@ -1273,29 +1300,47 @@ bool OtaManager::fetch_and_parse_manifest(std::string& out_err) {
     std::vector<std::string> changed;
     int cmp = compare_semver(remote_ver, inst_ver);
 
-    // Verify actual on-device IME APK presence/SHA so a missing or partial IME is always flagged for OTA repair
-    bool live_ime_missing_or_mismatch = false;
-    {
-        int irc = -1;
-        std::string ipaths;
-        if (!run_shell_capture("pm path --user 0 com.openstation.ime", 8, irc, ipaths) || irc != 0) {
-            live_ime_missing_or_mismatch = true;
-        } else {
-            const std::string ibase = base_apk_path_from_pm(ipaths);
-            if (ibase.empty() || compute_file_sha256(ibase) != ri.sha256) {
-                live_ime_missing_or_mismatch = true;
-            }
+    // Verify actual on-device Launcher & IME APK presence/SHA so partial or missing APKs are always detected.
+    auto probe_live_pkg_sha = [](const char* pkg, bool& out_missing) -> std::string {
+        int prc = -1;
+        std::string paths;
+        if (!run_shell_capture("pm path --user 0 " + escape_sh_single(pkg), 8, prc, paths) || prc != 0) {
+            out_missing = true;
+            return "";
         }
-    }
+        const std::string base = base_apk_path_from_pm(paths);
+        if (base.empty()) {
+            out_missing = true;
+            return "";
+        }
+        out_missing = false;
+        return OtaManager::compute_file_sha256(base);
+    };
+    bool live_launcher_missing = false;
+    const std::string live_launcher_sha = probe_live_pkg_sha("com.openstation.launcher", live_launcher_missing);
+    const bool live_launcher_missing_or_mismatch =
+        !rl.sha256.empty() && (live_launcher_missing || live_launcher_sha != rl.sha256);
+
+    bool live_ime_missing = false;
+    const std::string live_ime_sha = probe_live_pkg_sha("com.openstation.ime", live_ime_missing);
+    const bool live_ime_missing_or_mismatch =
+        !ri.sha256.empty() && (live_ime_missing || live_ime_sha != ri.sha256);
 
     {
         std::lock_guard<std::mutex> lk(mu_);
+        const std::string eff_launcher_sha =
+            !live_launcher_sha.empty() ? live_launcher_sha
+                                       : (live_launcher_missing ? std::string() : local_launcher_sha_);
+        const std::string eff_ime_sha =
+            !live_ime_sha.empty() ? live_ime_sha
+                                  : (live_ime_missing ? std::string() : local_ime_sha_);
+
         if (local_daemon_sha_ != rd.sha256) changed.push_back("daemon");
-        if (local_launcher_sha_.empty() || local_launcher_sha_ != rl.sha256) {
-            if (!local_launcher_sha_.empty() || cmp > 0) changed.push_back("launcher");
+        if (should_flag_ota_apk_component(live_launcher_missing_or_mismatch, eff_launcher_sha, rl.sha256, cmp)) {
+            changed.push_back("launcher");
         }
-        if (live_ime_missing_or_mismatch || local_ime_sha_.empty() || local_ime_sha_ != ri.sha256) {
-            if (live_ime_missing_or_mismatch || !local_ime_sha_.empty() || cmp > 0) changed.push_back("ime");
+        if (should_flag_ota_apk_component(live_ime_missing_or_mismatch, eff_ime_sha, ri.sha256, cmp)) {
+            changed.push_back("ime");
         }
         if (has_remote_bootanim && cfg_.sync_bootanimation && local_bootanim_sha_ != rb.sha256) {
             changed.push_back("bootanimation");
@@ -1328,43 +1373,71 @@ bool OtaManager::fetch_and_parse_manifest(std::string& out_err) {
         update_available_ = avail;
         last_check_epoch_ = static_cast<int64_t>(std::time(nullptr));
         refresh_local_hashes_locked();
+        if (!live_launcher_sha.empty()) local_launcher_sha_ = live_launcher_sha;
+        else if (live_launcher_missing) local_launcher_sha_.clear();
+        if (!live_ime_sha.empty()) local_ime_sha_ = live_ime_sha;
+        else if (live_ime_missing) local_ime_sha_.clear();
     }
 
     return true;
 }
 
-void OtaManager::run_check_sync() {
+void OtaManager::run_check_sync(bool auto_startup) {
+    bool preserve_boot_err = false;
     {
         std::lock_guard<std::mutex> lk(mu_);
-        state_ = "checking";
-        progress_pct_ = 10;
-        progress_text_ = "Проверка обновлений на GitHub (" + cfg_.repo + "@" + cfg_.branch + ")...";
-        error_.clear();
+        if (!auto_startup) {
+            unlink(kOtaLastErrorPath);
+            last_ota_error_.clear();
+        }
+        preserve_boot_err = auto_startup && !last_ota_error_.empty();
+        if (!preserve_boot_err) {
+            state_ = "checking";
+            progress_pct_ = 10;
+            progress_text_ = "Проверка обновлений на GitHub (" + cfg_.repo + "@" + cfg_.branch + ")...";
+            error_.clear();
+        }
     }
-    emit_status();
+    if (!preserve_boot_err) emit_status();
 
     std::string err;
     if (!fetch_and_parse_manifest(err)) {
         std::lock_guard<std::mutex> lk(mu_);
-        state_ = "error";
-        progress_pct_ = 0;
-        progress_text_ = err;
-        error_ = err;
         last_check_epoch_ = static_cast<int64_t>(std::time(nullptr));
+        if (!preserve_boot_err || last_ota_error_.empty()) {
+            state_ = "error";
+            progress_pct_ = 0;
+            progress_text_ = err;
+            error_ = err;
+        } else {
+            state_ = "error";
+            progress_pct_ = 0;
+            progress_text_ = last_ota_error_;
+            error_ = last_ota_error_;
+        }
         LOGW("OTA", "Manifest check failed: %s", err.c_str());
     } else {
         std::lock_guard<std::mutex> lk(mu_);
-        progress_pct_ = 100;
-        if (update_available_) {
-            state_ = "available";
-            progress_text_ = "Доступна версия v" + latest_version_ + " (" +
-                             std::to_string(changed_components_.size()) + " комп.)";
-            LOGI("OTA", "Update available: v%s (installed v%s, changed=%zu)",
-                 latest_version_.c_str(), installed_version_.c_str(), changed_components_.size());
+        if (preserve_boot_err && !last_ota_error_.empty()) {
+            state_ = "error";
+            progress_pct_ = 0;
+            progress_text_ = last_ota_error_;
+            error_ = last_ota_error_;
+            LOGI("OTA", "Background manifest refreshed (available=%d v%s) while preserving rollback error",
+                 update_available_ ? 1 : 0, latest_version_.c_str());
         } else {
-            state_ = "up_to_date";
-            progress_text_ = "Установлена актуальная версия v" + installed_version_;
-            LOGI("OTA", "Firmware is up to date (v%s)", installed_version_.c_str());
+            progress_pct_ = 100;
+            if (update_available_) {
+                state_ = "available";
+                progress_text_ = "Доступна версия v" + latest_version_ + " (" +
+                                 std::to_string(changed_components_.size()) + " комп.)";
+                LOGI("OTA", "Update available: v%s (installed v%s, changed=%zu)",
+                     latest_version_.c_str(), installed_version_.c_str(), changed_components_.size());
+            } else {
+                state_ = "up_to_date";
+                progress_text_ = "Установлена актуальная версия v" + installed_version_;
+                LOGI("OTA", "Firmware is up to date (v%s)", installed_version_.c_str());
+            }
         }
     }
     emit_status();
@@ -1587,6 +1660,8 @@ void OtaManager::run_install_sync(bool force) {
 
     {
         std::lock_guard<std::mutex> lk(mu_);
+        unlink(kOtaLastErrorPath);
+        last_ota_error_.clear();
         state_ = "checking";
         progress_pct_ = 5;
         progress_text_ = "Получение manifest.json с GitHub...";
@@ -1816,12 +1891,16 @@ void OtaManager::run_install_sync(bool force) {
             return;
         }
         chmod(kLocalManifestPath, 0644);
-        {
-            const std::string wiz_ver = target_ver + "\n";
+        if (openstation::should_show_post_ota_wizard(target_ver, inst_ver)) {
+            const std::string wiz_ver = openstation::normalize_firmware_version(target_ver) + "\n";
             if (!write_file_atomic(kPostOtaWizardPath, wiz_ver.data(), wiz_ver.size(), 0644)) {
                 fail_ota("Не удалось сохранить сведения для приветствия после обновления");
                 return;
             }
+        } else {
+            unlink(kPostOtaWizardPath);
+            LOGW("OTA", "Skipping post_ota_wizard.ver for v%s because running daemon is v%s",
+                 target_ver.c_str(), inst_ver.c_str());
         }
         run_shell_capture("rm -rf /data/local/openstation/ota_tmp && sync", 5, dummy_rc, dummy_out);
 
@@ -1867,10 +1946,13 @@ void OtaManager::run_install_sync(bool force) {
     emit_status();
     std::this_thread::sleep_for(std::chrono::milliseconds(350));
 
+    const std::string norm_target_ver = openstation::normalize_firmware_version(target_ver);
+    const std::string sh_target = escape_sh_single(norm_target_ver);
     std::string script;
     script += "#!/system/bin/sh\n";
     script += "exec >/data/local/openstation/ota.log 2>&1\n";
-    script += "echo " + escape_sh_single("=== OpenStation OTA Apply v" + target_ver + " ===") + "\n";
+    script += "TARGET_VER=" + sh_target + "\n";
+    script += "echo " + escape_sh_single("=== OpenStation OTA Apply v" + norm_target_ver + " ===") + "\n";
     script += "sleep 1\n";
     script += "killall openstationd 2>/dev/null || true\n";
     script += "i=0\n";
@@ -1880,40 +1962,79 @@ void OtaManager::run_install_sync(bool force) {
     script += "  sleep 1\n";
     script += "done\n";
     script += "killall -9 openstationd 2>/dev/null || true\n";
+    script += "sleep 1\n";
     script += "chmod 755 /data/local/openstation/ota_tmp/openstationd || exit 1\n";
-    script += "rm -f /data/local/openstation/openstationd.ready\n";
+    script += "rm -f /data/local/openstation/openstationd.ready /data/local/openstation/ota_last_error.txt\n";
     script += "HAS_PREV=0\n";
     script += "if [ -x /data/local/openstation/openstationd ] && [ -s /data/local/openstation/openstationd ]; then\n";
-    script += "  if cp -f /data/local/openstation/openstationd /data/local/openstation/openstationd.prev && chmod 755 /data/local/openstation/openstationd.prev; then HAS_PREV=1; fi\n";
+    script += "  if cp -f /data/local/openstation/openstationd /data/local/openstation/openstationd.prev.tmp && "
+              "chmod 755 /data/local/openstation/openstationd.prev.tmp && "
+              "mv -f /data/local/openstation/openstationd.prev.tmp /data/local/openstation/openstationd.prev; then "
+              "HAS_PREV=1; fi\n";
     script += "fi\n";
     script += "mv -f /data/local/openstation/ota_tmp/openstationd /data/local/openstation/openstationd || exit 1\n";
+    script += "chmod 755 /data/local/openstation/openstationd\n";
     script += "sync\n";
     script += "export LD_LIBRARY_PATH=/data/local/openstation/lib:/vendor/lib64:/system/lib64\n";
-    script += "/data/local/openstation/openstationd --daemon </dev/null >/data/local/openstation/boot.log 2>&1\n";
-    script += "LAUNCH_OK=0\n";
-    script += "i=0\n";
-    script += "echo 'Waiting up to 60s for openstationd readiness...'\n";
-    script += "while [ $i -lt 60 ]; do\n";
-    script += "  if pidof openstationd >/dev/null 2>&1 && [ -s /data/local/openstation/openstationd.ready ]; then LAUNCH_OK=1; break; fi\n";
-    script += "  i=$((i+1))\n";
-    script += "  sleep 1\n";
-    script += "done\n";
-    script += "if [ \"$LAUNCH_OK\" = 1 ]; then\n";
-    script += "  echo \"openstationd ready in ${i}s\"\n";
-    script += "  sleep 2\n";
-    script += "  pidof openstationd >/dev/null 2>&1 || LAUNCH_OK=0\n";
-    script += "fi\n";
-    script += "if [ \"$LAUNCH_OK\" = 0 ]; then\n";
-    script += "  echo 'New openstationd failed health check within 60s; attempting automatic rollback to openstationd.prev'\n";
+    script += "rollback_daemon() {\n";
+    script += "  reason=\"$1\"\n";
+    script += "  echo \"OTA ROLLBACK: $reason\"\n";
+    script += "  printf '%s\\n' \"$reason\" > /data/local/openstation/ota_last_error.txt\n";
+    script += "  chmod 644 /data/local/openstation/ota_last_error.txt 2>/dev/null || true\n";
     script += "  killall openstationd 2>/dev/null || true\n";
-    script += "  sleep 1\n";
+    script += "  k=0\n";
+    script += "  while [ $k -lt 8 ]; do\n";
+    script += "    pidof openstationd >/dev/null 2>&1 || break\n";
+    script += "    k=$((k+1))\n";
+    script += "    sleep 1\n";
+    script += "  done\n";
     script += "  killall -9 openstationd 2>/dev/null || true\n";
-    script += "  if [ \"$HAS_PREV\" = 1 ] && [ -x /data/local/openstation/openstationd.prev ]; then\n";
+    script += "  sleep 1\n";
+    script += "  rm -f /data/local/openstation/openstationd.ready\n";
+    script += "  if [ \"$HAS_PREV\" = 1 ] && [ -x /data/local/openstation/openstationd.prev ] && [ -s /data/local/openstation/openstationd.prev ]; then\n";
     script += "    mv -f /data/local/openstation/openstationd.prev /data/local/openstation/openstationd\n";
     script += "    chmod 755 /data/local/openstation/openstationd\n";
     script += "    sync\n";
     script += "    /data/local/openstation/openstationd --daemon </dev/null >/data/local/openstation/boot.log 2>&1\n";
     script += "    echo 'Rolled back to openstationd.prev'\n";
+    script += "  else\n";
+    script += "    echo 'No valid openstationd.prev available for rollback'\n";
+    script += "  fi\n";
+    script += "}\n";
+    script += "ready_ver_matches() {\n";
+    script += "  READY_TXT=$(cat /data/local/openstation/openstationd.ready 2>/dev/null || true)\n";
+    script += "  [ -n \"$READY_TXT\" ] || return 1\n";
+    script += "  set -- $READY_TXT\n";
+    script += "  [ \"${2:-}\" = \"$TARGET_VER\" ]\n";
+    script += "}\n";
+    script += "LAUNCH_OK=1\n";
+    script += "NEW_VER_OUT=$(/data/local/openstation/openstationd --version 2>&1 || true)\n";
+    script += "echo \"New openstationd --version: $NEW_VER_OUT\"\n";
+    script += "case \"$NEW_VER_OUT\" in\n";
+    script += "  *\"$TARGET_VER\"*) ;;\n";
+    script += "  *)\n";
+    script += "    LAUNCH_OK=0\n";
+    script += "    rollback_daemon \"Новый openstationd не соответствует v${TARGET_VER}; выполнен откат\"\n";
+    script += "    ;;\n";
+    script += "esac\n";
+    script += "if [ \"$LAUNCH_OK\" = 1 ]; then\n";
+    script += "  /data/local/openstation/openstationd --daemon </dev/null >/data/local/openstation/boot.log 2>&1\n";
+    script += "  LAUNCH_OK=0\n";
+    script += "  i=0\n";
+    script += "  echo 'Waiting up to 90s for openstationd readiness...'\n";
+    script += "  while [ $i -lt 90 ]; do\n";
+    script += "    if pidof openstationd >/dev/null 2>&1 && ready_ver_matches; then LAUNCH_OK=1; break; fi\n";
+    script += "    i=$((i+1))\n";
+    script += "    sleep 1\n";
+    script += "  done\n";
+    script += "  if [ \"$LAUNCH_OK\" = 1 ]; then\n";
+    script += "    echo \"openstationd v${TARGET_VER} ready in ${i}s\"\n";
+    script += "    sleep 2\n";
+    script += "    if ! pidof openstationd >/dev/null 2>&1 || ! ready_ver_matches; then LAUNCH_OK=0; fi\n";
+    script += "  fi\n";
+    script += "  if [ \"$LAUNCH_OK\" = 0 ]; then\n";
+    script += "    tail -n 20 /data/local/openstation/boot.log 2>/dev/null || true\n";
+    script += "    rollback_daemon \"Новый openstationd v${TARGET_VER} не вышел на связь за 90с; выполнен откат\"\n";
     script += "  fi\n";
     script += "fi\n";
     if (need_launcher) {
@@ -1922,53 +2043,92 @@ void OtaManager::run_install_sync(bool force) {
         script += "  PM_OUT=$(/system/bin/pm install --user 0 -r -g -d \"$LAUNCHER_APK\" 2>&1) || true\n";
         script += "  echo \"$PM_OUT\"\n";
         script += "  case \"$PM_OUT\" in\n";
+        script += "    *Success*) ;;\n";
         script += "    *INSTALL_FAILED_UPDATE_INCOMPATIBLE*|*INCONSISTENT_CERTIFICATES*|*\"signatures do not match\"*)\n";
         script += "      /system/bin/pm uninstall com.openstation.launcher 2>&1 || true\n";
         script += "      PM_OUT=$(/system/bin/pm install --user 0 -g -d \"$LAUNCHER_APK\" 2>&1) || true\n";
         script += "      echo \"$PM_OUT\"\n";
+        script += "      case \"$PM_OUT\" in\n";
+        script += "        *Success*) ;;\n";
+        script += "        *)\n";
+        script += "          PM_OUT=$(/system/bin/pm install --user 0 -d \"$LAUNCHER_APK\" 2>&1) || true\n";
+        script += "          echo \"$PM_OUT\"\n";
+        script += "          ;;\n";
+        script += "      esac\n";
+        script += "      ;;\n";
+        script += "    *)\n";
+        script += "      PM_OUT=$(/system/bin/pm install --user 0 -r -d \"$LAUNCHER_APK\" 2>&1) || true\n";
+        script += "      echo \"$PM_OUT\"\n";
+        script += "      case \"$PM_OUT\" in\n";
+        script += "        *Success*) ;;\n";
+        script += "        *)\n";
+        script += "          LAUNCHER_SZ=$(wc -c < \"$LAUNCHER_APK\" 2>/dev/null | tr -d ' \\r\\n')\n";
+        script += "          if [ -n \"$LAUNCHER_SZ\" ] && [ \"$LAUNCHER_SZ\" -gt 0 ] 2>/dev/null; then\n";
+        script += "            PM_OUT=$(/system/bin/pm install --user 0 -r -d -S \"$LAUNCHER_SZ\" < \"$LAUNCHER_APK\" 2>&1) || true\n";
+        script += "            echo \"$PM_OUT\"\n";
+        script += "          fi\n";
+        script += "          ;;\n";
+        script += "      esac\n";
         script += "      ;;\n";
         script += "  esac\n";
-        script += "  case \"$PM_OUT\" in *Success*) ;; *) LAUNCH_OK=0; echo 'Launcher installation did not report success' ;; esac\n";
-        script += "  pm grant com.openstation.launcher android.permission.RECORD_AUDIO 2>/dev/null || true\n";
-        script += "  pm grant com.openstation.launcher android.permission.ACCESS_FINE_LOCATION 2>/dev/null || true\n";
-        script += "  pm grant com.openstation.launcher android.permission.ACCESS_COARSE_LOCATION 2>/dev/null || true\n";
-        script += "  pm grant com.openstation.launcher android.permission.READ_EXTERNAL_STORAGE 2>/dev/null || true\n";
-        script += "  pm grant com.openstation.launcher android.permission.WRITE_EXTERNAL_STORAGE 2>/dev/null || true\n";
-        script += "  appops set com.openstation.launcher RECORD_AUDIO allow 2>/dev/null || true\n";
-        script += "  appops set com.openstation.launcher FINE_LOCATION allow 2>/dev/null || true\n";
-        script += "  appops set com.openstation.launcher COARSE_LOCATION allow 2>/dev/null || true\n";
-        script += "  appops set com.openstation.launcher READ_EXTERNAL_STORAGE allow 2>/dev/null || true\n";
-        script += "  appops set com.openstation.launcher WRITE_EXTERNAL_STORAGE allow 2>/dev/null || true\n";
-        script += "  appops set com.openstation.launcher REQUEST_INSTALL_PACKAGES allow 2>/dev/null || true\n";
-        script += "  appops set com.openstation.launcher SYSTEM_ALERT_WINDOW allow 2>/dev/null || true\n";
-        script += "  settings put secure install_non_market_apps 1 2>/dev/null || true\n";
-        script += "  settings put global install_non_market_apps 1 2>/dev/null || true\n";
-        script += "  cmd package set-home-activity com.openstation.launcher/.MainActivity 2>/dev/null || pm set-home-activity com.openstation.launcher/.MainActivity 2>/dev/null || true\n";
+        script += "  case \"$PM_OUT\" in\n";
+        script += "    *Success*)\n";
+        script += "      /system/bin/pm path --user 0 com.openstation.launcher >/dev/null 2>&1 || "
+                  "/system/bin/cmd package install-existing --user 0 com.openstation.launcher 2>/dev/null || true\n";
+        script += "      pm grant com.openstation.launcher android.permission.RECORD_AUDIO 2>/dev/null || true\n";
+        script += "      pm grant com.openstation.launcher android.permission.ACCESS_FINE_LOCATION 2>/dev/null || true\n";
+        script += "      pm grant com.openstation.launcher android.permission.ACCESS_COARSE_LOCATION 2>/dev/null || true\n";
+        script += "      pm grant com.openstation.launcher android.permission.READ_EXTERNAL_STORAGE 2>/dev/null || true\n";
+        script += "      pm grant com.openstation.launcher android.permission.WRITE_EXTERNAL_STORAGE 2>/dev/null || true\n";
+        script += "      appops set com.openstation.launcher RECORD_AUDIO allow 2>/dev/null || true\n";
+        script += "      appops set com.openstation.launcher FINE_LOCATION allow 2>/dev/null || true\n";
+        script += "      appops set com.openstation.launcher COARSE_LOCATION allow 2>/dev/null || true\n";
+        script += "      appops set com.openstation.launcher READ_EXTERNAL_STORAGE allow 2>/dev/null || true\n";
+        script += "      appops set com.openstation.launcher WRITE_EXTERNAL_STORAGE allow 2>/dev/null || true\n";
+        script += "      appops set com.openstation.launcher REQUEST_INSTALL_PACKAGES allow 2>/dev/null || true\n";
+        script += "      appops set com.openstation.launcher SYSTEM_ALERT_WINDOW allow 2>/dev/null || true\n";
+        script += "      settings put secure install_non_market_apps 1 2>/dev/null || true\n";
+        script += "      settings put global install_non_market_apps 1 2>/dev/null || true\n";
+        script += "      cmd package set-home-activity com.openstation.launcher/.MainActivity 2>/dev/null || pm set-home-activity com.openstation.launcher/.MainActivity 2>/dev/null || true\n";
+        script += "      ;;\n";
+        script += "    *)\n";
+        script += "      LAUNCH_OK=0\n";
+        script += "      echo 'Launcher installation did not report success'\n";
+        script += "      rollback_daemon \"Ошибка установки OpenStationLauncher.apk; выполнен откат openstationd\"\n";
+        script += "      ;;\n";
+        script += "  esac\n";
         script += "fi\n";
     }
+    script += "if [ \"$LAUNCH_OK\" = 1 ]; then\n";
+    script += "  if ! pidof openstationd >/dev/null 2>&1 || ! ready_ver_matches; then\n";
+    script += "    LAUNCH_OK=0\n";
+    script += "    rollback_daemon \"Потеряна связь с openstationd v${TARGET_VER} перед завершением; выполнен откат\"\n";
+    script += "  fi\n";
+    script += "fi\n";
     script += "if [ \"$LAUNCH_OK\" = 1 ]; then\n";
     script += "  mv -f /data/local/openstation/ota_tmp/manifest.json /data/local/openstation/firmware_manifest.json || LAUNCH_OK=0\n";
     script += "  chmod 644 /data/local/openstation/firmware_manifest.json || LAUNCH_OK=0\n";
     script += "fi\n";
     script += "if [ \"$LAUNCH_OK\" = 1 ]; then\n";
-    script += "  printf '%s\\n' " + escape_sh_single(target_ver) + " > " + kPostOtaWizardPath + " || LAUNCH_OK=0\n";
+    script += "  printf '%s\\n' \"$TARGET_VER\" > " + std::string(kPostOtaWizardPath) + " || LAUNCH_OK=0\n";
     script += "  chmod 644 " + std::string(kPostOtaWizardPath) + " 2>/dev/null || true\n";
-    script += "fi\n";
     if (need_ime) {
-        script += "settings put secure show_ime_with_hard_keyboard 1 2>/dev/null || true\n";
-        script += "/system/bin/ime enable com.openstation.ime/.OpenStationImeService 2>/dev/null || true\n";
-        script += "/system/bin/ime set com.openstation.ime/.OpenStationImeService 2>/dev/null || true\n";
+        script += "  settings put secure show_ime_with_hard_keyboard 1 2>/dev/null || true\n";
+        script += "  /system/bin/ime enable com.openstation.ime/.OpenStationImeService 2>/dev/null || true\n";
+        script += "  /system/bin/ime set com.openstation.ime/.OpenStationImeService 2>/dev/null || true\n";
     }
-    if (need_launcher)
-        script += "am start -a android.intent.action.MAIN -c android.intent.category.HOME -n com.openstation.launcher/.MainActivity\n";
+    if (need_launcher) {
+        script += "  am start -a android.intent.action.MAIN -c android.intent.category.HOME -n com.openstation.launcher/.MainActivity 2>/dev/null || true\n";
+    }
+    script += "fi\n";
     script += "if [ \"$LAUNCH_OK\" = 1 ]; then\n";
     script += "  rm -rf /data/local/openstation/ota_tmp\n";
-    script += "  rm -f /data/local/openstation/ota_apply.sh /data/local/openstation/ota_apply.failed.sh /data/local/openstation/openstationd.prev\n";
+    script += "  rm -f /data/local/openstation/ota_apply.sh /data/local/openstation/ota_apply.failed.sh /data/local/openstation/openstationd.prev /data/local/openstation/ota_last_error.txt\n";
     if (reboot_after_apply) {
         script += "  sync && sleep 2 && /system/bin/reboot\n";
     }
     script += "else\n";
-    script += "  echo 'Update incomplete; preserving ota_tmp for inspection and cancelling reboot'\n";
+    script += "  echo 'Update incomplete or rolled back; preserving ota_tmp and ota_last_error.txt for diagnostics'\n";
     script += "  mv -f /data/local/openstation/ota_apply.sh /data/local/openstation/ota_apply.failed.sh 2>/dev/null || true\n";
     script += "fi\n";
     script += "echo \"=== OpenStation OTA Completed ===\"\n";

@@ -1681,8 +1681,9 @@ class SetupWizardActivity : Activity() {
                     StationCapabilities.syncFromDaemonOnce()
                     val fw = root.optString("firmwareVersion", BuildConfig.VERSION_NAME)
                     val miscRepairObj = root.optJSONObject("miscRepair")
-                    val postOtaPending = root.optBoolean("postOtaWizardPending", false)
+                    val postOtaPendingRaw = root.optBoolean("postOtaWizardPending", false)
                     val postOtaVer = root.optString("postOtaWizardVersion", "").trim()
+                    val postOtaPending = OtaUiGuard.shouldLaunchUpdateComplete(postOtaPendingRaw, postOtaVer, fw)
                     val dnsMode = root.optString("privateDnsMode", "")
                     val dnsHost = root.optString("privateDnsHost", "")
                     val ota = root.optJSONObject("ota")
@@ -1713,8 +1714,8 @@ class SetupWizardActivity : Activity() {
                             return@post
                         }
 
-                        if (postOtaVer.isNotEmpty() && postOtaVersion.isEmpty()) {
-                            postOtaVersion = postOtaVer
+                        if (postOtaPending && postOtaVer.isNotEmpty() && postOtaVersion.isEmpty()) {
+                            postOtaVersion = OtaUiGuard.normalizeVersion(postOtaVer)
                         }
                         curIp = localIp
                         curFwVersion = fw

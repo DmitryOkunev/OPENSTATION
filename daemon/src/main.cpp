@@ -24,6 +24,7 @@
 #include "net/spotify_music.hpp"
 #include "net/timezone_db.hpp"
 #include "net/web_tools.hpp"
+#include "ota/ota_health.hpp"
 #include "ota/ota_manager.hpp"
 #include "plugins/dsp_plugin.hpp"
 #include "plugins/plugin_manager.hpp"
@@ -66,7 +67,7 @@
 
 namespace {
 
-constexpr const char* kFirmwareVersion = "1.6.55";
+constexpr const char* kFirmwareVersion = "1.6.56";
 constexpr const char* kPostOtaWizardPath = "/data/local/openstation/post_ota_wizard.ver";
 constexpr const char* kLastBootedFwPath = "/data/local/openstation/.last_booted_fw_ver";
 constexpr const char* kVolumeTargetPath = "/data/local/openstation/volume_target";
@@ -466,7 +467,7 @@ int main(int argc, char** argv) {
         private_dns_mode_cache = std::move(m);
         private_dns_host_cache = std::move(h);
     };
-    refresh_private_dns_cache();
+    std::thread dns_init_thread;
 
     AlsaMixer mixer;
     FramebufferHw leds;
@@ -4321,10 +4322,19 @@ fi
         root["assistant"] = assistant.get_status_json();
         root["startupShownThisBoot"] = Value::make_bool(is_startup_shown_flag());
         {
-            const std::string post_ota_wiz_ver = read_first_line(kPostOtaWizardPath);
+            const std::string raw_post_ota_ver = read_first_line(kPostOtaWizardPath);
+            const bool post_ota_valid =
+                openstation::should_show_post_ota_wizard(raw_post_ota_ver, kFirmwareVersion);
+            if (!raw_post_ota_ver.empty() && !post_ota_valid) {
+                unlink(kPostOtaWizardPath);
+                LOGW("MAIN", "Ignoring and clearing stale post_ota_wizard.ver '%s' (running v%s)",
+                     raw_post_ota_ver.c_str(), kFirmwareVersion);
+            }
+            const std::string post_ota_wiz_ver =
+                post_ota_valid ? openstation::normalize_firmware_version(raw_post_ota_ver) : "";
             root["postOtaWizardVersion"] = Value::make_str(post_ota_wiz_ver);
-            root["postOtaWizardPending"] = Value::make_bool(!post_ota_wiz_ver.empty());
-            if (!post_ota_wiz_ver.empty()) {
+            root["postOtaWizardPending"] = Value::make_bool(post_ota_valid);
+            if (post_ota_valid) {
                 FILE* manifest = fopen("/data/local/openstation/firmware_manifest.json", "rb");
                 if (manifest) {
                     std::string data(65536, '\0');
@@ -4418,9 +4428,7 @@ fi
 
     ::unlink("/data/local/openstation/openstationd.ready");
     MediaReceiverManager media_receivers(g_stop);
-    const bool http_started = http.start(
-        start_cfg.web_port,
-        [&](const HttpRequest& req) -> HttpResponse {
+    auto http_handler = [&](const HttpRequest& req) -> HttpResponse {
             if (req.method == "GET" && req.path == "/api/status") {
                 return HttpResponse::json(build_status_json().dump(-1));
             }
@@ -5190,7 +5198,7 @@ fi
                 return HttpResponse::json(ok ? "{\"ok\":true}" : "{\"ok\":false}", ok ? 200 : 400);
             }
             if (req.method == "POST" && req.path == "/api/assistant/update_announcement") {
-                if (read_first_line(kPostOtaWizardPath).empty())
+                if (!openstation::should_show_post_ota_wizard(read_first_line(kPostOtaWizardPath), kFirmwareVersion))
                     return HttpResponse::json("{\"ok\":false}", 409);
                 json::Value v;
                 if (!json::Parser::parse(req.body, v) || !v.get("text") || !v.get("text")->is_str())
@@ -6227,64 +6235,83 @@ fi
                 return HttpResponse::json(out.dump(-1));
             }
             return HttpResponse::json("{\"error\":\"unknown endpoint\"}", 404);
-        },
-        [&](const std::string& ws_msg) {
-            json::Value v;
-            if (json::Parser::parse(ws_msg, v) && v.get("cmd")) {
-                std::string cmd = v.get("cmd")->as_str();
-                if (cmd == "key" && v.get("action")) {
-                    dispatch_remote_action(v.get("action")->as_str());
-                } else if (cmd == "mouse_move") {
-                    int dx = v.get("dx") ? v.get("dx")->as_int(0) : 0;
-                    int dy = v.get("dy") ? v.get("dy")->as_int(0) : 0;
-                    uinput.send_mouse_move(dx, dy);
-                } else if (cmd == "mouse_click") {
-                    int btn = v.get("button") ? v.get("button")->as_int(0) : 0;
-                    int cnt = v.get("count") ? v.get("count")->as_int(1) : 1;
-                    uinput.send_mouse_click(btn, cnt);
-                } else if (cmd == "mouse_scroll") {
-                    int dy = v.get("dy") ? v.get("dy")->as_int(0) : 0;
-                    uinput.send_mouse_scroll(dy);
-                } else if (cmd == "mute_toggle") {
-                    toggle_mic_mute_state(false);
+        };
+
+    bool http_started = false;
+    for (int http_try = 0; http_try < 20 && !g_stop.load(); ++http_try) {
+        if (http.start(start_cfg.web_port, http_handler, [&](const std::string& ws_msg) {
+                json::Value v;
+                if (json::Parser::parse(ws_msg, v) && v.get("cmd")) {
+                    std::string cmd = v.get("cmd")->as_str();
+                    if (cmd == "key" && v.get("action")) {
+                        dispatch_remote_action(v.get("action")->as_str());
+                    } else if (cmd == "mouse_move") {
+                        int dx = v.get("dx") ? v.get("dx")->as_int(0) : 0;
+                        int dy = v.get("dy") ? v.get("dy")->as_int(0) : 0;
+                        uinput.send_mouse_move(dx, dy);
+                    } else if (cmd == "mouse_click") {
+                        int btn = v.get("button") ? v.get("button")->as_int(0) : 0;
+                        int cnt = v.get("count") ? v.get("count")->as_int(1) : 1;
+                        uinput.send_mouse_click(btn, cnt);
+                    } else if (cmd == "mouse_scroll") {
+                        int dy = v.get("dy") ? v.get("dy")->as_int(0) : 0;
+                        uinput.send_mouse_scroll(dy);
+                    } else if (cmd == "mute_toggle") {
+                        toggle_mic_mute_state(false);
+                    }
                 }
+            })) {
+            http_started = true;
+            break;
+        }
+        if (http_try + 1 < 20 && !g_stop.load()) {
+            LOGW("HttpServer", "Retrying bind(:%d) attempt %d/20...", start_cfg.web_port, http_try + 1);
+            std::this_thread::sleep_for(std::chrono::milliseconds(500));
+        }
+    }
+
+    int exit_code = 0;
+    if (http_started) {
+        const std::string ready_marker =
+            openstation::format_daemon_ready_marker(static_cast<long>(getpid()), kFirmwareVersion);
+        write_text_file_atomic("/data/local/openstation/openstationd.ready", ready_marker);
+        dns_init_thread = std::thread([&]() { refresh_private_dns_cache(); });
+        std::thread([&] {
+            ShellResult pw = run_argv_with_timeout({"/system/bin/dumpsys", "power"}, 4, 4096);
+            if (pw.exit_code == 0 && pw.output.find("mWakefulness=Asleep") != std::string::npos) {
+                {
+                    std::lock_guard<std::mutex> lk(power_mu);
+                    power_tracker.set_explicit_awake(false, steady_ms_now());
+                }
+                leds.set_sleep_mode(true);
+                LOGI("Power", "Initial state sync: display is Asleep");
+            }
+        }).detach();
+
+        {
+            std::lock_guard<std::mutex> lk(cfg_mu);
+            start_cfg = cfg;
+        }
+        ota.start(kFirmwareVersion, start_cfg.ota, [&](const json::Value& st) {
+            const auto* state_value = st.get("state");
+            const auto* percent_value = st.get("progressPct");
+            const std::string state = state_value ? state_value->as_str() : "";
+            const bool updating = state == "downloading" || state == "verifying" ||
+                                  state == "installing" || state == "restarting";
+            leds.set_ota_progress(updating, percent_value ? percent_value->as_int() : 0);
+            if (http.ws_client_count() > 0) {
+                json::Value msg = json::Value::make_obj();
+                msg["type"] = json::Value::make_str("ota");
+                msg["data"] = st;
+                http.broadcast_ws_text(msg.dump(-1));
             }
         });
-
-    if (http_started) {
-        write_text_file_atomic("/data/local/openstation/openstationd.ready",
-                               std::to_string(static_cast<long>(getpid())) + "\n");
+    } else {
+        LOGE("Main", "HttpServer failed to bind port %d after retries; exiting so watchdog/rollback recovers",
+             start_cfg.web_port);
+        g_stop.store(true);
+        exit_code = 1;
     }
-    std::thread([&] {
-        ShellResult pw = run_argv_with_timeout({"/system/bin/dumpsys", "power"}, 4, 4096);
-        if (pw.exit_code == 0 && pw.output.find("mWakefulness=Asleep") != std::string::npos) {
-            {
-                std::lock_guard<std::mutex> lk(power_mu);
-                power_tracker.set_explicit_awake(false, steady_ms_now());
-            }
-            leds.set_sleep_mode(true);
-            LOGI("Power", "Initial state sync: display is Asleep");
-        }
-    }).detach();
-
-    {
-        std::lock_guard<std::mutex> lk(cfg_mu);
-        start_cfg = cfg;
-    }
-    ota.start(kFirmwareVersion, start_cfg.ota, [&](const json::Value& st) {
-        const auto* state_value = st.get("state");
-        const auto* percent_value = st.get("progressPct");
-        const std::string state = state_value ? state_value->as_str() : "";
-        const bool updating = state == "downloading" || state == "verifying" ||
-                              state == "installing" || state == "restarting";
-        leds.set_ota_progress(updating, percent_value ? percent_value->as_int() : 0);
-        if (http.ws_client_count() > 0) {
-            json::Value msg = json::Value::make_obj();
-            msg["type"] = json::Value::make_str("ota");
-            msg["data"] = st;
-            http.broadcast_ws_text(msg.dump(-1));
-        }
-    });
 
     // Non-blocking loopback UDP 8087 receiver for low-overhead visualizer spectrum updates (96-byte float[24] or JSON)
     int spec_udp_fd = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
@@ -6494,6 +6521,8 @@ fi
     ::unlink("/data/local/openstation/openstationd.ready");
     if (spec_udp_fd >= 0) ::close(spec_udp_fd);
     Logger::instance().set_sink(nullptr);
+    http.stop();
+    wyoming.stop();
     inputs.stop();
     startup_ramp_cancel.store(true);
     {
@@ -6503,11 +6532,10 @@ fi
     audio.stop();
     timers.stop();
     assistant.stop();
-    wyoming.stop();
     ota.stop();
     plugins.stop();
     hdmi_route_worker.stop();
-    http.stop();
+    if (dns_init_thread.joinable()) dns_init_thread.join();
     if (plugin_sched_thread.joinable()) plugin_sched_thread.join();
     if (misc_late_thread.joinable()) misc_late_thread.join();
     if (misc_startup_thread.joinable()) misc_startup_thread.join();
@@ -6523,5 +6551,5 @@ fi
     leds.stop();
     uinput.close();
     mixer.close();
-    return 0;
+    return exit_code;
 }

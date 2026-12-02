@@ -159,6 +159,7 @@ if(OPENSTATION_BUILD_TESTS)
         live_turn_policy_test
         local_address_test
         loopback_channels_test
+        ota_health_test
         playback_gap_policy_test
         quick_media_commands_test
         remote_keys_test
