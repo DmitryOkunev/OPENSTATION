@@ -76,6 +76,13 @@ jobs:
             -DOPENSTATION_BUILD_TESTS=OFF
           cmake --build daemon/build-ndk -j"$(nproc)"
 
+      - name: Upload openstationd for hardware testing
+        uses: actions/upload-artifact@v4
+        with:
+          name: openstationd-arm64
+          path: daemon/build-ndk/openstationd
+          if-no-files-found: error
+
   android-apps:
     name: Launcher & IME Gradle checks
     runs-on: ubuntu-latest

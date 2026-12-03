@@ -15,6 +15,9 @@ public:
     explicit SpotifyMusic(const std::atomic<bool>& shutdown);
     HttpResponse handle(const HttpRequest& request);
     void pause_if_playing();
+    bool selected();
+    HttpResponse voice_command(const std::string& action, const std::string& query,
+                               const std::string& kind);
     void set_provider(const std::string& provider);
 
 private:

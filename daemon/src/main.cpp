@@ -3441,6 +3441,28 @@ int main(int argc, char** argv) {
             std::string mood = args.get("mood") ? args.get("mood")->as_str("any") : "any";
             bool open_ui = args.get("open_ui") ? args.get("open_ui")->as_bool(false) : false;
 
+            const auto* provider_arg = args.get("provider");
+            const auto provider = provider_arg ? provider_arg->as_str() : "";
+            if (provider == "spotify" || (provider.empty() && act != "open" && spotify_music.selected())) {
+                const auto* kind = args.get("kind");
+                const auto response = spotify_music.voice_command(act, query, kind ? kind->as_str() : "");
+                json::Parser::parse(std::string(response.body.begin(), response.body.end()), res);
+                const bool ok = response.status == 200;
+                res["ok"] = Value::make_bool(ok);
+                res["source"] = Value::make_str("spotify");
+                res["action"] = Value::make_str(act);
+                const auto* started = res.get("started");
+                if (ok && started && started->as_bool()) {
+                    spotify_music.set_provider("spotify");
+                    send_udp_json(8086, "{\"cmd\":\"music_action\",\"action\":\"PAUSE_ALL\"}");
+                }
+                if (ok && (act == "next" || act == "prev" || act == "previous" ||
+                           act == "pause" || act == "stop")) {
+                    res["stopSession"] = Value::make_bool(true);
+                }
+                return res;
+            }
+
             if (act == "like") {
                 leds.trigger_task_icon("heart", 255, 72, 110, 4800);
             }
