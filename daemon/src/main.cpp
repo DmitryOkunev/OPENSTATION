@@ -68,7 +68,7 @@
 
 namespace {
 
-constexpr const char* kFirmwareVersion = "1.6.57";
+constexpr const char* kFirmwareVersion = "1.6.58";
 constexpr const char* kPostOtaWizardPath = "/data/local/openstation/post_ota_wizard.ver";
 constexpr const char* kLastBootedFwPath = "/data/local/openstation/.last_booted_fw_ver";
 constexpr const char* kVolumeTargetPath = "/data/local/openstation/volume_target";
@@ -486,11 +486,15 @@ int main(int argc, char** argv) {
     PluginManager plugins;
     HttpWsServer http;
 
-    std::atomic<bool> bluetooth_enabled{false};
+    std::atomic<bool> bluetooth_enabled{false};          // A2DP speaker mode enabled/active
+    std::atomic<bool> bluetooth_adapter_enabled{false};  // Physical BT/BLE radio state
     std::atomic<bool> bluetooth_discoverable{false};
+    std::atomic<bool> bluetooth_a2dp_connected{false};
     std::atomic<int64_t> bt_discoverable_until_ms{0};
+    std::mutex bt_meta_mu;
+    std::string bt_a2dp_device;
 
-    auto apply_bluetooth_mode = [&](bool enable, bool discoverable, int duration_sec = 300) {
+    auto apply_bluetooth_mode = [&](bool enable, bool discoverable, int duration_sec = 300, bool full_adapter_off = false) {
         bluetooth_enabled.store(enable);
         bluetooth_discoverable.store(enable && discoverable);
         if (enable && discoverable) {
@@ -500,8 +504,8 @@ int main(int argc, char** argv) {
         }
 
         if (enable) {
-            LOGI("Main", "Enabling Bluetooth (A2DP Sink discoverable=%d, duration=%ds)...", discoverable, duration_sec);
-            spawn_detached({"/system/bin/cmd", "bluetooth_manager", "enable"});
+            bluetooth_adapter_enabled.store(true);
+            LOGI("Main", "Enabling Bluetooth A2DP Sink (discoverable=%d, duration=%ds)...", discoverable, duration_sec);
             spawn_detached({"/system/bin/svc", "bluetooth", "enable"});
             spawn_detached({"/system/bin/settings", "put", "global", "bluetooth_on", "1"});
             if (discoverable) {
@@ -522,15 +526,24 @@ int main(int argc, char** argv) {
             leds.trigger_flash(0, 185, 255, 1100);
             audio.play_bt_chime(discoverable ? "discoverable" : "connected");
         } else {
-            LOGI("Main", "Disabling Bluetooth...");
-            spawn_detached({"/system/bin/cmd", "bluetooth_manager", "disable"});
-            spawn_detached({"/system/bin/svc", "bluetooth", "disable"});
-            spawn_detached({"/system/bin/settings", "put", "global", "bluetooth_on", "0"});
+            bluetooth_a2dp_connected.store(false);
+            {
+                std::lock_guard<std::mutex> lk(bt_meta_mu);
+                bt_a2dp_device.clear();
+            }
             spawn_detached({"/system/bin/settings", "put", "global", "bluetooth_discoverable", "0"});
+            if (full_adapter_off) {
+                LOGI("Main", "Disabling entire Bluetooth adapter on explicit request...");
+                bluetooth_adapter_enabled.store(false);
+                spawn_detached({"/system/bin/svc", "bluetooth", "disable"});
+                spawn_detached({"/system/bin/settings", "put", "global", "bluetooth_on", "0"});
+            } else {
+                LOGI("Main", "Disabling Bluetooth A2DP Sink only (keeping BT/BLE adapter active for remote)...");
+            }
             if (is_udp_port_bound(8086)) {
                 json::Value bcmd = json::Value::make_obj();
                 bcmd["cmd"] = json::Value::make_str("bluetooth");
-                bcmd["action"] = json::Value::make_str("disable");
+                bcmd["action"] = json::Value::make_str(full_adapter_off ? "disable_adapter" : "disable");
                 send_udp_json(8086, bcmd.dump(-1));
             }
             leds.trigger_bluetooth_visual("off", 3500);
@@ -3138,10 +3151,10 @@ int main(int argc, char** argv) {
                 res["stopSession"] = Value::make_bool(true);
                 return res;
             } else if (act == "disable" || act == "off") {
-                apply_bluetooth_mode(false, false, 0);
+                apply_bluetooth_mode(false, false, 0, false);
                 res["ok"] = Value::make_bool(true);
                 res["status"] = Value::make_str("disabled");
-                res["message"] = Value::make_str("Bluetooth выключен.");
+                res["message"] = Value::make_str("Режим Bluetooth-колонки (A2DP) выключен, пульт остаётся подключённым.");
                 res["stopSession"] = Value::make_bool(true);
                 return res;
             } else if (act == "toggle") {
@@ -3149,7 +3162,7 @@ int main(int argc, char** argv) {
                 bool now_on = bluetooth_enabled.load();
                 res["ok"] = Value::make_bool(true);
                 res["status"] = Value::make_str(now_on ? "discoverable" : "disabled");
-                res["message"] = Value::make_str(now_on ? "Bluetooth включён" : "Bluetooth выключен");
+                res["message"] = Value::make_str(now_on ? "Режим Bluetooth-колонки включён" : "Режим Bluetooth-колонки (A2DP) выключен");
                 res["stopSession"] = Value::make_bool(true);
                 return res;
             } else {
@@ -4274,11 +4287,42 @@ fi
                     if (auto* ct = v.get("color_temp"); ct && ct->is_num()) {
                         zigbee.control_device(ieee, "color_temp", ct->as_int());
                     }
+                    if (auto* tt = v.get("temperature"); tt && tt->is_num()) {
+                        zigbee.control_device(ieee, "target_temp", static_cast<int>(tt->as_double() * 10.0 + 0.5));
+                    }
+                    if (auto* mode = v.get("hvac_mode"); mode && mode->is_str()) {
+                        std::string mv = mode->as_str();
+                        int mval = (mv == "off") ? 0 : (mv == "auto" ? 1 : (mv == "cool" ? 3 : 4));
+                        zigbee.control_device(ieee, "hvac_mode", mval);
+                    }
                 } else {
                     if (payload == "ON" || payload == "on") zigbee.control_device(ieee, "on");
                     else if (payload == "OFF" || payload == "off") zigbee.control_device(ieee, "off");
                     else if (payload == "TOGGLE" || payload == "toggle") zigbee.control_device(ieee, "toggle");
+                    else if (payload == "heat" || payload == "auto" || payload == "cool" || payload == "off") {
+                        int mval = (payload == "off") ? 0 : (payload == "auto" ? 1 : (payload == "cool" ? 3 : 4));
+                        zigbee.control_device(ieee, "hvac_mode", mval);
+                    } else {
+                        char* ep = nullptr;
+                        double tv = std::strtod(payload.c_str(), &ep);
+                        if (ep && ep != payload.c_str() && tv >= 5.0 && tv <= 45.0) {
+                            zigbee.control_device(ieee, "target_temp", static_cast<int>(tv * 10.0 + 0.5));
+                        }
+                    }
                 }
+            } else if (topic_suffix.rfind("zigbee/", 0) == 0 && topic_suffix.size() > 16 &&
+                       topic_suffix.rfind("/set_temp") == topic_suffix.size() - 9) {
+                std::string ieee = topic_suffix.substr(7, topic_suffix.size() - 16);
+                char* ep = nullptr;
+                double tv = std::strtod(payload.c_str(), &ep);
+                if (ep && ep != payload.c_str() && tv >= 5.0 && tv <= 45.0) {
+                    zigbee.control_device(ieee, "target_temp", static_cast<int>(tv * 10.0 + 0.5));
+                }
+            } else if (topic_suffix.rfind("zigbee/", 0) == 0 && topic_suffix.size() > 16 &&
+                       topic_suffix.rfind("/set_mode") == topic_suffix.size() - 9) {
+                std::string ieee = topic_suffix.substr(7, topic_suffix.size() - 16);
+                int mval = (payload == "off" || payload == "OFF") ? 0 : ((payload == "auto") ? 1 : 4);
+                zigbee.control_device(ieee, "hvac_mode", mval);
             }
             if (dirty) {
                 cfg.sanitize_and_validate();
@@ -4296,13 +4340,7 @@ fi
         }
     });
 
-    ZigbeeCallbacks zcb;
-    zcb.broadcast_event = [&](const json::Value& evt) {
-        if (http.ws_client_count() > 0) {
-            http.broadcast_ws_text(evt.dump(-1));
-        }
-    };
-    zcb.on_device_updated = [&](const std::string& ieee_hex, const ZigbeeDevice& dev) {
+    auto publish_zigbee_ha = [&](const std::string& ieee_hex, const ZigbeeDevice& dev) {
         if (!mqtt.is_connected()) return;
         std::string base_topic;
         bool disc = false;
@@ -4317,6 +4355,8 @@ fi
         if (dev.has_brightness) st["brightness"] = Value::make_int(std::clamp(dev.brightness_pct * 254 / 100, 0, 254));
         if (dev.has_color_temp) st["color_temp"] = Value::make_int(dev.color_temp_mireds);
         if (dev.has_temp) st["temperature"] = Value::make_num(dev.temperature_c);
+        if (dev.has_target_temp) st["target_temperature"] = Value::make_num(dev.target_temp_c);
+        if (dev.has_hvac_mode) st["hvac_mode"] = Value::make_str(dev.hvac_mode);
         if (dev.has_humidity) st["humidity"] = Value::make_num(dev.humidity_pct);
         if (dev.has_battery) st["battery"] = Value::make_int(dev.battery_pct);
         if (dev.has_contact) st["contact"] = Value::make_bool(dev.contact);
@@ -4327,36 +4367,74 @@ fi
         mqtt.publish(state_topic, st.dump(-1), true);
 
         if (disc) {
-            std::string comp = (dev.category == "light") ? "light"
+            std::string comp = (dev.category == "thermostat" || dev.has_target_temp) ? "climate"
+                             : (dev.category == "light") ? "light"
                              : (dev.category == "switch" || dev.category == "plug") ? "switch"
                              : (dev.category == "motion" || dev.category == "contact") ? "binary_sensor"
                              : "sensor";
             Value cfg_j = Value::make_obj();
             cfg_j["name"] = Value::make_str(dev.name);
             cfg_j["uniq_id"] = Value::make_str("openstation_zb_" + ieee_hex);
-            cfg_j["stat_t"] = Value::make_str(state_topic);
-            if (comp == "light" || comp == "switch") {
-                cfg_j["cmd_t"] = Value::make_str(base_topic + "/zigbee/" + ieee_hex + "/set");
-                cfg_j["val_tpl"] = Value::make_str("{{ value_json.state }}");
-                if (comp == "light") cfg_j["schema"] = Value::make_str("json");
-            } else if (dev.has_temp) {
-                cfg_j["dev_cla"] = Value::make_str("temperature");
-                cfg_j["unit_of_meas"] = Value::make_str("°C");
-                cfg_j["val_tpl"] = Value::make_str("{{ value_json.temperature }}");
-            } else if (dev.has_humidity) {
-                cfg_j["dev_cla"] = Value::make_str("humidity");
-                cfg_j["unit_of_meas"] = Value::make_str("%");
-                cfg_j["val_tpl"] = Value::make_str("{{ value_json.humidity }}");
-            } else if (dev.has_contact) {
-                cfg_j["dev_cla"] = Value::make_str("door");
-                cfg_j["val_tpl"] = Value::make_str("{{ 'OFF' if value_json.contact else 'ON' }}");
-            } else if (dev.has_occupancy) {
-                cfg_j["dev_cla"] = Value::make_str("motion");
-                cfg_j["val_tpl"] = Value::make_str("{{ 'ON' if value_json.occupancy else 'OFF' }}");
+            if (comp == "climate") {
+                cfg_j["mode_stat_t"] = Value::make_str(state_topic);
+                cfg_j["mode_stat_tpl"] = Value::make_str("{{ value_json.hvac_mode | default('heat') }}");
+                cfg_j["mode_cmd_t"] = Value::make_str(base_topic + "/zigbee/" + ieee_hex + "/set_mode");
+                cfg_j["temp_stat_t"] = Value::make_str(state_topic);
+                cfg_j["temp_stat_tpl"] = Value::make_str("{{ value_json.target_temperature | default(22) }}");
+                cfg_j["temp_cmd_t"] = Value::make_str(base_topic + "/zigbee/" + ieee_hex + "/set_temp");
+                cfg_j["curr_temp_t"] = Value::make_str(state_topic);
+                cfg_j["curr_temp_tpl"] = Value::make_str("{{ value_json.temperature }}");
+                cfg_j["min_temp"] = Value::make_num(5.0);
+                cfg_j["max_temp"] = Value::make_num(40.0);
+                cfg_j["temp_step"] = Value::make_num(0.5);
+                Value modes = Value::make_arr();
+                modes.push(Value::make_str("off"));
+                modes.push(Value::make_str("heat"));
+                modes.push(Value::make_str("auto"));
+                cfg_j["modes"] = std::move(modes);
+            } else {
+                cfg_j["stat_t"] = Value::make_str(state_topic);
+                if (comp == "light" || comp == "switch") {
+                    cfg_j["cmd_t"] = Value::make_str(base_topic + "/zigbee/" + ieee_hex + "/set");
+                    cfg_j["val_tpl"] = Value::make_str("{{ value_json.state }}");
+                    if (comp == "light") cfg_j["schema"] = Value::make_str("json");
+                } else if (dev.has_temp) {
+                    cfg_j["dev_cla"] = Value::make_str("temperature");
+                    cfg_j["unit_of_meas"] = Value::make_str("°C");
+                    cfg_j["val_tpl"] = Value::make_str("{{ value_json.temperature }}");
+                } else if (dev.has_humidity) {
+                    cfg_j["dev_cla"] = Value::make_str("humidity");
+                    cfg_j["unit_of_meas"] = Value::make_str("%");
+                    cfg_j["val_tpl"] = Value::make_str("{{ value_json.humidity }}");
+                } else if (dev.has_contact) {
+                    cfg_j["dev_cla"] = Value::make_str("door");
+                    cfg_j["val_tpl"] = Value::make_str("{{ 'OFF' if value_json.contact else 'ON' }}");
+                } else if (dev.has_occupancy) {
+                    cfg_j["dev_cla"] = Value::make_str("motion");
+                    cfg_j["val_tpl"] = Value::make_str("{{ 'ON' if value_json.occupancy else 'OFF' }}");
+                }
             }
             mqtt.publish("homeassistant/" + comp + "/openstation_zb_" + ieee_hex + "/config", cfg_j.dump(-1), true);
+            if (dev.has_battery) {
+                Value bj = Value::make_obj();
+                bj["name"] = Value::make_str(dev.name + " Battery");
+                bj["uniq_id"] = Value::make_str("openstation_zb_" + ieee_hex + "_bat");
+                bj["stat_t"] = Value::make_str(state_topic);
+                bj["dev_cla"] = Value::make_str("battery");
+                bj["unit_of_meas"] = Value::make_str("%");
+                bj["val_tpl"] = Value::make_str("{{ value_json.battery }}");
+                mqtt.publish("homeassistant/sensor/openstation_zb_" + ieee_hex + "_bat/config", bj.dump(-1), true);
+            }
         }
     };
+
+    ZigbeeCallbacks zcb;
+    zcb.broadcast_event = [&](const json::Value& evt) {
+        if (http.ws_client_count() > 0) {
+            http.broadcast_ws_text(evt.dump(-1));
+        }
+    };
+    zcb.on_device_updated = publish_zigbee_ha;
     zigbee.start(start_cfg.zigbee, zcb);
 
     auto build_status_json = [&]() -> json::Value {
@@ -4483,7 +4561,13 @@ fi
 
         Value bt = Value::make_obj();
         bt["enabled"] = Value::make_bool(bluetooth_enabled.load());
+        bt["adapterEnabled"] = Value::make_bool(bluetooth_adapter_enabled.load());
         bt["discoverable"] = Value::make_bool(bluetooth_discoverable.load());
+        bt["a2dpConnected"] = Value::make_bool(bluetooth_a2dp_connected.load());
+        {
+            std::lock_guard<std::mutex> lk(bt_meta_mu);
+            if (!bt_a2dp_device.empty()) bt["a2dpDevice"] = Value::make_str(bt_a2dp_device);
+        }
         bt["discoverableRemainingSec"] = Value::make_int(
             std::max<int64_t>(0, (bt_discoverable_until_ms.load() - steady_ms_now()) / 1000)
         );
@@ -4809,10 +4893,16 @@ fi
                 return HttpResponse::json(resp.dump(-1));
             }
             if (req.method == "POST" && req.path == "/api/bluetooth/disable") {
-                apply_bluetooth_mode(false, false, 0);
+                bool full_off = false;
+                json::Value v;
+                if (json::Parser::parse(req.body, v) && v.is_obj()) {
+                    if (const auto* f = v.get("fullAdapter"); f && f->is_bool()) full_off = f->as_bool();
+                }
+                apply_bluetooth_mode(false, false, 0, full_off);
                 json::Value resp = json::Value::make_obj();
                 resp["ok"] = json::Value::make_bool(true);
                 resp["enabled"] = json::Value::make_bool(false);
+                resp["adapterEnabled"] = json::Value::make_bool(bluetooth_adapter_enabled.load());
                 resp["discoverable"] = json::Value::make_bool(false);
                 return HttpResponse::json(resp.dump(-1));
             }
@@ -4825,8 +4915,19 @@ fi
                 }
                 bool enabled = v.get("enabled")->as_bool();
                 bool discoverable = enabled && v.get("discoverable")->as_bool();
+                bool adapter_on = enabled;
+                if (const auto* ae = v.get("adapterEnabled"); ae && ae->is_bool()) adapter_on = ae->as_bool();
+                bool a2dp_conn = false;
+                if (const auto* ac = v.get("a2dpConnected"); ac && ac->is_bool()) a2dp_conn = ac->as_bool();
+                std::string a2dp_dev = v.get("a2dpDevice") && v.get("a2dpDevice")->is_str() ? v.get("a2dpDevice")->as_str() : "";
                 bluetooth_enabled.store(enabled);
+                bluetooth_adapter_enabled.store(adapter_on);
                 bluetooth_discoverable.store(discoverable);
+                bluetooth_a2dp_connected.store(a2dp_conn);
+                {
+                    std::lock_guard<std::mutex> lk(bt_meta_mu);
+                    bt_a2dp_device = std::move(a2dp_dev);
+                }
                 if (!discoverable) bt_discoverable_until_ms.store(0);
                 return HttpResponse::json("{\"ok\":true}");
             }
@@ -4874,7 +4975,13 @@ fi
                 json::Value bt = json::Value::make_obj();
                 bt["ok"] = json::Value::make_bool(true);
                 bt["enabled"] = json::Value::make_bool(bluetooth_enabled.load());
+                bt["adapterEnabled"] = json::Value::make_bool(bluetooth_adapter_enabled.load());
                 bt["discoverable"] = json::Value::make_bool(bluetooth_discoverable.load());
+                bt["a2dpConnected"] = json::Value::make_bool(bluetooth_a2dp_connected.load());
+                {
+                    std::lock_guard<std::mutex> lk(bt_meta_mu);
+                    if (!bt_a2dp_device.empty()) bt["a2dpDevice"] = json::Value::make_str(bt_a2dp_device);
+                }
                 bt["discoverableRemainingSec"] = json::Value::make_int(
                     std::max<int64_t>(0, (bt_discoverable_until_ms.load() - steady_ms_now()) / 1000)
                 );
@@ -6668,7 +6775,16 @@ fi
                 if (misc_late_thread.joinable()) misc_late_thread.join();
                 misc_late_thread = std::thread([]() { refresh_misc_repair_status(/*allow_power_up=*/true); });
             }
+            static bool zb_ha_synced = false;
             if (mqtt.is_connected()) {
+                if (!zb_ha_synced) {
+                    zb_ha_synced = true;
+                    for (const auto& zd : zigbee.list_devices()) {
+                        if (zd.interviewed || zd.has_temp || zd.has_target_temp || zd.has_on) {
+                            publish_zigbee_ha(openstation::zigbee::ieee_to_hex(zd.ieee), zd);
+                        }
+                    }
+                }
                 DaemonConfig c;
                 {
                     std::lock_guard<std::mutex> lk(cfg_mu);

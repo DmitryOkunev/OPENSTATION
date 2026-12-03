@@ -25,7 +25,7 @@ struct ZigbeeDevice {
     std::string name;
     std::string manufacturer;
     std::string model;
-    std::string category = "unknown"; // light, switch, plug, sensor, contact, motion, button, unknown
+    std::string category = "unknown"; // light, switch, plug, thermostat, sensor, contact, motion, button, unknown
     bool rx_on_when_idle = false;
     bool is_ffd = false;
     bool interviewed = false;
@@ -49,6 +49,10 @@ struct ZigbeeDevice {
     int color_temp_mireds = 370;
     bool has_temp = false;
     double temperature_c = 0.0;
+    bool has_target_temp = false;
+    double target_temp_c = 22.0;
+    bool has_hvac_mode = false;
+    std::string hvac_mode = "heat";
     bool has_humidity = false;
     double humidity_pct = 0.0;
     bool has_pressure = false;
@@ -122,13 +126,16 @@ private:
         std::vector<uint8_t> mac_psdu;
         bool csma_enabled = false;
         int64_t expires_steady_ms = 0;
+        bool is_assoc_rsp = false;
     };
 
     struct QueuedTx {
         std::vector<uint8_t> psdu;
         bool csma_enabled = true;
         uint8_t retries = 2;
+        uint8_t max_csma_backoffs = 4;
         int delay_before_ms = 0;
+        bool urgent = false;
         std::vector<uint8_t> raw_spinel; // if non-empty, sends arbitrary Spinel cmd instead of STREAM_RAW
     };
 
@@ -139,7 +146,12 @@ private:
     bool send_mux_spinel_wait(const std::vector<uint8_t>& spinel,
                               std::vector<uint8_t>& reply_out,
                               int timeout_ms = 700);
-    bool send_raw_mac_frame(const std::vector<uint8_t>& psdu, bool csma = true, uint8_t retries = 2);
+    bool send_raw_mac_frame(const std::vector<uint8_t>& psdu,
+                            bool csma = true,
+                            uint8_t retries = 2,
+                            int delay_before_ms = 0,
+                            bool urgent = false,
+                            uint8_t max_csma_backoffs = 4);
     uint8_t alloc_tid();
 
     void handle_uart_bytes(const uint8_t* data, size_t len);
@@ -155,8 +167,11 @@ private:
                                 const std::vector<uint8_t>& aps_payload,
                                 bool nwk_secure = true,
                                 bool force_indirect = false,
-                                bool include_dst_ext = false);
+                                bool include_dst_ext = false,
+                                int delay_before_ms = 0,
+                                bool include_src_ext = false);
     void send_zdo_request(uint64_t ieee, uint16_t cluster_id, const std::vector<uint8_t>& zdo_body);
+    void send_zdo_response(uint64_t ieee, uint16_t rsp_cluster_id, uint8_t tsn, const std::vector<uint8_t>& zdo_body);
     void send_zcl_frame(ZigbeeDevice& dev,
                         uint8_t dst_ep,
                         uint16_t cluster_id,
@@ -164,8 +179,16 @@ private:
                         uint8_t cmd_id,
                         const std::vector<uint8_t>& cmd_payload);
     void queue_interview_steps(uint64_t ieee);
-    void queue_indirect(uint64_t dst_ieee, uint16_t dst_short, std::vector<uint8_t> psdu, bool csma, int ttl_ms = 12000);
+    void queue_indirect(uint64_t dst_ieee,
+                        uint16_t dst_short,
+                        std::vector<uint8_t> psdu,
+                        bool csma,
+                        int ttl_ms = 12000,
+                        bool is_assoc_rsp = false);
     void flush_indirect_for(uint64_t src_ext, uint16_t src_short);
+    void sync_src_match_locked(uint64_t ieee, uint16_t short_addr, bool urgent_spinel = false);
+    bool has_pending_indirect_ext_locked(uint64_t ieee) const;
+    bool has_pending_indirect_short_locked(uint16_t short_addr) const;
 
     uint16_t allocate_short_addr_locked();
     ZigbeeDevice* find_device_by_short_locked(uint16_t short_addr);
@@ -224,7 +247,11 @@ private:
 
     std::unordered_map<uint64_t, ZigbeeDevice> devices_;
     std::unordered_map<uint64_t, bool> pending_transport_key_;
+    std::unordered_map<uint64_t, bool> src_matched_exts_;
+    std::unordered_map<uint16_t, bool> src_matched_shorts_;
     std::unordered_map<uint64_t, int64_t> last_interview_ms_;
+    int64_t last_beacon_log_ms_ = 0;
+    int64_t last_decrypt_err_log_ms_ = 0;
     std::deque<IndirectTxEntry> indirect_queue_;
     std::deque<QueuedTx> tx_queue_;
     std::mutex tx_mu_;

@@ -1250,7 +1250,7 @@
         if ($("lblHpVol")) $("lblHpVol").textContent = formatTrimLabel(hTrim);
       }
     }
-    if (s.zigbee) applyZigbeeState(s.zigbee);
+    if (d && d.zigbee) applyZigbeeState(d.zigbee);
   }
 
   function sectionForControlId(id) {
@@ -1774,9 +1774,9 @@
       try {
         const res = await api("/api/bluetooth/toggle", "POST");
         if (res.enabled) {
-          showToast(res.discoverable ? "Режим Bluetooth (A2DP) включён, колонка видна для подключения" : "Bluetooth включён");
+          showToast(res.discoverable ? "Режим Bluetooth (A2DP) включён, колонка видна для подключения" : "Bluetooth-колонка (A2DP) включена");
         } else {
-          showToast("Bluetooth выключен");
+          showToast("Bluetooth-колонка (A2DP) отключена · BLE-пульт активен");
         }
       } catch (e) {
         showToast("Ошибка Bluetooth: " + e.message, true);
@@ -3934,18 +3934,53 @@
       if (d.model) parts.push(d.model);
       else parts.push(d.shortAddr || d.ieee);
       if (typeof st.temperature === "number") parts.push(`${st.temperature.toFixed(1)}°C`);
+      if (typeof st.targetTemperature === "number") parts.push(`🎯 ${st.targetTemperature.toFixed(1)}°C`);
+      if (st.hvacMode) parts.push(st.hvacMode === "heat" ? "Нагрев" : (st.hvacMode === "off" ? "Выкл" : st.hvacMode));
       if (typeof st.humidity === "number") parts.push(`${Math.round(st.humidity)}%`);
       if (typeof st.power === "number") parts.push(`${Math.round(st.power)} Вт`);
       if (typeof st.battery === "number") parts.push(`🔋${st.battery}%`);
       if (typeof st.contact === "boolean") parts.push(st.contact ? "Закрыто" : "Открыто");
       if (typeof st.occupancy === "boolean" && st.occupancy) parts.push("Движение");
       if (st.action) parts.push(`Кнопка: ${st.action}`);
-      if (typeof st.on === "boolean" && parts.length <= 1) parts.push(st.on ? "Вкл" : "Выкл");
+      if (typeof st.on === "boolean" && !st.hvacMode && parts.length <= 1) parts.push(st.on ? "Вкл" : "Выкл");
       sub.textContent = parts.join(" · ");
 
       const act = document.createElement("div");
       act.style.cssText = "display:flex;flex-wrap:wrap;gap:6px;align-items:center;";
-      if (typeof st.on === "boolean" || d.category === "light" || d.category === "switch" || d.category === "plug") {
+      if (d.category === "thermostat" || typeof st.targetTemperature === "number") {
+        const curT = typeof st.targetTemperature === "number" ? st.targetTemperature : 22.0;
+        const minus = document.createElement("button");
+        minus.type = "button";
+        minus.className = "btn btn-sm";
+        minus.textContent = "−0.5°";
+        minus.addEventListener("click", () => {
+          const nv = Math.round(Math.max(5.0, curT - 0.5) * 10);
+          api("/api/zigbee/device/control", "POST", { ieee: d.ieee, command: "target_temp", value: nv })
+            .then((r) => { lastZigbeeSig = ""; applyZigbeeState(r); })
+            .catch((e) => showToast("Zigbee: " + e.message, true));
+        });
+        const plus = document.createElement("button");
+        plus.type = "button";
+        plus.className = "btn btn-sm";
+        plus.textContent = "+0.5°";
+        plus.addEventListener("click", () => {
+          const nv = Math.round(Math.min(40.0, curT + 0.5) * 10);
+          api("/api/zigbee/device/control", "POST", { ieee: d.ieee, command: "target_temp", value: nv })
+            .then((r) => { lastZigbeeSig = ""; applyZigbeeState(r); })
+            .catch((e) => showToast("Zigbee: " + e.message, true));
+        });
+        const tg = document.createElement("button");
+        tg.type = "button";
+        const isOff = st.hvacMode === "off" || st.on === false;
+        tg.className = "btn btn-sm " + (!isOff ? "btn-accent" : "");
+        tg.textContent = isOff ? "Включить" : "Выключить";
+        tg.addEventListener("click", () => {
+          api("/api/zigbee/device/control", "POST", { ieee: d.ieee, command: "hvac_mode", value: isOff ? 4 : 0 })
+            .then((r) => { lastZigbeeSig = ""; applyZigbeeState(r); })
+            .catch((e) => showToast("Zigbee: " + e.message, true));
+        });
+        act.append(minus, plus, tg);
+      } else if (typeof st.on === "boolean" || d.category === "light" || d.category === "switch" || d.category === "plug") {
         const tg = document.createElement("button");
         tg.type = "button";
         tg.className = "btn btn-sm " + (st.on ? "btn-accent" : "");

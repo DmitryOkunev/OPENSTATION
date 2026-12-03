@@ -6,8 +6,8 @@
 #>
 [CmdletBinding()]
 param(
-    [string]$Version = "1.6.57",
-    [string]$Changelog = "Умное живое лицо Алисы на мини-экране (стиль Vector/Cozmo с плавными морганиями и прищуром) + субпиксельные визуализаторы и постоянный режим «Лицо Алисы»; полноценный встроенный координатор Zigbee 3.0 (/dev/zigbee_uart) для сопряжения, управления устройствами и интеграции с Алисой и MQTT/Home Assistant.",
+    [string]$Version = "1.6.58",
+    [string]$Changelog = "Исправлена ошибка сохранения «s is not defined» в веб-интерфейсе; исправлен полный вход Zigbee 3.0 и Tuya-устройств (аппаратный SrcMatch Extended/Short INSERT + мгновенный poll TX + BDB Confirm-Key + ZDO/ZCL Time) с поддержкой термостатов и Home Assistant climate; при выключении Bluetooth-колонки отключается только A2DP-профиль, не разрывая связь с BLE-пультом.",
     [switch]$Clean,
     [switch]$RebuildIme
 )

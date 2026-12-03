@@ -172,6 +172,75 @@ int main() {
         assert(lqi == 220);
     }
 
+    // 7. Official Zigbee Annex B.6 AES-MMO & TransportKey key derivation vectors + Spinel Insert/Remove
+    {
+        const uint8_t m1 = 0xC0;
+        const auto h1 = zigbee_aes_mmo_hash(&m1, 1);
+        const std::array<uint8_t, 16> exp1{
+            0xAE,0x3A,0x10,0x2A,0x28,0xD4,0x3E,0xE0,
+            0xD4,0xA0,0x9E,0x22,0x78,0x8B,0x20,0x6C
+        };
+        assert(h1 == exp1);
+
+        const uint8_t tag0 = 0x00;
+        const auto kt = zigbee_hmac_mmo(kDefaultTrustCenterLinkKey, &tag0, 1);
+        const std::array<uint8_t, 16> exp_kt{
+            0x4B,0xAB,0x0F,0x17,0x3E,0x14,0x34,0xA2,
+            0xD5,0x72,0xE1,0xC1,0xEF,0x47,0x87,0x82
+        };
+        assert(kt == exp_kt);
+
+        // Confirm-Key is unencrypted at APS layer (FCF=0x01) under NWK security
+        const uint64_t dev_ieee = 0xA4C1381122D4DD2EULL;
+        const auto confirm = build_aps_verify_key_confirm(7, dev_ieee, kDefaultTrustCenterLinkKey, kDefaultTrustCenterLinkKey, 1);
+        assert(confirm.size() == 13);
+        assert(confirm[0] == 0x01 && confirm[1] == 7 && confirm[2] == 0x10 && confirm[3] == 0x00 && confirm[4] == 0x04);
+        assert(read_le64(confirm.data() + 5) == dev_ieee);
+
+        const uint8_t tag3 = 0x03;
+        const auto hash3 = zigbee_hmac_mmo(kDefaultTrustCenterLinkKey, &tag3, 1);
+        assert(verify_aps_key_hash(kDefaultTrustCenterLinkKey, hash3.data()));
+
+        std::vector<uint8_t> be8;
+        write_be64(be8, dev_ieee);
+        assert(be8[0] == 0xA4 && be8[7] == 0x2E);
+        assert(read_be64(be8.data()) == dev_ieee);
+        const auto ins = build_spinel_prop_insert(5, 0x1305, be8);
+        assert(ins[0] == 0x85 && ins[1] == 0x04 && ins[2] == 0x85 && ins[3] == 0x26);
+        const auto rem = build_spinel_prop_remove(6, 0x1304, {0xC6, 0x53});
+        assert(rem[0] == 0x86 && rem[1] == 0x05 && rem[2] == 0x84 && rem[3] == 0x26);
+    }
+
+    // 8. Zigbee Thermostat (0x0201) & Tuya MCU (0xEF00) ZCL decoding
+    {
+        // ZCL ReportAttributes on 0x0201: LocalTemp=23.50C (2350=0x092E), HeatingSetpoint=25.00C (2500=0x09C4), SystemMode=4(heat)
+        const std::vector<uint8_t> th_zcl{
+            0x18, 0x01, 0x0A,
+            0x00, 0x00, 0x29, 0x2E, 0x09,
+            0x12, 0x00, 0x29, 0xC4, 0x09,
+            0x1C, 0x00, 0x30, 0x04
+        };
+        uint8_t cmd = 0, tsn = 0;
+        bool cspec = false;
+        const auto u1 = decode_zcl_frame(0x0201, 1, th_zcl, cmd, tsn, cspec);
+        assert(!cspec && u1.size() == 3);
+        assert(u1[0].key == "temperature" && std::abs(u1[0].num_val - 23.5) < 0.01);
+        assert(u1[1].key == "target_temp" && std::abs(u1[1].num_val - 25.0) < 0.01);
+        assert(u1[2].key == "hvac_mode" && u1[2].str_val == "heat");
+
+        // Tuya EF00 cmd=0x02 Report DP24=241 (24.1C), DP16=260 (26.0C)
+        const std::vector<uint8_t> tuya_zcl{
+            0x19, 0x05, 0x02,
+            0x00, 0x01,
+            24, 0x02, 0x00, 0x04, 0x00, 0x00, 0x00, 241,
+            16, 0x02, 0x00, 0x04, 0x00, 0x00, 0x01, 0x04
+        };
+        const auto u2 = decode_zcl_frame(0xEF00, 1, tuya_zcl, cmd, tsn, cspec);
+        assert(cspec && u2.size() == 2);
+        assert(u2[0].key == "temperature" && std::abs(u2[0].num_val - 24.1) < 0.01);
+        assert(u2[1].key == "target_temp" && std::abs(u2[1].num_val - 26.0) < 0.01);
+    }
+
     std::printf("ZIGBEE_PROTOCOL_TEST_OK\n");
     return 0;
 }

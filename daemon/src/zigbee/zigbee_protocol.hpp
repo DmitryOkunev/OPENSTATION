@@ -54,6 +54,24 @@ inline void write_le64(std::vector<uint8_t>& out, uint64_t v) {
     for (int i = 0; i < 8; ++i) out.push_back(static_cast<uint8_t>((v >> (i * 8)) & 0xFF));
 }
 
+inline uint64_t read_be64(const uint8_t* p) {
+    uint64_t v = 0;
+    for (int i = 0; i < 8; ++i) v = (v << 8) | static_cast<uint64_t>(p[i]);
+    return v;
+}
+
+inline void write_be64(std::vector<uint8_t>& out, uint64_t v) {
+    for (int i = 7; i >= 0; --i) out.push_back(static_cast<uint8_t>((v >> (i * 8)) & 0xFF));
+}
+
+inline uint64_t byte_swap64(uint64_t v) {
+    uint64_t out = 0;
+    for (int i = 0; i < 8; ++i) {
+        out = (out << 8) | ((v >> (i * 8)) & 0xFF);
+    }
+    return out;
+}
+
 inline std::string ieee_to_hex(uint64_t ieee_le) {
     static const char* kHex = "0123456789abcdef";
     std::string out = "0x";
@@ -297,6 +315,24 @@ inline std::vector<uint8_t> build_spinel_prop_set(uint8_t tid,
                                                   uint32_t prop,
                                                   const std::vector<uint8_t>& val) {
     std::vector<uint8_t> out{static_cast<uint8_t>(0x80 | (tid & 0x0F)), 0x03};
+    pack_u21(out, prop);
+    out.insert(out.end(), val.begin(), val.end());
+    return out;
+}
+
+inline std::vector<uint8_t> build_spinel_prop_insert(uint8_t tid,
+                                                     uint32_t prop,
+                                                     const std::vector<uint8_t>& val) {
+    std::vector<uint8_t> out{static_cast<uint8_t>(0x80 | (tid & 0x0F)), 0x04};
+    pack_u21(out, prop);
+    out.insert(out.end(), val.begin(), val.end());
+    return out;
+}
+
+inline std::vector<uint8_t> build_spinel_prop_remove(uint8_t tid,
+                                                     uint32_t prop,
+                                                     const std::vector<uint8_t>& val) {
+    std::vector<uint8_t> out{static_cast<uint8_t>(0x80 | (tid & 0x0F)), 0x05};
     pack_u21(out, prop);
     out.insert(out.end(), val.begin(), val.end());
     return out;
@@ -923,34 +959,25 @@ inline std::vector<uint8_t> build_aps_transport_network_key(uint8_t aps_counter,
     return hdr;
 }
 
-inline std::vector<uint8_t> build_aps_verify_key_confirm(uint8_t aps_counter,
-                                                         uint64_t src_ieee_le,
-                                                         const std::array<uint8_t, 16>& key_to_confirm,
-                                                         const std::array<uint8_t, 16>& tclk,
-                                                         uint32_t aps_frame_counter) {
-    // APS Confirm Key (0x10)
+inline bool verify_aps_key_hash(const std::array<uint8_t, 16>& key, const uint8_t* expected16) {
+    if (!expected16) return false;
     const uint8_t tag = 0x03;
-    const auto hash = zigbee_hmac_mmo(key_to_confirm, &tag, 1);
-    std::vector<uint8_t> hdr{0x21, aps_counter};
-    const uint8_t wire_sec_ctrl = 0x20; // KeyID=0(Data/LinkKey), ExtNonce=1, SecLevel=0 on wire
-    const uint8_t ccm_sec_ctrl = 0x25;
-    const size_t sec_off = hdr.size();
-    hdr.push_back(ccm_sec_ctrl);
-    write_le32(hdr, aps_frame_counter);
-    write_le64(hdr, src_ieee_le);
+    const auto actual = zigbee_hmac_mmo(key, &tag, 1);
+    return std::memcmp(actual.data(), expected16, 16) == 0;
+}
 
-    std::vector<uint8_t> cmd{0x10, 0x00, 0x04}; // ConfirmKey, status=SUCCESS, keyType=TCLK(4)
-    write_le64(cmd, src_ieee_le);
-    cmd.insert(cmd.end(), hash.begin(), hash.end());
-
-    const auto nonce = make_zigbee_nonce(src_ieee_le, aps_frame_counter, ccm_sec_ctrl);
-    std::vector<uint8_t> cipher;
-    std::array<uint8_t, 4> mic{};
-    zigbee_ccm_encrypt(tclk, nonce, hdr.data(), hdr.size(), cmd.data(), cmd.size(), cipher, mic);
-    hdr[sec_off] = wire_sec_ctrl;
-    hdr.insert(hdr.end(), cipher.begin(), cipher.end());
-    hdr.insert(hdr.end(), mic.begin(), mic.end());
-    return hdr;
+inline std::vector<uint8_t> build_aps_verify_key_confirm(uint8_t aps_counter,
+                                                         uint64_t partner_ieee_le,
+                                                         const std::array<uint8_t, 16>& /*key_to_confirm*/,
+                                                         const std::array<uint8_t, 16>& /*tclk*/,
+                                                         uint32_t /*aps_frame_counter*/,
+                                                         uint8_t status = 0x00,
+                                                         uint8_t key_type = 0x04) {
+    // Zigbee PRO / BDB Confirm-Key (0x10): APS FCF=0x01 (no APS sec, protected by NWK sec)
+    // Body: [Cmd=0x10, Status(1), KeyType(1)=0x04(TCLK), DestinationAddress(8)]
+    std::vector<uint8_t> out{0x01, aps_counter, 0x10, status, key_type};
+    write_le64(out, partner_ieee_le);
+    return out;
 }
 
 // ---------------- ZCL Decoded Event ----------------
@@ -1019,7 +1046,7 @@ inline bool skip_or_read_zcl_value(const uint8_t* p,
         off += 3;
         return true;
     }
-    if (type == 0x0A || type == 0x1A || type == 0x23) { // uint32
+    if (type == 0x0A || type == 0x1A || type == 0x23 || type == 0xE2) { // uint32 / UTC time
         if (off + 4 > len) return false;
         uint_out = read_le32(p + off);
         int_out = static_cast<int64_t>(uint_out);
@@ -1097,6 +1124,65 @@ inline std::vector<ZclAttrUpdate> decode_zcl_frame(uint16_t cluster_id,
             updates.push_back(ZclAttrUpdate{cluster_id, src_ep, "contact", true, false, false, !alarm, 0.0, ""});
             if (tamper) updates.push_back(ZclAttrUpdate{cluster_id, src_ep, "tamper", true, false, false, true, 0.0, ""});
             if (low_bat) updates.push_back(ZclAttrUpdate{cluster_id, src_ep, "battery_low", true, false, false, true, 0.0, ""});
+        } else if (cluster_id == 0xEF00 && (out_cmd_id == 0x01 || out_cmd_id == 0x02 || out_cmd_id == 0x05 || out_cmd_id == 0x06)) {
+            // Tuya MCU protocol: 2-byte seq + repeated [dp_id(1), dp_type(1), len_be(2), val(len)]
+            if (off + 2 <= payload.size()) {
+                off += 2; // seq
+                while (off + 4 <= payload.size()) {
+                    const uint8_t dp_id = payload[off];
+                    const uint8_t dp_type = payload[off + 1];
+                    const uint16_t dp_len = static_cast<uint16_t>((static_cast<uint16_t>(payload[off + 2]) << 8) | payload[off + 3]);
+                    off += 4;
+                    if (off + dp_len > payload.size()) break;
+                    const uint8_t* dp_val = payload.data() + off;
+                    off += dp_len;
+                    auto parse_be32 = [&](int& val_out) -> bool {
+                        if (dp_len == 4) {
+                            uint32_t u = (static_cast<uint32_t>(dp_val[0]) << 24) |
+                                         (static_cast<uint32_t>(dp_val[1]) << 16) |
+                                         (static_cast<uint32_t>(dp_val[2]) << 8) |
+                                         static_cast<uint32_t>(dp_val[3]);
+                            val_out = static_cast<int32_t>(u);
+                            return true;
+                        }
+                        if (dp_len == 2) {
+                            int16_t v = static_cast<int16_t>((static_cast<uint16_t>(dp_val[0]) << 8) | dp_val[1]);
+                            val_out = v;
+                            return true;
+                        }
+                        return false;
+                    };
+                    auto norm_tuya_temp = [](int raw) -> double {
+                        if (raw >= 500 || raw <= -500) return static_cast<double>(raw) / 100.0;
+                        if (raw >= 50 || raw <= -50) return static_cast<double>(raw) / 10.0;
+                        return static_cast<double>(raw);
+                    };
+                    if (dp_type == 1 && dp_len >= 1) { // Bool
+                        const bool b = (dp_val[0] != 0);
+                        if (dp_id == 1) {
+                            updates.push_back({cluster_id, src_ep, "on", true, false, false, b, 0.0, ""});
+                            updates.push_back({cluster_id, src_ep, "hvac_mode", false, false, true, false, 0.0, b ? "heat" : "off"});
+                        }
+                    } else if (dp_type == 2) { // Value (int32 BE)
+                        int raw = 0;
+                        if (parse_be32(raw)) {
+                            if (dp_id == 2 || dp_id == 16 || dp_id == 102) {
+                                updates.push_back({cluster_id, src_ep, "target_temp", false, true, false, false, norm_tuya_temp(raw), ""});
+                            } else if (dp_id == 3 || dp_id == 24 || dp_id == 103) {
+                                updates.push_back({cluster_id, src_ep, "temperature", false, true, false, false, norm_tuya_temp(raw), ""});
+                            } else if ((dp_id == 15 || dp_id == 21 || dp_id == 35) && raw >= 0 && raw <= 100) {
+                                updates.push_back({cluster_id, src_ep, "battery", false, true, false, false, static_cast<double>(raw), ""});
+                            }
+                        }
+                    } else if (dp_type == 4 && dp_len >= 1) { // Enum
+                        const uint8_t ev = dp_val[0];
+                        if (dp_id == 2 || dp_id == 4) {
+                            const char* mode = (ev == 0) ? "auto" : (ev == 1 ? "heat" : "off");
+                            updates.push_back({cluster_id, src_ep, "hvac_mode", false, false, true, false, 0.0, mode});
+                        }
+                    }
+                }
+            }
         }
         return updates;
     }
@@ -1129,6 +1215,19 @@ inline std::vector<ZclAttrUpdate> decode_zcl_frame(uint16_t cluster_id,
         } else if (cluster_id == 0x0008 && attr_id == 0x0000) {
             const double pct = std::clamp(static_cast<double>(uv) * 100.0 / 254.0, 0.0, 100.0);
             updates.push_back({cluster_id, src_ep, "brightness", false, true, false, false, pct, ""});
+        } else if (cluster_id == 0x0201) {
+            if (attr_id == 0x0000 && iv != static_cast<int16_t>(0x8000)) {
+                updates.push_back({cluster_id, src_ep, "temperature", false, true, false, false, static_cast<double>(iv) / 100.0, ""});
+            } else if (attr_id == 0x0012 && iv != static_cast<int16_t>(0x8000)) {
+                updates.push_back({cluster_id, src_ep, "target_temp", false, true, false, false, static_cast<double>(iv) / 100.0, ""});
+            } else if (attr_id == 0x0011 && iv != static_cast<int16_t>(0x8000)) {
+                updates.push_back({cluster_id, src_ep, "cool_setpoint", false, true, false, false, static_cast<double>(iv) / 100.0, ""});
+            } else if (attr_id == 0x001C) {
+                const char* m = (uv == 0) ? "off" : (uv == 1 ? "auto" : (uv == 3 ? "cool" : "heat"));
+                updates.push_back({cluster_id, src_ep, "hvac_mode", false, false, true, false, 0.0, m});
+            } else if (attr_id == 0x0029) {
+                updates.push_back({cluster_id, src_ep, "hvac_running", true, false, false, (uv & 0x03u) != 0, 0.0, ""});
+            }
         } else if (cluster_id == 0x0300 && attr_id == 0x0007) {
             updates.push_back({cluster_id, src_ep, "color_temp", false, true, false, false, static_cast<double>(uv), ""});
         } else if (cluster_id == 0x0400 && attr_id == 0x0000) {
