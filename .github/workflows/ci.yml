@@ -2,7 +2,7 @@ name: OpenStation CI
 
 on:
   push:
-    branches: [ main ]
+    branches: [ main, feat/spotify-voice-control ]
   pull_request:
     branches: [ main ]
   workflow_dispatch:
