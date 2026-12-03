@@ -764,6 +764,8 @@ HttpResponse SpotifyMusic::voice_command(const std::string& action, const std::s
     if (action == "play" || action == "play_my_wave") command_action = "resume";
     if (action == "stop") command_action = "pause";
     if (action == "prev") command_action = "previous";
+    if (tv && (action == "like" || action == "dislike"))
+        return error("Для этой команды выберите трек в каталоге Spotify.", 409);
     if (action == "play_pause" || action == "like" || action == "dislike") {
         Value state;
         const int code = api("/me/player", state);

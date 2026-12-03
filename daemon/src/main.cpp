@@ -3455,7 +3455,8 @@ int main(int argc, char** argv) {
                 const auto* opened = res.get("opened");
                 if (ok && ((started && started->as_bool()) || (opened && opened->as_bool()))) {
                     spotify_music.set_provider("spotify");
-                    send_udp_json(8086, "{\"cmd\":\"music_action\",\"action\":\"PAUSE_ALL\"}");
+                    if (started && started->as_bool())
+                        send_udp_json(8086, "{\"cmd\":\"music_action\",\"action\":\"PAUSE_ALL\"}");
                 }
                 if (ok && (act == "next" || act == "prev" || act == "previous" ||
                            act == "pause" || act == "stop")) {
@@ -4615,7 +4616,11 @@ fi
                     json::Value input;
                     if (json::Parser::parse(req.body, input)) {
                         const auto* action = input.get("action");
-                        if (action && (action->as_str() == "play" || action->as_str() == "resume"))
+                        json::Value result;
+                        json::Parser::parse(std::string(response.body.begin(), response.body.end()), result);
+                        const auto* opened = result.get("opened");
+                        if ((!opened || !opened->as_bool()) && action &&
+                            (action->as_str() == "play" || action->as_str() == "resume"))
                             send_udp_json(8086, "{\"cmd\":\"music_action\",\"action\":\"PAUSE_ALL\"}");
                     }
                 }
