@@ -1,6 +1,7 @@
 #include "net/spotify_music.hpp"
 
 #include "net/http_client.hpp"
+#include "net/spotify_track_match.hpp"
 #include "system/station_helpers.hpp"
 
 #include <algorithm>
@@ -501,7 +502,7 @@ HttpResponse SpotifyMusic::status() {
     return reply(std::move(output));
 }
 
-HttpResponse SpotifyMusic::browse(const Value& input) {
+HttpResponse SpotifyMusic::browse(const Value& input, const SpotifyTrackRequest* requested_track) {
     const auto section = str(input, "section");
     auto kind = str(input, "kind");
     const auto id = str(input, "id");
@@ -546,6 +547,13 @@ HttpResponse SpotifyMusic::browse(const Value& input) {
     for (const auto& entry : field(page, "items").arr_val) {
         const auto& modern = field(entry, "item");
         const auto& item = wrapped_items ? (modern.is_obj() ? modern : field(entry, "track")) : entry;
+        if (requested_track) {
+            std::vector<std::string> artists;
+            for (const auto& artist : field(item, "artists").arr_val) {
+                artists.push_back(str(artist, "name"));
+            }
+            if (!spotify_track_matches(*requested_track, str(item, "name"), artists)) continue;
+        }
         auto row = music_item(item, kind);
         if (!row.is_null()) output["items"].push(std::move(row));
     }
@@ -689,8 +697,10 @@ bool SpotifyMusic::selected() {
     return provider_ == "spotify";
 }
 
-HttpResponse SpotifyMusic::voice_command(const std::string& action, const std::string& query,
-                                         const std::string& kind) {
+HttpResponse SpotifyMusic::voice_command(const Value& args) {
+    const auto action = str(args, "action");
+    const auto query = str(args, "query");
+    const auto kind = str(args, "kind");
     Value input = Value::make_obj();
     if (action == "play_query" || action == "play_liked" || action == "queue_query") {
         const auto uri = query.rfind("spotify:", 0) == 0;
@@ -716,9 +726,12 @@ HttpResponse SpotifyMusic::voice_command(const std::string& action, const std::s
         }
         Value selection = Value::make_obj();
         selection["section"] = Value::make_str(action == "play_liked" ? "saved" : "search");
-        selection["kind"] = Value::make_str(kind.empty() || action == "queue_query" ? "track" : kind);
-        selection["query"] = Value::make_str(query);
-        const auto response = browse(selection);
+        const auto search_kind = kind.empty() || action == "queue_query" ? "track" : kind;
+        selection["kind"] = Value::make_str(search_kind);
+        const SpotifyTrackRequest requested_track{query, str(args, "trackTitle"), str(args, "artist")};
+        const bool match_track = action != "play_liked" && search_kind == "track";
+        selection["query"] = Value::make_str(match_track ? requested_track.search_term() : query);
+        const auto response = browse(selection, match_track ? &requested_track : nullptr);
         if (response.status != 200) return response;
         Value results;
         if (!json::Parser::parse(std::string(response.body.begin(), response.body.end()), results))
@@ -727,7 +740,7 @@ HttpResponse SpotifyMusic::voice_command(const std::string& action, const std::s
         const auto match = std::find_if(items.begin(), items.end(), [](const Value& item) {
             return field(item, "playable").as_bool();
         });
-        if (match == items.end()) return error("В Spotify ничего не найдено.", 404);
+        if (match == items.end()) return error("В Spotify нет совпадения. Уточните название или исполнителя.", 404);
         input = *match;
         input["action"] = Value::make_str(action == "queue_query" ? "queue" : "play");
         if (action != "queue_query" && str(*match, "kind") == "track") {

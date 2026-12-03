@@ -3444,8 +3444,7 @@ int main(int argc, char** argv) {
             const auto* provider_arg = args.get("provider");
             const auto provider = provider_arg ? provider_arg->as_str() : "";
             if (provider == "spotify" || (provider.empty() && act != "open" && spotify_music.selected())) {
-                const auto* kind = args.get("kind");
-                const auto response = spotify_music.voice_command(act, query, kind ? kind->as_str() : "");
+                const auto response = spotify_music.voice_command(args);
                 json::Parser::parse(std::string(response.body.begin(), response.body.end()), res);
                 const bool ok = response.status == 200;
                 res["ok"] = Value::make_bool(ok);

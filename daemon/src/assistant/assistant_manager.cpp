@@ -1071,7 +1071,10 @@ json::Value AssistantManager::build_setup_json(const AssistantConfig& c, bool an
               "Если явно указан Spotify, передавай provider=\"spotify\"; для поиска альбома/плейлиста передавай kind=\"album\"/\"playlist\", иначе kind=\"track\". Чтобы добавить трек в очередь Spotify, используй action=\"queue_query\". Ссылку Spotify передавай в query целиком. "
               "Если явно указан Яндекс или «моя волна», передавай provider=\"yandex\". Без явного сервиса пропускай provider. "
               "Подтверждай воспроизведение только при started=true. При opened=true скажи, что открыла трек в Spotify TV, при ошибке сообщи её.\n"
-              "ВАЖНО для query: пиши запрос строго кириллицей, так как его произнёс пользователь (НИКОГДА не транслитерируй и не переводи русские имена/названия в латиницу — например, пиши «Мэтт Кит», а не «Madakit»); "
+              "Для музыкального поиска восстанавливай оригинальное написание названия и исполнителя, например Get Lucky и Daft Punk. "
+              "Кириллические названия оставляй кириллицей. Убери из query слова запроса вроде «песня», «группы» или «включи». "
+              "Если указана конкретная песня, передай её название в trackTitle и отдельно исполнителя в artist, если он назван. "
+              "Если просят только исполнителя, передай artist, а trackTitle пропусти. "
               "если попросили настроение волны («бодрую/весёлую/спокойную/грустную волну») — action=\"play_my_wave\" с mood. "
               "Для «дальше/следующий» -> next, «назад/предыдущий» -> prev: СТРОГО вызывай music_control МОЛЧА и НИЧЕГО НЕ ПРОИЗНОСИ В ГОЛОС (не говори «включаю следующий трек», «переключаю» или любые другие фразы подтверждения — сразу молча переключай трек!). "
               "Для «лайк/нравится» -> like, «дизлайк/не нравится» -> dislike, "
@@ -1490,7 +1493,9 @@ json::Value AssistantManager::build_setup_json(const AssistantConfig& c, bool an
             {"play_my_wave", "play_query", "queue_query", "play_pause", "play", "pause", "stop", "next", "prev", "like", "dislike", "play_liked", "open"});
         p["provider"] = make_enum_prop("Explicit service; omit to use the selected music service", {"yandex", "spotify"});
         p["kind"] = make_enum_prop("Spotify search result type, defaults to track", {"track", "album", "playlist"});
-        p["query"] = make_prop("STRING", "Search query (track title, artist, album) when action='play_query'");
+        p["query"] = make_prop("STRING", "Catalog search terms in their original spelling or the full Spotify URI");
+        p["trackTitle"] = make_prop("STRING", "Exact requested Spotify track title in its original spelling, e.g. Get Lucky; omit for artist-only requests");
+        p["artist"] = make_prop("STRING", "Spotify artist or band in its original spelling, e.g. Daft Punk");
         p["mood"] = make_enum_prop("Optional My Wave mood when action='play_my_wave'", {"any", "energetic", "fun", "calm", "sad"});
         p["open_ui"] = make_prop("BOOLEAN", "Open full-screen Yandex Music UI on TV (default false)");
         decls.push(make_func_decl(
