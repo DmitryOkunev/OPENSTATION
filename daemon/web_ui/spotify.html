@@ -26,9 +26,11 @@
         <a id="spTrackLink" class="sp-source-link" target="_blank" rel="noopener noreferrer" hidden>Открыть в Spotify <img class="sp-ico" src="/sprites/ext.svg" alt="" aria-hidden="true" /></a>
       </div>
       <div id="spTransport" hidden>
-        <label class="sp-sr-only" for="spSeek">Позиция трека</label>
-        <input id="spSeek" type="range" min="0" max="1" value="0">
-        <div class="sp-timestamps"><span id="spPosition">0:00</span><span id="spDuration">0:00</span></div>
+        <div id="spTimeline">
+          <label class="sp-sr-only" for="spSeek">Позиция трека</label>
+          <input id="spSeek" type="range" min="0" max="1" value="0">
+          <div class="sp-timestamps"><span id="spPosition">0:00</span><span id="spDuration">0:00</span></div>
+        </div>
         <div class="btn-row sp-controls">
           <button type="button" class="btn btn-sm" data-transport="previous" aria-label="Предыдущий трек" title="Предыдущий трек"><img class="sp-ico sp-ico-btn" src="/sprites/prev.svg" alt="" aria-hidden="true" /></button>
           <button type="button" class="btn btn-accent" data-transport="toggle" id="spPlayPause">Пауза</button>
@@ -49,7 +51,13 @@
       <p class="hint sp-notice" id="spNotice" role="status" hidden></p>
       <p class="hint sp-notice" id="spApiStatus" role="status" hidden></p>
       <div id="spAccount" class="sp-account">
-        <div class="sp-connect">
+        <label for="spPlayer">Плеер Spotify</label>
+        <select id="spPlayer">
+          <option value="connect">Spotify Connect</option>
+          <option value="tv">Spotify TV</option>
+        </select>
+        <p id="spTvHint" class="hint" hidden>Войдите в Spotify TV на станции. При запуске трека откроется приложение на телевизоре.</p>
+        <div class="sp-connect" id="spConnect">
           <div><strong>Spotify Connect</strong><p class="hint" id="spReceiverState">Проверяем станцию…</p></div>
           <button class="btn btn-sm" id="spReceiver" type="button" hidden>Включить</button>
         </div>

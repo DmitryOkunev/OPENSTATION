@@ -72,12 +72,14 @@
     return /^https?:\/\//i.test(trimmed) ? trimmed : "";
   }
 
+  let tvPlayer = false;
+
   function renderPlayback(track) {
     if (playing?.id !== track?.id || playing?.positionMs !== track?.positionMs ||
         playing?.playing !== track?.playing) playbackReadAt = Date.now();
     playing = track;
     byId("spTitle").textContent = track?.title || "Музыка на станции";
-    byId("spArtist").textContent = track?.detail || "Выберите трек из каталога или включите музыку через Spotify Connect.";
+    byId("spArtist").textContent = track?.detail || (tvPlayer ? "Выберите трек из каталога Spotify." : "Выберите трек из каталога или включите музыку через Spotify Connect.");
     const coverUrl = safeHttpUrl(track?.cover);
     const image = byId("spCover");
     if (coverUrl && image.getAttribute("src") !== coverUrl) image.src = coverUrl;
@@ -86,7 +88,8 @@
     const link = byId("spTrackLink");
     if (linkUrl) link.href = linkUrl;
     link.hidden = !linkUrl;
-    byId("spTransport").hidden = !track;
+    byId("spTransport").hidden = !track && !tvPlayer;
+    byId("spTimeline").hidden = tvPlayer;
     byId("spSave").hidden = track?.kind !== "track";
     const saveImg = document.createElement("img");
     saveImg.className = "sp-ico sp-ico-btn";
@@ -94,11 +97,16 @@
     saveImg.setAttribute("aria-hidden", "true");
     saveImg.src = lastSavedId && lastSavedId === track?.id ? "/sprites/heart_fill.svg" : "/sprites/heart.svg";
     byId("spSave").replaceChildren(saveImg);
-    byId("spPlayPause").textContent = track?.playing ? "Пауза" : "Играть";
+    byId("spPlayPause").textContent = tvPlayer ? "Играть / пауза" : track?.playing ? "Пауза" : "Играть";
     renderClock();
   }
 
   function renderAccount(status) {
+    const tv = status.player === "tv";
+    tvPlayer = tv;
+    if (!byId("spPlayer").disabled) byId("spPlayer").value = tv ? "tv" : "connect";
+    byId("spConnect").hidden = tv;
+    byId("spTvHint").hidden = !tv;
     redirect = status.redirect || "";
     byId("spRedirect").textContent = redirect;
     if (configured !== !!status.clientConfigured) {
@@ -128,7 +136,7 @@
       }
     }
     if (typeof status.playback?.saved === "boolean") lastSavedId = status.playback.saved ? status.playback.id : "";
-    renderPlayback(status.playback);
+    renderPlayback(tv ? null : status.playback);
   }
 
   function renderReceiver(receiver) {
@@ -323,7 +331,7 @@
     });
   }
   window.spotifyTransport = (verb) => playbackCommand({
-    action: verb === "toggle" ? (playing?.playing ? "pause" : "resume") : verb,
+    action: verb === "toggle" && !tvPlayer ? (playing?.playing ? "pause" : "resume") : verb,
   });
 
   function play(item) {
@@ -364,6 +372,19 @@
     lastSavedId = "";
     await refresh();
   }));
+  byId("spPlayer").addEventListener("change", async (event) => {
+    const select = event.currentTarget;
+    select.disabled = true;
+    notice("");
+    try {
+      await spotify("player", { player: select.value });
+    } catch (error) {
+      notice(error.message);
+    } finally {
+      select.disabled = false;
+      refresh();
+    }
+  });
   byId("spReceiver").addEventListener("click", async () => {
     if (receiverActionPending) return;
     receiverActionPending = true;

@@ -26,6 +26,7 @@ private:
     HttpResponse finish(const std::string& state, const std::string& code);
     HttpResponse status();
     HttpResponse browse(const json::Value& input);
+    HttpResponse tv_command(const json::Value& input);
     HttpResponse command(const json::Value& input);
     int exchange(const std::string& client, const std::string& form, bool refresh);
     int api(const std::string& path, json::Value& output, const char* method = "GET",
@@ -36,6 +37,7 @@ private:
     std::mutex mutex_;
     std::mutex token_refresh_mu_;
     uint64_t auth_epoch_ = 0;
+    std::string player_ = "connect";
     std::string provider_ = "yandex";
     std::string client_;
     std::string refresh_;

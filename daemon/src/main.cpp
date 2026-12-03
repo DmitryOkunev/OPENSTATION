@@ -3452,7 +3452,8 @@ int main(int argc, char** argv) {
                 res["source"] = Value::make_str("spotify");
                 res["action"] = Value::make_str(act);
                 const auto* started = res.get("started");
-                if (ok && started && started->as_bool()) {
+                const auto* opened = res.get("opened");
+                if (ok && ((started && started->as_bool()) || (opened && opened->as_bool()))) {
                     spotify_music.set_provider("spotify");
                     send_udp_json(8086, "{\"cmd\":\"music_action\",\"action\":\"PAUSE_ALL\"}");
                 }
