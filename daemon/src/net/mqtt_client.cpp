@@ -194,6 +194,7 @@ bool MqttClient::connect_broker(const MqttConfig& c) {
     connected_.store(true);
     LOGI("MQTT", "Connected to %s:%d", c.host.c_str(), c.port);
     subscribe_raw(c.base_topic + "/+/set");
+    subscribe_raw(c.base_topic + "/zigbee/+/set");
     if (c.discovery) publish_discovery(c);
     publish_raw(c.base_topic + "/availability", "online", true);
     return true;

@@ -23,7 +23,6 @@ constexpr const char* kSpiSetAnimMode =
 constexpr const char* kSpiPowerSaving =
     "/sys/devices/platform/soc/ffd00000.cbus/ffd15000.spi/spi_master/spi32766/spi32766.0/lp_common/power_saving_mode";
 constexpr const char* kHandoffFlag = "/dev/.openstation_boot_handoff";
-constexpr double kPi = 3.14159265358979323846;
 
 volatile sig_atomic_t g_stop = 0;
 
@@ -371,14 +370,14 @@ int main() {
                         }
                     }
                 } else {
-                    // Stage C: Smooth scrolling "OPENSTATION MAX"
+                    // Stage C: Smooth subpixel scrolling "OPENSTATION MAX" with edge vignette
                     const char* txt = "OPENSTATION MAX";
                     int len = static_cast<int>(std::strlen(txt));
                     int txt_w = len * 6 - 1;
                     int span = txt_w + W;
                     double scroll_t = p - 2.2;
-                    int shift = static_cast<int>(scroll_t * 21.0) % std::max(1, span);
-                    int start_x = W - shift;
+                    double shift = std::fmod(scroll_t * 21.0, static_cast<double>(std::max(1, span)));
+                    double start_x = static_cast<double>(W) - shift;
                     int top_y = (H > 9) ? (H - 9) / 2 : 0;
                     for (int ci = 0; ci < len; ++ci) {
                         const uint8_t* cols = glyph_for(txt[ci]);
@@ -386,12 +385,34 @@ int main() {
                         Rgb lc = lerp_rgb(c_cyan, c_gold, mix * 0.55f);
                         if (ci >= 12) lc = c_gold; // "MAX" in gold
                         for (int cx_i = 0; cx_i < 5; ++cx_i) {
-                            int px = start_x + ci * 6 + cx_i;
-                            if (px < 0 || px >= W) continue;
+                            double fx = start_x + ci * 6 + cx_i;
+                            if (fx <= -1.0 || fx >= W) continue;
+                            int x0 = static_cast<int>(std::floor(fx));
+                            float frac = static_cast<float>(fx - x0);
+                            float w0 = 1.0f - frac;
+                            float w1 = frac;
+                            auto edge_k = [&](int px) {
+                                if (px < 0 || px >= W) return 0.0f;
+                                if (px == 0 || px == W - 1) return 0.55f;
+                                return 1.0f;
+                            };
                             for (int cy_i = 0; cy_i < 7; ++cy_i) {
                                 int py = top_y + cy_i;
                                 if (py >= 0 && py < H && (cols[cx_i] & (1 << cy_i))) {
-                                    set_px(screen, static_cast<uint32_t>(px), static_cast<uint32_t>(py), lc.r, lc.g, lc.b);
+                                    float k0 = w0 * edge_k(x0);
+                                    float k1 = w1 * edge_k(x0 + 1);
+                                    if (k0 > 0.04f) {
+                                        set_px(screen, static_cast<uint32_t>(x0), static_cast<uint32_t>(py),
+                                               static_cast<uint8_t>(std::lround(lc.r * k0)),
+                                               static_cast<uint8_t>(std::lround(lc.g * k0)),
+                                               static_cast<uint8_t>(std::lround(lc.b * k0)));
+                                    }
+                                    if (k1 > 0.04f) {
+                                        set_px(screen, static_cast<uint32_t>(x0 + 1), static_cast<uint32_t>(py),
+                                               static_cast<uint8_t>(std::lround(lc.r * k1)),
+                                               static_cast<uint8_t>(std::lround(lc.g * k1)),
+                                               static_cast<uint8_t>(std::lround(lc.b * k1)));
+                                    }
                                 }
                             }
                         }

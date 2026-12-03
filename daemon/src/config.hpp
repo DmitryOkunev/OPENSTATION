@@ -37,7 +37,7 @@ struct LedRingConfig {
 };
 
 struct LedScreenConfig {
-    std::string mode = "clock";          // off, clock, text, spectrum, snake
+    std::string mode = "clock";          // off, clock, face, text, spectrum, snake
     std::string clock_style = "classic"; // classic, minimal, bold, seconds, binary, neon, retro, matrix
     std::string visualizer_style = "pulse_bars"; // pulse_bars, beat_wave, bass_nova, mirror_meter, spark_burst, vu_plasma, track_title, stock_wave, stock_pads, stock_bricks, stock_fluid
     bool auto_music_visualizer = true;   // smooth auto morph orb + LED screen when music plays
@@ -181,6 +181,12 @@ struct HomeAssistantConfig {
     std::string token; // long-lived access token; never exposed via status JSON
 };
 
+struct ZigbeeConfig {
+    bool enabled = true;
+    int channel = 15;      // IEEE 802.15.4 channel 11..26
+    int tx_power_dbm = 8;  // Radio TX power dBm (-20..20)
+};
+
 struct DaemonConfig {
     std::string path = "/data/local/openstation/config.json";
     int web_port = 8080;
@@ -198,6 +204,7 @@ struct DaemonConfig {
     NetworkConfig network;
     std::vector<AlarmEntry> alarms;
     HomeAssistantConfig home_assistant;
+    ZigbeeConfig zigbee;
 
     json::Value to_json() const;
     void from_json(const json::Value& v);

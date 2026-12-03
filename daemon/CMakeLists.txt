@@ -63,6 +63,7 @@ if(ANDROID)
         src/net/internet_radio.cpp
         src/net/spotify_music.cpp
         src/net/web_tools.cpp
+        src/zigbee/zigbee_manager.cpp
         src/ota/ota_manager.cpp
         src/plugins/plugin_manager.cpp
         src/plugins/dsp_plugin.cpp
@@ -163,6 +164,7 @@ if(OPENSTATION_BUILD_TESTS)
         playback_gap_policy_test
         quick_media_commands_test
         remote_keys_test
+        screen_animation_policy_test
         smart_dns_test
         sntp_packet_test
         timezone_db_test
@@ -178,6 +180,11 @@ if(OPENSTATION_BUILD_TESTS)
         tests/assistant_personality_config_test.cpp
         src/config.cpp
     )
+
+    openstation_add_test(zigbee_protocol_test
+        tests/zigbee_protocol_test.cpp
+    )
+    target_link_libraries(zigbee_protocol_test PRIVATE mbedcrypto m)
 
     if(UNIX AND NOT APPLE)
         openstation_add_test(framebuffer_scroll_test

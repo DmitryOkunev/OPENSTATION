@@ -27,6 +27,14 @@ int main() {
     assert(defaults.led_screen.visualizer_style == "pulse_bars");
 
     {
+        for (const char* mode : {"off", "clock", "face", "text", "spectrum", "snake"}) {
+            DaemonConfig mc;
+            json::Value patch = json::Value::make_obj();
+            patch["ledScreen"]["mode"] = json::Value::make_str(mode);
+            mc.from_json(patch);
+            mc.sanitize_and_validate();
+            assert(mc.led_screen.mode == mode);
+        }
         for (const char* style : {"matrix", "bold", "yandex1", "yandex2", "yandex3"}) {
             DaemonConfig cc;
             json::Value patch = json::Value::make_obj();
@@ -209,5 +217,26 @@ int main() {
         wp_rt.from_json(patch);
         wp_rt.sanitize_and_validate();
         assert(wp_rt.assistant.wake_phrase == "alisa");
+    }
+
+    // Zigbee config defaults, bounds clamping & JSON roundtrip
+    {
+        DaemonConfig zb;
+        assert(zb.zigbee.enabled == true);
+        assert(zb.zigbee.channel == 15);
+        assert(zb.zigbee.tx_power_dbm == 8);
+        json::Value patch = json::Value::make_obj();
+        patch["zigbee"]["enabled"] = json::Value::make_bool(true);
+        patch["zigbee"]["channel"] = json::Value::make_int(25);
+        patch["zigbee"]["txPowerDbm"] = json::Value::make_int(12);
+        zb.from_json(patch);
+        assert(zb.zigbee.channel == 25);
+        assert(zb.zigbee.tx_power_dbm == 12);
+
+        patch["zigbee"]["channel"] = json::Value::make_int(99);
+        patch["zigbee"]["txPowerDbm"] = json::Value::make_int(50);
+        zb.from_json(patch);
+        assert(zb.zigbee.channel == 26);
+        assert(zb.zigbee.tx_power_dbm == 20);
     }
 }

@@ -1,6 +1,7 @@
 #include "hw/framebuffer_pixel.hpp"
 #include "hw/framebuffer_hw.hpp"
 #include "hw/led_ring_policy.hpp"
+#include "hw/screen_animation_policy.hpp"
 #include "utils/logger.hpp"
 
 #include <algorithm>
@@ -1062,7 +1063,6 @@ void FramebufferHw::render_screen(double t_sec, const LedScreenConfig& cfg) {
     last_screen_render_t_ = t_sec;
 
     VoiceVisualState vstate = VoiceVisualState::Idle;
-    double voice_elapsed = 0.0;
     std::array<float, 24> spec{};
     bool osd_active = false;
     int osd_pct = 0;
@@ -1094,9 +1094,6 @@ void FramebufferHw::render_screen(double t_sec, const LedScreenConfig& cfg) {
     {
         std::lock_guard<std::mutex> lk(mu_);
         vstate = voice_state_;
-        if (voice_state_start_.time_since_epoch().count() > 0) {
-            voice_elapsed = std::max(0.0, std::chrono::duration<double>(now - voice_state_start_).count());
-        }
         spec = spectrum_;
         osd_active = now < osd_until_;
         osd_pct = osd_volume_pct_;
@@ -1143,9 +1140,9 @@ void FramebufferHw::render_screen(double t_sec, const LedScreenConfig& cfg) {
     int bri_pct = std::clamp(cfg.brightness, 0, 100);
     int max_bl = std::max(1, fb5_max_bl_);
     int bl = std::clamp((bri_pct * max_bl) / 100, 0, max_bl);
+    double cur_lux = std::max(0.0, last_lux_.load());
     if (cfg.auto_brightness) {
-        double lux = std::max(0.0, last_lux_.load());
-        double norm = std::clamp(std::log10(lux + 1.0) / 2.4, 0.05, 1.0);
+        double norm = std::clamp(std::log10(cur_lux + 1.0) / 2.4, 0.05, 1.0);
         bl = std::clamp(static_cast<int>(norm * max_bl), 1, max_bl);
     }
     const bool asleep = sleep_mode_.load();
@@ -1197,6 +1194,8 @@ void FramebufferHw::render_screen(double t_sec, const LedScreenConfig& cfg) {
         scene_key = "music:" + cfg.visualizer_style;
     } else if (cfg.mode == "clock") {
         scene_key = "clock:" + cfg.clock_style;
+    } else if (cfg.mode == "face") {
+        scene_key = "face";
     } else if (cfg.mode == "spectrum") {
         scene_key = "vis:" + cfg.visualizer_style;
     } else {
@@ -1208,17 +1207,22 @@ void FramebufferHw::render_screen(double t_sec, const LedScreenConfig& cfg) {
             scr_prev_frame_ = scr_curr_frame_;
             scene_trans_start_ = now;
             if (scene_key == "osd" || last_scene_key_ == "osd") {
-                scene_trans_dur_sec_ = 0.16;
-            } else if (scene_key.rfind("voice:", 0) == 0 || last_scene_key_.rfind("voice:", 0) == 0) {
-                scene_trans_dur_sec_ = 0.36;
+                scene_trans_dur_sec_ = 0.14;
+            } else if (scene_key.rfind("voice:", 0) == 0 || last_scene_key_.rfind("voice:", 0) == 0 ||
+                       scene_key == "face" || last_scene_key_ == "face") {
+                scene_trans_dur_sec_ = 0.28;
             } else if (scene_key.rfind("task:", 0) == 0 || last_scene_key_.rfind("task:", 0) == 0) {
-                scene_trans_dur_sec_ = 0.42;
+                scene_trans_dur_sec_ = 0.36;
+            } else if (scene_key == "sleep") {
+                scene_trans_dur_sec_ = 0.58;
             } else {
-                scene_trans_dur_sec_ = 0.48;
+                scene_trans_dur_sec_ = 0.44;
             }
         }
         last_scene_key_ = scene_key;
     }
+
+    smooth_spectrum_step(spec, smoothed_spec_, static_cast<float>(dt_sec));
 
     std::vector<FloatRgb> target(npix, FloatRgb{});
 
@@ -1282,6 +1286,34 @@ void FramebufferHw::render_screen(double t_sec, const LedScreenConfig& cfg) {
         return cursor - start_x;
     };
 
+    auto draw_text_subpixel = [&](const std::string& txt, double start_x, int start_y, Rgb c, bool edge_fade) {
+        auto cps = utf8_to_codepoints(txt);
+        double cursor = start_x;
+        for (uint32_t cp : cps) {
+            const uint8_t* cols = lookup_glyph(cp);
+            for (int cx = 0; cx < 5; ++cx) {
+                const double fx = cursor + cx;
+                if (fx > -1.0 && fx < static_cast<double>(W)) {
+                    const int x0 = static_cast<int>(std::floor(fx));
+                    const float frac = static_cast<float>(fx - x0);
+                    const float w0 = 1.0f - frac;
+                    const float w1 = frac;
+                    const float e0 = edge_fade ? screen_edge_fade_factor(x0, static_cast<int>(W), 1.5f) : 1.0f;
+                    const float e1 = edge_fade ? screen_edge_fade_factor(x0 + 1, static_cast<int>(W), 1.5f) : 1.0f;
+                    const uint8_t col_bits = cols[cx];
+                    for (int cy = 0; cy < 7; ++cy) {
+                        const int py = start_y + cy;
+                        if (py >= 0 && py < static_cast<int>(H) && (col_bits & (1 << cy))) {
+                            if (w0 * e0 > 0.02f) padd(x0, py, c.r * w0 * e0, c.g * w0 * e0, c.b * w0 * e0);
+                            if (w1 * e1 > 0.02f) padd(x0 + 1, py, c.r * w1 * e1, c.g * w1 * e1, c.b * w1 * e1);
+                        }
+                    }
+                }
+            }
+            cursor += 6.0;
+        }
+    };
+
     auto draw_glyph_3x7 = [&](int idx, int dx, int dy, Rgb c) {
         if (idx < 0 || idx >= 12) return;
         for (int cx = 0; cx < 3; ++cx) {
@@ -1303,40 +1335,50 @@ void FramebufferHw::render_screen(double t_sec, const LedScreenConfig& cfg) {
     };
 
     auto render_visualizer = [&](const std::string& vis_style, Rgb base_col) {
+        const auto& s_bands = smoothed_spec_;
         float bass = 0.0f, mid = 0.0f, high = 0.0f, overall = 0.0f;
-        for (int i = 0; i < 5; ++i) bass += spec[i];
+        for (int i = 0; i < 5; ++i) bass += s_bands[i];
         bass /= 5.0f;
-        for (int i = 5; i < 14; ++i) mid += spec[i];
+        for (int i = 5; i < 14; ++i) mid += s_bands[i];
         mid /= 9.0f;
-        for (int i = 14; i < 24; ++i) high += spec[i];
+        for (int i = 14; i < 24; ++i) high += s_bands[i];
         high /= 10.0f;
+        float raw_bass = (spec[0] + spec[1] + spec[2] + spec[3] + spec[4]) / 5.0f;
         overall = std::clamp(bass * 0.45f + mid * 0.35f + high * 0.20f, 0.0f, 1.0f);
-        float bass_flux = std::max(0.0f, bass - prev_bass_energy_);
-        prev_bass_energy_ = prev_bass_energy_ * 0.68f + bass * 0.32f;
+        float bass_flux = std::max(0.0f, raw_bass - prev_bass_energy_);
+        prev_bass_energy_ = prev_bass_energy_ * 0.66f + raw_bass * 0.34f;
 
         static uint32_t s_rng = 0x5A17C0DEu;
         const float dt_f = static_cast<float>(dt_sec);
 
-        // Monochrome, spectrum-driven patterns for the front matrix.
+        // Monochrome, spectrum-driven patterns for the front matrix (smoothed envelope for crisp fluidity).
         if (vis_style == "stock_wave" || vis_style == "stock_pads" ||
             vis_style == "stock_bricks" || vis_style == "stock_fluid") {
             const int width = static_cast<int>(W);
             const int height = static_cast<int>(H);
             auto band = [&](int x) {
                 const size_t i = std::min<size_t>(23, static_cast<size_t>(x) * 24 / std::max(1, width));
-                return std::clamp(spec[i], 0.0f, 1.0f);
+                return std::clamp(s_bands[i], 0.0f, 1.0f);
             };
-            const Rgb white{230, 230, 230};
+            const Rgb white{232, 236, 244};
             if (vis_style == "stock_wave" || vis_style == "stock_fluid") {
+                const float cy = (height - 1) * 0.5f;
                 for (int x = 0; x < width; ++x) {
                     const float smooth = band(std::max(0, x - 1)) * 0.25f + band(x) * 0.5f +
                                          band(std::min(width - 1, x + 1)) * 0.25f;
-                    if (smooth < 0.025f) continue;
-                    const int half = std::clamp(static_cast<int>(std::lround(smooth * (height - 1) * 0.5f)), 0, (height - 1) / 2);
-                    const int center = (height - 1) / 2;
-                    for (int y = std::max(0, center - half); y <= std::min(height - 1, center + half); ++y) {
-                        if (vis_style == "stock_fluid" || y == center - half || y == center + half)
-                            pset(x, y, white);
+                    if (smooth < 0.02f) continue;
+                    const float half_f = smooth * (height - 1) * 0.5f;
+                    if (vis_style == "stock_wave") {
+                        splat_soft(target, static_cast<float>(x), std::max(0.0f, cy - half_f), white, 0.95f);
+                        splat_soft(target, static_cast<float>(x), std::min(static_cast<float>(height - 1), cy + half_f), white, 0.95f);
+                    } else {
+                        const int top_y_f = std::max(0, static_cast<int>(std::floor(cy - half_f)));
+                        const int bot_y_f = std::min(height - 1, static_cast<int>(std::ceil(cy + half_f)));
+                        for (int y = top_y_f; y <= bot_y_f; ++y) {
+                            const float edge_dist = (half_f + 0.5f) - std::fabs(y - cy);
+                            const float k = std::clamp(edge_dist, 0.0f, 1.0f);
+                            if (k > 0.04f) pset(x, y, scale_rgb(white, k));
+                        }
                     }
                 }
             } else {
@@ -1344,12 +1386,17 @@ void FramebufferHw::render_screen(double t_sec, const LedScreenConfig& cfg) {
                 for (int c = 0; c < columns; ++c) {
                     const int x = c * 3;
                     const float level = band(std::min(width - 1, x + 1));
-                    const int rows = std::clamp(static_cast<int>(std::lround(level * height / 3.0f)), 0, (height + 2) / 3);
-                    for (int row = 0; row < rows; ++row) {
+                    const float rows_f = std::clamp(level * height / 3.0f, 0.0f, static_cast<float>((height + 2) / 3));
+                    const int full_rows = static_cast<int>(std::floor(rows_f));
+                    const float top_frac = rows_f - full_rows;
+                    for (int row = 0; row <= full_rows && row * 3 < height; ++row) {
+                        const float rk = (row < full_rows) ? 1.0f : std::clamp(top_frac * 1.4f, 0.0f, 1.0f);
+                        if (rk < 0.08f) continue;
                         const int y = height - 1 - row * 3;
+                        Rgb wc = scale_rgb(white, rk);
                         for (int dx = 0; dx < 2 && x + dx < width; ++dx) {
-                            pset(x + dx, y, white);
-                            if (vis_style == "stock_pads" && y > 0) pset(x + dx, y - 1, white);
+                            pset(x + dx, y, wc);
+                            if (vis_style == "stock_pads" && y > 0) pset(x + dx, y - 1, wc);
                         }
                     }
                 }
@@ -1362,46 +1409,69 @@ void FramebufferHw::render_screen(double t_sec, const LedScreenConfig& cfg) {
                 ? std::string("\xD0\x9C\xD0\xA3\xD0\x97\xD0\xAB\xD0\x9A\xD0\x90")
                 : music_track_txt;
             const int txt_w = measure_text_pixel_width(title);
-            const int text_y = (static_cast<int>(H) >= 9) ? static_cast<int>((H - 7) / 2) : 0;
+            const bool has_eq_strip = (static_cast<int>(H) >= 13);
+            const int text_y = has_eq_strip ? 2 : ((static_cast<int>(H) >= 9) ? static_cast<int>((H - 7) / 2) : 0);
             const float beat_glow = std::clamp(bass * 0.55f + bass_flux * 1.4f, 0.0f, 1.0f);
-            Rgb tc = lerp_rgb(Rgb{90, 224, 255}, Rgb{235, 248, 255}, beat_glow);
-            if (txt_w <= static_cast<int>(W)) {
-                draw_text_col(title, static_cast<int>((W - txt_w) / 2), text_y, tc);
-            } else {
-                const int span = txt_w + static_cast<int>(W);
-                const int px = static_cast<int>(track_scroll_elapsed * 16.0) % std::max(1, span);
-                draw_text_col(title, static_cast<int>(W) - px, text_y, tc);
+            Rgb tc = lerp_rgb(Rgb{95, 226, 255}, Rgb{255, 232, 165}, beat_glow);
+            const double fx = compute_marquee_scroll_x(track_scroll_elapsed, txt_w, static_cast<int>(W), 16.5, false);
+            draw_text_subpixel(title, fx, text_y, tc, txt_w > static_cast<int>(W));
+
+            if (has_eq_strip) {
+                for (int x = 1; x < static_cast<int>(W) - 1; ++x) {
+                    const size_t bi = std::min<size_t>(23, (static_cast<size_t>(x) * 24) / std::max<uint32_t>(1, W));
+                    const float e = std::clamp(s_bands[bi] * 1.25f, 0.0f, 1.0f);
+                    const float h = 0.2f + e * 3.0f;
+                    Rgb bc = lerp_rgb(Rgb{0, 175, 225}, Rgb{232, 198, 134}, e);
+                    for (int r = 0; r < 3; ++r) {
+                        float k = std::clamp(h - r, 0.0f, 1.0f) * (0.28f + overall * 0.72f);
+                        if (k > 0.04f) pset(x, static_cast<int>(H) - 1 - r, scale_rgb(bc, k));
+                    }
+                }
             }
             (void)base_col;
             return;
         }
 
         if (vis_style == "beat_wave") {
-            float decay = std::exp(-dt_f * 6.2f);
+            float decay = std::exp(-dt_f * 5.6f);
             for (size_t i = 0; i < npix; ++i) {
                 scr_trail_buf_[i].r *= decay;
                 scr_trail_buf_[i].g *= decay;
                 scr_trail_buf_[i].b *= decay;
             }
             float cy = (static_cast<float>(H) - 1.0f) * 0.5f;
-            float energy_env = std::clamp(overall * 1.20f + bass_flux * 0.85f, 0.0f, 1.0f);
-            float amp = (static_cast<float>(H) * 0.46f) * energy_env;
+            float energy_env = std::clamp(overall * 1.22f + bass_flux * 0.90f, 0.0f, 1.0f);
+            float amp = (static_cast<float>(H) * 0.45f) * (0.14f + energy_env * 0.86f);
+            float prev_y1 = cy, prev_y2 = cy, prev_y3 = cy;
             for (int x = 0; x < static_cast<int>(W); ++x) {
                 float u = static_cast<float>(x) / std::max(1.0f, static_cast<float>(W - 1));
                 size_t bi1 = std::min<size_t>(23, (static_cast<size_t>(x) * 14) / std::max<uint32_t>(1, W));
                 size_t bi2 = std::min<size_t>(23, 8 + (static_cast<size_t>(x) * 16) / std::max<uint32_t>(1, W));
-                float b1 = std::clamp(spec[bi1] * 1.30f, 0.0f, 1.25f);
-                float b2 = std::clamp(spec[bi2] * 1.30f, 0.0f, 1.25f);
-                float y1 = cy + std::sin(u * 6.283f * 1.4f + static_cast<float>(t_sec * (3.2 + bass * 5.0))) * amp * (0.25f + b1 * 0.90f);
-                float y2 = cy + std::cos(u * 6.283f * 2.1f - static_cast<float>(t_sec * (2.6 + high * 6.0))) * amp * (0.20f + b2 * 0.85f);
-                Rgb c1 = hsv_to_rgb(185.0f + u * 75.0f + bass * 40.0f, 0.92f, std::clamp(0.18f + energy_env * 0.82f, 0.0f, 1.0f));
-                Rgb c2 = hsv_to_rgb(300.0f - u * 65.0f + high * 35.0f, 0.88f, std::clamp(0.15f + b2 * 0.85f, 0.0f, 1.0f));
-                splat_soft(scr_trail_buf_, static_cast<float>(x), y1, c1, std::clamp(0.20f + b1 * 0.95f, 0.10f, 1.0f));
-                splat_soft(scr_trail_buf_, static_cast<float>(x), y2, c2, std::clamp(0.15f + b2 * 0.80f, 0.06f, 0.95f));
+                float b1 = std::clamp(s_bands[bi1] * 1.32f, 0.0f, 1.25f);
+                float b2 = std::clamp(s_bands[bi2] * 1.32f, 0.0f, 1.25f);
+                float y1 = cy + std::sin(u * 6.283f * 1.35f + static_cast<float>(t_sec * (3.1 + bass * 4.8))) * amp * (0.24f + b1 * 0.88f);
+                float y2 = cy + std::cos(u * 6.283f * 2.05f - static_cast<float>(t_sec * (2.5 + high * 5.6))) * amp * (0.20f + b2 * 0.82f);
+                float y3 = cy + std::sin(u * 6.283f * 3.1f + static_cast<float>(t_sec * 4.4)) * amp * (0.14f + mid * 0.65f);
+                Rgb c1 = hsv_to_rgb(185.0f + u * 75.0f + bass * 38.0f, 0.92f, std::clamp(0.22f + energy_env * 0.78f, 0.0f, 1.0f));
+                Rgb c2 = hsv_to_rgb(305.0f - u * 65.0f + high * 35.0f, 0.88f, std::clamp(0.18f + b2 * 0.82f, 0.0f, 1.0f));
+                Rgb c3 = lerp_rgb(Rgb{80, 240, 220}, Rgb{255, 220, 145}, std::clamp(bass_flux * 2.0f + mid, 0.0f, 1.0f));
+                auto draw_seg = [&](float py_prev, float py_cur, Rgb sc, float inten) {
+                    int steps = (x == 0) ? 1 : std::clamp(static_cast<int>(std::ceil(std::fabs(py_cur - py_prev) * 1.4f)), 1, 4);
+                    for (int st = 0; st < steps; ++st) {
+                        float t = (steps == 1) ? 1.0f : static_cast<float>(st + 1) / static_cast<float>(steps);
+                        float sx = (x == 0) ? 0.0f : (static_cast<float>(x - 1) + t);
+                        float sy = (x == 0) ? py_cur : lerp_f(py_prev, py_cur, t);
+                        splat_soft(scr_trail_buf_, sx, sy, sc, inten / static_cast<float>(steps > 1 ? 1.35f : 1.0f));
+                    }
+                };
+                draw_seg(prev_y1, y1, c1, std::clamp(0.24f + b1 * 0.90f, 0.12f, 1.0f));
+                draw_seg(prev_y2, y2, c2, std::clamp(0.18f + b2 * 0.76f, 0.08f, 0.92f));
+                draw_seg(prev_y3, y3, c3, std::clamp(0.10f + mid * 0.55f, 0.04f, 0.65f));
+                prev_y1 = y1; prev_y2 = y2; prev_y3 = y3;
             }
             target = scr_trail_buf_;
         } else if (vis_style == "bass_nova") {
-            float decay = std::exp(-dt_f * 5.2f);
+            float decay = std::exp(-dt_f * 5.0f);
             for (size_t i = 0; i < npix; ++i) {
                 scr_trail_buf_[i].r *= decay;
                 scr_trail_buf_[i].g *= decay;
@@ -1409,35 +1479,35 @@ void FramebufferHw::render_screen(double t_sec, const LedScreenConfig& cfg) {
             }
             const float cx = (static_cast<float>(W) - 1.0f) * 0.5f;
             const float cy = (static_cast<float>(H) - 1.0f) * 0.5f;
-            if ((bass_flux > 0.060f || (bass > 0.56f && (t_sec - vis_last_beat_t_) > 0.25)) &&
+            if ((bass_flux > 0.055f || (bass > 0.54f && (t_sec - vis_last_beat_t_) > 0.24)) &&
                 (t_sec - vis_last_beat_t_) > 0.16) {
                 vis_last_beat_t_ = t_sec;
-                vis_beat_ring_r_ = 0.9f;
+                vis_beat_ring_r_ = 0.8f;
             }
             if (vis_beat_ring_r_ >= 0.0f) {
-                vis_beat_ring_r_ += (16.0f + bass * 16.0f) * dt_f;
+                vis_beat_ring_r_ += (16.5f + bass * 16.0f) * dt_f;
                 if (vis_beat_ring_r_ > 18.0f) vis_beat_ring_r_ = -1.0f;
             }
 
-            const float core_r = 0.7f + bass * 3.5f + bass_flux * 2.5f;
-            const Rgb core_c = lerp_rgb(Rgb{0, 210, 255}, Rgb{255, 95, 190}, std::clamp(bass * 1.15f, 0.0f, 1.0f));
+            const float core_r = 0.9f + bass * 3.6f + bass_flux * 2.6f;
+            const Rgb core_c = lerp_rgb(Rgb{0, 215, 255}, Rgb{255, 95, 195}, std::clamp(bass * 1.15f, 0.0f, 1.0f));
             for (int y = 0; y < static_cast<int>(H); ++y) {
                 for (int x = 0; x < static_cast<int>(W); ++x) {
-                    float dx = (x - cx) * 0.85f;
+                    float dx = (x - cx) * 0.82f;
                     float dy = y - cy;
                     float dist = std::sqrt(dx * dx + dy * dy);
                     size_t idx = static_cast<size_t>(y) * W + static_cast<size_t>(x);
-                    if (dist <= core_r + 1.5f) {
-                        float g = std::exp(-(dist * dist) / std::max(0.35f, core_r * core_r)) * std::clamp(0.14f + overall * 0.95f, 0.05f, 1.0f);
+                    if (dist <= core_r + 1.8f) {
+                        float g = std::exp(-(dist * dist) / std::max(0.38f, core_r * core_r)) * std::clamp(0.18f + overall * 0.92f, 0.08f, 1.0f);
                         scr_trail_buf_[idx].r = std::max(scr_trail_buf_[idx].r, core_c.r * g);
                         scr_trail_buf_[idx].g = std::max(scr_trail_buf_[idx].g, core_c.g * g);
                         scr_trail_buf_[idx].b = std::max(scr_trail_buf_[idx].b, core_c.b * g);
                     }
                     if (vis_beat_ring_r_ >= 0.0f) {
                         float rd = std::fabs(dist - vis_beat_ring_r_);
-                        if (rd < 1.8f) {
-                            float rg = std::exp(-(rd * rd) * 1.45f) * std::clamp(1.05f - vis_beat_ring_r_ / 20.0f, 0.1f, 1.0f);
-                            Rgb rc = hsv_to_rgb(195.0f + vis_beat_ring_r_ * 8.0f, 0.9f, rg);
+                        if (rd < 1.9f) {
+                            float rg = std::exp(-(rd * rd) * 1.35f) * std::clamp(1.05f - vis_beat_ring_r_ / 19.0f, 0.12f, 1.0f);
+                            Rgb rc = hsv_to_rgb(190.0f + vis_beat_ring_r_ * 9.0f, 0.9f, rg);
                             scr_trail_buf_[idx].r = std::max(scr_trail_buf_[idx].r, static_cast<float>(rc.r));
                             scr_trail_buf_[idx].g = std::max(scr_trail_buf_[idx].g, static_cast<float>(rc.g));
                             scr_trail_buf_[idx].b = std::max(scr_trail_buf_[idx].b, static_cast<float>(rc.b));
@@ -1446,18 +1516,22 @@ void FramebufferHw::render_screen(double t_sec, const LedScreenConfig& cfg) {
                 }
             }
             for (int arm = 0; arm < 6; ++arm) {
-                float band = std::clamp(spec[static_cast<size_t>(arm * 4)], 0.0f, 1.0f);
-                if (band < 0.04f) continue;
-                float ang = static_cast<float>(arm) * 1.047197f + static_cast<float>(t_sec * (0.55 + high * 1.6));
-                float len = 1.4f + band * 6.8f;
-                float sx = cx + std::cos(ang) * len * 1.15f;
-                float sy = cy + std::sin(ang) * len * 0.85f;
-                Rgb sc = hsv_to_rgb(165.0f + arm * 32.0f, 0.92f, 1.0f);
-                splat_soft(scr_trail_buf_, sx, sy, sc, std::clamp(0.25f + band * 0.90f, 0.15f, 1.0f));
+                float band = std::clamp(s_bands[static_cast<size_t>(arm * 4)], 0.0f, 1.0f);
+                if (band < 0.03f) continue;
+                float ang = static_cast<float>(arm) * 1.047197f + static_cast<float>(t_sec * (0.62 + high * 1.65));
+                float max_len = 1.6f + band * 7.2f;
+                for (int step = 1; step <= 4; ++step) {
+                    float lk = static_cast<float>(step) / 4.0f;
+                    float len = max_len * lk;
+                    float sx = cx + std::cos(ang) * len * 1.18f;
+                    float sy = cy + std::sin(ang) * len * 0.85f;
+                    Rgb sc = hsv_to_rgb(165.0f + arm * 32.0f + lk * 28.0f, 0.92f, 1.0f);
+                    splat_soft(scr_trail_buf_, sx, sy, sc, lk * std::clamp(0.28f + band * 0.82f, 0.12f, 1.0f));
+                }
             }
             target = scr_trail_buf_;
         } else if (vis_style == "mirror_meter") {
-            float decay = std::exp(-dt_f * 7.2f);
+            float decay = std::exp(-dt_f * 6.8f);
             for (size_t i = 0; i < npix; ++i) {
                 scr_trail_buf_[i].r *= decay;
                 scr_trail_buf_[i].g *= decay;
@@ -1466,25 +1540,52 @@ void FramebufferHw::render_screen(double t_sec, const LedScreenConfig& cfg) {
             const float cy = (static_cast<float>(H) - 1.0f) * 0.5f;
             for (uint32_t x = 0; x < W; ++x) {
                 size_t bi = std::min<size_t>(23, (x * 24) / std::max<uint32_t>(1, W));
-                float lvl = std::clamp(spec[bi] * 1.10f, 0.0f, 1.0f);
-                int half_h = static_cast<int>(std::lround(lvl * (static_cast<float>(H) * 0.5f)));
+                float lvl = std::clamp(s_bands[bi] * 1.15f, 0.0f, 1.0f);
+                float half_f = lvl * (static_cast<float>(H) * 0.5f);
+                if (half_f >= vis_peak_y_[x]) vis_peak_y_[x] = half_f;
+                else vis_peak_y_[x] = std::max(0.0f, vis_peak_y_[x] - 4.2f * dt_f);
+
                 float hue = 15.0f + (static_cast<float>(x) / std::max<uint32_t>(1, W)) * 255.0f;
-                Rgb col_bar = hsv_to_rgb(hue, 0.92f, std::clamp(0.20f + lvl * 0.80f, 0.0f, 1.0f));
-                for (int d = 0; d < half_h; ++d) {
+                Rgb col_bar = hsv_to_rgb(hue, 0.92f, std::clamp(0.24f + lvl * 0.76f, 0.0f, 1.0f));
+                int max_d = static_cast<int>(std::floor(half_f));
+                float top_frac = half_f - max_d;
+                for (int d = 0; d <= max_d; ++d) {
+                    float edge_k = (d < max_d) ? 1.0f : std::clamp(top_frac * 1.3f, 0.0f, 1.0f);
+                    if (edge_k < 0.04f) continue;
+                    Rgb dc = scale_rgb(col_bar, edge_k * (1.0f - (static_cast<float>(d) / std::max(1.0f, half_f)) * 0.25f));
                     int y_up = static_cast<int>(std::floor(cy)) - d;
                     int y_dn = static_cast<int>(std::ceil(cy)) + d;
-                    Rgb dc = scale_rgb(col_bar, 1.0f - (static_cast<float>(d) / std::max(1, half_h)) * 0.25f);
                     if (y_up >= 0) {
                         size_t idx = static_cast<size_t>(y_up) * W + x;
-                        scr_trail_buf_[idx] = {static_cast<float>(dc.r), static_cast<float>(dc.g), static_cast<float>(dc.b)};
+                        scr_trail_buf_[idx].r = std::max(scr_trail_buf_[idx].r, static_cast<float>(dc.r));
+                        scr_trail_buf_[idx].g = std::max(scr_trail_buf_[idx].g, static_cast<float>(dc.g));
+                        scr_trail_buf_[idx].b = std::max(scr_trail_buf_[idx].b, static_cast<float>(dc.b));
                     }
                     if (y_dn < static_cast<int>(H)) {
                         size_t idx = static_cast<size_t>(y_dn) * W + x;
-                        scr_trail_buf_[idx] = {static_cast<float>(dc.r), static_cast<float>(dc.g), static_cast<float>(dc.b)};
+                        scr_trail_buf_[idx].r = std::max(scr_trail_buf_[idx].r, static_cast<float>(dc.r));
+                        scr_trail_buf_[idx].g = std::max(scr_trail_buf_[idx].g, static_cast<float>(dc.g));
+                        scr_trail_buf_[idx].b = std::max(scr_trail_buf_[idx].b, static_cast<float>(dc.b));
+                    }
+                }
+                if (vis_peak_y_[x] > 0.6f) {
+                    int pu = static_cast<int>(std::floor(cy - vis_peak_y_[x]));
+                    int pd = static_cast<int>(std::ceil(cy + vis_peak_y_[x]));
+                    if (pu >= 0 && pu < static_cast<int>(H)) {
+                        size_t idx = static_cast<size_t>(pu) * W + x;
+                        scr_trail_buf_[idx].r = std::max(scr_trail_buf_[idx].r, 240.0f);
+                        scr_trail_buf_[idx].g = std::max(scr_trail_buf_[idx].g, 248.0f);
+                        scr_trail_buf_[idx].b = std::max(scr_trail_buf_[idx].b, 255.0f);
+                    }
+                    if (pd >= 0 && pd < static_cast<int>(H)) {
+                        size_t idx = static_cast<size_t>(pd) * W + x;
+                        scr_trail_buf_[idx].r = std::max(scr_trail_buf_[idx].r, 240.0f);
+                        scr_trail_buf_[idx].g = std::max(scr_trail_buf_[idx].g, 248.0f);
+                        scr_trail_buf_[idx].b = std::max(scr_trail_buf_[idx].b, 255.0f);
                     }
                 }
                 if (overall > 0.03f) {
-                    float seam = std::clamp(0.18f + bass * 0.7f + bass_flux * 1.1f, 0.0f, 1.0f);
+                    float seam = std::clamp(0.22f + bass * 0.7f + bass_flux * 1.1f, 0.0f, 1.0f);
                     Rgb sc = lerp_rgb(col_bar, Rgb{255, 255, 255}, seam);
                     int y_mid = static_cast<int>(std::floor(cy));
                     if (y_mid >= 0 && y_mid < static_cast<int>(H)) {
@@ -1497,30 +1598,40 @@ void FramebufferHw::render_screen(double t_sec, const LedScreenConfig& cfg) {
             }
             target = scr_trail_buf_;
         } else if (vis_style == "spark_burst") {
-            float decay = std::exp(-dt_f * 4.8f);
+            float decay = std::exp(-dt_f * 4.5f);
             for (size_t i = 0; i < npix; ++i) {
                 scr_trail_buf_[i].r *= decay;
                 scr_trail_buf_[i].g *= decay;
                 scr_trail_buf_[i].b *= decay;
             }
-            if (scr_particles_.size() != 28) {
-                scr_particles_.assign(28, LedParticle{});
+            if (scr_particles_.size() != 30) {
+                scr_particles_.assign(30, LedParticle{});
+            }
+            // Subtle warm bass floor glow on beat hits
+            if (bass > 0.05f) {
+                Rgb floor_c = hsv_to_rgb(195.0f + bass * 85.0f, 0.9f, std::clamp(bass * 0.55f + bass_flux * 0.8f, 0.0f, 0.75f));
+                for (uint32_t x = 0; x < W; ++x) {
+                    size_t idx = static_cast<size_t>(H - 1) * W + x;
+                    scr_trail_buf_[idx].r = std::max(scr_trail_buf_[idx].r, static_cast<float>(floor_c.r));
+                    scr_trail_buf_[idx].g = std::max(scr_trail_buf_[idx].g, static_cast<float>(floor_c.g));
+                    scr_trail_buf_[idx].b = std::max(scr_trail_buf_[idx].b, static_cast<float>(floor_c.b));
+                }
             }
             for (size_t i = 0; i < scr_particles_.size(); ++i) {
                 auto& p = scr_particles_[i];
                 size_t bi = (i * 24) / scr_particles_.size();
-                float e = std::clamp(spec[bi], 0.0f, 1.0f);
-                p.life -= dt_f * (0.95f + overall * 0.85f);
+                float e = std::clamp(s_bands[bi], 0.0f, 1.0f);
+                p.life -= dt_f * (0.90f + overall * 0.85f);
                 if (p.life <= 0.0f) {
-                    if (e > 0.055f || bass_flux > 0.035f) {
+                    if (e > 0.05f || bass_flux > 0.032f) {
                         float spawn_x = (static_cast<float>(bi) / 23.0f) * std::max(1.0f, static_cast<float>(W - 1));
                         p.x = spawn_x + (rng_unit(s_rng) - 0.5f) * 2.0f;
                         p.y = static_cast<float>(H - 1);
-                        float vy_mag = 9.0f + e * 20.0f + bass * 10.0f + bass_flux * 22.0f;
-                        p.vx = (rng_unit(s_rng) - 0.5f) * (8.0f + high * 10.0f);
+                        float vy_mag = 9.5f + e * 21.0f + bass * 10.0f + bass_flux * 22.0f;
+                        p.vx = (rng_unit(s_rng) - 0.5f) * (8.5f + high * 10.0f);
                         p.vy = -vy_mag;
                         p.hue = 180.0f + (static_cast<float>(bi) / 23.0f) * 145.0f + bass * 25.0f;
-                        p.max_life = 0.45f + rng_unit(s_rng) * 0.65f;
+                        p.max_life = 0.50f + rng_unit(s_rng) * 0.65f;
                         p.life = p.max_life;
                     } else {
                         p.life = 0.0f;
@@ -1536,8 +1647,11 @@ void FramebufferHw::render_screen(double t_sec, const LedScreenConfig& cfg) {
                 }
                 if (p.y <= static_cast<float>(H) && p.life > 0.0f) {
                     float fade = std::clamp(p.life / std::max(0.1f, p.max_life), 0.0f, 1.0f);
+                    float gain = fade * std::clamp(0.40f + e * 0.85f + overall * 0.35f, 0.2f, 1.0f);
                     Rgb sc = hsv_to_rgb(p.hue, 0.90f, 1.0f);
-                    splat_soft(scr_trail_buf_, p.x, p.y, sc, fade * std::clamp(0.35f + e * 0.85f + overall * 0.35f, 0.2f, 1.0f));
+                    // Short comet tail behind velocity vector
+                    splat_soft(scr_trail_buf_, p.x - p.vx * 0.03f, p.y - p.vy * 0.03f, sc, gain * 0.48f);
+                    splat_soft(scr_trail_buf_, p.x, p.y, lerp_rgb(sc, Rgb{255, 250, 235}, fade * 0.45f), gain);
                 }
             }
             target = scr_trail_buf_;
@@ -1551,31 +1665,34 @@ void FramebufferHw::render_screen(double t_sec, const LedScreenConfig& cfg) {
                     pset(x, y, bg);
                 }
             }
-            float lv_bass = std::clamp(bass * 1.18f, 0.0f, 1.0f);
-            float lv_mh = std::clamp((mid * 0.55f + high * 0.45f) * 1.22f, 0.0f, 1.0f);
+            float lv_bass = std::clamp(bass * 1.22f, 0.0f, 1.0f);
+            float lv_mh = std::clamp((mid * 0.55f + high * 0.45f) * 1.24f, 0.0f, 1.0f);
             float bw = lv_bass * static_cast<float>(W);
             float hw = lv_mh * static_cast<float>(W);
             vis_peak_y_[0] = std::max(bw, std::max(0.0f, vis_peak_y_[0] - 8.5f * dt_f));
             vis_peak_y_[1] = std::max(hw, std::max(0.0f, vis_peak_y_[1] - 8.5f * dt_f));
 
             auto draw_vu_row = [&](int y0, int y1, float val_w, float peak_w, float hue_start) {
-                int lit = static_cast<int>(std::lround(val_w));
-                for (int x = 0; x < lit && x < static_cast<int>(W); ++x) {
+                int full_x = static_cast<int>(std::floor(val_w));
+                float tip_frac = val_w - full_x;
+                for (int x = 0; x <= full_x && x < static_cast<int>(W); ++x) {
+                    float edge = (x < full_x) ? 1.0f : std::clamp(tip_frac * 1.2f, 0.0f, 1.0f);
+                    if (edge < 0.04f) continue;
                     float u = static_cast<float>(x) / std::max(1.0f, static_cast<float>(W - 1));
                     Rgb c = (u > 0.78f) ? Rgb{255, 65, 110}
-                          : hsv_to_rgb(hue_start + u * 80.0f, 0.92f, 1.0f);
+                          : hsv_to_rgb(hue_start + u * 80.0f, 0.92f, edge);
                     for (int y = y0; y <= y1 && y < static_cast<int>(H); ++y) pset(x, y, c);
                 }
                 int pk = std::clamp(static_cast<int>(std::lround(peak_w)) - 1, -1, static_cast<int>(W) - 1);
                 if (pk >= 0) {
-                    for (int y = y0; y <= y1 && y < static_cast<int>(H); ++y) pset(pk, y, Rgb{255, 245, 230});
+                    for (int y = y0; y <= y1 && y < static_cast<int>(H); ++y) pset(pk, y, Rgb{255, 248, 235});
                 }
             };
             draw_vu_row(2, 5, bw, vis_peak_y_[0], 135.0f);
             draw_vu_row(10, 13, hw, vis_peak_y_[1], 190.0f);
         } else {
-            // Default: "pulse_bars" — 25-column live 24-band spectrum bars with falling white peak caps
-            float decay = std::exp(-dt_f * 7.2f);
+            // Default: "pulse_bars" — subpixel-antialiased 25-column live 24-band spectrum bars + soft falling peaks
+            float decay = std::exp(-dt_f * 6.8f);
             for (size_t i = 0; i < npix; ++i) {
                 scr_trail_buf_[i].r *= decay;
                 scr_trail_buf_[i].g *= decay;
@@ -1584,26 +1701,31 @@ void FramebufferHw::render_screen(double t_sec, const LedScreenConfig& cfg) {
             uint32_t cols = std::min<uint32_t>(32, W);
             for (uint32_t x = 0; x < cols; ++x) {
                 size_t bi = std::min<size_t>(23, (x * 24) / std::max<uint32_t>(1, cols));
-                float lvl = std::clamp(spec[bi] * 1.06f, 0.0f, 1.0f);
+                float lvl = std::clamp(s_bands[bi] * 1.12f, 0.0f, 1.0f);
                 float bar_hf = lvl * static_cast<float>(H);
-                uint32_t bar_h = static_cast<uint32_t>(std::lround(bar_hf));
+                uint32_t full_h = static_cast<uint32_t>(std::floor(bar_hf));
+                float top_frac = bar_hf - full_h;
                 if (bar_hf >= vis_peak_y_[x]) {
                     vis_peak_y_[x] = bar_hf;
                 } else {
-                    vis_peak_y_[x] = std::max(0.0f, vis_peak_y_[x] - (5.2f + bass * 3.5f) * dt_f);
+                    vis_peak_y_[x] = std::max(0.0f, vis_peak_y_[x] - (5.0f + bass * 3.2f) * dt_f);
                 }
                 float hue = std::fmod(185.0f + (static_cast<float>(x) / std::max<uint32_t>(1, cols)) * 140.0f + bass * 22.0f, 360.0f);
-                for (uint32_t y = 0; y < bar_h; ++y) {
+                for (uint32_t y = 0; y <= full_h && y < H; ++y) {
+                    float edge_k = (y < full_h) ? 1.0f : std::clamp(top_frac * 1.25f, 0.0f, 1.0f);
+                    if (edge_k < 0.04f) continue;
                     float yk = static_cast<float>(y) / std::max<uint32_t>(1, H);
-                    Rgb c = hsv_to_rgb(hue - yk * 36.0f, 0.92f, std::clamp(0.42f + lvl * 0.58f, 0.15f, 1.0f));
+                    Rgb c = hsv_to_rgb(hue - yk * 36.0f, 0.92f, std::clamp((0.44f + lvl * 0.56f) * edge_k, 0.06f, 1.0f));
                     size_t idx = static_cast<size_t>(H - 1 - y) * W + x;
-                    scr_trail_buf_[idx] = {static_cast<float>(c.r), static_cast<float>(c.g), static_cast<float>(c.b)};
+                    scr_trail_buf_[idx].r = std::max(scr_trail_buf_[idx].r, static_cast<float>(c.r));
+                    scr_trail_buf_[idx].g = std::max(scr_trail_buf_[idx].g, static_cast<float>(c.g));
+                    scr_trail_buf_[idx].b = std::max(scr_trail_buf_[idx].b, static_cast<float>(c.b));
                 }
                 int peak_row = static_cast<int>(H) - 1 - static_cast<int>(std::floor(vis_peak_y_[x]));
-                if (vis_peak_y_[x] >= 0.6f && peak_row >= 0 && peak_row < static_cast<int>(H)) {
+                if (vis_peak_y_[x] >= 0.55f && peak_row >= 0 && peak_row < static_cast<int>(H)) {
                     size_t tip = static_cast<size_t>(peak_row) * W + x;
                     scr_trail_buf_[tip].r = std::max(scr_trail_buf_[tip].r, 255.0f);
-                    scr_trail_buf_[tip].g = std::max(scr_trail_buf_[tip].g, 240.0f);
+                    scr_trail_buf_[tip].g = std::max(scr_trail_buf_[tip].g, 245.0f);
                     scr_trail_buf_[tip].b = std::max(scr_trail_buf_[tip].b, 255.0f);
                 }
             }
@@ -1613,13 +1735,13 @@ void FramebufferHw::render_screen(double t_sec, const LedScreenConfig& cfg) {
     };
 
     auto render_weather_scene = [&]() {
-        // Left animated weather icon (0..8 x 0..15) + Right crisp numeric temperature (10..24)
+        // Left subpixel animated weather scene (0..8 x 0..15) + Right crisp numeric temperature (9..24)
         Rgb temp_col = (weather_temp <= 0) ? Rgb{100, 215, 255}
                      : (weather_temp <= 14 ? Rgb{85, 240, 225}
                      : (weather_temp <= 24 ? Rgb{245, 250, 255}
                      : (weather_temp <= 30 ? Rgb{255, 200, 75} : Rgb{255, 95, 70})));
 
-        auto draw_cloud = [&](int ox, int oy, Rgb cc) {
+        auto draw_cloud = [&](float ox, float oy, Rgb top_c, Rgb bot_c) {
             const uint8_t rows[4][7] = {
                 {0, 0, 1, 1, 0, 0, 0},
                 {0, 1, 1, 1, 1, 1, 0},
@@ -1627,89 +1749,109 @@ void FramebufferHw::render_screen(double t_sec, const LedScreenConfig& cfg) {
                 {0, 1, 1, 1, 1, 1, 0},
             };
             for (int r = 0; r < 4; ++r) {
+                Rgb rc = lerp_rgb(top_c, bot_c, static_cast<float>(r) / 3.0f);
                 for (int c = 0; c < 7; ++c) {
-                    if (rows[r][c]) pset(ox + c, oy + r, cc);
+                    if (rows[r][c]) splat_soft(target, ox + c, oy + r, rc, 0.96f);
                 }
             }
         };
-        auto draw_sun = [&](int cx, int cy, bool small_sun) {
-            float pulse = 0.85f + 0.15f * std::sin(static_cast<float>(weather_elapsed * 3.0));
-            Rgb core = scale_rgb(Rgb{255, 210, 45}, pulse);
-            Rgb ray = scale_rgb(Rgb{255, 145, 15}, 0.55f + 0.35f * std::sin(static_cast<float>(weather_elapsed * 4.2)));
-            int rad = small_sun ? 1 : 2;
-            for (int dy = -rad; dy <= rad; ++dy) {
-                for (int dx = -rad; dx <= rad; ++dx) {
-                    if (dx * dx + dy * dy <= rad * rad + 1) pset(cx + dx, cy + dy, core);
+        auto draw_sun = [&](float cx, float cy, bool small_sun) {
+            float pulse = 0.88f + 0.12f * std::sin(static_cast<float>(weather_elapsed * 2.8));
+            Rgb core = scale_rgb(Rgb{255, 222, 65}, pulse);
+            Rgb halo_c{255, 145, 25};
+            float max_r = small_sun ? 2.1f : 2.9f;
+            for (int y = 0; y < static_cast<int>(H); ++y) {
+                for (int x = 0; x < 10 && x < static_cast<int>(W); ++x) {
+                    float d = std::hypot(x - cx, y - cy);
+                    if (d <= max_r) {
+                        float g = std::clamp(1.1f - d / max_r, 0.0f, 1.0f);
+                        Rgb c = lerp_rgb(halo_c, core, g);
+                        padd(x, y, c.r * g, c.g * g, c.b * g);
+                    }
                 }
             }
             if (!small_sun) {
-                int rot = static_cast<int>(weather_elapsed * 4.0) % 2;
-                if (rot == 0) {
-                    pset(cx, cy - 4, ray); pset(cx, cy + 4, ray);
-                    pset(cx - 4, cy, ray); pset(cx + 4, cy, ray);
-                } else {
-                    pset(cx - 3, cy - 3, ray); pset(cx + 3, cy - 3, ray);
-                    pset(cx - 3, cy + 3, ray); pset(cx + 3, cy + 3, ray);
+                const int rays = 6;
+                for (int r = 0; r < rays; ++r) {
+                    float ang = static_cast<float>(weather_elapsed * 1.15) + static_cast<float>(r) * (6.283185f / rays);
+                    float rx = cx + std::cos(ang) * 3.85f;
+                    float ry = cy + std::sin(ang) * 3.85f;
+                    float glint = 0.60f + 0.40f * std::sin(static_cast<float>(weather_elapsed * 3.2) + r);
+                    splat_soft(target, rx, ry, Rgb{255, 165, 30}, glint);
                 }
             }
         };
 
         if (weather_cond == "clear") {
-            draw_sun(4, 7, false);
+            draw_sun(4.2f, 7.2f, false);
         } else if (weather_cond == "partly_cloudy") {
-            draw_sun(3, 5, true);
-            int shift = static_cast<int>(std::lround(std::sin(weather_elapsed * 1.4)));
-            draw_cloud(1 + std::max(0, shift), 7, Rgb{205, 225, 255});
+            draw_sun(3.2f, 4.8f, true);
+            float shift = 0.85f * std::sin(static_cast<float>(weather_elapsed * 1.15));
+            draw_cloud(1.0f + shift, 7.2f, Rgb{225, 240, 255}, Rgb{145, 180, 225});
         } else if (weather_cond == "cloudy") {
-            int shift = static_cast<int>(std::lround(std::sin(weather_elapsed * 1.2)));
-            draw_cloud(1 + shift, 4, Rgb{120, 155, 200});
-            draw_cloud(1 - shift, 7, Rgb{185, 210, 240});
+            float shift = 0.95f * std::sin(static_cast<float>(weather_elapsed * 0.95));
+            draw_cloud(0.8f + shift, 4.0f, Rgb{135, 165, 210}, Rgb{85, 115, 165});
+            draw_cloud(1.4f - shift, 7.5f, Rgb{205, 225, 250}, Rgb{130, 165, 210});
         } else if (weather_cond == "rain") {
-            draw_cloud(1, 2, Rgb{100, 145, 215});
-            for (int d = 0; d < 4; ++d) {
-                float fy = std::fmod(static_cast<float>(weather_elapsed * 8.5 + d * 2.7), 9.0f);
-                int rx = 1 + ((d * 2) % 7);
-                int ry = 7 + static_cast<int>(fy);
-                if (ry < static_cast<int>(H)) pset(rx, ry, Rgb{0, 215, 255});
-                if (ry + 1 < static_cast<int>(H)) pset(rx, ry + 1, Rgb{40, 130, 230});
+            float c_sway = 0.45f * std::sin(static_cast<float>(weather_elapsed * 1.3));
+            draw_cloud(1.0f + c_sway, 1.8f, Rgb{130, 175, 235}, Rgb{70, 105, 175});
+            for (int d = 0; d < 5; ++d) {
+                float cycle = static_cast<float>(std::fmod(weather_elapsed * 8.0 + d * 1.85, 9.2));
+                float ry = 6.5f + cycle;
+                float rx = 7.4f - cycle * 0.18f - d * 1.15f;
+                while (rx < 0.8f) rx += 6.6f;
+                splat_soft(target, rx, ry, Rgb{0, 225, 255}, 0.95f);
+                splat_soft(target, rx + 0.15f, ry - 0.8f, Rgb{30, 125, 230}, 0.45f);
+                if (ry > 14.4f) {
+                    splat_soft(target, rx - 0.5f, 15.0f, Rgb{90, 220, 255}, 0.35f);
+                    splat_soft(target, rx + 0.5f, 15.0f, Rgb{90, 220, 255}, 0.35f);
+                }
             }
         } else if (weather_cond == "snow") {
-            draw_cloud(1, 2, Rgb{155, 195, 240});
-            for (int d = 0; d < 5; ++d) {
-                float fy = std::fmod(static_cast<float>(weather_elapsed * 3.8 + d * 1.9), 9.0f);
-                int rx = 1 + ((d * 2 + static_cast<int>(std::sin(weather_elapsed * 2.0 + d) + 1.0)) % 7);
-                int ry = 7 + static_cast<int>(fy);
-                if (ry < static_cast<int>(H)) pset(rx, ry, Rgb{225, 248, 255});
+            float c_sway = 0.4f * std::sin(static_cast<float>(weather_elapsed * 1.1));
+            draw_cloud(1.0f + c_sway, 1.8f, Rgb{195, 225, 255}, Rgb{120, 160, 215});
+            for (int d = 0; d < 8; ++d) {
+                float fy = 6.6f + static_cast<float>(std::fmod(weather_elapsed * (2.6 + (d % 3) * 0.45) + d * 1.35, 9.0));
+                float fx = 1.0f + static_cast<float>((d * 11) % 7) * 0.95f + 0.65f * std::sin(static_cast<float>(weather_elapsed * 2.1 + d * 1.4));
+                fx = std::clamp(fx, 0.2f, 8.2f);
+                float alpha = std::clamp(1.0f - (fy - 13.5f) * 0.45f, 0.2f, 0.95f);
+                splat_soft(target, fx, fy, Rgb{215, 246, 255}, alpha);
             }
         } else if (weather_cond == "storm") {
-            draw_cloud(1, 2, Rgb{85, 105, 165});
-            bool flash = std::fmod(weather_elapsed, 1.9) < 0.22 ||
-                         (std::fmod(weather_elapsed, 1.9) > 0.34 && std::fmod(weather_elapsed, 1.9) < 0.48);
+            double mod_t = std::fmod(weather_elapsed, 2.3);
+            bool flash = (mod_t < 0.16) || (mod_t > 0.28 && mod_t < 0.44);
+            Rgb cl_top = flash ? Rgb{190, 215, 255} : Rgb{95, 118, 175};
+            Rgb cl_bot = flash ? Rgb{255, 240, 160} : Rgb{55, 72, 125};
+            draw_cloud(1.0f, 1.8f, cl_top, cl_bot);
             if (flash) {
-                pset(4, 6, Rgb{255, 245, 120}); pset(3, 7, Rgb{255, 245, 120});
-                pset(4, 8, Rgb{255, 235, 90}); pset(5, 8, Rgb{255, 235, 90});
-                pset(4, 9, Rgb{255, 220, 60}); pset(3, 10, Rgb{255, 210, 40});
+                splat_soft(target, 4.3f, 6.2f, Rgb{255, 252, 170}, 1.0f);
+                splat_soft(target, 3.6f, 7.4f, Rgb{255, 242, 115}, 1.0f);
+                splat_soft(target, 4.8f, 8.2f, Rgb{255, 232, 95}, 1.0f);
+                splat_soft(target, 4.0f, 9.5f, Rgb{255, 210, 65}, 0.95f);
+                splat_soft(target, 3.3f, 10.8f, Rgb{255, 180, 40}, 0.85f);
             } else {
-                for (int d = 0; d < 3; ++d) {
-                    int ry = 7 + static_cast<int>(std::fmod(weather_elapsed * 9.0 + d * 3.0, 8.0));
-                    pset(2 + d * 2, ry, Rgb{70, 175, 255});
+                for (int d = 0; d < 4; ++d) {
+                    float cycle = static_cast<float>(std::fmod(weather_elapsed * 9.5 + d * 2.2, 8.8));
+                    splat_soft(target, 1.5f + d * 1.8f - cycle * 0.12f, 6.6f + cycle, Rgb{70, 180, 255}, 0.85f);
                 }
             }
         } else { // fog
             for (int r = 0; r < 4; ++r) {
-                int ry = 3 + r * 3;
-                float a = 0.55f + 0.45f * std::sin(static_cast<float>(weather_elapsed * 1.6 + r * 1.1));
-                Rgb fc = scale_rgb(Rgb{165, 200, 235}, a);
-                int sx = (r % 2 == 0) ? 0 : 1;
-                for (int x = sx; x < 8; ++x) pset(x, ry, fc);
+                float ry = 3.0f + r * 3.0f;
+                float a = 0.45f + 0.45f * std::sin(static_cast<float>(weather_elapsed * 1.7 + r * 1.25));
+                float drift = 0.8f * std::sin(static_cast<float>(weather_elapsed * 1.1 + r * 0.9));
+                Rgb fc = scale_rgb(Rgb{165, 205, 240}, a);
+                for (int x = 0; x < 7; ++x) {
+                    splat_soft(target, 0.8f + x + drift, ry, fc, 0.85f);
+                }
             }
         }
 
-        // Draw crisp signed temperature + ° on right side (x = 9..24)
+        // Draw crisp signed temperature + degree symbol on right side (x = 9..24)
         int abs_t = std::min(99, std::abs(weather_temp));
         bool has_sign = (weather_temp != 0);
         bool two_dig = (abs_t >= 10);
-        int glyphs_w = (has_sign ? 4 : 0) + (two_dig ? 7 : 3) + 3; // +2px deg +1px gap
+        int glyphs_w = (has_sign ? 4 : 0) + (two_dig ? 7 : 3) + 3;
         int tx = (static_cast<int>(W) >= 24) ? (9 + std::max(0, (16 - glyphs_w) / 2))
                                              : std::max(0, static_cast<int>(W - glyphs_w) / 2);
         int ty = H > 9 ? static_cast<int>((H - 7) / 2) : 0;
@@ -1723,10 +1865,31 @@ void FramebufferHw::render_screen(double t_sec, const LedScreenConfig& cfg) {
         }
         draw_glyph_3x7(abs_t % 10, tx, ty, temp_col);
         tx += 4;
-        // 2x2 degree circle
         if (tx + 1 < static_cast<int>(W)) {
             pset(tx, ty, temp_col); pset(tx + 1, ty, temp_col);
             pset(tx, ty + 1, temp_col); pset(tx + 1, ty + 1, temp_col);
+        }
+    };
+
+    auto render_face_scene = [&](int face_mode_id) {
+        const auto& s_bands = smoothed_spec_;
+        float spk_energy = 0.0f;
+        for (size_t i = 0; i < 16; ++i) spk_energy += s_bands[i];
+        spk_energy = std::clamp(spk_energy / 6.0f, 0.0f, 1.0f);
+
+        const FaceFrame f = step_face_rig(
+            face_rig_, face_mode_id, t_sec, static_cast<float>(dt_sec),
+            spk_energy, static_cast<float>(cur_lux));
+
+        std::vector<MatrixRgb> rendered(static_cast<size_t>(W * H));
+        render_face_matrix(f, t_sec, static_cast<int>(W), static_cast<int>(H), rendered.data());
+        for (uint32_t y = 0; y < H; ++y) {
+            for (uint32_t x = 0; x < W; ++x) {
+                const MatrixRgb& p = rendered[static_cast<size_t>(y * W + x)];
+                if (p.r || p.g || p.b) {
+                    padd(static_cast<int>(x), static_cast<int>(y), p.r, p.g, p.b);
+                }
+            }
         }
     };
 
@@ -1734,39 +1897,49 @@ void FramebufferHw::render_screen(double t_sec, const LedScreenConfig& cfg) {
     int top_y = H > 7 ? static_cast<int>((H - 7) / 2) : 0;
 
     if (!ota_active) ota_display_percent_ = 0.0f;
+    if (!osd_active) has_osd_display_ = false;
     if (ota_active) {
         ota_display_percent_ += (ota_pct - ota_display_percent_) * std::min(1.0, dt_sec * 5.0);
         const int pct = std::clamp(static_cast<int>(ota_display_percent_ + 0.5f), 0, 100);
         const std::string value = std::to_string(pct);
         const int text_w = static_cast<int>(value.size()) * 4 - 1;
         int x = (static_cast<int>(W) - text_w) / 2;
-        for (char ch : value) { draw_digit_3x5(ch - '0', x, 2, Rgb{240, 240, 240}); x += 4; }
+        for (char ch : value) { draw_digit_3x5(ch - '0', x, 2, Rgb{235, 248, 255}); x += 4; }
         const int left = 2, right = static_cast<int>(W) - 3;
         const int y = static_cast<int>(H) - 4;
+        const float sweep_x = left + static_cast<float>(std::fmod(t_sec * 16.0, std::max(1, right - left + 4))) - 1.5f;
         for (int px = left; px <= right; ++px) {
-            pset(px, y, Rgb{45, 45, 45});
-            pset(px, y + 2, Rgb{45, 45, 45});
+            pset(px, y, Rgb{35, 50, 75});
+            pset(px, y + 2, Rgb{35, 50, 75});
             const float fill = std::clamp((ota_display_percent_ / 100.0f) * (right - left + 1) - (px - left), 0.0f, 1.0f);
-            const uint8_t level = static_cast<uint8_t>(45 + fill * 210);
-            pset(px, y + 1, Rgb{level, level, level});
+            const float glint = std::exp(-std::pow(px - sweep_x, 2.0f) * 0.45f) * fill;
+            Rgb bar_c = lerp_rgb(Rgb{0, 195, 255}, Rgb{185, 255, 230}, glint);
+            pset(px, y + 1, scale_rgb(bar_c, 0.22f + fill * 0.78f));
         }
     } else if (osd_active) {
-        Rgb vcol = (osd_pct == 0)
-                       ? Rgb{255, 48, 64}
-                       : (osd_pct <= 65 ? Rgb{0, 232, 255}
-                                        : (osd_pct <= 85 ? Rgb{255, 195, 25} : Rgb{255, 65, 130}));
+        if (!has_osd_display_) {
+            osd_display_pct_ = static_cast<float>(osd_pct);
+            has_osd_display_ = true;
+        } else {
+            osd_display_pct_ = smooth_scalar_step(osd_display_pct_, static_cast<float>(osd_pct), static_cast<float>(dt_sec), 18.0f);
+        }
+        const int shown_pct = std::clamp(static_cast<int>(std::lround(osd_display_pct_)), 0, 100);
+        Rgb vcol = (shown_pct == 0)
+                       ? Rgb{255, 48, 68}
+                       : (shown_pct <= 60 ? Rgb{0, 232, 255}
+                                          : (shown_pct <= 82 ? Rgb{255, 195, 32} : Rgb{255, 65, 130}));
         char vbuf[16];
-        snprintf(vbuf, sizeof(vbuf), "%d%%", osd_pct);
+        snprintf(vbuf, sizeof(vbuf), "%d%%", shown_pct);
         int txt_w = static_cast<int>(strlen(vbuf)) * 6 - 1;
         bool has_bar = (H >= 9);
-        int osd_top_y = has_bar ? (static_cast<int>(H) - 1 > 7 ? (static_cast<int>(H) - 1 - 7) / 2 : 0) : top_y;
+        int osd_top_y = has_bar ? (static_cast<int>(H) - 2 > 7 ? (static_cast<int>(H) - 2 - 7) / 2 : 0) : top_y;
 
         if (txt_w + 7 <= static_cast<int>(W)) {
             int total_w = 5 + 2 + txt_w;
             int sx = std::max(0, (static_cast<int>(W) - total_w) / 2);
+            const uint8_t arc_bits = (shown_pct == 0) ? 0x28 : (shown_pct > 65 ? 0x5D : (shown_pct > 25 ? 0x1C : 0x08));
             const uint8_t spk[5] = {
-                0x1C, 0x3E, 0x7F, 0x00,
-                static_cast<uint8_t>(osd_pct > 60 ? 0x5D : (osd_pct > 0 ? 0x1C : 0x00))
+                0x1C, 0x3E, 0x7F, static_cast<uint8_t>(shown_pct == 0 ? 0x10 : 0x00), arc_bits
             };
             for (int cx = 0; cx < 5; ++cx) {
                 int px = sx + cx;
@@ -1782,25 +1955,26 @@ void FramebufferHw::render_screen(double t_sec, const LedScreenConfig& cfg) {
             draw_text_col(vbuf, sx + 7, osd_top_y, vcol);
         } else if (txt_w <= static_cast<int>(W)) {
             draw_text_col(vbuf, std::max(0, (static_cast<int>(W) - txt_w) / 2), osd_top_y, vcol);
-        } else {
-            uint32_t fill_w = static_cast<uint32_t>((osd_pct * static_cast<int>(W) + 50) / 100);
-            for (uint32_t x = 0; x < W; ++x) {
-                Rgb bc = (x < fill_w) ? vcol : Rgb{20, 24, 34};
-                for (uint32_t y = 0; y < H; ++y) pset(static_cast<int>(x), static_cast<int>(y), bc);
-            }
         }
         if (has_bar) {
             uint32_t bar_y = H - 1;
-            uint32_t fill_w = static_cast<uint32_t>((osd_pct * static_cast<int>(W) + 50) / 100);
-            for (uint32_t x = 0; x < W; ++x) {
-                Rgb bc = (x < fill_w) ? vcol : Rgb{24, 28, 38};
-                pset(static_cast<int>(x), static_cast<int>(bar_y), bc);
+            float fill_f = (osd_display_pct_ * static_cast<float>(W)) / 100.0f;
+            int full_w = static_cast<int>(std::floor(fill_f));
+            float tip_k = fill_f - full_w;
+            for (int x = 0; x < static_cast<int>(W); ++x) {
+                if (x < full_w) {
+                    pset(x, static_cast<int>(bar_y), vcol);
+                } else if (x == full_w && tip_k > 0.04f) {
+                    pset(x, static_cast<int>(bar_y), lerp_rgb(Rgb{20, 26, 38}, lerp_rgb(vcol, Rgb{255, 255, 255}, 0.55f), tip_k));
+                } else {
+                    pset(x, static_cast<int>(bar_y), Rgb{18, 22, 32});
+                }
             }
         }
     } else if (startup_active) {
         double cx = static_cast<double>(W - 1) * 0.5;
         double cy = static_cast<double>(H - 1) * 0.5;
-        if (startup_elapsed < 1.7) {
+        if (startup_elapsed < 1.65) {
             double rad = startup_elapsed * (std::max(12.0, static_cast<double>(W) * 0.85));
             for (uint32_t y = 0; y < H; ++y) {
                 for (uint32_t x = 0; x < W; ++x) {
@@ -1808,33 +1982,33 @@ void FramebufferHw::render_screen(double t_sec, const LedScreenConfig& cfg) {
                     double dy = (static_cast<double>(y) - cy);
                     double dist = std::sqrt(dx * dx + dy * dy);
                     double ring = std::exp(-std::pow(dist - rad, 2.0) * 0.45);
-                    double core = std::exp(-dist * dist * 0.35) * std::max(0.0, 1.0 - startup_elapsed * 0.55);
-                    float r = static_cast<float>(ring * 120.0 + core * 230.0);
-                    float g = static_cast<float>(ring * 220.0 + core * 245.0);
+                    double core = std::exp(-dist * dist * 0.32) * std::max(0.0, 1.0 - startup_elapsed * 0.55);
+                    float r = static_cast<float>(ring * 120.0 + core * 235.0);
+                    float g = static_cast<float>(ring * 222.0 + core * 245.0);
                     float b = static_cast<float>(ring * 255.0 + core * 255.0);
                     pset_rgb(static_cast<int>(x), static_cast<int>(y), r, g, b);
                 }
             }
         } else {
-            double p = startup_elapsed - 1.7;
+            double p = startup_elapsed - 1.65;
             std::string banner = "OPENSTATION MAX";
-            auto cps = utf8_to_codepoints(banner);
-            int txt_w = static_cast<int>(cps.size()) * 6 - 1;
-            int span = txt_w + static_cast<int>(W);
-            int px = static_cast<int>(p * 26.0) % std::max(1, span);
-            Rgb col{
-                static_cast<uint8_t>(90 + 130 * (0.5 + 0.5 * std::sin(p * 3.1))),
+            int txt_w = measure_text_pixel_width(banner);
+            double fx = compute_marquee_scroll_x(p, txt_w, static_cast<int>(W), 24.0, false);
+            Rgb scol{
+                static_cast<uint8_t>(90 + 135 * (0.5 + 0.5 * std::sin(p * 3.1))),
                 static_cast<uint8_t>(215 + 35 * (0.5 + 0.5 * std::cos(p * 2.4))),
                 255
             };
-            draw_text_col(banner, static_cast<int>(W) - px, top_y, col);
+            draw_text_subpixel(banner, fx, top_y, scol, true);
             if (H >= 8) {
                 float fill = std::clamp(static_cast<float>(startup_elapsed / 5.2), 0.0f, 1.0f);
-                int fw = static_cast<int>(std::lround(fill * static_cast<float>(W)));
+                float fw = fill * static_cast<float>(W);
                 for (int x = 0; x < static_cast<int>(W); ++x) {
-                    if (x < fw) {
+                    float edge = std::clamp(fw - x, 0.0f, 1.0f);
+                    if (edge > 0.04f) {
                         float k = static_cast<float>(x) / std::max(1, static_cast<int>(W - 1));
-                        pset_rgb(x, static_cast<int>(H - 1), k * 168.0f, 212.0f - k * 120.0f, 255.0f);
+                        Rgb gc = lerp_rgb(Rgb{0, 224, 255}, Rgb{232, 198, 134}, k);
+                        pset_rgb(x, static_cast<int>(H - 1), gc.r * edge, gc.g * edge, gc.b * edge);
                     }
                 }
             }
@@ -1855,11 +2029,11 @@ void FramebufferHw::render_screen(double t_sec, const LedScreenConfig& cfg) {
                               : (is_disc ? Rgb{0, 225, 255} : Rgb{40, 255, 195});
         int iy0 = std::max(0, (static_cast<int>(H) - 7) / 2);
         int ix0 = (W >= 22) ? 1 : std::max(0, (static_cast<int>(W) - 5) / 2);
-        float icon_pulse = is_disc ? (0.55f + 0.45f * std::sin(static_cast<float>(bt_elapsed * 6.5))) : 1.0f;
+        float icon_pulse = is_disc ? (0.62f + 0.38f * std::sin(static_cast<float>(bt_elapsed * 6.5))) : 1.0f;
         for (int row = 0; row < 7 && (iy0 + row) < static_cast<int>(H); ++row) {
-            for (int col = 0; col < 5; ++col) {
-                if ((bt_glyph[row] >> (4 - col)) & 1) {
-                    pset(ix0 + col, iy0 + row, scale_rgb(icon_col, icon_pulse));
+            for (int c_i = 0; c_i < 5; ++c_i) {
+                if ((bt_glyph[row] >> (4 - c_i)) & 1) {
+                    pset(ix0 + c_i, iy0 + row, scale_rgb(icon_col, icon_pulse));
                 }
             }
         }
@@ -1867,21 +2041,18 @@ void FramebufferHw::render_screen(double t_sec, const LedScreenConfig& cfg) {
             std::string label = is_off ? "OFF" : (is_disc ? "PAIR" : "BT ON");
             if (is_disc) {
                 for (int wave = 0; wave < 3; ++wave) {
-                    double phase = std::fmod(bt_elapsed * 1.8 - wave * 0.28, 1.0);
+                    double phase = std::fmod(bt_elapsed * 1.65 - wave * 0.30, 1.0);
                     if (phase < 0.0) phase += 1.0;
-                    int wx = 7 + static_cast<int>(phase * 4.5);
-                    if (wx < 12) {
-                        float inten = static_cast<float>(1.0 - phase) * 0.9f;
-                        for (int dy = -2; dy <= 2; ++dy) {
-                            int py = iy0 + 3 + dy;
-                            int shift = (std::abs(dy) >= 2) ? -1 : 0;
-                            if (py >= 0 && py < static_cast<int>(H) && (wx + shift) >= 7) {
-                                pset_rgb(wx + shift, py, 0.0f, 220.0f * inten, 255.0f * inten);
-                            }
+                    float r_arc = 2.0f + static_cast<float>(phase) * 4.5f;
+                    float inten = static_cast<float>(1.0 - phase) * 0.92f;
+                    for (int dy = -3; dy <= 3; ++dy) {
+                        float ax = ix0 + 3.0f + std::sqrt(std::max(0.0f, r_arc * r_arc - dy * dy * 0.65f));
+                        if (ax < 11.5f) {
+                            splat_soft(target, ax, static_cast<float>(iy0 + 3 + dy), Rgb{0, 224, 255}, inten);
                         }
                     }
                 }
-                draw_text_col("BT", std::max(12, static_cast<int>(W) - 12), top_y, Rgb{185, 240, 255});
+                draw_text_col("BT", std::max(12, static_cast<int>(W) - 12), top_y, Rgb{195, 245, 255});
             } else {
                 int lx = 8;
                 draw_text_col(label, lx, top_y, is_off ? Rgb{255, 130, 130} : Rgb{160, 255, 220});
@@ -1889,7 +2060,7 @@ void FramebufferHw::render_screen(double t_sec, const LedScreenConfig& cfg) {
         }
     } else if (task_active) {
         double te = task_elapsed;
-        float pop = std::clamp(static_cast<float>(te / 0.28), 0.0f, 1.0f);
+        float pop = smoothstep01(std::clamp(static_cast<float>(te / 0.28), 0.0f, 1.0f));
         float breathe = 0.88f + 0.12f * std::sin(static_cast<float>(te * 4.2));
         auto glow_px = [&](int x, int y, Rgb c, float k) {
             float gain = pop * k;
@@ -1930,9 +2101,8 @@ void FramebufferHw::render_screen(double t_sec, const LedScreenConfig& cfg) {
                 }
             }
         } else if (task_id == "youtube") {
-            // Rounded YouTube red plate (x=3..21, y=2..13) + razor-sharp white Play triangle
             Rgb yt_red{255, 18, 30};
-            Rgb yt_rim{255, 70, 82};
+            Rgb yt_rim{255, 78, 90};
             Rgb yt_white{255, 255, 255};
             for (int y = 2; y <= 13; ++y) {
                 for (int x = 3; x <= 21; ++x) {
@@ -1944,12 +2114,10 @@ void FramebufferHw::render_screen(double t_sec, const LedScreenConfig& cfg) {
                     pset(x, y, scale_rgb(edge ? yt_rim : yt_red, pop * sweep));
                 }
             }
-            // Soft outer glow around play plate
             for (int x = 5; x <= 19; ++x) {
-                glow_px(x, 1, yt_red, 0.22f);
-                glow_px(x, 14, yt_red, 0.22f);
+                glow_px(x, 1, yt_red, 0.24f);
+                glow_px(x, 14, yt_red, 0.24f);
             }
-            // Crisp Play triangle centered in (x=10..15, y=4..11)
             for (int row = 0; row < 7; ++row) {
                 int y = 4 + row;
                 int dist_c = std::abs(row - 3);
@@ -1959,9 +2127,8 @@ void FramebufferHw::render_screen(double t_sec, const LedScreenConfig& cfg) {
                 }
             }
         } else if (task_id == "music" || task_id == "yandex_music") {
-            // Musical eighth-note + live miniature spectrum bars
             Rgb nc = lerp_rgb(Rgb{0, 224, 255}, Rgb{255, 200, 68}, 0.5f + 0.5f * std::sin(static_cast<float>(te * 3.5)));
-            int bob = static_cast<int>(std::lround(std::sin(te * 4.5) * 0.8));
+            float bob_f = 0.65f * std::sin(static_cast<float>(te * 4.5));
             const uint8_t note_mask[10][8] = {
                 {0,0,0,1,1,1,1,1},
                 {0,0,0,1,1,1,1,1},
@@ -1975,17 +2142,20 @@ void FramebufferHw::render_screen(double t_sec, const LedScreenConfig& cfg) {
                 {0,0,0,0,0,1,0,0},
             };
             for (int r = 0; r < 10; ++r) {
-                for (int c = 0; c < 8; ++c) {
-                    if (note_mask[r][c]) pset(3 + c, 3 + r + bob, scale_rgb(nc, pop));
+                for (int c_i = 0; c_i < 8; ++c_i) {
+                    if (note_mask[r][c_i]) splat_soft(target, 3.0f + c_i, 3.0f + r + bob_f, nc, pop);
                 }
             }
             for (int b = 0; b < 5; ++b) {
                 int bx = 14 + b * 2;
-                float amp = 0.35f + 0.65f * (0.5f + 0.5f * std::sin(static_cast<float>(te * 8.5 + b * 1.3)));
-                int bh = std::max(2, static_cast<int>(std::lround(amp * 11.0f)));
-                Rgb bc = lerp_rgb(Rgb{0, 230, 210}, Rgb{232, 198, 134}, b / 4.0f);
-                for (int y = 0; y < bh; ++y) {
-                    pset(bx, static_cast<int>(H) - 2 - y, scale_rgb(bc, pop));
+                float amp = 0.32f + 0.68f * (0.5f + 0.5f * std::sin(static_cast<float>(te * 8.2 + b * 1.25)));
+                float bh = 1.8f + amp * 10.5f;
+                Rgb bc = lerp_rgb(Rgb{0, 232, 215}, Rgb{232, 198, 134}, b / 4.0f);
+                int full_b = static_cast<int>(std::floor(bh));
+                float tf = bh - full_b;
+                for (int y = 0; y <= full_b; ++y) {
+                    float ek = (y < full_b) ? 1.0f : std::clamp(tf * 1.25f, 0.0f, 1.0f);
+                    if (ek > 0.05f) pset(bx, static_cast<int>(H) - 2 - y, scale_rgb(bc, pop * ek));
                 }
             }
         } else if (task_id == "telegram") {
@@ -1995,11 +2165,11 @@ void FramebufferHw::render_screen(double t_sec, const LedScreenConfig& cfg) {
                     float dx = (x - 12.0f);
                     float dy = (y - 7.5f);
                     if (dx * dx + dy * dy <= 49.0f) {
-                        pset(x, y, scale_rgb(sky, 0.32f * pop));
+                        pset(x, y, scale_rgb(sky, 0.34f * pop));
                     }
                 }
             }
-            // Crisp tilted paper airplane silhouette
+            float hover_y = 0.45f * std::sin(static_cast<float>(te * 4.2));
             const char* plane[9] = {
                 "         ...",
                 "       ..XX.",
@@ -2012,9 +2182,9 @@ void FramebufferHw::render_screen(double t_sec, const LedScreenConfig& cfg) {
                 "     .   XX."
             };
             for (int r = 0; r < 9; ++r) {
-                for (int c = 0; plane[r][c] != '\0'; ++c) {
-                    if (plane[r][c] == 'X') pset(6 + c, 4 + r, Rgb{255, 255, 255});
-                    else if (plane[r][c] == '.') pset(6 + c, 4 + r, scale_rgb(sky, pop * 0.9f));
+                for (int c_i = 0; plane[r][c_i] != '\0'; ++c_i) {
+                    if (plane[r][c_i] == 'X') splat_soft(target, 6.0f + c_i, 4.0f + r + hover_y, Rgb{255, 255, 255}, pop);
+                    else if (plane[r][c_i] == '.') splat_soft(target, 6.0f + c_i, 4.0f + r + hover_y, sky, pop * 0.85f);
                 }
             }
         } else if (task_id == "browser" || task_id == "search") {
@@ -2025,7 +2195,7 @@ void FramebufferHw::render_screen(double t_sec, const LedScreenConfig& cfg) {
                     float dx = x - cx, dy = y - cy;
                     float dist = std::sqrt(dx * dx + dy * dy);
                     float rim = std::exp(-std::pow(dist - r_outer, 2.0f) * 1.4f);
-                    float mer = std::exp(-std::pow(dx - 2.6f * std::sin(static_cast<float>(te * 2.2)), 2.0f) * 1.2f) * (dist <= r_outer ? 0.85f : 0.0f);
+                    float mer = std::exp(-std::pow(dx - 2.6f * std::sin(static_cast<float>(te * 2.4)), 2.0f) * 1.2f) * (dist <= r_outer ? 0.85f : 0.0f);
                     float eq = std::exp(-dy * dy * 1.1f) * (dist <= r_outer ? 0.7f : 0.0f);
                     float k = std::clamp((rim + mer * 0.7f + eq * 0.65f) * pop, 0.0f, 1.0f);
                     if (k > 0.08f) {
@@ -2036,7 +2206,6 @@ void FramebufferHw::render_screen(double t_sec, const LedScreenConfig& cfg) {
             }
         } else if (task_id == "timer") {
             Rgb gold{255, 196, 56};
-            // Hourglass outline x=8..16, y=2..13
             for (int x = 8; x <= 16; ++x) {
                 pset(x, 2, scale_rgb(gold, pop));
                 pset(x, 13, scale_rgb(gold, pop));
@@ -2045,21 +2214,35 @@ void FramebufferHw::render_screen(double t_sec, const LedScreenConfig& cfg) {
                 int lx = 8 + r - 1;
                 int rx = 16 - (r - 1);
                 if (lx > rx) std::swap(lx, rx);
-                pset(lx, 2 + r, gold); pset(rx, 2 + r, gold);
-                pset(lx, 13 - r, gold); pset(rx, 13 - r, gold);
+                pset(lx, 2 + r, scale_rgb(gold, pop)); pset(rx, 2 + r, scale_rgb(gold, pop));
+                pset(lx, 13 - r, scale_rgb(gold, pop)); pset(rx, 13 - r, scale_rgb(gold, pop));
             }
-            int drop_y = 6 + (static_cast<int>(te * 7.0) % 6);
-            pset(12, drop_y, Rgb{255, 245, 190});
-            pset(11, 12, Rgb{255, 215, 95}); pset(12, 12, Rgb{255, 215, 95}); pset(13, 12, Rgb{255, 215, 95});
+            float grain_cycle = static_cast<float>(std::fmod(te * 2.4, 1.0));
+            float drop_y = 6.5f + grain_cycle * 5.2f;
+            splat_soft(target, 12.0f, drop_y, Rgb{255, 245, 185}, pop);
+            // Animated top emptying + bottom mounding sand
+            float sand_p = static_cast<float>(std::fmod(te * 0.45, 1.0));
+            if (sand_p < 0.7f) {
+                for (int x = 10; x <= 14; ++x) pset(x, 4, scale_rgb(Rgb{255, 220, 105}, pop * (1.0f - sand_p)));
+            }
+            for (int x = 10; x <= 14; ++x) {
+                float k = (x == 12) ? 1.0f : (0.5f + 0.45f * sand_p);
+                pset(x, 12, scale_rgb(Rgb{255, 215, 95}, pop * k));
+            }
         } else if (task_id == "eq") {
             for (int b = 0; b < 8; ++b) {
                 int bx = 2 + b * 3;
                 float phase = static_cast<float>(te * 6.5 + b * 0.85);
-                int bh = 3 + static_cast<int>(std::lround((0.5f + 0.5f * std::sin(phase)) * 10.0f));
+                float bh = 2.5f + (0.5f + 0.5f * std::sin(phase)) * 10.5f;
+                int full_b = static_cast<int>(std::floor(bh));
+                float tf = bh - full_b;
                 Rgb bc = hsv_to_rgb(180.0f + b * 18.0f, 0.9f, 1.0f);
-                for (int y = 0; y < bh; ++y) {
-                    pset(bx, 13 - y, scale_rgb(bc, pop));
-                    pset(bx + 1, 13 - y, scale_rgb(bc, pop * 0.8f));
+                for (int y = 0; y <= full_b && y <= 12; ++y) {
+                    float ek = (y < full_b) ? 1.0f : std::clamp(tf * 1.25f, 0.0f, 1.0f);
+                    if (ek > 0.05f) {
+                        pset(bx, 13 - y, scale_rgb(bc, pop * ek));
+                        pset(bx + 1, 13 - y, scale_rgb(bc, pop * ek * 0.8f));
+                    }
                 }
             }
         } else if (task_id == "tv") {
@@ -2074,15 +2257,16 @@ void FramebufferHw::render_screen(double t_sec, const LedScreenConfig& cfg) {
             }
             for (int y = 3; y <= 10; ++y) {
                 for (int x = 4; x <= 20; ++x) {
-                    float wave = 0.5f + 0.5f * std::sin(static_cast<float>(te * 4.0 + x * 0.35 + y * 0.4));
-                    Rgb sc = lerp_rgb(Rgb{18, 45, 95}, Rgb{120, 65, 220}, wave);
+                    float wave = 0.5f + 0.5f * std::sin(static_cast<float>(te * 4.2 + x * 0.35 + y * 0.45));
+                    float scan = std::exp(-std::pow(y - (3.0f + static_cast<float>(std::fmod(te * 6.0, 8.0))), 2.0f) * 1.2f) * 0.35f;
+                    Rgb sc = lerp_rgb(Rgb{20, 52, 110}, Rgb{145, 80, 235}, wave);
+                    sc = lerp_rgb(sc, Rgb{200, 248, 255}, scan);
                     pset(x, y, scale_rgb(sc, pop));
                 }
             }
             pset(12, 12, Rgb{200, 220, 255});
             for (int x = 8; x <= 16; ++x) pset(x, 13, Rgb{200, 220, 255});
         } else if (task_id == "terminal" || task_id == "agent" || task_id == "adb") {
-            // Glowing Agent Console ">_"
             Rgb frame{0, 175, 130};
             Rgb prompt{70, 255, 195};
             for (int x = 2; x <= 22; ++x) {
@@ -2093,24 +2277,21 @@ void FramebufferHw::render_screen(double t_sec, const LedScreenConfig& cfg) {
                 pset(2, y, scale_rgb(frame, 0.45f * pop));
                 pset(22, y, scale_rgb(frame, 0.45f * pop));
             }
-            // '>' symbol
             for (int i = 0; i < 4; ++i) {
-                pset(5 + i, 4 + i, prompt);
-                pset(5 + i, 11 - i, prompt);
+                pset(5 + i, 4 + i, scale_rgb(prompt, pop));
+                pset(5 + i, 11 - i, scale_rgb(prompt, pop));
             }
-            // Blinking '_' cursor
-            if (static_cast<int>(te * 3.0) % 2 == 0) {
-                for (int x = 12; x <= 18; ++x) {
-                    pset(x, 10, Rgb{220, 255, 240});
-                    pset(x, 11, Rgb{0, 230, 255});
-                }
+            float blink = 0.25f + 0.75f * (0.5f + 0.5f * std::sin(static_cast<float>(te * 6.0)));
+            for (int x = 12; x <= 18; ++x) {
+                pset(x, 10, scale_rgb(Rgb{220, 255, 240}, pop * blink));
+                pset(x, 11, scale_rgb(Rgb{0, 230, 255}, pop * blink));
             }
         } else if (task_id == "apps") {
             const Rgb cols[4] = {{0, 224, 255}, {232, 198, 134}, {138, 92, 246}, {16, 224, 155}};
             const int ox[4] = {6, 14, 6, 14};
             const int oy[4] = {2, 2, 9, 9};
             for (int t = 0; t < 4; ++t) {
-                float reveal = std::clamp(static_cast<float>(te * 4.5 - t * 0.25), 0.0f, 1.0f);
+                float reveal = smoothstep01(std::clamp(static_cast<float>(te * 4.5 - t * 0.20), 0.0f, 1.0f));
                 Rgb tc = scale_rgb(cols[t], reveal * breathe);
                 for (int dy = 0; dy < 5; ++dy) {
                     for (int dx = 0; dx < 5; ++dx) {
@@ -2132,177 +2313,74 @@ void FramebufferHw::render_screen(double t_sec, const LedScreenConfig& cfg) {
                 "....XX.... ",
                 ".......... "
             };
-            float hb = 0.72f + 0.28f * std::pow(0.5f + 0.5f * std::sin(static_cast<float>(te * 5.8)), 3.0f);
+            double hc = std::fmod(te, 1.0);
+            float beat1 = std::exp(-std::pow((hc - 0.14) * 14.0, 2.0));
+            float beat2 = std::exp(-std::pow((hc - 0.36) * 16.0, 2.0)) * 0.72f;
+            float hb = 0.65f + 0.35f * std::clamp(beat1 + beat2, 0.0f, 1.0f);
             for (int r = 0; r < 10; ++r) {
-                for (int c = 0; c < 10; ++c) {
-                    if (hmap[r][c] == 'X') pset(7 + c, 3 + r, scale_rgb(Rgb{255, 45, 95}, pop * hb));
+                for (int c_i = 0; c_i < 10; ++c_i) {
+                    if (hmap[r][c_i] == 'X') pset(7 + c_i, 3 + r, scale_rgb(lerp_rgb(Rgb{255, 42, 92}, Rgb{255, 135, 165}, hb - 0.65f), pop * hb));
                 }
             }
-        } else { // settings / check / star / default
+        } else if (task_id == "check") {
             float cx = 12.0f, cy = 7.5f;
-            float ring_r = 4.6f + 0.35f * std::sin(static_cast<float>(te * 4.5));
+            float ring_r = 5.2f + 0.3f * std::sin(static_cast<float>(te * 4.0));
+            for (int y = 1; y < 15; ++y) {
+                for (int x = 4; x < 21; ++x) {
+                    float dx = (x - cx) * 0.85f, dy = y - cy;
+                    float dist = std::sqrt(dx * dx + dy * dy);
+                    float g = std::exp(-std::pow(dist - ring_r, 2.0f) * 1.25f);
+                    if (g > 0.06f) pset(x, y, scale_rgb(Rgb{35, 240, 155}, pop * g * 0.75f));
+                }
+            }
+            const GridPt pts[7] = {{9, 8}, {10, 9}, {11, 10}, {12, 9}, {13, 8}, {14, 7}, {15, 6}};
+            float prog = std::clamp(static_cast<float>(te / 0.38), 0.0f, 1.0f) * 7.0f;
+            for (int i = 0; i < 7; ++i) {
+                float pk = std::clamp(prog - i, 0.0f, 1.0f);
+                if (pk > 0.05f) pset(pts[i].x, pts[i].y, scale_rgb(Rgb{180, 255, 220}, pk));
+            }
+        } else { // settings / star / default
+            float cx = 12.0f, cy = 7.5f;
+            float ring_r = 4.8f + 0.35f * std::sin(static_cast<float>(te * 4.2));
             for (int y = 1; y < 15; ++y) {
                 for (int x = 4; x < 21; ++x) {
                     float dx = (x - cx) * 0.85f, dy = y - cy;
                     float dist = std::sqrt(dx * dx + dy * dy);
                     float g = std::exp(-std::pow(dist - ring_r, 2.0f) * 1.15f);
-                    if (g > 0.06f) {
-                        pset(x, y, scale_rgb(task_col, pop * g));
-                    }
+                    if (g > 0.06f) pset(x, y, scale_rgb(task_col, pop * g));
                 }
             }
-            if (task_id == "check") {
-                Rgb okc{45, 255, 160};
-                pset(9, 8, okc); pset(10, 9, okc); pset(11, 10, okc);
-                pset(12, 9, okc); pset(13, 8, okc); pset(14, 7, okc); pset(15, 6, okc);
-            } else {
-                for (int dy = -1; dy <= 1; ++dy)
-                    for (int dx = -1; dx <= 1; ++dx)
-                        pset(12 + dx, 7 + dy, Rgb{255, 240, 190});
+            float ang = static_cast<float>(te * 2.5);
+            for (int k = 0; k < 4; ++k) {
+                float a = ang + k * 1.570796f;
+                splat_soft(target, cx + std::cos(a) * 1.6f, cy + std::sin(a) * 1.4f, Rgb{255, 240, 195}, pop * 0.85f);
             }
+            pset(12, 7, Rgb{255, 250, 225});
         }
     } else if (weather_active) {
         render_weather_scene();
     } else if (scr_override_active) {
         int txt_w = measure_text_pixel_width(scr_override_txt);
-        if (txt_w <= static_cast<int>(W)) {
-            draw_text_col(scr_override_txt, static_cast<int>((W - txt_w) / 2), top_y, scr_override_col);
-        } else {
-            int span = txt_w + static_cast<int>(W);
-            int raw_px = static_cast<int>(scr_override_elapsed * scr_override_speed);
-            int px = scr_override_one_shot ? std::min(span, raw_px) : (raw_px % std::max(1, span));
-            draw_text_col(scr_override_txt, static_cast<int>(W) - px, top_y, scr_override_col);
-        }
+        double fx = compute_marquee_scroll_x(
+            scr_override_elapsed, txt_w, static_cast<int>(W), scr_override_speed, scr_override_one_shot);
+        draw_text_subpixel(scr_override_txt, fx, top_y, scr_override_col, txt_w > static_cast<int>(W));
     } else if (vstate != VoiceVisualState::Idle) {
-        // Expressive animated Alice Eyes (25x16 matrix) with natural blinks, gaze & speaking lip wave
-        float wake_t = std::clamp(static_cast<float>(voice_elapsed / 0.36), 0.0f, 1.0f);
-        float wake_ease = wake_t * wake_t * (3.0f - 2.0f * wake_t);
-
-        // Periodic organic eyelid blink every 3.8s
-        double blink_cycle = std::fmod(voice_elapsed + 1.1, 3.8);
-        float blink_k = 1.0f;
-        if (blink_cycle > 3.60) {
-            float bp = static_cast<float>((blink_cycle - 3.60) / 0.20);
-            blink_k = 1.0f - 0.86f * std::sin(bp * static_cast<float>(kPi));
-        }
-
-        float spk_energy = 0.0f;
-        for (size_t i = 0; i < 16; ++i) spk_energy += spec[i];
-        spk_energy = std::clamp(spk_energy / 6.5f, 0.0f, 1.0f);
-
-        float gaze_x = 0.0f, gaze_y = 0.0f;
-        float base_ry = 4.1f;
-        Rgb rim_col{0, 212, 255};
-        Rgb core_col{218, 252, 255};
-        Rgb pupil_col{4, 24, 52};
-
-        if (vstate == VoiceVisualState::Listening) {
-            gaze_x = 0.65f * std::sin(static_cast<float>(t_sec * 1.35));
-            gaze_y = 0.35f * std::cos(static_cast<float>(t_sec * 0.95));
-            base_ry = 4.2f;
-            rim_col = Rgb{0, 224, 255};
-            core_col = Rgb{225, 252, 255};
-        } else if (vstate == VoiceVisualState::Thinking) {
-            gaze_x = 1.45f * std::sin(static_cast<float>(t_sec * 2.8));
-            gaze_y = -0.85f + 0.35f * std::cos(static_cast<float>(t_sec * 2.1));
-            base_ry = 3.2f;
-            rim_col = Rgb{150, 95, 255};
-            core_col = Rgb{195, 232, 255};
-        } else { // Speaking
-            gaze_x = 0.35f * std::sin(static_cast<float>(t_sec * 2.1));
-            gaze_y = -0.25f;
-            base_ry = 3.7f - spk_energy * 0.45f; // gentle warm happy squint when speaking loud
-            rim_col = lerp_rgb(Rgb{0, 224, 195}, Rgb{232, 198, 134}, 0.25f + spk_energy * 0.45f);
-            core_col = Rgb{240, 255, 248};
-        }
-
-        float eye_ry = std::max(0.55f, base_ry * wake_ease * blink_k);
-        float eye_rx = 2.65f;
-        float eye_cy = 5.35f;
-        const float eye_cxs[2] = {6.2f, 17.8f};
-        float ry_scale = eye_ry / 4.1f;
-
-        for (int e = 0; e < 2; ++e) {
-            float ecx = eye_cxs[e];
-            for (int y = 0; y < static_cast<int>(H) - 4; ++y) {
-                for (int x = 0; x < static_cast<int>(W); ++x) {
-                    float dx = (static_cast<float>(x) - ecx) / eye_rx;
-                    float dy = (static_cast<float>(y) - eye_cy) / std::max(0.52f, 3.35f * ry_scale);
-                    // Cheek / smile arch slightly clips lower outer edge when Speaking
-                    if (vstate == VoiceVisualState::Speaking && dy > 0.38f && std::fabs(dx) < 0.72f) {
-                        dy += 0.28f * (1.0f - std::fabs(dx));
-                    }
-                    float d2 = dx * dx + dy * dy;
-                    if (d2 <= 1.18f) {
-                        // Crisp edge anti-aliasing so left/right eyes stay distinct without bloom bleeding
-                        float glow = (d2 <= 0.92f) ? 1.0f : std::exp(-(d2 - 0.92f) * 7.8f);
-                        Rgb px_c = lerp_rgb(rim_col, core_col, std::clamp(1.05f - d2 * 0.65f, 0.0f, 1.0f));
-                        // Pupil & specular highlight inside open eye
-                        if (wake_ease * blink_k > 0.52f && d2 < 0.88f) {
-                            float px = static_cast<float>(x) - (ecx + gaze_x * 0.8f);
-                            float py = static_cast<float>(y) - (eye_cy + gaze_y * 0.7f);
-                            float pd2 = px * px + py * py;
-                            if (pd2 < 1.10f) {
-                                // Luminous sapphire-obsidian iris + crisp white catchlight at top-left
-                                px_c = lerp_rgb(pupil_col, px_c, std::clamp(pd2 / 1.10f, 0.18f, 1.0f));
-                            }
-                            float hx = static_cast<float>(x) - (ecx + gaze_x * 0.8f - 0.75f);
-                            float hy = static_cast<float>(y) - (eye_cy + gaze_y * 0.7f - 0.85f);
-                            if (hx * hx + hy * hy < 0.62f) {
-                                px_c = Rgb{255, 255, 255};
-                            }
-                        }
-                        padd(x, y, px_c.r * glow, px_c.g * glow, px_c.b * glow);
-                    }
-                }
-            }
-        }
-
-        if (vstate == VoiceVisualState::Listening) {
-            // Centered cyan breathing acoustic bar along y = 13..14 + subtle outer cheek glow
-            float mic_pulse = 0.28f + 0.55f * (0.5f + 0.5f * std::sin(static_cast<float>(t_sec * 5.2)));
-            for (int x = 9; x <= 15; ++x) {
-                float k = 1.0f - std::fabs(x - 12.0f) / 3.8f;
-                padd(x, 14, 0.0f, 220.0f * mic_pulse * k, 255.0f * mic_pulse * k);
-            }
-            padd(1, 6, 0.0f, 180.0f * mic_pulse, 235.0f * mic_pulse);
-            padd(23, 6, 0.0f, 180.0f * mic_pulse, 235.0f * mic_pulse);
-        } else if (vstate == VoiceVisualState::Thinking) {
-            // Crisp 3-dot neural thinking constellation along bottom chin (no brow collisions)
-            const int dot_xs[3] = {9, 12, 15};
-            for (int k = 0; k < 3; ++k) {
-                float wave = 0.5f + 0.5f * std::sin(static_cast<float>(t_sec * 6.8) - k * 1.15f);
-                float inten = 0.18f + 0.82f * wave * wave;
-                int dy = (wave > 0.78f) ? 13 : 14;
-                padd(dot_xs[k], dy, 130.0f * inten, 165.0f * inten, 255.0f * inten);
-            }
-        } else { // Speaking -> animated centered vocal wave bar along y = 12..15
-            int bar_y_base = static_cast<int>(H) - 1;
-            for (int x = 5; x <= 19; ++x) {
-                float dist_mid = std::fabs(x - 12.0f) / 7.5f;
-                float falloff = 1.0f - dist_mid * dist_mid;
-                size_t bi = static_cast<size_t>((x - 5) * 24 / 15) % 24;
-                float v = std::clamp(spec[bi] * 1.25f + 0.14f + 0.12f * spk_energy + 0.10f * std::sin(static_cast<float>(t_sec * 14.0 + x * 0.65)), 0.08f, 1.0f);
-                float amp = v * falloff * 3.4f;
-                int rows = std::clamp(static_cast<int>(std::lround(amp)), 1, 4);
-                Rgb wc = lerp_rgb(Rgb{0, 224, 215}, Rgb{240, 210, 130}, amp / 3.4f);
-                for (int r = 0; r < rows; ++r) {
-                    padd(x, bar_y_base - r, wc.r * 0.92f, wc.g * 0.92f, wc.b * 0.92f);
-                }
-            }
-        }
+        render_face_scene(static_cast<int>(vstate));
     } else if (asleep || cfg.mode == "off") {
         // target remains black, crossfades smoothly off
     } else if (music_vis_active) {
         render_visualizer(cfg.visualizer_style, col);
     } else if (cfg.mode == "clock") {
-        std::time_t tt = std::time(nullptr);
+        auto sys_now = std::chrono::system_clock::now();
+        std::time_t tt = std::chrono::system_clock::to_time_t(sys_now);
+        auto sec_tp = std::chrono::system_clock::from_time_t(tt);
+        double subsec = std::clamp(std::chrono::duration<double>(sys_now - sec_tp).count(), 0.0, 0.999);
         std::tm tm_now{};
         localtime_r(&tt, &tm_now);
         int h = std::clamp(tm_now.tm_hour, 0, 23);
         int m = std::clamp(tm_now.tm_min, 0, 59);
         int s = std::clamp(tm_now.tm_sec, 0, 59);
-        float colon_k = 0.25f + 0.75f * (0.5f + 0.5f * std::cos(static_cast<float>(t_sec * kPi * 2.0)));
+        float colon_k = 0.30f + 0.70f * (0.5f + 0.5f * std::cos(static_cast<float>(subsec * kPi * 2.0)));
         const std::string& cs = cfg.clock_style;
 
         if (cs == "bold" || cs == "yandex1" || cs == "yandex2" || cs == "yandex3") {
@@ -2356,8 +2434,9 @@ void FramebufferHw::render_screen(double t_sec, const LedScreenConfig& cfg) {
             const int colon_x = x0 + 2 * dw + gap + 1;
             const int colon_y1 = dw == 5 ? 2 : (dw == 4 ? 2 : 1);
             const int colon_y2 = dw == 5 ? 6 : (dw == 4 ? 4 : 3);
-            pset(colon_x, y0 + colon_y1, col);
-            pset(colon_x, y0 + colon_y2, col);
+            Rgb cc = scale_rgb(col, 0.38f + 0.62f * colon_k);
+            pset(colon_x, y0 + colon_y1, cc);
+            pset(colon_x, y0 + colon_y2, cc);
         } else if (cs == "matrix" && W >= 19 && H >= 14) {
             const int sx = static_cast<int>((W - 19) / 2);
             const int sy = static_cast<int>((H - 14) / 2);
@@ -2374,7 +2453,8 @@ void FramebufferHw::render_screen(double t_sec, const LedScreenConfig& cfg) {
             };
             digit(h / 10, sx); digit(h % 10, sx + 4);
             digit(m / 10, sx + 12); digit(m % 10, sx + 16);
-            for (int y : {sy + 4, sy + 5, sy + 9, sy + 10}) pset(sx + 9, y, col);
+            Rgb mc = scale_rgb(col, 0.35f + 0.65f * colon_k);
+            for (int y : {sy + 4, sy + 5, sy + 9, sy + 10}) pset(sx + 9, y, mc);
         } else if (cs == "binary" && W >= 22 && H >= 12) {
             const int digits[6] = {h / 10, h % 10, m / 10, m % 10, s / 10, s % 10};
             const int xs[6] = {2, 5, 10, 13, 18, 21};
@@ -2387,18 +2467,18 @@ void FramebufferHw::render_screen(double t_sec, const LedScreenConfig& cfg) {
                 for (int bit = 0; bit < 4; ++bit) {
                     int row_y = 2 + (3 - bit) * 3;
                     bool on = (digits[c] & (1 << bit)) != 0;
-                    Rgb pc = on ? cols[c] : Rgb{16, 22, 34};
+                    float& glow = binary_bit_glow_[static_cast<size_t>(c * 4 + bit)];
+                    glow = smooth_scalar_step(glow, on ? 1.0f : 0.0f, static_cast<float>(dt_sec), on ? 22.0f : 8.5f);
+                    Rgb pc = lerp_rgb(Rgb{14, 20, 32}, cols[c], glow);
                     pset(xs[c], row_y, pc);
                     pset(xs[c] + 1, row_y, pc);
                     pset(xs[c], row_y + 1, pc);
                     pset(xs[c] + 1, row_y + 1, pc);
                 }
             }
-            // subtle separator dots
             pset(8, 14, scale_rgb(col, colon_k));
             pset(16, 14, scale_rgb(col, colon_k));
         } else if (cs == "seconds" && W >= 21 && H >= 15) {
-            // Top HH:MM in 3x7 + bottom :SS in 3x5 + progress line at H-1
             int sx = static_cast<int>((W - 19) / 2);
             draw_glyph_3x7(h / 10, sx, 1, col);
             draw_glyph_3x7(h % 10, sx + 4, 1, col);
@@ -2415,9 +2495,17 @@ void FramebufferHw::render_screen(double t_sec, const LedScreenConfig& cfg) {
             draw_digit_3x5(s / 10, ss_x + 2, 9, sec_c);
             draw_digit_3x5(s % 10, ss_x + 6, 9, sec_c);
 
-            int bar_w = ((s + 1) * static_cast<int>(W)) / 60;
+            float bar_f = (static_cast<float>(s) + static_cast<float>(subsec)) / 60.0f * static_cast<float>(W);
+            int full_w = static_cast<int>(std::floor(bar_f));
+            float tip_k = bar_f - full_w;
             for (int x = 0; x < static_cast<int>(W); ++x) {
-                pset(x, static_cast<int>(H - 1), x < bar_w ? Rgb{0, 215, 255} : Rgb{18, 24, 38});
+                if (x < full_w) {
+                    pset(x, static_cast<int>(H - 1), Rgb{0, 215, 255});
+                } else if (x == full_w) {
+                    pset(x, static_cast<int>(H - 1), lerp_rgb(Rgb{16, 22, 36}, Rgb{165, 248, 255}, tip_k));
+                } else {
+                    pset(x, static_cast<int>(H - 1), Rgb{14, 20, 32});
+                }
             }
         } else if (cs == "minimal" && W >= 21 && H >= 12) {
             Rgb soft = scale_rgb(col, 0.85f);
@@ -2430,8 +2518,9 @@ void FramebufferHw::render_screen(double t_sec, const LedScreenConfig& cfg) {
             pset(sx + 9, ty + 5, dot_c);
             draw_glyph_3x7(m / 10, sx + 12, ty, soft);
             draw_glyph_3x7(m % 10, sx + 16, ty, soft);
-            int dot_x = (s * static_cast<int>(W - 1)) / 59;
-            pset(dot_x, static_cast<int>(H - 2), Rgb{0, 210, 255});
+            float runner_x = ((static_cast<float>(s) + static_cast<float>(subsec)) / 60.0f) * static_cast<float>(W - 1);
+            splat_soft(target, runner_x - 0.8f, static_cast<float>(H - 2), Rgb{0, 140, 215}, 0.45f);
+            splat_soft(target, runner_x, static_cast<float>(H - 2), Rgb{85, 235, 255}, 0.98f);
         } else if (W >= 23 && H >= 12) {
             int sx = static_cast<int>((W - 23) / 2);
             int top_y_big = static_cast<int>((H - 10) / 2);
@@ -2451,10 +2540,13 @@ void FramebufferHw::render_screen(double t_sec, const LedScreenConfig& cfg) {
                                 padd(dx + cx - 1, top_y_big + cy, px_c.r * 0.16f, px_c.g * 0.16f, px_c.b * 0.16f);
                                 padd(dx + cx + 1, top_y_big + cy, px_c.r * 0.16f, px_c.g * 0.16f, px_c.b * 0.16f);
                             } else if (is_retro) {
-                                Rgb amber = Rgb{255, 168, 32};
-                                px_c = (cy % 2 == 0) ? amber : scale_rgb(amber, 0.78f);
+                                float filament = 0.88f + 0.12f * std::sin(static_cast<float>(t_sec * 1.8));
+                                Rgb amber = Rgb{255, 168, 34};
+                                px_c = scale_rgb(amber, (cy % 2 == 0 ? 1.0f : 0.80f) * filament);
                             }
                             pset(dx + cx, top_y_big + cy, px_c);
+                        } else if (is_retro) {
+                            pset(dx + cx, top_y_big + cy, Rgb{24, 11, 2});
                         }
                     }
                 }
@@ -2486,30 +2578,62 @@ void FramebufferHw::render_screen(double t_sec, const LedScreenConfig& cfg) {
             int sx = static_cast<int>(W) > txt_w ? static_cast<int>((W - txt_w) / 2) : 0;
             draw_text_col(tbuf, sx, top_y, col);
         }
+    } else if (cfg.mode == "face") {
+        render_face_scene(0);
     } else if (cfg.mode == "text") {
-        auto cps = utf8_to_codepoints(cfg.text);
-        int txt_w = static_cast<int>(cps.size()) * 6;
+        int txt_w = measure_text_pixel_width(cfg.text);
         if (txt_w <= static_cast<int>(W)) {
-            draw_text_col(cfg.text, static_cast<int>((W - txt_w) / 2), top_y, col);
+            scroll_px_f_ = 0.0;
+            draw_text_subpixel(cfg.text, static_cast<double>(W - txt_w) * 0.5, top_y, col, false);
         } else {
-            double dt = t_sec - last_scroll_t_;
-            double step_period = std::max(0.03, 0.20 - (cfg.scroll_speed / 100.0) * 0.16);
-            if (dt >= step_period) {
-                last_scroll_t_ = t_sec;
-                scroll_px_ = (scroll_px_ + 1) % (txt_w + static_cast<int>(W));
-            }
-            draw_text_col(cfg.text, static_cast<int>(W) - scroll_px_, top_y, col);
+            double px_per_sec = 5.0 + (cfg.scroll_speed / 100.0) * 28.0;
+            double span = static_cast<double>(txt_w + static_cast<int>(W));
+            scroll_px_f_ = std::fmod(scroll_px_f_ + dt_sec * px_per_sec, std::max(1.0, span));
+            draw_text_subpixel(cfg.text, static_cast<double>(W) - scroll_px_f_, top_y, col, true);
         }
     } else if (cfg.mode == "spectrum") {
         render_visualizer(cfg.visualizer_style, col);
-    } else { // snake
-        uint32_t total = std::max<uint32_t>(1, W * H);
-        uint32_t head = static_cast<uint32_t>(t_sec * 18.0) % total;
-        for (int k = 0; k < 6; ++k) {
-            uint32_t p = (head + total - k) % total;
-            float fade = 1.0f - k * 0.16f;
-            Rgb c = scale_rgb(col, fade);
-            pset(static_cast<int>(p % W), static_cast<int>(p / W), c);
+    } else { // autonomous AI snake chasing glowing fruit on 25x16 matrix
+        step_snake_arena(snake_arena_, static_cast<int>(W), static_cast<int>(H), static_cast<float>(dt_sec));
+        // Subtle glowing food apple
+        float food_pulse = 0.65f + 0.35f * std::sin(static_cast<float>(t_sec * 5.8));
+        Rgb food_c = lerp_rgb(Rgb{255, 55, 75}, Rgb{255, 200, 90}, food_pulse);
+        splat_soft(target, static_cast<float>(snake_arena_.food.x), static_cast<float>(snake_arena_.food.y), food_c, 1.0f);
+        padd(snake_arena_.food.x - 1, snake_arena_.food.y, food_c.r * 0.16f, food_c.g * 0.16f, food_c.b * 0.16f);
+        padd(snake_arena_.food.x + 1, snake_arena_.food.y, food_c.r * 0.16f, food_c.g * 0.16f, food_c.b * 0.16f);
+
+        // Eat burst ripple
+        if (snake_arena_.eat_flash_t > 0.01f) {
+            float rad = (1.0f - snake_arena_.eat_flash_t) * 3.4f;
+            for (int k = 0; k < 6; ++k) {
+                float a = static_cast<float>(k) * 1.047197f;
+                splat_soft(target,
+                           snake_arena_.eat_flash_pos.x + std::cos(a) * rad,
+                           snake_arena_.eat_flash_pos.y + std::sin(a) * rad,
+                           Rgb{255, 225, 115}, snake_arena_.eat_flash_t * 0.75f);
+            }
+        }
+
+        const size_t blen = snake_arena_.body.size();
+        const float step_frac = std::clamp(static_cast<float>(snake_arena_.accum_sec / snake_arena_.step_period), 0.0f, 1.0f);
+        for (size_t i = 0; i < blen; ++i) {
+            float fx = static_cast<float>(snake_arena_.body[i].x);
+            float fy = static_cast<float>(snake_arena_.body[i].y);
+            if (i + 1 == blen) {
+                fx = lerp_f(static_cast<float>(snake_arena_.prev_tail.x), fx, step_frac);
+                fy = lerp_f(static_cast<float>(snake_arena_.prev_tail.y), fy, step_frac);
+            }
+            float uk = static_cast<float>(i) / std::max<size_t>(1, blen - 1);
+            float hue = std::fmod(155.0f + uk * 85.0f + static_cast<float>(t_sec * 24.0), 360.0f);
+            Rgb sc = (i == 0) ? lerp_rgb(col, Rgb{220, 255, 240}, 0.65f)
+                              : hsv_to_rgb(hue, 0.90f, 0.95f - uk * 0.55f);
+            float gain = 1.0f - uk * 0.52f;
+            splat_soft(target, fx, fy, sc, gain);
+        }
+        if (!snake_arena_.body.empty()) {
+            const float hx = static_cast<float>(snake_arena_.body[0].x) + snake_arena_.dir_x * step_frac * 0.85f;
+            const float hy = static_cast<float>(snake_arena_.body[0].y) + snake_arena_.dir_y * step_frac * 0.85f;
+            splat_soft(target, hx, hy, Rgb{255, 255, 255}, 0.95f);
         }
     }
 
@@ -2668,11 +2792,19 @@ void FramebufferHw::worker_loop() {
             bool ring_static = (rcfg.mode == "off" || rcfg.mode == "solid");
             bool scr_has = fb5_present_.load();
             bool clock_smooth = (scfg.mode == "clock" &&
-                                 (scfg.clock_style == "neon" || scfg.clock_style == "seconds" || scfg.clock_style == "binary"));
+                                 (scfg.clock_style == "neon" || scfg.clock_style == "seconds" ||
+                                  scfg.clock_style == "binary" || scfg.clock_style == "minimal" ||
+                                  scfg.clock_style == "retro"));
+            bool continuous_anim = (scfg.mode == "face" || scfg.mode == "snake" ||
+                                    scfg.mode == "text" || scfg.mode == "spectrum");
             bool scr_static = (!scr_has || scfg.mode == "off" || (scfg.mode == "clock" && !clock_smooth));
-            int sleep_ms = (music_active || trans_active || weather_active || startup_active_lk || bt_active_lk || task_active_lk || ota_active_) ? 25 : 55;
+            bool active_scr_motion = music_active || trans_active || weather_active || startup_active_lk ||
+                                     bt_active_lk || task_active_lk || ota_active_ || continuous_anim ||
+                                     clock_smooth || (voice_state_ != VoiceVisualState::Idle) ||
+                                     (now < scr_text_until_) || (now < osd_until_);
+            int sleep_ms = active_scr_motion ? 25 : 55;
             if (!transient_active && ring_static && scr_static) {
-                sleep_ms = (scr_has && scfg.mode == "clock") ? 200 : 500;
+                sleep_ms = (scr_has && scfg.mode == "clock") ? 100 : 500;
             }
             uint64_t seen_seq = wake_seq_;
             cv_.wait_for(lk, std::chrono::milliseconds(sleep_ms), [&] {

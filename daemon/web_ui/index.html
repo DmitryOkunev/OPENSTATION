@@ -860,6 +860,7 @@
                 <label>Что показывать</label>
                 <select id="scrMode">
                   <option value="clock">Часы (ЧЧ:ММ)</option>
+                  <option value="face">Лицо Алисы</option>
                   <option value="text">Бегущая строка</option>
                   <option value="spectrum">Аудио-спектр</option>
                   <option value="snake">Змейка</option>
@@ -947,6 +948,28 @@
 
       <!-- TAB 5: SMART HOME (HOME ASSISTANT) -->
       <section class="panel" id="tab-home">
+        <div class="card" id="zigbeeCard" style="margin-bottom:14px;">
+          <div class="row-between" style="margin-bottom:8px;">
+            <h2>Встроенный Zigbee 3.0 хаб</h2>
+            <span class="badge" id="zbBadge">Проверка...</span>
+          </div>
+          <p class="hint" id="zbMetaHint" style="margin-bottom:10px;">Поиск встроенного радиомодуля Zigbee...</p>
+          <div class="btn-row" id="zbControlsRow" style="margin-top:0; align-items:center; flex-wrap:wrap; gap:8px;">
+            <button class="btn btn-sm btn-accent" id="btnZbPermitJoin" type="button">Поиск устройств (120с)</button>
+            <label for="zbChannelSelect" style="font-size:0.82rem; color:#94a3b8; margin-left:6px;">Канал:</label>
+            <select id="zbChannelSelect" style="width:auto; min-width:84px;">
+              <option value="11">11</option>
+              <option value="15" selected>15</option>
+              <option value="20">20</option>
+              <option value="25">25</option>
+              <option value="26">26</option>
+            </select>
+            <button class="btn btn-sm" id="btnZbRefresh" type="button">Обновить</button>
+          </div>
+          <div class="device-grid" id="zbDevicesGrid" style="margin-top:12px;"></div>
+          <p class="hint" id="zbEmptyHint" style="margin-top:10px;">Нажмите «Поиск устройств» и переведите Zigbee-лампу, розетку или датчик в режим сопряжения.</p>
+        </div>
+
         <div class="card" id="haSetupCard" hidden>
           <h2>Подключите Home Assistant</h2>
           <p class="hint">Адрес сервера и долгоживущий токен (Профиль → Безопасность → Долгоживущие токены). Токен хранится только на станции и не возвращается обратно.</p>
@@ -1292,7 +1315,7 @@
             </div>
           </div>
           <div class="wizard-header-actions">
-            <span class="badge ok" id="wizFwBadge">v1.6.56</span>
+            <span class="badge ok" id="wizFwBadge">v1.6.57</span>
             <button class="btn btn-sm" id="btnWizClose" type="button" title="Свернуть мастер" aria-label="Свернуть мастер"><img class="sp-ico sp-ico-btn" src="/sprites/close.svg" alt="" aria-hidden="true" /></button>
           </div>
         </div>

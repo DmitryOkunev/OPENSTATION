@@ -19,8 +19,8 @@ android {
         applicationId = "com.openstation.launcher"
         minSdk = 26
         targetSdk = 28
-        versionCode = 64
-        versionName = "1.6.56"
+        versionCode = 65
+        versionName = "1.6.57"
     }
 
     buildFeatures {

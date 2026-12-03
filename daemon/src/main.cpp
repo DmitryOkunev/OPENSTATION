@@ -34,6 +34,7 @@
 #include "utils/logger.hpp"
 #include "web/http_ws_server.hpp"
 #include "wyoming/wyoming_server.hpp"
+#include "zigbee/zigbee_manager.hpp"
 
 #include <algorithm>
 #include <arpa/inet.h>
@@ -67,7 +68,7 @@
 
 namespace {
 
-constexpr const char* kFirmwareVersion = "1.6.56";
+constexpr const char* kFirmwareVersion = "1.6.57";
 constexpr const char* kPostOtaWizardPath = "/data/local/openstation/post_ota_wizard.ver";
 constexpr const char* kLastBootedFwPath = "/data/local/openstation/.last_booted_fw_ver";
 constexpr const char* kVolumeTargetPath = "/data/local/openstation/volume_target";
@@ -480,6 +481,7 @@ int main(int argc, char** argv) {
     MdnsResponder mdns;
     AdbManager adb_mgr;
     MqttClient mqtt;
+    ZigbeeManager zigbee;
     OtaManager ota;
     PluginManager plugins;
     HttpWsServer http;
@@ -1111,6 +1113,7 @@ int main(int argc, char** argv) {
         mdns.update_hostname(c.device_hostname);
         adb_mgr.update_config(c.network, c.device_hostname);
         mqtt.update_config(c.mqtt);
+        zigbee.update_config(c.zigbee);
         ota.update_config(c.ota);
 
         push_eq_to_launcher(c);
@@ -2385,6 +2388,7 @@ int main(int argc, char** argv) {
         } else {
             ctx += "- Home Assistant не настроен (URL/токен не заданы в разделе «Умный дом»).\n";
         }
+        ctx += zigbee.get_assistant_summary();
         if (ms.playing && !ms.title.empty()) {
             ctx += "- Сейчас играет: " + ms.artist + " — " + ms.title + "\n";
         }
@@ -3999,6 +4003,31 @@ int main(int argc, char** argv) {
             return r.body;
         }
 
+        if (name == "zigbee_list_devices") {
+            return zigbee.get_status_json();
+        }
+
+        if (name == "zigbee_control") {
+            std::string target = args.get("device") ? args.get("device")->as_str() : "";
+            std::string command = args.get("command") ? args.get("command")->as_str() : "";
+            int value = args.get("value") ? args.get("value")->as_int(-1) : -1;
+            std::string err;
+            bool ok = zigbee.control_device(target, command, value, &err);
+            res["ok"] = Value::make_bool(ok);
+            if (!ok) res["error"] = Value::make_str(err.empty() ? "zigbee_control_failed" : err);
+            else leds.trigger_task_icon("sparkle", 0, 220, 180, 3200);
+            return res;
+        }
+
+        if (name == "zigbee_permit_join") {
+            int sec = args.get("seconds") ? args.get("seconds")->as_int(120) : 120;
+            bool ok = zigbee.set_permit_join(sec);
+            res["ok"] = Value::make_bool(ok);
+            res["seconds"] = Value::make_int(std::clamp(sec, 0, 254));
+            if (ok && sec > 0) leds.trigger_task_icon("sparkle", 0, 200, 255, 3500);
+            return res;
+        }
+
         if (name == "stop_assistant") {
             res["ok"] = Value::make_bool(true);
             res["stopSession"] = Value::make_bool(true);
@@ -4227,6 +4256,29 @@ fi
                     cfg.audio.output_route = payload;
                     dirty = true;
                 }
+            } else if (topic_suffix.rfind("zigbee/", 0) == 0 && topic_suffix.size() > 11 &&
+                       topic_suffix.rfind("/set") == topic_suffix.size() - 4) {
+                std::string ieee = topic_suffix.substr(7, topic_suffix.size() - 11);
+                json::Value v;
+                if (json::Parser::parse(payload, v) && v.is_obj()) {
+                    if (auto* st = v.get("state"); st && st->is_str()) {
+                        std::string sv = st->as_str();
+                        if (sv == "ON" || sv == "on") zigbee.control_device(ieee, "on");
+                        else if (sv == "OFF" || sv == "off") zigbee.control_device(ieee, "off");
+                        else if (sv == "TOGGLE" || sv == "toggle") zigbee.control_device(ieee, "toggle");
+                    }
+                    if (auto* br = v.get("brightness"); br && br->is_num()) {
+                        int pct = std::clamp(br->as_int() * 100 / 254, 0, 100);
+                        zigbee.control_device(ieee, "brightness", pct);
+                    }
+                    if (auto* ct = v.get("color_temp"); ct && ct->is_num()) {
+                        zigbee.control_device(ieee, "color_temp", ct->as_int());
+                    }
+                } else {
+                    if (payload == "ON" || payload == "on") zigbee.control_device(ieee, "on");
+                    else if (payload == "OFF" || payload == "off") zigbee.control_device(ieee, "off");
+                    else if (payload == "TOGGLE" || payload == "toggle") zigbee.control_device(ieee, "toggle");
+                }
             }
             if (dirty) {
                 cfg.sanitize_and_validate();
@@ -4243,6 +4295,69 @@ fi
             save_cfg(next_c);
         }
     });
+
+    ZigbeeCallbacks zcb;
+    zcb.broadcast_event = [&](const json::Value& evt) {
+        if (http.ws_client_count() > 0) {
+            http.broadcast_ws_text(evt.dump(-1));
+        }
+    };
+    zcb.on_device_updated = [&](const std::string& ieee_hex, const ZigbeeDevice& dev) {
+        if (!mqtt.is_connected()) return;
+        std::string base_topic;
+        bool disc = false;
+        {
+            std::lock_guard<std::mutex> lk(cfg_mu);
+            base_topic = cfg.mqtt.base_topic;
+            disc = cfg.mqtt.discovery;
+        }
+        using json::Value;
+        Value st = Value::make_obj();
+        if (dev.has_on) st["state"] = Value::make_str(dev.on_state ? "ON" : "OFF");
+        if (dev.has_brightness) st["brightness"] = Value::make_int(std::clamp(dev.brightness_pct * 254 / 100, 0, 254));
+        if (dev.has_color_temp) st["color_temp"] = Value::make_int(dev.color_temp_mireds);
+        if (dev.has_temp) st["temperature"] = Value::make_num(dev.temperature_c);
+        if (dev.has_humidity) st["humidity"] = Value::make_num(dev.humidity_pct);
+        if (dev.has_battery) st["battery"] = Value::make_int(dev.battery_pct);
+        if (dev.has_contact) st["contact"] = Value::make_bool(dev.contact);
+        if (dev.has_occupancy) st["occupancy"] = Value::make_bool(dev.occupancy);
+        if (dev.has_power) st["power"] = Value::make_num(dev.power_w);
+        st["linkquality"] = Value::make_int(dev.lqi);
+        std::string state_topic = base_topic + "/zigbee/" + ieee_hex + "/state";
+        mqtt.publish(state_topic, st.dump(-1), true);
+
+        if (disc) {
+            std::string comp = (dev.category == "light") ? "light"
+                             : (dev.category == "switch" || dev.category == "plug") ? "switch"
+                             : (dev.category == "motion" || dev.category == "contact") ? "binary_sensor"
+                             : "sensor";
+            Value cfg_j = Value::make_obj();
+            cfg_j["name"] = Value::make_str(dev.name);
+            cfg_j["uniq_id"] = Value::make_str("openstation_zb_" + ieee_hex);
+            cfg_j["stat_t"] = Value::make_str(state_topic);
+            if (comp == "light" || comp == "switch") {
+                cfg_j["cmd_t"] = Value::make_str(base_topic + "/zigbee/" + ieee_hex + "/set");
+                cfg_j["val_tpl"] = Value::make_str("{{ value_json.state }}");
+                if (comp == "light") cfg_j["schema"] = Value::make_str("json");
+            } else if (dev.has_temp) {
+                cfg_j["dev_cla"] = Value::make_str("temperature");
+                cfg_j["unit_of_meas"] = Value::make_str("°C");
+                cfg_j["val_tpl"] = Value::make_str("{{ value_json.temperature }}");
+            } else if (dev.has_humidity) {
+                cfg_j["dev_cla"] = Value::make_str("humidity");
+                cfg_j["unit_of_meas"] = Value::make_str("%");
+                cfg_j["val_tpl"] = Value::make_str("{{ value_json.humidity }}");
+            } else if (dev.has_contact) {
+                cfg_j["dev_cla"] = Value::make_str("door");
+                cfg_j["val_tpl"] = Value::make_str("{{ 'OFF' if value_json.contact else 'ON' }}");
+            } else if (dev.has_occupancy) {
+                cfg_j["dev_cla"] = Value::make_str("motion");
+                cfg_j["val_tpl"] = Value::make_str("{{ 'ON' if value_json.occupancy else 'OFF' }}");
+            }
+            mqtt.publish("homeassistant/" + comp + "/openstation_zb_" + ieee_hex + "/config", cfg_j.dump(-1), true);
+        }
+    };
+    zigbee.start(start_cfg.zigbee, zcb);
 
     auto build_status_json = [&]() -> json::Value {
         using json::Value;
@@ -4356,6 +4471,7 @@ fi
         root["timers"] = timers.list_timers_json();
         root["wyoming"] = wyoming.get_status_json();
         root["mqtt"] = mqtt.get_status_json();
+        root["zigbee"] = zigbee.get_status_json();
         root["ota"] = ota.get_status_json();
         root["plugins"] = plugins.get_summary_json();
         {
@@ -4464,7 +4580,7 @@ fi
                 cap["audioRoutes"] = make_str_arr({"auto", "speakers", "headphones", "both", "hdmi"});
                 cap["eqPresets"] = make_str_arr({"balanced", "flat", "bass_boost", "vocal", "night", "rock", "electronic", "custom"});
                 cap["ledModes"] = make_str_arr({"off", "solid", "breathe", "rainbow", "spinner", "music", "voice"});
-                cap["screenModes"] = make_str_arr({"off", "clock", "text", "spectrum", "snake"});
+                cap["screenModes"] = make_str_arr({"off", "clock", "face", "text", "spectrum", "snake"});
                 cap["clockStyles"] = make_str_arr({"classic", "minimal", "bold", "seconds", "binary", "neon", "retro", "matrix", "yandex1", "yandex2", "yandex3"});
                 cap["visualizerStyles"] = make_str_arr({"pulse_bars", "beat_wave", "bass_nova", "mirror_meter", "spark_burst", "vu_plasma", "track_title", "stock_wave", "stock_pads", "stock_bricks", "stock_fluid"});
                 cap["inputActions"] = make_str_arr({"assistant", "play_pause", "next", "prev", "mic_mute", "led_cycle", "bt_toggle", "launcher", "stop_alarm", "vol_up", "vol_down", "none"});
@@ -6181,6 +6297,85 @@ fi
                     /*for_assistant=*/false, /*max_items=*/0, &g_stop);
                 return HttpResponse::json(r.body.dump(-1), r.http_status);
             }
+            if (req.method == "GET" && req.path == "/api/zigbee/status") {
+                return HttpResponse::json(zigbee.get_status_json().dump(-1));
+            }
+            if (req.method == "POST" && req.path == "/api/zigbee/permit_join") {
+                json::Value v;
+                int sec = 120;
+                if (json::Parser::parse(req.body, v) && v.is_obj()) {
+                    if (auto* s = v.get("seconds"); s && s->is_num()) sec = s->as_int(120);
+                }
+                bool ok = zigbee.set_permit_join(sec);
+                json::Value out = zigbee.get_status_json();
+                out["ok"] = json::Value::make_bool(ok);
+                return HttpResponse::json(out.dump(-1), ok ? 200 : 503);
+            }
+            if (req.method == "POST" && req.path == "/api/zigbee/channel") {
+                json::Value v;
+                if (!json::Parser::parse(req.body, v) || !v.get("channel") || !v.get("channel")->is_num()) {
+                    return HttpResponse::json("{\"error\":\"missing channel\"}", 400);
+                }
+                int ch = std::clamp(v.get("channel")->as_int(15), 11, 26);
+                {
+                    std::lock_guard<std::mutex> lk(cfg_mu);
+                    cfg.zigbee.channel = ch;
+                    cfg.sanitize_and_validate();
+                    save_cfg(cfg);
+                }
+                bool ok = zigbee.set_channel(ch);
+                json::Value out = zigbee.get_status_json();
+                out["ok"] = json::Value::make_bool(ok);
+                return HttpResponse::json(out.dump(-1));
+            }
+            if (req.method == "POST" && req.path == "/api/zigbee/device/control") {
+                json::Value v;
+                if (!json::Parser::parse(req.body, v) || !v.is_obj()) {
+                    return HttpResponse::json("{\"error\":\"invalid json\"}", 400);
+                }
+                std::string target = v.get("ieee") ? v.get("ieee")->as_str() : "";
+                if (target.empty() && v.get("name")) target = v.get("name")->as_str();
+                std::string command = v.get("command") ? v.get("command")->as_str() : "";
+                int value = v.get("value") ? v.get("value")->as_int(-1) : -1;
+                std::string err;
+                bool ok = zigbee.control_device(target, command, value, &err);
+                json::Value out = zigbee.get_status_json();
+                out["ok"] = json::Value::make_bool(ok);
+                if (!ok) out["error"] = json::Value::make_str(err);
+                return HttpResponse::json(out.dump(-1), ok ? 200 : 400);
+            }
+            if (req.method == "POST" && req.path == "/api/zigbee/device/rename") {
+                json::Value v;
+                if (!json::Parser::parse(req.body, v) || !v.get("ieee") || !v.get("name")) {
+                    return HttpResponse::json("{\"error\":\"missing ieee or name\"}", 400);
+                }
+                bool ok = zigbee.rename_device(v.get("ieee")->as_str(), v.get("name")->as_str());
+                json::Value out = zigbee.get_status_json();
+                out["ok"] = json::Value::make_bool(ok);
+                return HttpResponse::json(out.dump(-1), ok ? 200 : 404);
+            }
+            if (req.method == "POST" && req.path == "/api/zigbee/device/interview") {
+                json::Value v;
+                if (!json::Parser::parse(req.body, v) || !v.get("ieee")) {
+                    return HttpResponse::json("{\"error\":\"missing ieee\"}", 400);
+                }
+                bool ok = zigbee.interview_device(v.get("ieee")->as_str());
+                return HttpResponse::json(ok ? "{\"ok\":true}" : "{\"ok\":false}", ok ? 200 : 404);
+            }
+            if (req.method == "POST" && req.path == "/api/zigbee/device/remove") {
+                json::Value v;
+                if (!json::Parser::parse(req.body, v) || !v.get("ieee")) {
+                    return HttpResponse::json("{\"error\":\"missing ieee\"}", 400);
+                }
+                bool ok = zigbee.remove_device(v.get("ieee")->as_str(), true);
+                json::Value out = zigbee.get_status_json();
+                out["ok"] = json::Value::make_bool(ok);
+                return HttpResponse::json(out.dump(-1), ok ? 200 : 404);
+            }
+            if (req.method == "POST" && req.path == "/api/zigbee/reset") {
+                zigbee.reset_network();
+                return HttpResponse::json(zigbee.get_status_json().dump(-1));
+            }
             if (req.method == "POST" && req.path == "/api/apps/cache") {
                 json::Value v;
                 if (json::Parser::parse(req.body, v) && v.is_arr()) {
@@ -6545,6 +6740,7 @@ fi
     media_receivers.join();
     if (remove_test_tts.joinable()) remove_test_tts.join();
     if (remote_voice_thread.joinable()) remote_voice_thread.join();
+    zigbee.stop();
     mqtt.stop();
     adb_mgr.stop();
     mdns.stop();

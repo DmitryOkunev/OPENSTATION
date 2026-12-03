@@ -163,7 +163,7 @@ void DaemonConfig::sanitize_and_validate() {
     led_ring.speed = std::clamp(led_ring.speed, 1, 100);
     led_ring.ring_offset = std::clamp(led_ring.ring_offset, 0, 23);
 
-    if (!is_one_of(led_screen.mode, {"off", "clock", "text", "spectrum", "snake"})) {
+    if (!is_one_of(led_screen.mode, {"off", "clock", "face", "text", "spectrum", "snake"})) {
         led_screen.mode = "clock";
     }
     if (!is_one_of(led_screen.clock_style, {"classic", "minimal", "bold", "seconds", "binary", "neon", "retro", "matrix", "yandex1", "yandex2", "yandex3"})) {
@@ -358,6 +358,9 @@ void DaemonConfig::sanitize_and_validate() {
         while (!home_assistant.url.empty() && home_assistant.url.back() == '/') home_assistant.url.pop_back();
         home_assistant.token = strip_ascii(home_assistant.token, 2048);
     }
+
+    zigbee.channel = std::clamp(zigbee.channel, 11, 26);
+    zigbee.tx_power_dbm = std::clamp(zigbee.tx_power_dbm, -20, 20);
 }
 
 json::Value DaemonConfig::to_json() const {
@@ -533,6 +536,12 @@ json::Value DaemonConfig::to_json() const {
     ha["url"] = Value::make_str(home_assistant.url);
     ha["token"] = Value::make_str(home_assistant.token);
     root["homeAssistant"] = std::move(ha);
+
+    Value zb = Value::make_obj();
+    zb["enabled"] = Value::make_bool(zigbee.enabled);
+    zb["channel"] = Value::make_int(zigbee.channel);
+    zb["txPowerDbm"] = Value::make_int(zigbee.tx_power_dbm);
+    root["zigbee"] = std::move(zb);
 
     return root;
 }
@@ -748,6 +757,12 @@ void DaemonConfig::from_json(const json::Value& v) {
         } else if (auto* x = ha->get("token"); x && x->is_str() && !x->as_str().empty()) {
             home_assistant.token = x->as_str();
         }
+    }
+
+    if (auto* zb = v.get("zigbee"); zb && zb->is_obj()) {
+        if (auto* x = zb->get("enabled"); x && x->is_bool()) zigbee.enabled = x->as_bool();
+        if (auto* x = zb->get("channel"); x && x->is_num()) zigbee.channel = x->as_int();
+        if (auto* x = zb->get("txPowerDbm"); x && x->is_num()) zigbee.tx_power_dbm = x->as_int();
     }
 
     sanitize_and_validate();

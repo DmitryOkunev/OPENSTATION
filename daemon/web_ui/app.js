@@ -1250,6 +1250,7 @@
         if ($("lblHpVol")) $("lblHpVol").textContent = formatTrimLabel(hTrim);
       }
     }
+    if (s.zigbee) applyZigbeeState(s.zigbee);
   }
 
   function sectionForControlId(id) {
@@ -2436,6 +2437,9 @@
             } else if (msg.kind === "error" && msg.text) {
               showToast("Алиса: " + msg.text, true);
             }
+          } else if (msg.type === "zigbee" && msg.zigbee) {
+            if (state) state.zigbee = msg.zigbee;
+            applyZigbeeState(msg.zigbee);
           }
         } catch {}
       }
@@ -3717,6 +3721,10 @@
   }
 
   async function loadHome() {
+    api("/api/zigbee/status").then((zb) => {
+      if (state) state.zigbee = zb;
+      applyZigbeeState(zb);
+    }).catch(() => {});
     if (haLoading) return;
     haLoading = true;
     try {
@@ -3848,6 +3856,181 @@
     });
   }
   if ($("btnHaReconfig")) $("btnHaReconfig").addEventListener("click", () => haSetup(true));
+
+  // ===================== Встроенный Zigbee 3.0 Хаб =====================
+  let lastZigbeeSig = "";
+
+  function applyZigbeeState(zb) {
+    const card = $("zigbeeCard");
+    if (!card) return;
+    if (!zb || !zb.hardwarePresent) {
+      if ($("zbBadge")) {
+        $("zbBadge").className = "badge";
+        $("zbBadge").textContent = "Нет радиомодуля";
+      }
+      if ($("zbMetaHint")) {
+        $("zbMetaHint").textContent = "Аппаратный Zigbee-модуль (/dev/zigbee_uart) на этой ревизии станции не обнаружен (версия без Zigbee, например YNDX-0008).";
+      }
+      if ($("zbControlsRow")) $("zbControlsRow").hidden = true;
+      if ($("zbDevicesGrid")) $("zbDevicesGrid").innerHTML = "";
+      if ($("zbEmptyHint")) $("zbEmptyHint").hidden = true;
+      return;
+    }
+
+    if ($("zbControlsRow")) $("zbControlsRow").hidden = false;
+    const ready = !!zb.ready;
+    const pj = !!zb.permitJoin;
+    const rem = zb.permitJoinRemainingSec || 0;
+    const ch = zb.channel || 15;
+    const devs = Array.isArray(zb.devices) ? zb.devices : [];
+
+    if ($("zbBadge")) {
+      $("zbBadge").className = "badge " + (ready ? (pj ? "live" : "ok") : "");
+      $("zbBadge").textContent = ready
+        ? (pj ? `Поиск (${rem}с) · Канал ${ch}` : `Готов · Канал ${ch} · ${devs.length} устр.`)
+        : "Инициализация...";
+    }
+    if ($("zbMetaHint")) {
+      const ncp = zb.ncpVersion ? ` · ${zb.ncpVersion.split(";")[0]}` : "";
+      $("zbMetaHint").textContent = `IEEE: ${zb.ieee || "--"} · PAN: ${zb.panId || "--"}${ncp}`;
+    }
+    if ($("btnZbPermitJoin")) {
+      $("btnZbPermitJoin").disabled = !ready;
+      $("btnZbPermitJoin").textContent = pj ? `Идёт поиск (${rem}с) · Стоп` : "Поиск устройств (120с)";
+      $("btnZbPermitJoin").className = "btn btn-sm " + (pj ? "btn-danger" : "btn-accent");
+    }
+    if ($("zbChannelSelect") && document.activeElement !== $("zbChannelSelect")) {
+      $("zbChannelSelect").value = String(ch);
+    }
+
+    const sig = JSON.stringify(devs);
+    if (sig === lastZigbeeSig) return;
+    lastZigbeeSig = sig;
+
+    const grid = $("zbDevicesGrid");
+    if (!grid) return;
+    grid.innerHTML = "";
+    if ($("zbEmptyHint")) $("zbEmptyHint").hidden = devs.length > 0;
+
+    devs.forEach((d) => {
+      const st = d.state || {};
+      const box = document.createElement("div");
+      box.className = "device" + (st.on ? " on" : "");
+      box.style.cssText = "display:flex;flex-direction:column;align-items:stretch;gap:8px;text-align:left;cursor:default;";
+
+      const top = document.createElement("div");
+      top.className = "row-between";
+      const nm = document.createElement("span");
+      nm.className = "d-name";
+      nm.textContent = d.name || d.ieee;
+      const dot = document.createElement("span");
+      dot.className = "badge " + (d.online ? "ok" : "");
+      dot.textContent = d.online ? `LQI ${d.lqi || 0}` : "Офлайн";
+      top.append(nm, dot);
+
+      const sub = document.createElement("div");
+      sub.className = "d-state";
+      const parts = [];
+      if (d.model) parts.push(d.model);
+      else parts.push(d.shortAddr || d.ieee);
+      if (typeof st.temperature === "number") parts.push(`${st.temperature.toFixed(1)}°C`);
+      if (typeof st.humidity === "number") parts.push(`${Math.round(st.humidity)}%`);
+      if (typeof st.power === "number") parts.push(`${Math.round(st.power)} Вт`);
+      if (typeof st.battery === "number") parts.push(`🔋${st.battery}%`);
+      if (typeof st.contact === "boolean") parts.push(st.contact ? "Закрыто" : "Открыто");
+      if (typeof st.occupancy === "boolean" && st.occupancy) parts.push("Движение");
+      if (st.action) parts.push(`Кнопка: ${st.action}`);
+      if (typeof st.on === "boolean" && parts.length <= 1) parts.push(st.on ? "Вкл" : "Выкл");
+      sub.textContent = parts.join(" · ");
+
+      const act = document.createElement("div");
+      act.style.cssText = "display:flex;flex-wrap:wrap;gap:6px;align-items:center;";
+      if (typeof st.on === "boolean" || d.category === "light" || d.category === "switch" || d.category === "plug") {
+        const tg = document.createElement("button");
+        tg.type = "button";
+        tg.className = "btn btn-sm " + (st.on ? "btn-accent" : "");
+        tg.textContent = st.on ? "Выключить" : "Включить";
+        tg.addEventListener("click", () => {
+          api("/api/zigbee/device/control", "POST", { ieee: d.ieee, command: "toggle" })
+            .then((r) => applyZigbeeState(r))
+            .catch((e) => showToast("Zigbee: " + e.message, true));
+        });
+        act.appendChild(tg);
+      }
+      if (d.category === "light" && typeof st.brightness === "number") {
+        const sl = document.createElement("input");
+        sl.type = "range";
+        sl.min = "1";
+        sl.max = "100";
+        sl.value = String(st.brightness);
+        sl.style.width = "88px";
+        sl.addEventListener("change", () => {
+          api("/api/zigbee/device/control", "POST", { ieee: d.ieee, command: "brightness", value: parseInt(sl.value, 10) })
+            .then((r) => applyZigbeeState(r))
+            .catch((e) => showToast("Zigbee: " + e.message, true));
+        });
+        act.appendChild(sl);
+      }
+
+      const ren = document.createElement("button");
+      ren.type = "button";
+      ren.className = "btn btn-sm";
+      ren.textContent = "Имя";
+      ren.addEventListener("click", () => {
+        const nextName = prompt("Новое имя Zigbee-устройства:", d.name || "");
+        if (!nextName || !nextName.trim()) return;
+        api("/api/zigbee/device/rename", "POST", { ieee: d.ieee, name: nextName.trim() })
+          .then((r) => { lastZigbeeSig = ""; applyZigbeeState(r); })
+          .catch((e) => showToast("Zigbee: " + e.message, true));
+      });
+
+      const del = document.createElement("button");
+      del.type = "button";
+      del.className = "btn btn-sm";
+      del.textContent = "Удалить";
+      del.addEventListener("click", () => {
+        api("/api/zigbee/device/remove", "POST", { ieee: d.ieee })
+          .then((r) => { lastZigbeeSig = ""; applyZigbeeState(r); })
+          .catch((e) => showToast("Zigbee: " + e.message, true));
+      });
+
+      act.append(ren, del);
+      box.append(top, sub, act);
+      grid.appendChild(box);
+    });
+  }
+
+  if ($("btnZbPermitJoin")) {
+    $("btnZbPermitJoin").addEventListener("click", () => {
+      const active = !!(state?.zigbee?.permitJoin);
+      api("/api/zigbee/permit_join", "POST", { seconds: active ? 0 : 120 })
+        .then((r) => {
+          if (state) state.zigbee = r;
+          applyZigbeeState(r);
+          showToast(active ? "Поиск Zigbee остановлен" : "Режим сопряжения Zigbee включён на 2 мин");
+        })
+        .catch((e) => showToast("Zigbee: " + e.message, true));
+    });
+  }
+  if ($("zbChannelSelect")) {
+    $("zbChannelSelect").addEventListener("change", () => {
+      const ch = parseInt($("zbChannelSelect").value, 10) || 15;
+      api("/api/zigbee/channel", "POST", { channel: ch })
+        .then((r) => {
+          if (state) state.zigbee = r;
+          applyZigbeeState(r);
+          showToast("Канал Zigbee изменён на " + ch);
+        })
+        .catch((e) => showToast("Zigbee: " + e.message, true));
+    });
+  }
+  if ($("btnZbRefresh")) {
+    $("btnZbRefresh").addEventListener("click", () => {
+      api("/api/zigbee/status")
+        .then((r) => { lastZigbeeSig = ""; applyZigbeeState(r); })
+        .catch((e) => showToast("Zigbee: " + e.message, true));
+    });
+  }
 
   // ===================== Wi-Fi / Bluetooth Misc Revision Repair =====================
   let selectedMiscRevision = "";

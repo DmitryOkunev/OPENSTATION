@@ -164,7 +164,7 @@ bool is_valid_ring_mode(const std::string& m) {
 }
 
 bool is_valid_screen_mode(const std::string& m) {
-    return m == "off" || m == "clock" || m == "text" || m == "spectrum" || m == "snake";
+    return m == "off" || m == "clock" || m == "face" || m == "text" || m == "spectrum" || m == "snake";
 }
 
 bool contains_case_insensitive(const std::string& hay, const std::string& needle) {

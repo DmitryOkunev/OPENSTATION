@@ -1,6 +1,7 @@
 #pragma once
 
 #include "config.hpp"
+#include "hw/screen_animation_policy.hpp"
 #include "utils/json_min.hpp"
 
 #include <array>
@@ -126,6 +127,8 @@ private:
 
     std::chrono::steady_clock::time_point osd_until_{};
     int osd_volume_pct_ = 0;
+    float osd_display_pct_ = 0.0f;
+    bool has_osd_display_ = false;
     std::chrono::steady_clock::time_point flash_until_{};
     Rgb flash_color_{};
     std::chrono::steady_clock::time_point cal_until_{};
@@ -186,9 +189,14 @@ private:
     std::vector<LedParticle> scr_particles_;
     float prev_bass_energy_ = 0.0f;
     double last_screen_render_t_ = 0.0;
+    std::array<float, 24> smoothed_spec_{};
+    std::array<float, 24> binary_bit_glow_{};
     std::array<float, 32> vis_peak_y_{};
     double vis_last_beat_t_ = -10.0;
     float vis_beat_ring_r_ = -1.0f;
+    FaceRigState face_rig_{};
+    SnakeArenaState snake_arena_{};
+    double scroll_px_f_ = 0.0;
 
     FbDevice fb4_;
     FbDevice fb5_;
@@ -203,8 +211,6 @@ private:
     std::atomic<bool> fb4_present_{false};
     std::atomic<bool> fb5_present_{false};
     std::atomic<bool> sleep_mode_{false};
-    int scroll_px_ = 0;
-    double last_scroll_t_ = 0.0;
 };
 
 } // namespace openstation

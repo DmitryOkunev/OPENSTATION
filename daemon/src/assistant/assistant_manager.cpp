@@ -1386,7 +1386,7 @@ json::Value AssistantManager::build_setup_json(const AssistantConfig& c, bool an
 
     {
         Value p = Value::make_obj();
-        p["mode"] = make_enum_prop("Persistent LED screen mode", {"off", "clock", "text", "spectrum", "snake"});
+        p["mode"] = make_enum_prop("Persistent LED screen mode", {"off", "clock", "face", "text", "spectrum", "snake"});
         p["text"] = make_prop("STRING", "Persistent text when mode='text'");
         p["color"] = make_prop("STRING", "Hex color like #ffffff");
         p["brightness"] = make_prop("INTEGER", "Manual brightness 0..100");
@@ -1564,6 +1564,40 @@ json::Value AssistantManager::build_setup_json(const AssistantConfig& c, bool an
             "Control any configured Home Assistant entity or run a scene/script/automation.",
             std::move(p),
             {"domain", "service", "entity_id"},
+            nb));
+    }
+
+    {
+        Value p = Value::make_obj();
+        decls.push(make_func_decl(
+            "zigbee_list_devices",
+            "List paired built-in Zigbee smart home devices (lights, switches, plugs, sensors) and live states.",
+            std::move(p),
+            {},
+            nb));
+    }
+
+    {
+        Value p = Value::make_obj();
+        p["device"] = make_prop("STRING", "Friendly device name or IEEE address (e.g. 'Лампа', '0x00158d...')");
+        p["command"] = make_enum_prop("Action to perform", {"on", "off", "toggle", "brightness", "color_temp", "identify", "refresh"});
+        p["value"] = make_prop("INTEGER", "Brightness 0..100 for brightness, or mireds 153..500 for color_temp");
+        decls.push(make_func_decl(
+            "zigbee_control",
+            "Control a paired Zigbee bulb, switch, outlet, or sensor on the built-in Station Max Zigbee coordinator.",
+            std::move(p),
+            {"device", "command"},
+            nb));
+    }
+
+    {
+        Value p = Value::make_obj();
+        p["seconds"] = make_prop("INTEGER", "Permit-join window in seconds (0 disables, default 120, max 254)");
+        decls.push(make_func_decl(
+            "zigbee_permit_join",
+            "Open or close Zigbee pairing mode so nearby Zigbee devices can join the built-in coordinator.",
+            std::move(p),
+            {"seconds"},
             nb));
     }
 
