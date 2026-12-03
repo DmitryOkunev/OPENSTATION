@@ -76,6 +76,11 @@ jobs:
             -DOPENSTATION_BUILD_TESTS=OFF
           cmake --build daemon/build-ndk -j"$(nproc)"
 
+      - name: Strip debug sections for OTA size limit
+        run: |
+          "$NDK_PATH/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-strip" --strip-debug daemon/build-ndk/openstationd
+          test "$(stat -c %s daemon/build-ndk/openstationd)" -lt 33554432
+
       - name: Upload openstationd for hardware testing
         uses: actions/upload-artifact@v4
         with:
