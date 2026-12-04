@@ -15,6 +15,12 @@ int main() {
     assert(openstation::block_power_tool_for_stop(true, "remote_control"));
     assert(!openstation::block_power_tool_for_stop(false, "tv_hdmi_cec"));
     assert(!openstation::block_power_tool_for_stop(true, "stop_assistant"));
+    using openstation::block_music_tool_for_dictation;
+    assert(block_music_tool_for_dictation("Повтори мои слова. Группа Биртман, песня Катя Лель.", "music_control"));
+    assert(block_music_tool_for_dictation("  Алиса, повтори за мной: Включи Spotify.", "music_control"));
+    assert(!block_music_tool_for_dictation("Алиса, повтори песню Катя Лель группы Биртман.", "music_control"));
+    assert(!block_music_tool_for_dictation("Алиса, включи в Spotify группу Биртман.", "music_control"));
+    assert(!block_music_tool_for_dictation("Прочитай вслух этот текст", "system_info"));
     assert(openstation::normalize_device_power_action("restart_daemon") == "restart_daemon");
     assert(openstation::normalize_device_power_action("restart") == "restart_daemon");
     assert(openstation::normalize_device_power_action("reboot_daemon") == "restart_daemon");

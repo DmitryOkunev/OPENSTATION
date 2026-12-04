@@ -1066,6 +1066,7 @@ json::Value AssistantManager::build_setup_json(const AssistantConfig& c, bool an
               "сразу вызывай radio_control(action=\"play\", query=\"...\") (если конкретная станция или жанр не названы — оставь query пустым, включится последняя/избранная станция). "
               "Для «следующая станция/волна» -> radio_control(action=\"next\") (можно завершать ход молча), «предыдущая станция» -> radio_control(action=\"prev\"), "
               "«выключи/останови радио» -> radio_control(action=\"stop\"), «открой радио» -> radio_control(action=\"open\").\n"
+              "- Если пользователь просит повторить или прочитать текст, произнеси текст без вызова музыкальных инструментов, даже если в нём названа песня.\n"
               "- Музыка (music_control): на команды «включи музыку», «поставь музыку», «давай музыку», «включи мою волну» (без конкретного названия) "
               "ВСЕГДА сразу вызывай music_control(action=\"play_my_wave\"). Если назван исполнитель/песня/жанр — вызывай music_control(action=\"play_query\", query=\"...\"). "
               "Если явно указан Spotify, передавай provider=\"spotify\"; для поиска альбома/плейлиста передавай kind=\"album\"/\"playlist\", иначе kind=\"track\". Чтобы добавить трек в очередь Spotify, используй action=\"queue_query\". Ссылку Spotify передавай в query целиком. "
@@ -2074,6 +2075,12 @@ void AssistantManager::session_worker(uint64_t sid,
                             res["ok"] = json::Value::make_bool(false);
                             res["error"] = json::Value::make_str("Пользователь просит завершить диалог, а не выключать устройство.");
                             res["stopSession"] = json::Value::make_bool(true);
+                        } else if (block_music_tool_for_dictation(
+                                       turn_user_snap.empty() ? last_user_snap : turn_user_snap, name)) {
+                            res = json::Value::make_obj();
+                            res["ok"] = json::Value::make_bool(false);
+                            res["error"] = json::Value::make_str(
+                                "Пользователь просит повторить текст. Произнеси услышанный текст без запуска музыки.");
                         } else if (req_mic_mute && !should_allow_ai_mic_mute(true, turn_user_snap, last_user_snap)) {
                             LOGW("Assistant", "Blocked spontaneous set_mic_mute(true) without explicit microphone command");
                             res = json::Value::make_obj();

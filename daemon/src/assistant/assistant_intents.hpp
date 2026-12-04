@@ -1,5 +1,7 @@
 #pragma once
 
+#include "utils/text.hpp"
+
 #include <string>
 
 namespace openstation {
@@ -23,6 +25,26 @@ inline bool is_assistant_stop_request(const std::string& text) {
 
 inline bool block_power_tool_for_stop(bool stop_requested, const std::string& tool) {
     return stop_requested && (tool == "tv_hdmi_cec" || tool == "remote_control" || tool == "device_power");
+}
+
+inline bool block_music_tool_for_dictation(const std::string& transcript, const std::string& tool) {
+    if (tool != "music_control" && tool != "radio_control") return false;
+    auto text = ascii_and_ru_lower(transcript);
+    const auto trim_start = [&]() {
+        const auto start = text.find_first_not_of(" ,.:!?\t\r\n");
+        text.erase(0, start);
+    };
+    trim_start();
+    if (text.rfind("алиса ", 0) == 0 || text.rfind("алиса,", 0) == 0) {
+        text.erase(0, std::string("алиса").size());
+        trim_start();
+    }
+    for (const std::string prefix : {"повтори мои слова", "повтори за мной", "прочитай вслух", "скажи дословно"}) {
+        if (text.rfind(prefix, 0) == 0 &&
+            (text.size() == prefix.size() || std::string(" ,.:!?\t\r\n").find(text[prefix.size()]) != std::string::npos))
+            return true;
+    }
+    return false;
 }
 
 inline std::string normalize_device_power_action(const std::string& raw) {
