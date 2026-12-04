@@ -983,8 +983,12 @@
         <div class="card" id="haLocalCard" hidden>
           <h2>Home Assistant на колонке</h2>
           <p class="hint" id="haLocalStatus" role="status"></p>
+          <p class="hint" id="haLocalVersion"></p>
+          <p class="hint" id="haLocalError" role="alert"></p>
           <div class="btn-row">
             <button type="button" class="btn btn-sm" id="haLocalAction" hidden></button>
+            <button type="button" class="btn btn-sm" id="haLocalCheck" data-action="check" hidden>Проверить обновления</button>
+            <button type="button" class="btn btn-sm" id="haLocalUpdate" data-action="update" hidden>Обновить</button>
             <a class="btn btn-sm" id="haLocalSetup" target="_blank" rel="noopener" hidden>Открыть Home Assistant</a>
           </div>
         </div>

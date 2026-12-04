@@ -1,12 +1,17 @@
 #include "net/local_home_assistant.hpp"
 
+#include "net/http_client.hpp"
+#include "ota/ota_manager.hpp"
 #include "utils/json_min.hpp"
 
 #include <arpa/inet.h>
 #include <cerrno>
+#include <chrono>
 #include <climits>
 #include <csignal>
 #include <fcntl.h>
+#include <fstream>
+#include <glob.h>
 #include <grp.h>
 #include <poll.h>
 #include <sys/socket.h>
@@ -15,42 +20,81 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
-#ifndef OPENSTATION_HA_PACKAGE_URL
-#define OPENSTATION_HA_PACKAGE_URL ""
-#define OPENSTATION_HA_PACKAGE_SHA256 ""
-#endif
-
 namespace openstation {
 namespace {
 constexpr char kStaging[] = "/data/local/tmp/openstation-home-assistant";
+constexpr char kInstaller[] = "/data/local/openstation/ha-installer";
 constexpr int kShellId = 2000;
 constexpr gid_t kInetGroup = 3003;
-constexpr char kPackageUrl[] = OPENSTATION_HA_PACKAGE_URL;
-constexpr char kPackageSha[] = OPENSTATION_HA_PACKAGE_SHA256;
-constexpr char kInstall[] = R"SH(
+
+#ifdef OPENSTATION_HAVE_HA_INSTALLER
+extern "C" const unsigned char _binary_openstation_ha_installer_start[];
+extern "C" const unsigned char _binary_openstation_ha_installer_end[];
+#endif
+
+constexpr char kCheck[] = R"SH(
 set -eu
 umask 077
 cd /data/local/tmp/openstation-home-assistant
-stage=$(/system/bin/mktemp -d "$PWD/.install.XXXXXX")
-trap 'rm -rf -- "$stage"' EXIT
-ulimit -f 2097152
-if [ -f incoming-package.tar ]; then
-    ln -- incoming-package.tar "$stage/package.tar"
-else
-    /vendor/xbin/wget -q -T 40 -O "$stage/package.tar" "$1"
+export GODEBUG=netdns=cgo
+exec /data/local/openstation/ha-installer check latest-release.json > update.log 2>&1
+)SH";
+constexpr char kStage[] = R"SH(
+set -eu
+umask 077
+cd /data/local/tmp/openstation-home-assistant
+rm -rf -- runtime.next
+mkdir runtime.next
+export GODEBUG=netdns=cgo GOMEMLIMIT=192MiB
+if ! /system/bin/nice -n 10 /data/local/openstation/ha-installer stage runtime.next > update.log 2>&1; then
+    rm -rf -- runtime.next
+    exit 1
 fi
-printf '%s  %s\n' "$2" "$stage/package.tar" | /system/bin/sha256sum -c -
-/system/bin/tar -xf "$stage/package.tar" -C "$stage"
-rm -f -- "$stage/package.tar"
-mkdir "$stage/ha-root"
-"$stage/ld-musl-aarch64.so.1" "$stage/busybox" tar -xzf "$stage/home-assistant-arm64.tar.gz" -C "$stage/ha-root"
-rm -f -- "$stage/home-assistant-arm64.tar.gz"
-test -x "$stage/ha-root/usr/local/bin/python3"
-test -x "$stage/proot"
-test -x "$stage/loader"
-test ! -e runtime
-mv -- "$stage" runtime
-rm -f -- incoming-package.tar
+cp runtime.next/release.json latest-release.tmp
+mv -- latest-release.tmp latest-release.json
+)SH";
+constexpr char kDiscard[] = R"SH(
+set -eu
+cd /data/local/tmp/openstation-home-assistant
+rm -rf -- runtime.next
+)SH";
+constexpr char kDiscardFreshRuntime[] = R"SH(
+set -eu
+cd /data/local/tmp/openstation-home-assistant
+test ! -e runtime.previous
+rm -rf -- runtime
+)SH";
+constexpr char kSwitch[] = R"SH(
+set -eu
+cd /data/local/tmp/openstation-home-assistant
+if [ -d runtime ]; then
+    test ! -e runtime.previous
+    test ! -e ha-config.snapshot
+    cp -a ha-config ha-config.snapshot
+    mv -- runtime runtime.previous
+fi
+mv -- runtime.next runtime
+)SH";
+constexpr char kRecover[] = R"SH(
+set -eu
+cd /data/local/tmp/openstation-home-assistant
+if [ -d runtime.previous ]; then
+    if [ -d ha-config.snapshot ]; then
+        rm -rf -- ha-config
+        mv -- ha-config.snapshot ha-config
+    fi
+    rm -rf -- runtime
+    mv -- runtime.previous runtime
+fi
+rm -rf -- ha-config.snapshot runtime.next runtime.retired
+)SH";
+constexpr char kCommit[] = R"SH(
+set -eu
+cd /data/local/tmp/openstation-home-assistant
+if [ -d runtime.previous ]; then
+    mv -- runtime.previous runtime.retired
+fi
+rm -rf -- runtime.retired ha-config.snapshot
 )SH";
 constexpr char kPrepare[] = R"SH(
 set -eu
@@ -113,17 +157,17 @@ while true; do
 done
 )SH";
 
+std::string location(const char* component) {
+    return std::string(kStaging) + component;
+}
+
 bool available(const char* component, int mode) {
-    return access((std::string(kStaging) + component).c_str(), mode) == 0;
+    return access(location(component).c_str(), mode) == 0;
 }
 
 bool package_ready() {
     return available("/runtime/proot", X_OK) && available("/runtime/loader", X_OK) &&
            available("/runtime/ha-root/usr/local/bin/python3", X_OK);
-}
-
-bool package_source_available() {
-    return sizeof(kPackageSha) == 65 && (*kPackageUrl || available("/incoming-package.tar", R_OK));
 }
 
 bool prepare_directory() {
@@ -137,6 +181,68 @@ bool enough_storage() {
     struct statvfs info{};
     return statvfs(kStaging, &info) == 0 && info.f_frsize != 0 &&
            info.f_bavail >= (4ULL * 1024 * 1024 * 1024) / info.f_frsize;
+}
+
+bool installer_supported() {
+#ifdef OPENSTATION_HAVE_HA_INSTALLER
+    return true;
+#else
+    return false;
+#endif
+}
+
+bool publish_installer() {
+#ifdef OPENSTATION_HAVE_HA_INSTALLER
+    char path[] = "/data/local/openstation/.ha-installer.XXXXXX";
+    const int fd = mkstemp(path);
+    if (fd < 0) return false;
+    const auto* data = _binary_openstation_ha_installer_start;
+    auto remaining = static_cast<size_t>(_binary_openstation_ha_installer_end - data);
+    while (remaining > 0) {
+        const auto written = write(fd, data, remaining);
+        if (written < 0 && errno == EINTR) continue;
+        if (written <= 0) break;
+        data += written;
+        remaining -= static_cast<size_t>(written);
+    }
+    const bool ready = remaining == 0 && fchmod(fd, 0755) == 0 && fsync(fd) == 0;
+    close(fd);
+    if (ready && rename(path, kInstaller) == 0) return true;
+    unlink(path);
+#endif
+    return false;
+}
+
+std::string version_from_file(const char* file) {
+    std::ifstream input(location(file));
+    if (!input) return {};
+    std::string body(4096, '\0');
+    input.read(&body[0], static_cast<std::streamsize>(body.size()));
+    body.resize(static_cast<size_t>(input.gcount()));
+    json::Value value;
+    if (!json::Parser::parse(body, value) || !value.is_obj()) return {};
+    const auto* field = value.get("version");
+    return field ? field->as_str() : "";
+}
+
+std::string installed_version() {
+    const auto recorded = version_from_file("/runtime/release.json");
+    if (!recorded.empty()) return recorded;
+    // The test installer predates the release metadata.
+    glob_t files{};
+    std::string version;
+    const std::string pattern = location("/runtime/ha-root/usr/local/lib/python*/site-packages/homeassistant-*.dist-info/METADATA");
+    if (glob(pattern.c_str(), 0, nullptr, &files) == 0 && files.gl_pathc == 1) {
+        const std::string name = files.gl_pathv[0];
+        constexpr char prefix[] = "/homeassistant-";
+        const auto begin = name.rfind(prefix);
+        const auto end = name.rfind(".dist-info/");
+        if (begin != std::string::npos && end != std::string::npos && end > begin + sizeof(prefix) - 1) {
+            version = name.substr(begin + sizeof(prefix) - 1, end - begin - sizeof(prefix) + 1);
+        }
+    }
+    globfree(&files);
+    return version;
 }
 
 bool listening() {
@@ -158,7 +264,17 @@ bool listening() {
     return rc == 0;
 }
 
-pid_t spawn_shell(const char* command, const char* url = "", const char* sha = "") {
+bool healthy() {
+    HttpClientRequest request;
+    request.url = "http://127.0.0.1:8123/api/";
+    request.timeout_ms = 1500;
+    request.max_body_bytes = 4096;
+    request.max_redirects = 0;
+    const auto response = http_perform(request);
+    return response.status_code == 401;
+}
+
+pid_t spawn_shell(const char* command) {
     const long fd_limit = sysconf(_SC_OPEN_MAX);
     if (fd_limit < 0 || fd_limit > INT_MAX) return -1;
     const pid_t child = fork();
@@ -174,25 +290,34 @@ pid_t spawn_shell(const char* command, const char* url = "", const char* sha = "
     }
     if (fd > STDERR_FILENO) close(fd);
     const char* const environment[] = {"PATH=/system/bin:/system/xbin", nullptr};
-    execle("/system/bin/sh", "sh", "-c", command, "openstation-ha", url, sha,
-           static_cast<char*>(nullptr), environment);
+    execle("/system/bin/sh", "sh", "-c", command, static_cast<char*>(nullptr), environment);
     _exit(127);
 }
 
-HttpResponse result(const std::string& state, bool managed, int code = 200) {
-    auto out = json::Value::make_obj();
-    out["state"] = json::Value::make_str(state);
-    out["managed"] = json::Value::make_bool(managed);
-    return HttpResponse::json(out.dump(), code);
+void signal_process(pid_t child, int signal) {
+    if (child > 0 && kill(-child, signal) < 0) kill(child, signal);
 }
+
+bool wait_for_child(pid_t child) {
+    int code = 0;
+    pid_t rc;
+    do {
+        rc = waitpid(child, &code, 0);
+    } while (rc < 0 && errno == EINTR);
+    return rc == child && WIFEXITED(code) && WEXITSTATUS(code) == 0;
+}
+
 } // namespace
 
 LocalHomeAssistant::~LocalHomeAssistant() {
-    stop();
-    if (pid_ > 0) {
-        kill(pid_, SIGKILL);
-        waitpid(pid_, nullptr, 0);
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        shutdown_.store(true);
+        signal_process(job_pid_, SIGTERM);
     }
+    if (job_.joinable()) job_.join();
+    signal_process(pid_, SIGKILL);
+    if (pid_ > 0) wait_for_child(pid_);
 }
 
 void LocalHomeAssistant::reap() {
@@ -200,10 +325,7 @@ void LocalHomeAssistant::reap() {
     int code = 0;
     const auto rc = waitpid(pid_, &code, WNOHANG);
     if (rc == pid_ || (rc < 0 && errno == ECHILD)) {
-        const bool succeeded = rc == pid_ && WIFEXITED(code) && WEXITSTATUS(code) == 0;
-        if (installing_) install_failed_ = !succeeded && !stopping_;
-        failed_ = !succeeded && !stopping_;
-        installing_ = false;
+        failed_ = !stopping_ && (rc < 0 || !WIFEXITED(code) || WEXITSTATUS(code) != 0);
         stopping_ = false;
         pid_ = -1;
     }
@@ -213,65 +335,190 @@ void LocalHomeAssistant::stop() {
     reap();
     if (pid_ <= 0) return;
     stopping_ = true;
-    if (kill(-pid_, SIGTERM) < 0) kill(pid_, SIGTERM);
+    signal_process(pid_, SIGTERM);
+}
+
+bool LocalHomeAssistant::run_job_shell(const char* command) {
+    pid_t child;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (shutdown_.load()) return false;
+        job_pid_ = child = spawn_shell(command);
+    }
+    const bool ok = child > 0 && wait_for_child(child);
+    std::lock_guard<std::mutex> lock(mutex_);
+    job_pid_ = -1;
+    return ok;
+}
+
+bool LocalHomeAssistant::quiesce() {
+    using namespace std::chrono_literals;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        stop();
+    }
+    for (int attempt = 0; attempt < 30 && !shutdown_.load(); ++attempt) {
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            reap();
+            if (pid_ <= 0 && !listening()) return true;
+        }
+        std::this_thread::sleep_for(500ms);
+    }
+    return false;
+}
+
+bool LocalHomeAssistant::start_process() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (shutdown_.load()) return false;
+    pid_ = spawn_shell(kRun);
+    failed_ = pid_ <= 0;
+    return !failed_;
+}
+
+bool LocalHomeAssistant::wait_ready() {
+    using namespace std::chrono_literals;
+    const auto deadline = std::chrono::steady_clock::now() + 150s;
+    while (!shutdown_.load() && std::chrono::steady_clock::now() < deadline) {
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            reap();
+            if (pid_ <= 0) return false;
+        }
+        if (healthy()) return true;
+        std::this_thread::sleep_for(1s);
+    }
+    return false;
+}
+
+std::string LocalHomeAssistant::perform(const std::string& action) {
+    if (action == "start") {
+        if (!run_job_shell(kRecover) || !package_ready() || !run_job_shell(kPrepare) || !start_process()) {
+            return "start_failed";
+        }
+        return {};
+    }
+    if (!installer_ready_) installer_ready_ = publish_installer();
+    if (!installer_ready_) return "installer_unavailable";
+    if (action == "check") return run_job_shell(kCheck) ? "" : "check_failed";
+
+    if (available("/runtime.previous", F_OK) && !quiesce()) return "stop_failed";
+    if (!run_job_shell(kRecover)) return "recovery_failed";
+    const bool had_runtime = package_ready();
+    const auto current = installed_version();
+    if (action == "update") {
+        if (current.empty()) return "version_unknown";
+        if (!run_job_shell(kCheck)) return "check_failed";
+        const auto latest = version_from_file("/latest-release.json");
+        if (latest.empty()) return "version_unknown";
+        if (OtaManager::compare_semver(latest, current) <= 0) return {};
+    }
+    if (!run_job_shell(kStage)) return "download_failed";
+    const auto staged = version_from_file("/runtime.next/release.json");
+    if (staged.empty() || (had_runtime && current.empty())) {
+        run_job_shell(kDiscard);
+        return "version_unknown";
+    }
+    if (had_runtime && OtaManager::compare_semver(staged, current) <= 0) {
+        run_job_shell(kDiscard);
+        return {};
+    }
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        operation_ = "switching";
+    }
+    if (!quiesce()) return "stop_failed";
+    if (!run_job_shell(kPrepare) || !run_job_shell(kSwitch) || !start_process() || !wait_ready()) {
+        if (shutdown_.load()) return "start_failed";
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            operation_ = "rolling_back";
+        }
+        if (!quiesce() || !run_job_shell(kRecover)) return "recovery_failed";
+        if (!had_runtime) return run_job_shell(kDiscardFreshRuntime) ? "start_failed" : "cleanup_failed";
+        return start_process() && wait_ready() ? "reverted" : "recovery_failed";
+    }
+
+    return run_job_shell(kCommit) ? "" : "cleanup_failed";
+}
+
+HttpResponse LocalHomeAssistant::status(const char* override_state, int code) {
+    std::string state;
+    if (override_state) state = override_state;
+    else if (stopping_) state = "stopping";
+    else if (listening()) state = "running";
+    else if (pid_ > 0) state = "starting";
+    else if (!package_ready()) state = "not_installed";
+    else if (failed_) state = "start_failed";
+    else state = "stopped";
+
+    const auto installed = installed_version();
+    const auto latest = version_from_file("/latest-release.json");
+    auto out = json::Value::make_obj();
+    out["state"] = json::Value::make_str(state);
+    out["managed"] = json::Value::make_bool(pid_ > 0);
+    out["operation"] = json::Value::make_str(operation_);
+    out["error"] = json::Value::make_str(error_);
+    out["installerAvailable"] = json::Value::make_bool(installer_supported());
+    out["installedVersion"] = json::Value::make_str(installed);
+    out["latestVersion"] = json::Value::make_str(latest);
+    out["updateAvailable"] = json::Value::make_bool(!installed.empty() && !latest.empty() &&
+            OtaManager::compare_semver(latest, installed) > 0);
+    return HttpResponse::json(out.dump(), code);
 }
 
 HttpResponse LocalHomeAssistant::handle(const HttpRequest& request) {
     std::lock_guard<std::mutex> lock(mutex_);
     reap();
-    const auto status = [&] {
-        if (stopping_) return result("stopping", true);
-        if (installing_ && package_ready() && available("/ha-config/configuration.yaml", R_OK)) installing_ = false;
-        if (installing_) return result("installing", true);
-        if (listening()) return result("running", pid_ > 0);
-        if (pid_ > 0) return result("starting", true);
-        if (!package_ready()) {
-            if (!package_source_available()) return result("package_missing", false);
-            return result(install_failed_ ? "install_failed" : "not_installed", false);
-        }
-        if (failed_) return result("start_failed", false);
-        return result(available("/ha-config/configuration.yaml", R_OK) ? "stopped" : "staged", false);
-    };
     if (request.method == "GET") return status();
     if (request.method != "POST" ||
         (request.content_type != "application/json" && request.content_type.rfind("application/json;", 0) != 0) ||
         (!request.origin.empty() && request.origin != "http://" + request.host &&
-         request.origin != "https://" + request.host)) return result("invalid_request", false, 400);
+         request.origin != "https://" + request.host)) return status("invalid_request", 400);
 
     json::Value input;
-    if (!json::Parser::parse(request.body, input) || !input.is_obj()) return result("invalid_request", false, 400);
+    if (!json::Parser::parse(request.body, input) || !input.is_obj()) return status("invalid_request", 400);
     const auto* value = input.get("action");
     const auto action = value ? value->as_str() : "";
+    if (!operation_.empty()) return status();
     if (action == "stop") {
-        if (pid_ <= 0) return result("not_managed", false, 409);
+        if (pid_ <= 0) return status("not_managed", 409);
         stop();
-        return result("stopping", true, 202);
+        return status(nullptr, 202);
     }
-    if (action != "install" && action != "prepare" && action != "start") return result("invalid_request", false, 400);
-    if (pid_ > 0 || listening()) return status();
-    if (action == "install") {
-        if (package_ready() || !package_source_available()) return status();
-        if (!prepare_directory()) return result("directory_failed", false, 500);
-        if (!enough_storage()) return result("disk_full", false, 409);
-        const std::string command = std::string(kInstall) + kPrepare + kRun;
-        pid_ = spawn_shell(command.c_str(), kPackageUrl, kPackageSha);
-        installing_ = pid_ > 0;
-        install_failed_ = !installing_;
-        return installing_ ? result("installing", true, 202) : result("install_failed", false, 500);
+    if (action != "check" && action != "install" && action != "update" && action != "start")
+        return status("invalid_request", 400);
+    const bool installed = package_ready();
+    if ((action == "install" && installed) || (action == "update" && !installed) ||
+        (action == "start" && !installed && !available("/runtime.previous", F_OK))) return status();
+    if ((action == "install" || action == "update") && pid_ <= 0 && listening()) {
+        error_ = "external_instance";
+        return status();
     }
-    if (!package_ready()) return result("package_missing", false, 409);
-    if (action == "start") {
-        if (!available("/ha-config/configuration.yaml", R_OK)) return result("staged", false, 409);
-        pid_ = spawn_shell(kRun);
-        failed_ = pid_ <= 0;
-        return pid_ > 0 ? result("starting", true, 202) : result("start_failed", false, 500);
+    if (action == "start" && (pid_ > 0 || listening())) return status();
+    if (!prepare_directory()) {
+        error_ = "directory_failed";
+        return status();
+    }
+    if ((action == "install" || action == "update") && !enough_storage()) {
+        error_ = "disk_full";
+        return status();
+    }
+    if (action != "start" && !installer_supported()) {
+        error_ = "installer_unavailable";
+        return status();
     }
 
-    const pid_t prep = spawn_shell(kPrepare);
-    int code = -1;
-    if (prep <= 0 || waitpid(prep, &code, 0) != prep || !WIFEXITED(code) || WEXITSTATUS(code) != 0)
-        return result("prepare_failed", false, 500);
-    return status();
+    if (job_.joinable()) job_.join();
+    operation_ = action == "check" ? "checking" : (action == "start" ? "starting" : "downloading");
+    error_.clear();
+    job_ = std::thread([this, action] {
+        auto error = perform(action);
+        std::lock_guard<std::mutex> lock(mutex_);
+        error_ = std::move(error);
+        operation_.clear();
+    });
+    return status(nullptr, 202);
 }
 
 } // namespace openstation
