@@ -31,7 +31,7 @@ constexpr char kInstall[] = R"SH(
 set -eu
 umask 077
 cd /data/local/tmp/openstation-home-assistant
-stage=$(/system/bin/mktemp -d .install.XXXXXX)
+stage=$(/system/bin/mktemp -d "$PWD/.install.XXXXXX")
 trap 'rm -rf -- "$stage"' EXIT
 ulimit -f 2097152
 if [ -f incoming-package.tar ]; then
