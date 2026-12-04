@@ -34,7 +34,19 @@ if [ ! -e ha-config/configuration.yaml ]; then
   "minor_version": 2,
   "key": "http",
   "data": {
-    "stable": {"server_host": ["127.0.0.1"], "server_port": 8123, "created_at": "$created_at", "error": null, "error_message": null},
+    "stable": {
+      "server_host": ["127.0.0.1"],
+      "server_port": 8123,
+      "ssl_peer_certificate_remote": false,
+      "cors_allowed_origins": ["https://cast.home-assistant.io"],
+      "login_attempts_threshold": -1,
+      "ip_ban_enabled": true,
+      "ssl_profile": "intermediate_v6",
+      "use_x_frame_options": true,
+      "created_at": "$created_at",
+      "error": null,
+      "error_message": null
+    },
     "pending": null,
     "yaml_migration_done": true
   }
