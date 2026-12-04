@@ -10,11 +10,15 @@
 
 namespace openstation {
 
+struct SpotifyTrackRequest;
+
 class SpotifyMusic {
 public:
     explicit SpotifyMusic(const std::atomic<bool>& shutdown);
     HttpResponse handle(const HttpRequest& request);
     void pause_if_playing();
+    bool selected();
+    HttpResponse voice_command(const json::Value& args);
     void set_provider(const std::string& provider);
 
 private:
@@ -22,7 +26,8 @@ private:
     HttpResponse begin(const json::Value& input);
     HttpResponse finish(const std::string& state, const std::string& code);
     HttpResponse status();
-    HttpResponse browse(const json::Value& input);
+    HttpResponse browse(const json::Value& input, const SpotifyTrackRequest* requested_track = nullptr);
+    HttpResponse tv_command(const json::Value& input);
     HttpResponse command(const json::Value& input);
     int exchange(const std::string& client, const std::string& form, bool refresh);
     int api(const std::string& path, json::Value& output, const char* method = "GET",
@@ -33,6 +38,7 @@ private:
     std::mutex mutex_;
     std::mutex token_refresh_mu_;
     uint64_t auth_epoch_ = 0;
+    std::string player_ = "connect";
     std::string provider_ = "yandex";
     std::string client_;
     std::string refresh_;

@@ -1,8 +1,11 @@
 #include "net/spotify_music.hpp"
 
 #include "net/http_client.hpp"
+#include "net/spotify_track_match.hpp"
+#include "system/station_helpers.hpp"
 
 #include <algorithm>
+#include <iterator>
 #include <array>
 #include <cerrno>
 #include <cstdio>
@@ -19,6 +22,7 @@ namespace openstation {
 namespace {
 
 using json::Value;
+constexpr char kSpotifyTv[] = "com.spotify.tv.android";
 constexpr char kAccountPath[] = "/data/local/openstation/.spotify-music.json";
 constexpr char kRedirect[] = "http://127.0.0.1:8080/api/music/spotify/callback";
 constexpr char kDeviceName[] = "OpenStation Max"; // Same name used by spotify_receiver.sh.
@@ -172,6 +176,7 @@ SpotifyMusic::SpotifyMusic(const std::atomic<bool>& shutdown) : shutdown_(shutdo
         !json::Parser::parse(std::string(data.data(), static_cast<size_t>(size)), state)) return;
     if (str(state, "provider") == "spotify") provider_ = "spotify";
     else if (str(state, "provider") == "radio") provider_ = "radio";
+    if (str(state, "player") == "tv") player_ = "tv";
     const auto client = str(state, "clientId");
     if (client.size() == 32 && hex_string(client)) {
         client_ = client;
@@ -182,6 +187,7 @@ SpotifyMusic::SpotifyMusic(const std::atomic<bool>& shutdown) : shutdown_(shutdo
 bool SpotifyMusic::save(const std::string& provider, const std::string& client, const std::string& refresh) const {
     Value state = Value::make_obj();
     state["provider"] = Value::make_str(provider);
+    state["player"] = Value::make_str(player_);
     state["clientId"] = Value::make_str(client);
     state["refresh"] = Value::make_str(refresh);
     const auto data = state.dump();
@@ -234,6 +240,24 @@ HttpResponse SpotifyMusic::handle(const HttpRequest& request) {
             if (!save(next, client_, refresh_)) return error("Не удалось сохранить выбор сервиса.", 500);
             provider_ = next;
         }
+        return ok();
+    }
+    if (request.path == "/api/music/spotify/player") {
+        const auto next = str(input, "player");
+        if (next != "connect" && next != "tv") return error("Неизвестный плеер Spotify.", 400);
+        if (next == "tv") {
+            const auto pkg = run_argv_with_timeout({"/system/bin/pm", "path", kSpotifyTv}, 3);
+            if (pkg.exit_code != 0 || pkg.output.find("package:") == std::string::npos)
+                return error("Установите Spotify для Android TV на станции.", 409);
+        }
+        std::lock_guard<std::mutex> lock(mutex_);
+        const auto previous = player_;
+        player_ = next;
+        if (!save(provider_, client_, refresh_)) {
+            player_ = previous;
+            return error("Не удалось сохранить выбор плеера Spotify.", 500);
+        }
+        status_until_ = {};
         return ok();
     }
     if (request.path == "/api/music/spotify/login") {
@@ -420,6 +444,7 @@ HttpResponse SpotifyMusic::status() {
         std::lock_guard<std::mutex> lock(mutex_);
         output["clientConfigured"] = Value::make_bool(!client_.empty());
         output["redirect"] = Value::make_str(kRedirect);
+        output["player"] = Value::make_str(player_);
         need_fetch = !refresh_.empty() && Clock::now() >= status_until_;
         cached_checked_track = checked_track_;
         if (!need_fetch) {
@@ -477,7 +502,7 @@ HttpResponse SpotifyMusic::status() {
     return reply(std::move(output));
 }
 
-HttpResponse SpotifyMusic::browse(const Value& input) {
+HttpResponse SpotifyMusic::browse(const Value& input, const SpotifyTrackRequest* requested_track) {
     const auto section = str(input, "section");
     auto kind = str(input, "kind");
     const auto id = str(input, "id");
@@ -522,6 +547,13 @@ HttpResponse SpotifyMusic::browse(const Value& input) {
     for (const auto& entry : field(page, "items").arr_val) {
         const auto& modern = field(entry, "item");
         const auto& item = wrapped_items ? (modern.is_obj() ? modern : field(entry, "track")) : entry;
+        if (requested_track) {
+            std::vector<std::string> artists;
+            for (const auto& artist : field(item, "artists").arr_val) {
+                artists.push_back(str(artist, "name"));
+            }
+            if (!spotify_track_matches(*requested_track, str(item, "name"), artists)) continue;
+        }
         auto row = music_item(item, kind);
         if (!row.is_null()) output["items"].push(std::move(row));
     }
@@ -529,6 +561,38 @@ HttpResponse SpotifyMusic::browse(const Value& input) {
     const bool has_more = !str(page, "next").empty() && (section != "search" || offset < 1000);
     output["nextOffset"] = has_more ? Value::make_int(offset + limit) : Value::make_null();
     return reply(std::move(output));
+}
+
+HttpResponse SpotifyMusic::tv_command(const Value& input) {
+    const auto action = str(input, "action");
+    if (action == "play") {
+        const auto kind = str(input, "kind");
+        const auto id = str(input, "id");
+        if (!spotify_id(id) || (kind != "track" && kind != "album" && kind != "playlist" && kind != "episode"))
+            return error("Некорректная ссылка Spotify.", 400);
+        const auto launch = run_argv_with_timeout(
+            {"/system/bin/am", "start", "-W", "-a", "android.intent.action.VIEW",
+             "-d", "spotify:" + kind + ":" + id, "-p", kSpotifyTv}, 6);
+        if (launch.exit_code != 0 || launch.output.find("Error:") != std::string::npos)
+            return error("Не удалось открыть ссылку в Spotify TV.", 409);
+        Value result = Value::make_obj();
+        result["ok"] = Value::make_bool(true);
+        result["opened"] = Value::make_bool(true);
+        return reply(std::move(result));
+    }
+    const auto key = action == "resume" ? "play" : action == "toggle" ? "play-pause" : action;
+    if (key != "play" && key != "pause" && key != "play-pause" && key != "next" && key != "previous")
+        return error("Эта команда доступна через Spotify Connect.", 409);
+
+    // Android 9 exposes media-key dispatch to the system session only.
+    // Refuse to send a key when another app is the current destination.
+    const auto sessions = run_argv_with_timeout({"/system/bin/dumpsys", "media_session"}, 3, 65536);
+    if (sessions.exit_code != 0 ||
+        sessions.output.find(std::string("Media button session is ") + kSpotifyTv + "/") == std::string::npos)
+        return error("Spotify TV ещё не управляет воспроизведением. Откройте трек в Spotify TV.", 409);
+    const auto dispatch = run_argv_with_timeout({"/system/bin/media", "dispatch", key}, 3);
+    if (dispatch.exit_code != 0) return error("Android не принял команду Spotify TV.", 502);
+    return ok();
 }
 
 HttpResponse SpotifyMusic::command(const Value& input) {
@@ -539,6 +603,12 @@ HttpResponse SpotifyMusic::command(const Value& input) {
     const auto context_id = str(input, "contextId");
     const bool track = kind == "track" || kind == "episode";
     const bool context = kind == "album" || kind == "playlist";
+    bool tv = false;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        tv = player_ == "tv";
+    }
+    if (tv && action != "save" && action != "unsave") return tv_command(input);
     Value result;
     if ((action == "save" || action == "unsave") && kind == "track" && spotify_id(id)) {
         const int saved = api("/me/library?uris=" + url_encode("spotify:track:" + id),
@@ -620,6 +690,119 @@ void SpotifyMusic::pause_if_playing() {
         playback_["playing"] = Value::make_bool(false);
         status_until_ = {};
     }
+}
+
+bool SpotifyMusic::selected() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return provider_ == "spotify";
+}
+
+HttpResponse SpotifyMusic::voice_command(const Value& args) {
+    const auto action = str(args, "action");
+    const auto query = str(args, "query");
+    const auto kind = str(args, "kind");
+    Value input = Value::make_obj();
+    if (action == "play_query" || action == "play_liked" || action == "queue_query") {
+        const auto uri = query.rfind("spotify:", 0) == 0;
+        constexpr std::string_view link_prefix = "https://open.spotify.com/";
+        const bool link = query.compare(0, link_prefix.size(), link_prefix) == 0;
+        if (action != "play_liked" && (uri || link)) {
+            const size_t start = uri ? 8 : link_prefix.size();
+            const auto separator = query.find(uri ? ':' : '/', start);
+            if (separator == std::string::npos) return error("Некорректная ссылка Spotify.", 400);
+            const auto end = query.find_first_of("?#", separator + 1);
+            input["kind"] = Value::make_str(query.substr(start, separator - start));
+            input["id"] = Value::make_str(query.substr(separator + 1, end - separator - 1));
+            input["action"] = Value::make_str(action == "queue_query" ? "queue" : "play");
+            const auto response = command(input);
+            if (response.status != 200 || action == "queue_query") return response;
+            Value result = Value::make_obj();
+            result["ok"] = Value::make_bool(true);
+            Value player_result;
+            json::Parser::parse(std::string(response.body.begin(), response.body.end()), player_result);
+            result["opened"] = Value::make_bool(field(player_result, "opened").as_bool());
+            result["started"] = Value::make_bool(!field(player_result, "opened").as_bool());
+            return reply(std::move(result));
+        }
+        Value selection = Value::make_obj();
+        selection["section"] = Value::make_str(action == "play_liked" ? "saved" : "search");
+        const auto search_kind = kind.empty() || action == "queue_query" ? "track" : kind;
+        selection["kind"] = Value::make_str(search_kind);
+        const SpotifyTrackRequest requested_track{query, str(args, "trackTitle"), str(args, "artist")};
+        const bool match_track = action != "play_liked" && search_kind == "track";
+        selection["query"] = Value::make_str(match_track ? requested_track.search_term() : query);
+        const auto response = browse(selection, match_track ? &requested_track : nullptr);
+        if (response.status != 200) return response;
+        Value results;
+        if (!json::Parser::parse(std::string(response.body.begin(), response.body.end()), results))
+            return error("Не удалось прочитать результаты Spotify.", 502);
+        const auto& items = field(results, "items").arr_val;
+        const auto match = std::find_if(items.begin(), items.end(), [](const Value& item) {
+            return field(item, "playable").as_bool();
+        });
+        if (match == items.end()) return error("В Spotify нет совпадения. Уточните название или исполнителя.", 404);
+        input = *match;
+        input["action"] = Value::make_str(action == "queue_query" ? "queue" : "play");
+        if (action != "queue_query" && str(*match, "kind") == "track") {
+            input["nextTracks"] = Value::make_arr();
+            for (auto next = std::next(match); next != items.end(); ++next) {
+                if (field(*next, "playable").as_bool())
+                    input["nextTracks"].push(field(*next, "id"));
+            }
+        }
+        const auto playback = command(input);
+        if (playback.status != 200) return playback;
+        Value result = Value::make_obj();
+        result["ok"] = Value::make_bool(true);
+        Value player_result;
+        json::Parser::parse(std::string(playback.body.begin(), playback.body.end()), player_result);
+        const bool opened = field(player_result, "opened").as_bool();
+        result["opened"] = Value::make_bool(opened);
+        result["started"] = Value::make_bool(action != "queue_query" && !opened);
+        result["title"] = field(*match, "title");
+        result["artist"] = field(*match, "detail");
+        return reply(std::move(result));
+    }
+
+    std::string command_action = action;
+    bool tv = false;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        tv = player_ == "tv";
+    }
+    if (tv && action == "play_pause") {
+        input["action"] = Value::make_str("toggle");
+        return tv_command(input);
+    }
+    if (action == "play" || action == "play_my_wave") command_action = "resume";
+    if (action == "stop") command_action = "pause";
+    if (action == "prev") command_action = "previous";
+    if (tv && (action == "like" || action == "dislike"))
+        return error("Для этой команды выберите трек в каталоге Spotify.", 409);
+    if (action == "play_pause" || action == "like" || action == "dislike") {
+        Value state;
+        const int code = api("/me/player", state);
+        if (code != 200 && code != 204) return api_error(code);
+        const auto target = device_id();
+        const bool station_active = !target.empty() && str(field(state, "device"), "id") == target;
+        if (action == "play_pause") {
+            command_action = station_active && field(state, "is_playing").as_bool() ? "pause" : "resume";
+        } else {
+            const auto& track = field(state, "item");
+            if (!station_active || str(track, "type") != "track")
+                return error("На станции нет текущего трека Spotify.", 409);
+            input["kind"] = Value::make_str("track");
+            input["id"] = field(track, "id");
+            command_action = action == "like" ? "save" : "unsave";
+        }
+    }
+    input["action"] = Value::make_str(command_action);
+    const auto response = command(input);
+    if (response.status != 200 || command_action != "resume") return response;
+    Value result = Value::make_obj();
+    result["ok"] = Value::make_bool(true);
+    result["started"] = Value::make_bool(true);
+    return reply(std::move(result));
 }
 
 void SpotifyMusic::set_provider(const std::string& provider) {
