@@ -239,4 +239,21 @@ int main() {
         assert(zb.zigbee.channel == 26);
         assert(zb.zigbee.tx_power_dbm == 20);
     }
+
+    // Audio captureMode normalization & supported values ("alsa" alias -> "alsa_16ch", "alsa_pcm1")
+    {
+        DaemonConfig ac;
+        json::Value patch = json::Value::make_obj();
+        patch["audio"]["captureMode"] = json::Value::make_str("alsa");
+        ac.from_json(patch);
+        assert(ac.audio.capture_mode == "alsa_16ch");
+
+        patch["audio"]["captureMode"] = json::Value::make_str("alsa_pcm1");
+        ac.from_json(patch);
+        assert(ac.audio.capture_mode == "alsa_pcm1");
+
+        patch["audio"]["captureMode"] = json::Value::make_str("invalid_mode");
+        ac.from_json(patch);
+        assert(ac.audio.capture_mode == "aaudio");
+    }
 }

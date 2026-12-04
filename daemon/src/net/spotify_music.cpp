@@ -677,10 +677,22 @@ HttpResponse SpotifyMusic::command(const Value& input) {
 }
 
 void SpotifyMusic::pause_if_playing() {
+    bool tv = false;
+    bool connect_playing = false;
     {
         std::lock_guard<std::mutex> lock(mutex_);
-        if (!field(playback_, "playing").as_bool()) return;
+        tv = (player_ == "tv");
+        connect_playing = field(playback_, "playing").as_bool();
     }
+    if (tv) {
+        const auto sessions = run_argv_with_timeout({"/system/bin/dumpsys", "media_session"}, 2, 65536);
+        if (sessions.exit_code == 0 &&
+            sessions.output.find(std::string("Media button session is ") + kSpotifyTv + "/") != std::string::npos) {
+            run_argv_with_timeout({"/system/bin/media", "dispatch", "pause"}, 2);
+        }
+        return;
+    }
+    if (!connect_playing) return;
     const auto target = device_id();
     if (target.empty()) return;
     Value response;

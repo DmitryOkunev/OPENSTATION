@@ -180,7 +180,7 @@ inline void push_unique_candidate(std::vector<AlsaPcmOpenCandidate>& dst,
 }
 
 inline std::vector<AlsaPcmOpenCandidate> select_capture_pcm_candidates(
-    const std::vector<AlsaPcmEntry>& entries, int hw_card) {
+    const std::vector<AlsaPcmEntry>& entries, int hw_card, int force_device = -1) {
     std::vector<AlsaPcmOpenCandidate> out;
     if (hw_card < 0) return out;
 
@@ -195,7 +195,9 @@ inline std::vector<AlsaPcmOpenCandidate> select_capture_pcm_candidates(
         const bool is_hdmi = contains_ci(e.name, "hdmi") || contains_ci(e.name, "i2s2hdmi");
         const bool is_spdif = contains_ci(e.name, "spdif");
         int rank = 3;
-        if (contains_ci(e.name, "pdm") && !is_hdmi && !is_spdif) {
+        if (force_device >= 0 && e.device == force_device && !is_hdmi && !is_spdif) {
+            rank = -1;
+        } else if (contains_ci(e.name, "pdm") && !is_hdmi && !is_spdif) {
             rank = 0;
         } else if ((contains_ci(e.name, "tdm") || contains_ci(e.name, "i2s") ||
                     contains_ci(e.name, "tlv320") || contains_ci(e.name, "es7210") ||
@@ -215,11 +217,19 @@ inline std::vector<AlsaPcmOpenCandidate> select_capture_pcm_candidates(
         if (a.rank != b.rank) return a.rank < b.rank;
         return a.device < b.device;
     });
+    if (force_device >= 0 && ranked.empty()) {
+        push_unique_candidate(out, "/dev/snd/pcmC" + std::to_string(hw_card) + "D" +
+                                  std::to_string(force_device) + "c", "forced");
+    }
     for (const auto& r : ranked) {
         push_unique_candidate(out, r.cand.dev_path, r.cand.port_name);
     }
 
     // Backstops for the discovered hardware card if /proc/asound/pcm omitted a node.
+    if (force_device >= 0) {
+        push_unique_candidate(out, "/dev/snd/pcmC" + std::to_string(hw_card) + "D" +
+                                  std::to_string(force_device) + "c", "forced-fallback");
+    }
     push_unique_candidate(out, "/dev/snd/pcmC" + std::to_string(hw_card) + "D1c", "fallback-pdm");
     push_unique_candidate(out, "/dev/snd/pcmC" + std::to_string(hw_card) + "D0c", "fallback-tdm");
     return out;

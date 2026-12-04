@@ -79,7 +79,9 @@ private:
     void capture_loop();
     bool run_alsa_capture_session(int retry_after_seconds,
                                   int* out_errno = nullptr,
-                                  const std::string& aaudio_err = "");
+                                  const std::string& aaudio_err = "",
+                                  const std::string& capture_mode = "aaudio",
+                                  bool* out_live_audio = nullptr);
     bool input_retry_allowed() const;
     void playback_loop();
     void emit_playback_metrics_and_ref(const int16_t* stereo_48k, size_t frames, bool need_spec,

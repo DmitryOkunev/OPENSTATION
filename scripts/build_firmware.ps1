@@ -6,8 +6,8 @@
 #>
 [CmdletBinding()]
 param(
-    [string]$Version = "1.6.58",
-    [string]$Changelog = "Исправлена ошибка сохранения «s is not defined» в веб-интерфейсе; исправлен полный вход Zigbee 3.0 и Tuya-устройств (аппаратный SrcMatch Extended/Short INSERT + мгновенный poll TX + BDB Confirm-Key + ZDO/ZCL Time) с поддержкой термостатов и Home Assistant climate; при выключении Bluetooth-колонки отключается только A2DP-профиль, не разрывая связь с BLE-пультом.",
+    [string]$Version = "1.6.59",
+    [string]$Changelog = "Исправлено зависание и тишина микрофонов на части YNDX-0008 (tlv320adc3101 / замёрзший VQE-буфер): добавлено определение залипшего AAudio DMA, отбраковка мёртвых ALSA PCM (D0c +-1 LSB) с переходом на живой 16-канальный PDM D1c, выбор режима захвата (aaudio / alsa_16ch / alsa_pcm1) в веб-интерфейсе; интегрированы голосовое управление и выбор плеера Spotify (Connect / Spotify TV) и мобильное приложение OpenStation Mobile (mobile/).",
     [switch]$Clean,
     [switch]$RebuildIme
 )

@@ -71,5 +71,69 @@ int main() {
     tracker.on_healthy_audio();
     assert(tracker.consecutive_busy_failures == 0);
     assert(tracker.recovery_attempts == 0);
+
+    // CaptureSignalMonitor catches zero chunks, frozen repeated buffers (stuck monoRms),
+    // constant DC, and +-1 LSB idle flat lines, while passing genuine varying PCM.
+    {
+        using openstation::CaptureChunkStats;
+        using openstation::CaptureSignalMonitor;
+        using openstation::inspect_capture_chunk;
+
+        CaptureSignalMonitor mon;
+        int16_t zeros[320] = {0};
+        for (int i = 0; i < CaptureSignalMonitor::kDefaultZeroOrFrozenLimit; ++i) {
+            assert(!mon.feed(inspect_capture_chunk(zeros, 320), false));
+        }
+        assert(mon.stalled_aaudio());
+        assert(mon.consecutive_zero_chunks == CaptureSignalMonitor::kDefaultZeroOrFrozenLimit);
+
+        // Frozen non-zero identical buffer repeated 75 times (VQE/HAL stuck hw_ptr)
+        mon.reset();
+        int16_t frozen[320];
+        for (int i = 0; i < 320; ++i) frozen[i] = static_cast<int16_t>((i * 19) % 400 - 200);
+        for (int i = 0; i < CaptureSignalMonitor::kDefaultZeroOrFrozenLimit; ++i) {
+            assert(!mon.feed(inspect_capture_chunk(frozen, 320), false));
+        }
+        assert(mon.stalled_aaudio());
+        assert(mon.consecutive_frozen_chunks == CaptureSignalMonitor::kDefaultZeroOrFrozenLimit);
+        assert(mon.consecutive_zero_chunks == 0);
+
+        // Constant DC buffer (min == max != 0)
+        mon.reset();
+        int16_t dc_buf[320];
+        for (int i = 0; i < 320; ++i) dc_buf[i] = 123;
+        for (int i = 0; i < CaptureSignalMonitor::kDefaultZeroOrFrozenLimit; ++i) {
+            assert(!mon.feed(inspect_capture_chunk(dc_buf, 320), false));
+        }
+        assert(mon.stalled_aaudio());
+
+        // Varying genuine audio becomes healthy on exact 5th chunk and resets frozen/zero streaks.
+        int16_t live[320];
+        bool triggered_healthy = false;
+        for (int step = 0; step < 6; ++step) {
+            for (int i = 0; i < 320; ++i) live[i] = static_cast<int16_t>(((i + step * 7) * 29) % 500 - 250);
+            if (mon.feed(inspect_capture_chunk(live, 320), false)) {
+                triggered_healthy = true;
+                assert(step == CaptureSignalMonitor::kHealthyThreshold - 1);
+            }
+        }
+        assert(triggered_healthy);
+        assert(!mon.stalled_aaudio());
+        assert(!mon.dead_raw_alsa());
+
+        // +-1 LSB idle quantization noise (typical dead pcmC0D0c ADC) caught for raw ALSA
+        mon.reset();
+        int16_t lsb[1024];
+        for (int step = 0; step < 150; ++step) {
+            for (int i = 0; i < 1024; ++i) lsb[i] = static_cast<int16_t>(((i + step) & 1) ? 1 : -1);
+            assert(!mon.feed(inspect_capture_chunk(lsb, 1024), false));
+        }
+        assert(mon.dead_raw_alsa());
+
+        // Mic muted must NEVER flag stalled or dead audio
+        assert(!mon.feed(inspect_capture_chunk(zeros, 320), true));
+        assert(!mon.stalled_aaudio());
+        assert(!mon.dead_raw_alsa());
+    }
     return 0;
 }

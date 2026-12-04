@@ -71,7 +71,7 @@ struct AudioConfig {
     int mic_sensitivity = 85;          // 10..100% far-field mic & wake-word sensitivity
     int startup_volume = 2;            // 0..100% volume at daemon start, ramps to the target on first sound
     bool mic_muted = false;
-    std::string capture_mode = "aaudio"; // aaudio (stock 1ch 16k libyandexvqe hardware DSP) or alsa_16ch
+    std::string capture_mode = "aaudio"; // aaudio (stock 1ch 16k libyandexvqe hardware DSP), alsa_16ch, or alsa_pcm1 (prefer D1c)
     int primary_mic_channel = -1;      // 0..15 or -1 = 7-mic array beamform average
     int loopback_channel = 8;          // reference channel in 16ch frame (calibrated empirically)
 };

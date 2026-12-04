@@ -206,7 +206,12 @@ void DaemonConfig::sanitize_and_validate() {
     audio.pdm_filter = std::clamp(audio.pdm_filter, 0, 4);
     audio.mic_sensitivity = std::clamp(audio.mic_sensitivity, 10, 100);
     audio.startup_volume = std::clamp(audio.startup_volume, 0, 100);
-    if (!is_one_of(audio.capture_mode, {"aaudio", "alsa_16ch"})) {
+    if (audio.capture_mode == "alsa" || audio.capture_mode == "alsa16") {
+        audio.capture_mode = "alsa_16ch";
+    } else if (audio.capture_mode == "pcm1" || audio.capture_mode == "d1c") {
+        audio.capture_mode = "alsa_pcm1";
+    }
+    if (!is_one_of(audio.capture_mode, {"aaudio", "alsa_16ch", "alsa_pcm1"})) {
         audio.capture_mode = "aaudio";
     }
     audio.primary_mic_channel = std::clamp(audio.primary_mic_channel, -1, 15);

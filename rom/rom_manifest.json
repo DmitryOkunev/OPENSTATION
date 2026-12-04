@@ -1,8 +1,8 @@
 {
     "name":  "OpenStation Max Service ROM",
     "device":  "yandexstation_2",
-    "version":  "1.6.58",
-    "buildTimeUtc":  "2026-12-03T21:30:06Z",
+    "version":  "1.6.59",
+    "buildTimeUtc":  "2026-12-04T01:35:57Z",
     "baseSource":  "YAOSX 1.99",
     "partitions":  [
                        "vbmeta",
@@ -19,12 +19,12 @@
                   "vendor":  {
                                  "fileName":  "vendor.img",
                                  "size":  536870912,
-                                 "sha256":  "3292555f62d203c6029ee28a2129059f926a56a700c6978334fb61c797d4fc71"
+                                 "sha256":  "1aabc457c1eb3b81ae7f22139738f9cd52d779c3270fbb8a319b75005e82db99"
                              },
                   "system":  {
                                  "fileName":  "system.img",
                                  "size":  1551892480,
-                                 "sha256":  "2b388ecf551e7f03bdff5b89f5135e2be89a21995dec5e0c03dc2af18c22b434"
+                                 "sha256":  "f8cb028218c05306dfcab6c91fb75e9b11c4a7d9ec7fab2ac1829b121270fa2d"
                              },
                   "logo":  {
                                "fileName":  "logo.img",
@@ -33,9 +33,9 @@
                            }
               },
     "archive":  {
-                    "fileName":  "OpenStationMax-ROM-v1.6.58.zip",
-                    "size":  698373414,
-                    "sha256":  "36fd8f1aca8401572b564caa257e43281989d24e723575436d1427c160e36894",
-                    "tag":  "v1.6.58-rom"
+                    "fileName":  "OpenStationMax-ROM-v1.6.59.zip",
+                    "size":  697495034,
+                    "sha256":  "03665e2437d2c7cad2e4e24d094f68db461e18d5ce48f3e56d1706073948a21a",
+                    "tag":  "v1.6.59-rom"
                 }
 }

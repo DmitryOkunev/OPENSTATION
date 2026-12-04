@@ -109,3 +109,7 @@ jobs:
       - name: Build IME
         working-directory: ime
         run: gradle :app:assembleDebug --no-daemon
+
+      - name: Build and test Mobile companion app
+        working-directory: mobile
+        run: gradle :app:testDebugUnitTest :app:lintDebug :app:assembleDebug --no-daemon

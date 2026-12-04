@@ -832,7 +832,9 @@ bool AudioEngine::input_retry_allowed() const {
     return !input_retry_allowed_ || input_retry_allowed_();
 }
 
-bool AudioEngine::run_alsa_capture_session(int retry_after_seconds, int* out_errno, const std::string& aaudio_err) {
+bool AudioEngine::run_alsa_capture_session(int retry_after_seconds, int* out_errno, const std::string& aaudio_err,
+                                             const std::string& capture_mode, bool* out_live_audio) {
+    if (out_live_audio) *out_live_audio = false;
     const auto asound_probe = hw::probe_live_asound();
     if (!asound_probe.has_hw_card()) {
         if (out_errno) *out_errno = ENOENT;
@@ -859,7 +861,8 @@ bool AudioEngine::run_alsa_capture_session(int retry_after_seconds, int* out_err
     }
 
     const int hw_card = asound_probe.hw_card_index();
-    const auto candidates = hw::select_capture_pcm_candidates(asound_probe.pcm_entries, hw_card);
+    const int force_dev = (capture_mode == "alsa_pcm1") ? 1 : -1;
+    const auto candidates = hw::select_capture_pcm_candidates(asound_probe.pcm_entries, hw_card, force_dev);
 
     struct CapAttempt { unsigned int rate; unsigned int ch; int fmt; };
     const CapAttempt attempts[] = {
@@ -883,8 +886,52 @@ bool AudioEngine::run_alsa_capture_session(int retry_after_seconds, int* out_err
     int primary_err = 0;
     bool saw_busy = false;
     std::string first_stage_err;
+    const bool muted_now = mic_muted_.load();
 
-    for (const auto& cand : candidates) {
+    auto probe_candidate_live = [&](int cfd, unsigned int p_ch, int p_fmt, unsigned int p_per,
+                                    int& out_max_abs, int& out_frozen) -> bool {
+        if (muted_now) return true;
+        CaptureSignalMonitor probe_mon;
+        std::vector<int16_t> pbuf(static_cast<size_t>(p_per) * p_ch);
+        std::vector<int32_t> praw32((p_fmt == SNDRV_PCM_FORMAT_S32_LE) ? (static_cast<size_t>(p_per) * p_ch) : 0);
+        int read_periods = 0;
+        out_max_abs = 0;
+        for (int tries = 0; tries < 12 && read_periods < 8; ++tries) {
+            if (!running_.load() || !capture_enabled_.load() || reopen_capture_.load()) break;
+            struct snd_xferi xfer {};
+            xfer.buf = (p_fmt == SNDRV_PCM_FORMAT_S32_LE) ? static_cast<void*>(praw32.data()) : static_cast<void*>(pbuf.data());
+            xfer.frames = p_per;
+            if (ioctl(cfd, SNDRV_PCM_IOCTL_READI_FRAMES, &xfer) < 0) {
+                if (errno == EINTR) continue;
+                if (errno == EPIPE || errno == ESTRPIPE) {
+                    if (errno == ESTRPIPE) ioctl(cfd, SNDRV_PCM_IOCTL_RESUME);
+                    ioctl(cfd, SNDRV_PCM_IOCTL_PREPARE);
+                    ioctl(cfd, SNDRV_PCM_IOCTL_START);
+                    continue;
+                }
+                break;
+            }
+            if (xfer.result <= 0) continue;
+            const size_t got_frames = static_cast<size_t>(xfer.result);
+            const size_t nsamp = std::min(pbuf.size(), got_frames * p_ch);
+            if (p_fmt == SNDRV_PCM_FORMAT_S32_LE) {
+                for (size_t i = 0; i < nsamp; ++i) pbuf[i] = static_cast<int16_t>(praw32[i] >> 16);
+            }
+            const CaptureChunkStats st = inspect_capture_chunk(pbuf.data(), nsamp);
+            if (st.max_abs > out_max_abs) out_max_abs = st.max_abs;
+            probe_mon.feed(st, false);
+            ++read_periods;
+        }
+        out_frozen = probe_mon.consecutive_frozen_chunks;
+        if (read_periods < 4) return true; // Not enough periods to conclude dead.
+        const bool dead_flat = (probe_mon.consecutive_flat_chunks >= read_periods);
+        const bool frozen = (probe_mon.consecutive_frozen_chunks >= read_periods);
+        return !dead_flat && !frozen;
+    };
+
+    for (size_t cand_idx = 0; cand_idx < candidates.size(); ++cand_idx) {
+        const auto& cand = candidates[cand_idx];
+        const bool has_fallback_cand = (cand_idx + 1 < candidates.size());
         for (const auto& att : attempts) {
             unsigned int try_per = (att.rate == 48000) ? 1024u : 512u;
             std::string stage_err;
@@ -892,6 +939,20 @@ bool AudioEngine::run_alsa_capture_session(int retry_after_seconds, int* out_err
             int cand_fd = open_alsa_pcm(cand.dev_path.c_str(), true, att.rate, att.ch, att.fmt,
                                         try_per, 4, &try_per, &stage_err);
             if (cand_fd >= 0) {
+                int p_max = 0;
+                int p_frozen = 0;
+                const bool should_probe = !muted_now && (has_fallback_cand || saw_busy);
+                if (should_probe && !probe_candidate_live(cand_fd, att.ch, att.fmt, try_per, p_max, p_frozen)) {
+                    LOGW("AudioEngine", "ALSA candidate %s (%u Hz, %u ch) produced dead/frozen PCM (max_abs=%d, frozen=%d); trying next device",
+                         cand.dev_path.c_str(), att.rate, att.ch, p_max, p_frozen);
+                    if (first_stage_err.empty()) {
+                        first_stage_err = cand.dev_path + " dead/frozen PCM";
+                    }
+                    if (primary_err == 0) primary_err = saw_busy ? EBUSY : EIO;
+                    ioctl(cand_fd, SNDRV_PCM_IOCTL_DROP);
+                    ::close(cand_fd);
+                    break; // Skip remaining formats on this dead PCM node; move to next candidate (e.g. D1c).
+                }
                 fd = cand_fd;
                 rate = att.rate;
                 ch = att.ch;
@@ -992,6 +1053,8 @@ bool AudioEngine::run_alsa_capture_session(int retry_after_seconds, int* out_err
 
     std::vector<int16_t> buf(static_cast<size_t>(period) * ch);
     std::vector<int32_t> raw32(pcm_fmt == SNDRV_PCM_FORMAT_S32_LE ? (static_cast<size_t>(period) * ch) : 0);
+    CaptureSignalMonitor alsa_mon;
+    bool alsa_dead_abort = false;
     while (running_.load() && capture_enabled_.load() && !reopen_capture_.load()) {
         if (std::chrono::steady_clock::now() >= retry_at && input_retry_allowed()) {
             LOGI("AudioEngine", "Retrying Yandex VQE after using the ALSA input");
@@ -1013,11 +1076,25 @@ bool AudioEngine::run_alsa_capture_session(int retry_after_seconds, int* out_err
         }
         if (xfer.result > 0) {
             const size_t got_frames = static_cast<size_t>(xfer.result);
+            const size_t n_samp = std::min(buf.size(), got_frames * ch);
             if (pcm_fmt == SNDRV_PCM_FORMAT_S32_LE) {
-                const size_t n_samp = std::min(buf.size(), got_frames * ch);
                 for (size_t i = 0; i < n_samp; ++i) {
                     buf[i] = static_cast<int16_t>(raw32[i] >> 16);
                 }
+            }
+            const CaptureChunkStats st = inspect_capture_chunk(buf.data(), n_samp);
+            if (alsa_mon.feed(st, mic_muted_.load())) {
+                if (out_live_audio) *out_live_audio = true;
+                std::lock_guard<std::mutex> lk(stat_mu_);
+                capture_error_.clear();
+                capture_error_detail_.clear();
+            }
+            if (alsa_mon.dead_raw_alsa()) {
+                LOGW("AudioEngine",
+                     "Raw ALSA capture %s produced flat/frozen PCM (%d flat, %d frozen); aborting to recover",
+                     opened_dev.c_str(), alsa_mon.consecutive_flat_chunks, alsa_mon.consecutive_frozen_chunks);
+                alsa_dead_abort = true;
+                break;
             }
             process_frame(buf.data(), got_frames, static_cast<int>(ch), static_cast<int>(rate), false);
         }
@@ -1026,13 +1103,21 @@ bool AudioEngine::run_alsa_capture_session(int retry_after_seconds, int* out_err
     ioctl(fd, SNDRV_PCM_IOCTL_DROP);
     ::close(fd);
     active_channels_.store(0);
+    if (alsa_dead_abort) {
+        if (out_errno) *out_errno = EIO;
+        return false;
+    }
     return true;
 }
 
 void AudioEngine::capture_loop() {
     bool prefer_alsa_after_silence = false;
+    bool alsa_pinned_after_vqe_failure = false;
+    bool prev_alsa_was_live = false;
+    int vqe_silence_streak = 0;
     int alsa_short_retries = 0;
     bool boot_race_hal_recovered = false;
+    std::string last_vqe_silence_err;
     AudioRecoveryTracker recovery_tracker;
 
     auto trigger_hal_recovery_if_needed = [&](CaptureFailureKind kind) {
@@ -1051,7 +1136,11 @@ void AudioEngine::capture_loop() {
     while (running_.load()) {
         if (reopen_capture_.exchange(false)) {
             prefer_alsa_after_silence = false;
+            alsa_pinned_after_vqe_failure = false;
+            prev_alsa_was_live = false;
+            vqe_silence_streak = 0;
             alsa_short_retries = 0;
+            last_vqe_silence_err.clear();
         }
         if (!capture_enabled_.load()) {
             {
@@ -1068,16 +1157,28 @@ void AudioEngine::capture_loop() {
             std::lock_guard<std::mutex> lk(cfg_mu_);
             mode = cfg_.capture_mode;
         }
-        if (mode == "alsa_16ch") {
-            run_alsa_capture_session(0);
+        if (mode == "alsa_16ch" || mode == "alsa_pcm1" || alsa_pinned_after_vqe_failure) {
+            int alsa_err = 0;
+            bool alsa_live = false;
+            const bool alsa_ok = run_alsa_capture_session(0, &alsa_err, last_vqe_silence_err, mode, &alsa_live);
+            if (alsa_ok && alsa_live) {
+                recovery_tracker.on_healthy_audio();
+            } else if (!alsa_ok && alsa_err != 0) {
+                trigger_hal_recovery_if_needed(classify_capture_errno(alsa_err));
+            }
+            if (running_.load() && capture_enabled_.load() && !reopen_capture_.load() && !alsa_ok) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(500));
+            }
             continue;
         }
 
         if (prefer_alsa_after_silence) {
             const auto started = std::chrono::steady_clock::now();
             int alsa_err = 0;
-            const bool alsa_ok = run_alsa_capture_session(kVqeRetrySeconds, &alsa_err);
-            if (alsa_ok) {
+            bool alsa_live = false;
+            const bool alsa_ok = run_alsa_capture_session(kVqeRetrySeconds, &alsa_err, last_vqe_silence_err, mode, &alsa_live);
+            if (alsa_ok && alsa_live) {
+                prev_alsa_was_live = true;
                 recovery_tracker.on_healthy_audio();
             }
             if (!running_.load() || !capture_enabled_.load() || reopen_capture_.load()) continue;
@@ -1164,10 +1265,12 @@ void AudioEngine::capture_loop() {
             LOGW("AudioEngine", "Cannot open AAudio capture stream (%s), trying direct ALSA fallback...",
                  last_aaudio_err.c_str());
             int alsa_err = 0;
-            const bool alsa_ok = run_alsa_capture_session(kVqeRetrySeconds, &alsa_err, last_aaudio_err);
-            if (alsa_ok) {
+            bool alsa_live = false;
+            const bool alsa_ok = run_alsa_capture_session(kVqeRetrySeconds, &alsa_err, last_aaudio_err, mode, &alsa_live);
+            if (alsa_ok && alsa_live) {
+                prev_alsa_was_live = true;
                 recovery_tracker.on_healthy_audio();
-            } else {
+            } else if (!alsa_ok) {
                 trigger_hal_recovery_if_needed(classify_capture_errno(alsa_err));
             }
             if (!capture_enabled_.load() || reopen_capture_.load() || !running_.load()) continue;
@@ -1203,9 +1306,9 @@ void AudioEngine::capture_loop() {
         LOGI("AudioEngine", "Capture started (%s, %d Hz, %d ch)", opened_tag, rate, ch);
         int32_t chunk_frames = std::max<int32_t>(160, rate / 50); // 20 ms
         std::vector<int16_t> buf(static_cast<size_t>(chunk_frames) * ch);
-        int consecutive_zero_chunks = 0;
-        int consecutive_nonzero_chunks = 0;
+        CaptureSignalMonitor aa_mon;
         bool try_alsa_on_silence = false;
+        std::string stall_reason;
         const auto retry_at = std::chrono::steady_clock::now() + std::chrono::seconds(kVqeRetrySeconds);
 
         while (running_.load() && capture_enabled_.load() && !reopen_capture_.load()) {
@@ -1215,38 +1318,34 @@ void AudioEngine::capture_loop() {
             }
             aaudio_result_t n = g_aa.stream_read(stream, buf.data(), chunk_frames, 200000000LL);
             if (n > 0) {
-                int16_t max_abs = 0;
                 const size_t nsamples = static_cast<size_t>(n) * static_cast<size_t>(ch);
-                for (size_t i = 0; i < nsamples; i += std::max(1, ch)) {
-                    int16_t v = buf[i];
-                    int16_t a = (v == INT16_MIN) ? INT16_MAX : static_cast<int16_t>(std::abs(v));
-                    if (a > max_abs) {
-                        max_abs = a;
-                        break;
-                    }
+                const CaptureChunkStats st = inspect_capture_chunk(buf.data(), nsamples);
+                if (aa_mon.feed(st, mic_muted_.load())) {
+                    vqe_silence_streak = 0;
+                    last_vqe_silence_err.clear();
+                    recovery_tracker.on_healthy_audio();
+                    std::lock_guard<std::mutex> lk(stat_mu_);
+                    capture_error_.clear();
+                    capture_error_detail_.clear();
+                    aaudio_capture_error_.clear();
+                    pcm_card_present_ = true;
                 }
-                if (max_abs == 0 && !mic_muted_.load()) {
-                    consecutive_nonzero_chunks = 0;
-                    ++consecutive_zero_chunks;
-                    if (consecutive_zero_chunks >= 75) {
-                        LOGW("AudioEngine", "Capture stream %s digitally silenced by Android AudioFlinger (75 zero chunks); recovering via ALSA/reopen", opened_tag);
-                        try_alsa_on_silence = true;
-                        break;
-                    }
-                } else {
-                    consecutive_zero_chunks = 0;
-                    if (max_abs > 0 && ++consecutive_nonzero_chunks == 5) {
-                        recovery_tracker.on_healthy_audio();
-                        std::lock_guard<std::mutex> lk(stat_mu_);
-                        capture_error_.clear();
-                        capture_error_detail_.clear();
-                        aaudio_capture_error_.clear();
-                        pcm_card_present_ = true;
-                    }
+                if (aa_mon.stalled_aaudio()) {
+                    stall_reason = (aa_mon.consecutive_frozen_chunks >= CaptureSignalMonitor::kDefaultZeroOrFrozenLimit)
+                                       ? (std::string(opened_tag) + ": frozen PCM buffer")
+                                       : (std::string(opened_tag) + ": 75 zero chunks");
+                    LOGW("AudioEngine",
+                         "Capture stream %s stalled (zero=%d, frozen=%d chunks, max_abs=%d); recovering via ALSA/reopen",
+                         opened_tag, aa_mon.consecutive_zero_chunks, aa_mon.consecutive_frozen_chunks, st.max_abs);
+                    try_alsa_on_silence = true;
+                    break;
                 }
                 process_frame(buf.data(), static_cast<size_t>(n), ch, rate, preferred_input);
             } else if (n == 0) {
-                if (!mic_muted_.load() && ++consecutive_zero_chunks >= 75) {
+                const CaptureChunkStats empty_st{};
+                aa_mon.feed(empty_st, mic_muted_.load());
+                if (aa_mon.stalled_aaudio()) {
+                    stall_reason = std::string(opened_tag) + ": 0 frames repeatedly";
                     LOGW("AudioEngine", "Capture stream %s returned 0 frames repeatedly; recovering", opened_tag);
                     try_alsa_on_silence = true;
                     break;
@@ -1262,7 +1361,17 @@ void AudioEngine::capture_loop() {
         g_aa.stream_close(stream);
         active_channels_.store(0);
         if (try_alsa_on_silence && running_.load() && capture_enabled_.load() && !reopen_capture_.load()) {
-            prefer_alsa_after_silence = true;
+            ++vqe_silence_streak;
+            last_vqe_silence_err = stall_reason;
+            if (prev_alsa_was_live && vqe_silence_streak >= 2) {
+                alsa_pinned_after_vqe_failure = true;
+                prefer_alsa_after_silence = false;
+                LOGW("AudioEngine",
+                     "AAudio capture stalled %d times (%s) while direct ALSA is live; pinning direct ALSA capture",
+                     vqe_silence_streak, stall_reason.c_str());
+            } else {
+                prefer_alsa_after_silence = true;
+            }
         }
     }
 }

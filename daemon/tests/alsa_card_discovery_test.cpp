@@ -57,6 +57,14 @@ int main() {
             assert(c.dev_path.find("pcmC0") == std::string::npos);
         }
 
+        const std::string pcms_rev =
+            "01-00: TDM-A-tlv320-alsaPORT-i2s multicodec-0 :  : playback 1 : capture 1\n"
+            "01-01: DAI-1-dummy :  : capture 1\n";
+        const auto parsed_rev = parse_asound_pcm(pcms_rev);
+        const auto forced_d1 = select_capture_pcm_candidates(parsed_rev, 1, 1);
+        assert(!forced_d1.empty());
+        assert(forced_d1[0].dev_path == "/dev/snd/pcmC1D1c");
+
         const auto play_spk = select_playback_pcm_candidates(pcms, hw->index, false);
         assert(!play_spk.empty());
         assert(play_spk[0].dev_path == "/dev/snd/pcmC1D0p");

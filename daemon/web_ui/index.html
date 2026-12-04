@@ -535,6 +535,16 @@
             </div>
 
             <div class="form-row">
+              <label for="captureMode">Режим захвата микрофона</label>
+              <select id="captureMode">
+                <option value="aaudio">Авто / AAudio VQE (по умолчанию)</option>
+                <option value="alsa_16ch">ALSA 16ch + AEC (прямой захват)</option>
+                <option value="alsa_pcm1">ALSA 16ch (принудительно pcmC0D1c)</option>
+              </select>
+              <div class="hint">При тишине или зависании VQE «Авто» сам переключится на живой ALSA PDM (`D1c`).</div>
+            </div>
+
+            <div class="form-row">
               <label>Местоположение (для прогноза погоды)</label>
               <div class="input-send-row">
                 <input type="text" id="locCity" placeholder="Автоопределение по IP..." />
@@ -1315,7 +1325,7 @@
             </div>
           </div>
           <div class="wizard-header-actions">
-            <span class="badge ok" id="wizFwBadge">v1.6.58</span>
+            <span class="badge ok" id="wizFwBadge">v1.6.59</span>
             <button class="btn btn-sm" id="btnWizClose" type="button" title="Свернуть мастер" aria-label="Свернуть мастер"><img class="sp-ico sp-ico-btn" src="/sprites/close.svg" alt="" aria-hidden="true" /></button>
           </div>
         </div>
