@@ -730,16 +730,29 @@ HttpResponse SpotifyMusic::voice_command(const Value& args) {
         selection["kind"] = Value::make_str(search_kind);
         const SpotifyTrackRequest requested_track{query, str(args, "trackTitle"), str(args, "artist")};
         const bool match_track = action != "play_liked" && search_kind == "track";
-        selection["query"] = Value::make_str(match_track ? requested_track.search_term() : query);
-        const auto response = browse(selection, match_track ? &requested_track : nullptr);
+        const auto search_term = match_track ? requested_track.search_term() : query;
+        selection["query"] = Value::make_str(search_term);
+        auto response = browse(selection, match_track ? &requested_track : nullptr);
         if (response.status != 200) return response;
         Value results;
         if (!json::Parser::parse(std::string(response.body.begin(), response.body.end()), results))
             return error("Не удалось прочитать результаты Spotify.", 502);
+        const auto playable = [](const Value& item) { return field(item, "playable").as_bool(); };
+        if (match_track && !requested_track.artist.empty()) {
+            const auto& original_items = field(results, "items").arr_val;
+            auto retry = requested_track;
+            retry.artist = spotify_collapse_vowels(retry.artist);
+            if (retry.artist != requested_track.artist &&
+                std::none_of(original_items.begin(), original_items.end(), playable)) {
+                selection["query"] = Value::make_str(retry.search_term());
+                response = browse(selection, &requested_track);
+                if (response.status != 200) return response;
+                if (!json::Parser::parse(std::string(response.body.begin(), response.body.end()), results))
+                    return error("Не удалось прочитать результаты Spotify.", 502);
+            }
+        }
         const auto& items = field(results, "items").arr_val;
-        const auto match = std::find_if(items.begin(), items.end(), [](const Value& item) {
-            return field(item, "playable").as_bool();
-        });
+        const auto match = std::find_if(items.begin(), items.end(), playable);
         if (match == items.end()) return error("В Spotify нет совпадения. Уточните название или исполнителя.", 404);
         input = *match;
         input["action"] = Value::make_str(action == "queue_query" ? "queue" : "play");
