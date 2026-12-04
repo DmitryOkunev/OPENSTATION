@@ -4,6 +4,7 @@
 
 #include <arpa/inet.h>
 #include <cerrno>
+#include <climits>
 #include <csignal>
 #include <fcntl.h>
 #include <grp.h>
@@ -16,6 +17,7 @@ namespace openstation {
 namespace {
 constexpr char kStaging[] = "/data/local/tmp/hass-proot-pilot";
 constexpr int kShellId = 2000;
+constexpr gid_t kInetGroup = 3003;
 constexpr char kPrepare[] = R"SH(
 set -eu
 umask 077
@@ -40,7 +42,7 @@ export LD_LIBRARY_PATH="$PWD"
 export PROOT_LOADER="$PWD/loader"
 export PROOT_TMP_DIR="$PWD/work"
 export PATH=/bin:/usr/bin:/sbin:/usr/sbin:/usr/local/bin
-exec "$PWD/proot" --kill-on-exit -r "$PWD/ha-root" -b "$PWD/ha-config:/config" \
+exec /system/bin/nice -n 10 "$PWD/proot" --kill-on-exit -r "$PWD/ha-root" -b "$PWD/ha-config:/config" \
     -b /dev/null -b /dev/urandom -b /proc -w / \
     /usr/local/bin/python3 -m homeassistant --config /config --skip-pip
 )SH";
@@ -69,13 +71,19 @@ bool listening() {
 }
 
 pid_t spawn_shell(const char* command) {
+    const long fd_limit = sysconf(_SC_OPEN_MAX);
+    if (fd_limit < 0 || fd_limit > INT_MAX) return -1;
     const pid_t child = fork();
     if (child != 0) return child;
-    if (setsid() < 0 || setgroups(0, nullptr) < 0 || setgid(kShellId) < 0 || setuid(kShellId) < 0)
+    // Older Android kernels require AID_INET even for listening on loopback.
+    if (setsid() < 0 || setgroups(1, &kInetGroup) < 0 || setgid(kShellId) < 0 || setuid(kShellId) < 0)
         _exit(126);
-    const int fd = open("/dev/null", O_RDWR | O_CLOEXEC);
+    for (int fd = STDERR_FILENO + 1; fd < fd_limit; ++fd) close(fd);
+    const int fd = open("/dev/null", O_RDWR);
     if (fd < 0) _exit(126);
-    for (int stream : {STDIN_FILENO, STDOUT_FILENO, STDERR_FILENO}) dup2(fd, stream);
+    for (int stream : {STDIN_FILENO, STDOUT_FILENO, STDERR_FILENO}) {
+        if (dup2(fd, stream) < 0) _exit(126);
+    }
     if (fd > STDERR_FILENO) close(fd);
     const char* const environment[] = {"PATH=/system/bin:/system/xbin", nullptr};
     execle("/system/bin/sh", "sh", "-c", command, static_cast<char*>(nullptr), environment);
