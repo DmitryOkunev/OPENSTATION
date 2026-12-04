@@ -57,6 +57,7 @@ if(ANDROID)
         src/wyoming/wyoming_server.cpp
         src/net/adb_manager.cpp
         src/net/mdns_responder.cpp
+        src/net/local_home_assistant.cpp
         src/net/media_receivers.cpp
         src/net/mqtt_client.cpp
         src/net/http_client.cpp

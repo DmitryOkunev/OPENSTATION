@@ -19,6 +19,7 @@
 #include "net/http_client.hpp"
 #include "net/internet_radio.hpp"
 #include "net/mdns_responder.hpp"
+#include "net/local_home_assistant.hpp"
 #include "net/media_receivers.hpp"
 #include "net/mqtt_client.hpp"
 #include "net/spotify_music.hpp"
@@ -4651,6 +4652,7 @@ fi
 
     ::unlink("/data/local/openstation/openstationd.ready");
     MediaReceiverManager media_receivers(g_stop);
+    LocalHomeAssistant local_home_assistant;
     auto http_handler = [&](const HttpRequest& req) -> HttpResponse {
             if (req.method == "GET" && req.path == "/api/status") {
                 return HttpResponse::json(build_status_json().dump(-1));
@@ -4709,6 +4711,7 @@ fi
                 }
                 return response;
             }
+            if (req.path == "/api/ha/local") return local_home_assistant.handle(req);
             if (req.path == "/api/music/receivers" && req.method == "GET") {
                 return HttpResponse::json(media_receivers.get_all_status().dump(-1));
             }

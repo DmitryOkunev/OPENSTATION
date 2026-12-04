@@ -3722,7 +3722,59 @@
     if (show && reason && reason !== "not_configured") showToast("Home Assistant: " + reason, true);
   }
 
+  function renderLocalHa(result) {
+    $("haLocalCard").hidden = false;
+    const texts = {
+      package_missing: "Загрузите ARM64-пакет Home Assistant на колонку.",
+      staged: "Пакет загружен. Подготовьте начальный конфиг.",
+      stopped: "Home Assistant остановлен.",
+      starting: "Home Assistant запускается…",
+      stopping: "Home Assistant останавливается…",
+      start_failed: "Home Assistant завершился при запуске.",
+      running: result.managed ? "Home Assistant работает." : "Home Assistant запущен отдельно.",
+    };
+    const actions = {
+      staged: ["prepare", "Подготовить"],
+      stopped: ["start", "Запустить"],
+      start_failed: ["start", "Повторить запуск"],
+      running: result.managed ? ["stop", "Остановить"] : null,
+    };
+    $("haLocalStatus").textContent = texts[result.state] || "Не удалось изменить состояние Home Assistant.";
+    const button = $("haLocalAction");
+    const action = actions[result.state];
+    button.hidden = !action;
+    if (action) {
+      button.dataset.action = action[0];
+      button.textContent = action[1];
+    }
+    $("haLocalSetup").hidden = result.state !== "running";
+  }
+
+  let localHaTimer;
+  async function loadLocalHa() {
+    clearTimeout(localHaTimer);
+    const result = await api("/api/ha/local");
+    renderLocalHa(result);
+    if (result.state === "starting" || result.state === "stopping") {
+      localHaTimer = setTimeout(() => loadLocalHa().catch(() => {}), 2500);
+    }
+  }
+
+  $("haLocalAction")?.addEventListener("click", async (event) => {
+    const button = event.currentTarget;
+    button.disabled = true;
+    try {
+      renderLocalHa(await api("/api/ha/local", "POST", { action: button.dataset.action }));
+      localHaTimer = setTimeout(() => loadLocalHa().catch(() => {}), 2500);
+    } catch (error) {
+      showToast(error.message, true);
+    } finally {
+      button.disabled = false;
+    }
+  });
+
   async function loadHome() {
+    loadLocalHa().catch(() => {});
     api("/api/zigbee/status").then((zb) => {
       if (state) state.zigbee = zb;
       applyZigbeeState(zb);

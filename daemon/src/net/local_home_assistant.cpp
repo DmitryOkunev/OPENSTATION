@@ -1,0 +1,164 @@
+#include "net/local_home_assistant.hpp"
+
+#include "utils/json_min.hpp"
+
+#include <arpa/inet.h>
+#include <cerrno>
+#include <csignal>
+#include <fcntl.h>
+#include <grp.h>
+#include <poll.h>
+#include <sys/socket.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+namespace openstation {
+namespace {
+constexpr char kStaging[] = "/data/local/tmp/hass-proot-pilot";
+constexpr int kShellId = 2000;
+constexpr char kPrepare[] = R"SH(
+set -eu
+umask 077
+cd /data/local/tmp/hass-proot-pilot
+mkdir -p ha-config work
+if [ ! -e ha-config/configuration.yaml ]; then
+    set -C
+    cat > ha-config/configuration.yaml <<'YAML'
+homeassistant:
+  name: Station Max
+http:
+  server_host: 127.0.0.1
+  server_port: 8123
+frontend:
+YAML
+fi
+)SH";
+constexpr char kRun[] = R"SH(
+set -eu
+cd /data/local/tmp/hass-proot-pilot
+export LD_LIBRARY_PATH="$PWD"
+export PROOT_LOADER="$PWD/loader"
+export PROOT_TMP_DIR="$PWD/work"
+export PATH=/bin:/usr/bin:/sbin:/usr/sbin:/usr/local/bin
+exec "$PWD/proot" --kill-on-exit -r "$PWD/ha-root" -b "$PWD/ha-config:/config" \
+    -b /dev/null -b /dev/urandom -b /proc -w / \
+    /usr/local/bin/python3 -m homeassistant --config /config --skip-pip
+)SH";
+
+bool available(const char* component, int mode) {
+    return access((std::string(kStaging) + component).c_str(), mode) == 0;
+}
+
+bool listening() {
+    const int fd = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
+    if (fd < 0) return false;
+    sockaddr_in local{};
+    local.sin_family = AF_INET;
+    local.sin_port = htons(8123);
+    local.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    int rc = connect(fd, reinterpret_cast<sockaddr*>(&local), sizeof(local));
+    if (rc < 0 && errno == EINPROGRESS) {
+        pollfd ready{fd, POLLOUT, 0};
+        int error = 0;
+        socklen_t len = sizeof(error);
+        rc = poll(&ready, 1, 25) == 1 &&
+             getsockopt(fd, SOL_SOCKET, SO_ERROR, &error, &len) == 0 && error == 0 ? 0 : -1;
+    }
+    close(fd);
+    return rc == 0;
+}
+
+pid_t spawn_shell(const char* command) {
+    const pid_t child = fork();
+    if (child != 0) return child;
+    if (setsid() < 0 || setgroups(0, nullptr) < 0 || setgid(kShellId) < 0 || setuid(kShellId) < 0)
+        _exit(126);
+    const int fd = open("/dev/null", O_RDWR | O_CLOEXEC);
+    if (fd < 0) _exit(126);
+    for (int stream : {STDIN_FILENO, STDOUT_FILENO, STDERR_FILENO}) dup2(fd, stream);
+    if (fd > STDERR_FILENO) close(fd);
+    const char* const environment[] = {"PATH=/system/bin:/system/xbin", nullptr};
+    execle("/system/bin/sh", "sh", "-c", command, static_cast<char*>(nullptr), environment);
+    _exit(127);
+}
+
+HttpResponse result(const std::string& state, bool managed, int code = 200) {
+    auto out = json::Value::make_obj();
+    out["state"] = json::Value::make_str(state);
+    out["managed"] = json::Value::make_bool(managed);
+    return HttpResponse::json(out.dump(), code);
+}
+} // namespace
+
+LocalHomeAssistant::~LocalHomeAssistant() {
+    stop();
+    if (pid_ > 0) {
+        kill(pid_, SIGKILL);
+        waitpid(pid_, nullptr, 0);
+    }
+}
+
+void LocalHomeAssistant::reap() {
+    if (pid_ <= 0) return;
+    int code = 0;
+    const auto rc = waitpid(pid_, &code, WNOHANG);
+    if (rc == pid_ || (rc < 0 && errno == ECHILD)) {
+        failed_ = !stopping_ && (rc < 0 || !WIFEXITED(code) || WEXITSTATUS(code) != 0);
+        stopping_ = false;
+        pid_ = -1;
+    }
+}
+
+void LocalHomeAssistant::stop() {
+    reap();
+    if (pid_ <= 0) return;
+    stopping_ = true;
+    if (kill(-pid_, SIGTERM) < 0) kill(pid_, SIGTERM);
+}
+
+HttpResponse LocalHomeAssistant::handle(const HttpRequest& request) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    reap();
+    const auto status = [&] {
+        if (stopping_) return result("stopping", true);
+        if (listening()) return result("running", pid_ > 0);
+        if (pid_ > 0) return result("starting", true);
+        if (!available("/proot", X_OK) || !available("/loader", X_OK) ||
+            !available("/ha-root/usr/local/bin/python3", X_OK)) return result("package_missing", false);
+        if (failed_) return result("start_failed", false);
+        return result(available("/ha-config/configuration.yaml", R_OK) ? "stopped" : "staged", false);
+    };
+    if (request.method == "GET") return status();
+    if (request.method != "POST" ||
+        (request.content_type != "application/json" && request.content_type.rfind("application/json;", 0) != 0) ||
+        (!request.origin.empty() && request.origin != "http://" + request.host &&
+         request.origin != "https://" + request.host)) return result("invalid_request", false, 400);
+
+    json::Value input;
+    if (!json::Parser::parse(request.body, input) || !input.is_obj()) return result("invalid_request", false, 400);
+    const auto* value = input.get("action");
+    const auto action = value ? value->as_str() : "";
+    if (action == "stop") {
+        if (pid_ <= 0) return result("not_managed", false, 409);
+        stop();
+        return result("stopping", true, 202);
+    }
+    if (action != "prepare" && action != "start") return result("invalid_request", false, 400);
+    if (pid_ > 0 || listening()) return status();
+    if (!available("/proot", X_OK) || !available("/loader", X_OK) ||
+        !available("/ha-root/usr/local/bin/python3", X_OK)) return result("package_missing", false, 409);
+    if (action == "start") {
+        if (!available("/ha-config/configuration.yaml", R_OK)) return result("staged", false, 409);
+        pid_ = spawn_shell(kRun);
+        failed_ = pid_ <= 0;
+        return pid_ > 0 ? result("starting", true, 202) : result("start_failed", false, 500);
+    }
+
+    const pid_t prep = spawn_shell(kPrepare);
+    int code = -1;
+    if (prep <= 0 || waitpid(prep, &code, 0) != prep || !WIFEXITED(code) || WEXITSTATUS(code) != 0)
+        return result("prepare_failed", false, 500);
+    return status();
+}
+
+} // namespace openstation
