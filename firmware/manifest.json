@@ -3,13 +3,13 @@
   "device": "yandexstation_2",
   "version": "1.6.59",
   "autonomous": true,
-  "changelog": "Home Assistant on Station Max. Daemon-only test build from source commit 4134505.",
-  "buildTimeUtc": "2026-12-04T08:26:18Z",
+  "changelog": "Home Assistant on Station Max. Daemon-only test build from source commit 07195fe.",
+  "buildTimeUtc": "2026-12-04T08:36:01Z",
   "files": {
     "daemon": {
       "fileName": "openstationd",
       "size": 4730384,
-      "sha256": "d587682a36c14a7e8522dcefb7533b4a7fc2e171742862801f97160b7a4c8cdb"
+      "sha256": "5e57ed538a2ece051c98a0f3cb0558fca33da5b4be54ab154fa122b7451801e3"
     },
     "bootlogod": {
       "fileName": "bootlogod",
