@@ -57,6 +57,7 @@ set -eu
 umask 077
 cd /data/local/tmp/openstation-home-assistant
 mkdir -p ha-config/.storage work
+export TMPDIR="$PWD/work"
 set -C
 if [ ! -e ha-config/configuration.yaml ]; then
     # Home Assistant 2026.12 requires confirmation for migrated YAML HTTP settings.
