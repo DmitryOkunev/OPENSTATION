@@ -34,7 +34,11 @@ cd /data/local/tmp/openstation-home-assistant
 stage=$(/system/bin/mktemp -d .install.XXXXXX)
 trap 'rm -rf -- "$stage"' EXIT
 ulimit -f 2097152
-/vendor/xbin/wget -q -T 40 -O "$stage/package.tar" "$1"
+if [ -f incoming-package.tar ]; then
+    ln -- incoming-package.tar "$stage/package.tar"
+else
+    /vendor/xbin/wget -q -T 40 -O "$stage/package.tar" "$1"
+fi
 printf '%s  %s\n' "$2" "$stage/package.tar" | /system/bin/sha256sum -c -
 /system/bin/tar -xf "$stage/package.tar" -C "$stage"
 rm -f -- "$stage/package.tar"
@@ -46,6 +50,7 @@ test -x "$stage/proot"
 test -x "$stage/loader"
 test ! -e runtime
 mv -- "$stage" runtime
+rm -f -- incoming-package.tar
 )SH";
 constexpr char kPrepare[] = R"SH(
 set -eu
@@ -114,6 +119,10 @@ bool available(const char* component, int mode) {
 bool package_ready() {
     return available("/runtime/proot", X_OK) && available("/runtime/loader", X_OK) &&
            available("/runtime/ha-root/usr/local/bin/python3", X_OK);
+}
+
+bool package_source_available() {
+    return sizeof(kPackageSha) == 65 && (*kPackageUrl || available("/incoming-package.tar", R_OK));
 }
 
 bool prepare_directory() {
@@ -216,7 +225,7 @@ HttpResponse LocalHomeAssistant::handle(const HttpRequest& request) {
         if (listening()) return result("running", pid_ > 0);
         if (pid_ > 0) return result("starting", true);
         if (!package_ready()) {
-            if (!*kPackageUrl || sizeof(kPackageSha) != 65) return result("package_missing", false);
+            if (!package_source_available()) return result("package_missing", false);
             return result(install_failed_ ? "install_failed" : "not_installed", false);
         }
         if (failed_) return result("start_failed", false);
@@ -240,7 +249,7 @@ HttpResponse LocalHomeAssistant::handle(const HttpRequest& request) {
     if (action != "install" && action != "prepare" && action != "start") return result("invalid_request", false, 400);
     if (pid_ > 0 || listening()) return status();
     if (action == "install") {
-        if (package_ready() || !*kPackageUrl || sizeof(kPackageSha) != 65) return status();
+        if (package_ready() || !package_source_available()) return status();
         if (!prepare_directory()) return result("directory_failed", false, 500);
         if (!enough_storage()) return result("disk_full", false, 409);
         const std::string command = std::string(kInstall) + kPrepare + kRun;
