@@ -22,15 +22,28 @@ constexpr char kPrepare[] = R"SH(
 set -eu
 umask 077
 cd /data/local/tmp/hass-proot-pilot
-mkdir -p ha-config work
+mkdir -p ha-config/.storage work
+set -C
 if [ ! -e ha-config/configuration.yaml ]; then
-    set -C
+    # Home Assistant 2026.12 requires confirmation for migrated YAML HTTP settings.
+    if [ ! -e ha-config/.storage/http ]; then
+        created_at=$(/system/bin/date -u +%Y-%m-%dT%H:%M:%SZ)
+        cat > ha-config/.storage/http <<JSON
+{
+  "version": 3,
+  "minor_version": 2,
+  "key": "http",
+  "data": {
+    "stable": {"server_host": ["127.0.0.1"], "server_port": 8123, "created_at": "$created_at", "error": null, "error_message": null},
+    "pending": null,
+    "yaml_migration_done": true
+  }
+}
+JSON
+    fi
     cat > ha-config/configuration.yaml <<'YAML'
 homeassistant:
   name: Station Max
-http:
-  server_host: 127.0.0.1
-  server_port: 8123
 frontend:
 YAML
 fi
@@ -42,9 +55,15 @@ export LD_LIBRARY_PATH="$PWD"
 export PROOT_LOADER="$PWD/loader"
 export PROOT_TMP_DIR="$PWD/work"
 export PATH=/bin:/usr/bin:/sbin:/usr/sbin:/usr/local/bin
-exec /system/bin/nice -n 10 "$PWD/proot" --kill-on-exit -r "$PWD/ha-root" -b "$PWD/ha-config:/config" \
-    -b /dev/null -b /dev/urandom -b /proc -w / \
-    /usr/local/bin/python3 -m homeassistant --config /config --skip-pip
+while true; do
+    code=0
+    /system/bin/nice -n 10 "$PWD/proot" --kill-on-exit -r "$PWD/ha-root" -b "$PWD/ha-config:/config" \
+        -b /dev/null -b /dev/urandom -b /proc -w / \
+        /usr/local/bin/python3 -m homeassistant --config /config --skip-pip || code=$?
+    # Home Assistant asks its process supervisor to restart by exiting with 100.
+    [ "$code" -eq 100 ] || exit "$code"
+    /system/bin/sleep 1
+done
 )SH";
 
 bool available(const char* component, int mode) {
