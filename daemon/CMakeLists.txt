@@ -21,6 +21,8 @@ set(USE_SHARED_MBEDTLS_LIBRARY OFF CACHE BOOL "" FORCE)
 add_subdirectory("${CMAKE_CURRENT_SOURCE_DIR}/third_party/mbedtls" "${CMAKE_CURRENT_BINARY_DIR}/mbedtls" EXCLUDE_FROM_ALL)
 
 if(ANDROID)
+    set(OPENSTATION_HA_PACKAGE_URL "" CACHE STRING "URL for the local Home Assistant test package")
+    set(OPENSTATION_HA_PACKAGE_SHA256 "" CACHE STRING "SHA-256 of the local Home Assistant test package")
     # Generate embedded Web UI C++ header from daemon/web_ui/
     set(WEB_UI_DIR "${CMAKE_CURRENT_SOURCE_DIR}/web_ui")
     set(WEB_ASSETS_HDR "${CMAKE_CURRENT_BINARY_DIR}/generated/web_assets.hpp")
@@ -77,6 +79,11 @@ if(ANDROID)
         "${CMAKE_CURRENT_SOURCE_DIR}/third_party"
         "${CMAKE_CURRENT_SOURCE_DIR}/third_party/mbedtls/include"
         "${CMAKE_CURRENT_BINARY_DIR}/generated"
+    )
+
+    target_compile_definitions(openstationd PRIVATE
+        OPENSTATION_HA_PACKAGE_URL="${OPENSTATION_HA_PACKAGE_URL}"
+        OPENSTATION_HA_PACKAGE_SHA256="${OPENSTATION_HA_PACKAGE_SHA256}"
     )
 
     target_compile_options(openstationd PRIVATE

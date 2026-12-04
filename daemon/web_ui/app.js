@@ -3725,7 +3725,10 @@
   function renderLocalHa(result) {
     $("haLocalCard").hidden = false;
     const texts = {
-      package_missing: "Загрузите ARM64-пакет Home Assistant на колонку.",
+      package_missing: "Источник пакета Home Assistant для этой сборки не настроен.",
+      not_installed: "Home Assistant можно установить на колонку.",
+      installing: "Скачивание и установка Home Assistant…",
+      install_failed: "Не удалось скачать или распаковать пакет.",
       staged: "Пакет загружен. Подготовьте начальный конфиг.",
       stopped: "Home Assistant остановлен.",
       starting: "Home Assistant запускается…",
@@ -3734,6 +3737,8 @@
       running: result.managed ? "Home Assistant работает." : "Home Assistant запущен отдельно.",
     };
     const actions = {
+      not_installed: ["install", "Установить"],
+      install_failed: ["install", "Повторить установку"],
       staged: ["prepare", "Подготовить"],
       stopped: ["start", "Запустить"],
       start_failed: ["start", "Повторить запуск"],
@@ -3747,7 +3752,12 @@
       button.dataset.action = action[0];
       button.textContent = action[1];
     }
-    $("haLocalSetup").hidden = result.state !== "running";
+    const setup = $("haLocalSetup");
+    const setupUrl = new URL("/", location.href);
+    setupUrl.protocol = "http:";
+    setupUrl.port = "8123";
+    setup.href = setupUrl.href;
+    setup.hidden = result.state !== "running";
   }
 
   let localHaTimer;
@@ -3755,7 +3765,7 @@
     clearTimeout(localHaTimer);
     const result = await api("/api/ha/local");
     renderLocalHa(result);
-    if (result.state === "starting" || result.state === "stopping") {
+    if (["installing", "starting", "stopping"].includes(result.state)) {
       localHaTimer = setTimeout(() => loadLocalHa().catch(() => {}), 2500);
     }
   }
