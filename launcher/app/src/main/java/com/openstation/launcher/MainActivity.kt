@@ -80,6 +80,7 @@ class MainActivity : Activity() {
         private const val APP_GRID_COLUMNS = 6
         private const val STATION_GRID_COLUMNS = 4
         private const val STATION_APPS_WEIGHT = 0.64f
+        private const val SETTINGS_TILE_HEIGHT = 54
 
         @Volatile
         private var activeInstance: MainActivity? = null
@@ -115,6 +116,8 @@ class MainActivity : Activity() {
         val isVirtual: Boolean = false,
         val subtitle: String? = null
     )
+
+    private lateinit var musicAmbientLayer: FrameLayout
 
     private data class HwTileViews(
         val root: LinearLayout,
@@ -943,6 +946,35 @@ class MainActivity : Activity() {
         }
         bgLayerHost.addView(ivBg)
         bgLayerHost.addView(scrimView)
+        // Music screen: full-screen wash of the current cover, faded in while that page is shown.
+        musicAmbientLayer = FrameLayout(this).apply {
+            alpha = 0f
+            visibility = View.INVISIBLE
+            layoutParams = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT
+            )
+        }
+        ivMusicBackdrop = ImageView(this).apply {
+            scaleType = ImageView.ScaleType.CENTER_CROP
+            alpha = 0f
+            layoutParams = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT
+            )
+        }
+        musicAmbientLayer.addView(ivMusicBackdrop)
+        musicAmbientLayer.addView(View(this).apply {
+            background = GradientDrawable(
+                GradientDrawable.Orientation.TOP_BOTTOM,
+                intArrayOf(0xA6060A14.toInt(), 0x80060A14.toInt(), 0xEB060A14.toInt())
+            )
+            layoutParams = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT
+            )
+        })
+        bgLayerHost.addView(musicAmbientLayer)
         rootFrame.addView(bgLayerHost)
 
         // Main vertical container: Top Bar + 3-Screen Morphing Stage
@@ -1587,30 +1619,12 @@ class MainActivity : Activity() {
                 ViewGroup.LayoutParams.MATCH_PARENT
             )
         }
-        // Whole page sits on an ambient wash of the current cover art.
+        // The cover-art wash lives in the global background (musicAmbientLayer) so it also runs
+        // under the header instead of ending in a hard seam below it.
         val stage = FrameLayout(this).apply {
             clipChildren = false
             clipToPadding = false
         }
-        ivMusicBackdrop = ImageView(this).apply {
-            scaleType = ImageView.ScaleType.CENTER_CROP
-            alpha = 0f
-            layoutParams = FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.MATCH_PARENT
-            )
-        }
-        stage.addView(ivMusicBackdrop)
-        stage.addView(View(this).apply {
-            background = GradientDrawable(
-                GradientDrawable.Orientation.TOP_BOTTOM,
-                intArrayOf(0x00060A14, 0x8C060A14.toInt(), 0xE6060A14.toInt())
-            )
-            layoutParams = FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.MATCH_PARENT
-            )
-        })
 
         val col = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -2168,11 +2182,12 @@ class MainActivity : Activity() {
         fun section(label: String, iconRes: Int) = makeSectionTitle(label, iconRes).apply {
             setPadding(dp(2), dp(14), 0, dp(8))
         }
-        fun rowOf(views: List<View>, heightDp: Int): LinearLayout = LinearLayout(this).apply {
+        // One tile style for the whole window: icon badge, fixed title, live value underneath.
+        fun rowOf(views: List<View>): LinearLayout = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             clipChildren = false
             clipToPadding = false
-            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(heightDp))
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(SETTINGS_TILE_HEIGHT))
             views.forEachIndexed { idx, v ->
                 v.layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f).apply {
                     if (idx < views.lastIndex) marginEnd = dp(8)
@@ -2181,67 +2196,59 @@ class MainActivity : Activity() {
             }
         }
 
-        // Sound, light and screen
-        panel.addView(section("Звук и экран", R.drawable.ic_hw_chip))
-        tileRing = makeHwTile(R.drawable.ic_hw_ring, "Кольцо: Спектр") { cycleRingMode() }
-        tileMute = makeHwTile(R.drawable.ic_hw_mic_on, "Мик: Вкл") { toggleMute() }
-        tileRoute = makeHwTile(R.drawable.ic_hw_speaker, "Выход: Авто") { cycleOutputRoute() }
-        tileEq = makeHwTile(R.drawable.ic_hw_eq, "EQ: Баланс") { cycleEqPreset() }
-        tileVis = makeHwTile(R.drawable.ic_wave, "Экран: ${visualizerLabel(LiveOrbState.visualizerStyle)}") { cycleVisualizerStyle() }
-        tileCec = makeHwTile(R.drawable.ic_hw_tv, "ТВ: Вкл/Выкл") { toggleCec() }
-        panel.addView(rowOf(listOf(tileRing.root, tileMute.root, tileRoute.root), 50))
-        panel.addView(View(this).apply { layoutParams = LinearLayout.LayoutParams(1, dp(8)) })
-        panel.addView(rowOf(listOf(tileEq.root, tileVis.root, tileCec.root), 50))
+        panel.addView(section("Звук и свет", R.drawable.ic_hw_speaker))
+        tileRoute = makeSettingTile(R.drawable.ic_hw_speaker, "Выход звука", "Авто") { cycleOutputRoute() }
+        tileEq = makeSettingTile(R.drawable.ic_hw_eq, "Эквалайзер", "Баланс") { cycleEqPreset() }
+        tileMute = makeSettingTile(R.drawable.ic_hw_mic_on, "Микрофон", "Включён") { toggleMute() }
+        tileRing = makeSettingTile(R.drawable.ic_hw_ring, "Кольцо", "Спектр") { cycleRingMode() }
+        tileVis = makeSettingTile(R.drawable.ic_wave, "Экранчик", visualizerLabel(LiveOrbState.visualizerStyle)) {
+            cycleVisualizerStyle()
+        }
+        panel.addView(rowOf(listOf(tileRoute.root, tileEq.root, tileMute.root, tileRing.root, tileVis.root)))
 
-        // Assistant and remote
-        panel.addView(section("Алиса и пульт", R.drawable.ic_sp_sparkle))
-        val persona = makeFeatureTile(R.drawable.ic_hw_mic_on, "Имя: ${LiveOrbState.effectiveName()}", "Имя, голос и характер") {
+        panel.addView(section("Алиса и управление", R.drawable.ic_sp_sparkle))
+        val persona = makeSettingTile(R.drawable.ic_sp_sparkle, "Ассистент", LiveOrbState.effectiveName()) {
             showAssistantPersonaModal()
         }
-        btnServicePersona = persona.first
-        tvServicePersona = persona.second
-        val timers = makeFeatureTile(R.drawable.ic_sp_timer, "Таймеры и будильники", "Напоминания и звонки") {
-            showTimersModal()
-        }
-        btnServiceTimers = timers.first
-        tvServiceTimers = timers.second
-        val remote = makeFeatureTile(R.drawable.ic_sp_gamepad, "Пульт", "Подключение BLE-пульта") {
+        btnServicePersona = persona.root
+        tvServicePersona = persona.label
+        val timers = makeSettingTile(R.drawable.ic_sp_timer, "Таймеры", "Нет активных") { showTimersModal() }
+        btnServiceTimers = timers.root
+        tvServiceTimers = timers.label
+        val gestures = makeSettingTile(R.drawable.ic_sp_dpad, "Жесты и кнопки", "Без экрана") { showBlindControlsModal() }
+        val remote = makeSettingTile(R.drawable.ic_sp_gamepad, "Пульт", "BLE-подключение") {
             closeHomeCustomizationMenu(immediate = true)
             startActivity(Intent(this, RemoteSetupActivity::class.java))
         }
-        val gestures = makeFeatureTile(R.drawable.ic_sp_dpad, "Жесты и кнопки", "Управление без экрана") {
-            showBlindControlsModal()
-        }
-        panel.addView(rowOf(listOf(persona.first, timers.first, remote.first, gestures.first), 58))
+        val keyboard = makeSettingTile(R.drawable.ic_hw_keyboard, "Клавиатура", "Ввод текста") { showKeyboardModal() }
+        panel.addView(rowOf(listOf(persona.root, timers.root, gestures.root, remote.root, keyboard.root)))
 
-        // Station & system
-        panel.addView(section("Станция и система", R.drawable.ic_settings))
-        panel.addView(rowOf(listOf(
-            makeSysTile(R.drawable.ic_hw_keyboard, false, "Клавиатура") { showKeyboardModal() },
-            makeSysTile(R.drawable.ic_sp_download, false, "Обновления") {
-                closeHomeCustomizationMenu(immediate = true)
-                openOtaDialog()
-            },
-            makeSysTile(R.drawable.ic_sp_sparkle, false, "Мастер настройки") {
-                closeHomeCustomizationMenu(immediate = true)
-                openSetupWizard(manual = true)
-            },
-            makeSysTile(R.drawable.ic_hw_chip, false, "Диагностика") {
-                closeHomeCustomizationMenu(immediate = true)
-                miscRepairHelper.showManual()
-            },
-            makeSysTile(R.drawable.ic_settings, false, "Настройки Android") {
-                closeHomeCustomizationMenu(immediate = true)
-                launchPackageName("com.android.tv.settings")
-            }
-        ), 72))
+        panel.addView(section("Система", R.drawable.ic_settings))
+        tileCec = makeSettingTile(R.drawable.ic_hw_tv, "Телевизор", "Вкл/выкл по HDMI") { toggleCec() }
+        val updates = makeSettingTile(R.drawable.ic_sp_download, "Обновления", "Версия ${BuildConfig.VERSION_NAME}") {
+            closeHomeCustomizationMenu(immediate = true)
+            openOtaDialog()
+        }
+        val wizard = makeSettingTile(R.drawable.ic_sp_sparkle, "Мастер", "Первая настройка") {
+            closeHomeCustomizationMenu(immediate = true)
+            openSetupWizard(manual = true)
+        }
+        val diag = makeSettingTile(R.drawable.ic_hw_chip, "Диагностика", "Wi-Fi и Bluetooth") {
+            closeHomeCustomizationMenu(immediate = true)
+            miscRepairHelper.showManual()
+        }
+        val androidSettings = makeSettingTile(R.drawable.ic_settings, "Android", "Настройки ТВ") {
+            closeHomeCustomizationMenu(immediate = true)
+            launchPackageName("com.android.tv.settings")
+        }
+        panel.addView(rowOf(listOf(tileCec.root, updates.root, wizard.root, diag.root, androidSettings.root)))
         return panel
     }
 
     private fun showOpenStationSettings() {
         val panel = openStationSettingsPanel ?: return
         (panel.parent as? ViewGroup)?.removeView(panel)
-        presentOverlayModal(panel, tileRing.root)
+        presentOverlayModal(panel, tileRoute.root)
     }
 
     // -----------------------------------------------------------------------------------------
@@ -2328,11 +2335,15 @@ class MainActivity : Activity() {
             list.addView(row)
             if (p.id == focusedId) row.requestFocus()
         }
+        val enabled = items.count { it.enabled }
         list.addView(TextView(this).apply {
-            text = "OK — вкл/выкл · удерживайте OK — действия"
+            text = "Включено $enabled из ${items.size}\n" +
+                "OK — вкл/выкл · удерживайте OK — действия\n" +
+                "Каталог плагинов — веб-пульт, раздел «Плагины»"
             setTextColor(UiTokens.TEXT_MUTED)
             textSize = 10.5f
-            setPadding(dp(4), dp(2), 0, 0)
+            setLineSpacing(dp(2).toFloat(), 1f)
+            setPadding(dp(4), dp(4), 0, 0)
         })
     }
 
@@ -2340,7 +2351,7 @@ class MainActivity : Activity() {
         val row = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(14), dp(6), dp(12), dp(6))
+            setPadding(dp(10), dp(6), dp(12), dp(6))
             tag = "plugin:${p.id}"
             LiquidGlassKit.applyGlass(
                 this,
@@ -2356,6 +2367,20 @@ class MainActivity : Activity() {
             setOnClickListener { togglePlugin(p) }
         }
         applyFocusScale(row)
+        // Same icon badge as the settings tiles; lit up while the plugin runs.
+        row.addView(FrameLayout(this).apply {
+            background = GradientDrawable().apply {
+                setColor(if (p.enabled) Color.parseColor("#3334D399") else Color.parseColor("#1F7DD3FC"))
+                cornerRadius = dp(10).toFloat()
+            }
+            layoutParams = LinearLayout.LayoutParams(dp(32), dp(32)).apply { marginEnd = dp(10) }
+            addView(ImageView(this@MainActivity).apply {
+                setImageResource(R.drawable.ic_sp_bolt)
+                setColorFilter(if (p.enabled) Color.parseColor("#34D399") else UiTokens.ACCENT, PorterDuff.Mode.SRC_IN)
+                scaleType = ImageView.ScaleType.FIT_CENTER
+                layoutParams = FrameLayout.LayoutParams(dp(16), dp(16), Gravity.CENTER)
+            })
+        })
         val textCol = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
@@ -2714,6 +2739,11 @@ class MainActivity : Activity() {
         page2Scroll.translationX = (2f - pagePos) * w
 
         page0View.alpha = (1f - abs(pagePos - 1f) * 1.15f).coerceIn(0f, 1f)
+        if (::musicAmbientLayer.isInitialized) {
+            val ambient = (1f - pagePos).coerceIn(0f, 1f)
+            musicAmbientLayer.alpha = ambient
+            musicAmbientLayer.visibility = if (ambient > 0.005f) View.VISIBLE else View.INVISIBLE
+        }
         page1Scroll.alpha = (1f - abs(pagePos) * 0.45f).coerceIn(0f, 1f)
         page2Scroll.alpha = (1f - abs(pagePos - 2f) * 0.45f).coerceIn(0f, 1f)
 
@@ -2921,11 +2951,12 @@ class MainActivity : Activity() {
         addView(tv)
     }
 
-    private fun makeHwTile(iconRes: Int, initialText: String, onClick: () -> Unit): HwTileViews {
+    /** Settings tile: icon badge on the left, fixed title and the live value (returned as label). */
+    private fun makeSettingTile(iconRes: Int, title: String, value: String, onClick: () -> Unit): HwTileViews {
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(14), 0, dp(12), 0)
+            setPadding(dp(10), 0, dp(10), 0)
             LiquidGlassKit.applyGlass(
                 this,
                 radiusDp = UiTokens.TILE_RADIUS,
@@ -2933,34 +2964,53 @@ class MainActivity : Activity() {
                 focusTint = UiTokens.TILE_FOCUS_TINT,
                 normalStroke = UiTokens.TILE_STROKE,
                 focusStroke = UiTokens.FOCUS_STROKE,
-                refractStrength = 0.85f
+                refractStrength = 0.6f
             )
             isFocusable = true
             isClickable = true
             setOnClickListener { onClick() }
             applyFocusScale(this)
         }
+        val badge = FrameLayout(this).apply {
+            background = GradientDrawable().apply {
+                setColor(Color.parseColor("#1F7DD3FC"))
+                cornerRadius = dp(10).toFloat()
+            }
+            layoutParams = LinearLayout.LayoutParams(dp(32), dp(32)).apply { marginEnd = dp(10) }
+        }
         val iv = ImageView(this).apply {
             setImageResource(iconRes)
-            setColorFilter(Color.parseColor("#E2E8F0"), PorterDuff.Mode.SRC_IN)
+            setColorFilter(UiTokens.ACCENT, PorterDuff.Mode.SRC_IN)
             scaleType = ImageView.ScaleType.FIT_CENTER
-            layoutParams = LinearLayout.LayoutParams(dp(17), dp(17)).apply {
-                marginEnd = dp(10)
-            }
+            layoutParams = FrameLayout.LayoutParams(dp(16), dp(16), Gravity.CENTER)
         }
-        val tv = TextView(this).apply {
-            text = initialText
+        badge.addView(iv)
+        val textCol = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        textCol.addView(TextView(this).apply {
+            text = title
             setTextColor(UiTokens.TEXT_PRIMARY)
             textSize = 12f
+            typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
             maxLines = 1
             ellipsize = TextUtils.TruncateAt.END
+        })
+        val tvValue = TextView(this).apply {
+            text = value
+            setTextColor(UiTokens.TEXT_MUTED)
+            textSize = 10.5f
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+            setPadding(0, dp(1), 0, 0)
         }
-        root.addView(iv)
-        root.addView(tv)
-        return HwTileViews(root, iv, tv)
+        textCol.addView(tvValue)
+        root.addView(badge)
+        root.addView(textCol)
+        return HwTileViews(root, iv, tvValue)
     }
 
-    /** Grows a focused tile a little so the remote's position reads from across the room. */
     private fun visibleGridColumns(): Int = if (appsDrawerOpen) APP_GRID_COLUMNS else STATION_GRID_COLUMNS
 
     private fun appsWord(n: Int): String {
@@ -2974,6 +3024,7 @@ class MainActivity : Activity() {
         }
     }
 
+    /** Grows a focused tile a little so the remote's position reads from across the room. */
     private fun applyFocusScale(v: View, scale: Float = UiTokens.FOCUS_SCALE) {
         val prev = v.onFocusChangeListener
         v.setOnFocusChangeListener { view, hasFocus ->
@@ -2984,52 +3035,6 @@ class MainActivity : Activity() {
                 .setDuration(120)
                 .start()
         }
-    }
-
-    /** Feature tile: icon + title (updatable) on the first line, a muted explanation below. */
-    private fun makeFeatureTile(
-        iconRes: Int,
-        title: String,
-        subtitle: String,
-        onClick: () -> Unit
-    ): Pair<LinearLayout, TextView> {
-        val tvTitle = TextView(this).apply {
-            SpriteIcons.setBadge(this, iconRes, title, 15, 7)
-            setTextColor(UiTokens.TEXT_PRIMARY)
-            textSize = 12.5f
-            typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
-            maxLines = 1
-            ellipsize = TextUtils.TruncateAt.END
-        }
-        val tvSub = TextView(this).apply {
-            text = subtitle
-            setTextColor(UiTokens.TEXT_MUTED)
-            textSize = 10.5f
-            maxLines = 1
-            ellipsize = TextUtils.TruncateAt.END
-            setPadding(dp(22), dp(2), 0, 0)
-        }
-        val box = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(14), dp(6), dp(12), dp(6))
-            LiquidGlassKit.applyGlass(
-                this,
-                radiusDp = UiTokens.TILE_RADIUS,
-                baseTint = UiTokens.TILE_TINT,
-                focusTint = UiTokens.TILE_FOCUS_TINT,
-                normalStroke = UiTokens.TILE_STROKE,
-                focusStroke = UiTokens.FOCUS_STROKE,
-                refractStrength = 0.85f
-            )
-            isFocusable = true
-            isClickable = true
-            setOnClickListener { onClick() }
-            addView(tvTitle)
-            addView(tvSub)
-        }
-        applyFocusScale(box)
-        return box to tvTitle
     }
 
     private fun makeIconBtn(iconRes: Int, tintColor: Int?, onClick: () -> Unit): IconBtnViews {
@@ -3079,49 +3084,6 @@ class MainActivity : Activity() {
                 textSize = 11.5f
                 typeface = if (gold) Typeface.DEFAULT_BOLD else Typeface.create("sans-serif-medium", Typeface.NORMAL)
                 maxLines = 1
-            }
-            addView(iv)
-            addView(tv)
-        }
-
-    private fun makeSysTile(iconRes: Int, isSprite: Boolean, label: String, onClick: () -> Unit): LinearLayout =
-        LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            gravity = Gravity.CENTER
-            setPadding(dp(6), dp(8), dp(6), dp(8))
-            LiquidGlassKit.applyGlass(
-                this,
-                radiusDp = UiTokens.TILE_RADIUS,
-                baseTint = UiTokens.TILE_TINT,
-                focusTint = UiTokens.TILE_FOCUS_TINT,
-                normalStroke = UiTokens.TILE_STROKE,
-                focusStroke = UiTokens.FOCUS_STROKE,
-                refractStrength = 0.85f
-            )
-            isFocusable = true
-            isClickable = true
-
-            setOnClickListener { onClick() }
-            applyFocusScale(this)
-
-            val iv = ImageView(this@MainActivity).apply {
-                setImageResource(iconRes)
-                if (!isSprite) {
-                    setColorFilter(Color.parseColor("#E2E8F0"), PorterDuff.Mode.SRC_IN)
-                }
-                scaleType = ImageView.ScaleType.FIT_CENTER
-                val iconSz = if (isSprite) dp(24) else dp(22)
-                layoutParams = LinearLayout.LayoutParams(iconSz, iconSz).apply {
-                    bottomMargin = dp(6)
-                }
-            }
-            val tv = TextView(this@MainActivity).apply {
-                text = label
-                setTextColor(Color.parseColor("#E2E8F0"))
-                textSize = 10.5f
-                gravity = Gravity.CENTER
-                maxLines = 1
-                ellipsize = TextUtils.TruncateAt.END
             }
             addView(iv)
             addView(tv)
@@ -3866,22 +3828,22 @@ class MainActivity : Activity() {
                     "off" -> "Выкл"
                     else -> ringMode
                 }
-                tileRing.label.text = "Кольцо: $ringLabel"
-                tileMute.label.text = if (micMuted) "Мик: Выкл" else "Мик: Вкл"
+                tileRing.label.text = ringLabel
+                tileMute.label.text = if (micMuted) "Выключен" else "Включён"
                 if (lastRenderedMicMuted != micMuted) {
                     lastRenderedMicMuted = micMuted
                     tileMute.icon.setImageResource(if (micMuted) R.drawable.ic_hw_mic_off else R.drawable.ic_hw_mic_on)
                 }
                 tileMute.root.isSelected = micMuted
 
-                tileRoute.label.text = "Выход: " + when (outputRoute) {
+                tileRoute.label.text = when (outputRoute) {
                     "speakers" -> "Колонка"
                     "headphones" -> "Наушники"
                     "hdmi" -> "HDMI"
                     "both" -> "Вместе"
                     else -> "Авто"
                 }
-                tileEq.label.text = "EQ: " + when (eqPreset) {
+                tileEq.label.text = when (eqPreset) {
                     "bass_boost" -> "Бас+"
                     "vocal" -> "Вокал"
                     "night" -> "Ночь"
@@ -3891,7 +3853,7 @@ class MainActivity : Activity() {
                     "custom" -> "Кастом"
                     else -> "Баланс"
                 }
-                tileVis.label.text = "Экран: ${visualizerLabel(LiveOrbState.visualizerStyle)}"
+                tileVis.label.text = visualizerLabel(LiveOrbState.visualizerStyle)
             }
 
         }
@@ -3919,7 +3881,7 @@ class MainActivity : Activity() {
             bmp?.let { android.graphics.Bitmap.createScaledBitmap(it, 16, 16, true) }
         } catch (_: Throwable) { null }
         ivMusicBackdrop.setImageBitmap(wash)
-        ivMusicBackdrop.animate().alpha(if (wash != null) 0.85f else 0f).setDuration(450).start()
+        ivMusicBackdrop.animate().alpha(if (wash != null) ambientWashAlpha(wash) else 0f).setDuration(450).start()
         // Real covers float with a shadow; the transparent placeholder emblem must not cast a square one.
         (ivHomeCover.parent as? View)?.elevation = if (bmp != null) dp(18).toFloat() else 0f
         if (bmp != null) {
@@ -3940,6 +3902,22 @@ class MainActivity : Activity() {
         if (::screensaverOverlay.isInitialized && screensaverOverlay.isOpen) {
             screensaverOverlay.updateMusic(latestMusicSnap, bmp)
         }
+    }
+
+    /**
+     * Bright covers washed the page out (white title on near-white); keep the effective
+     * brightness of the wash roughly constant whatever the artwork.
+     */
+    private fun ambientWashAlpha(wash: android.graphics.Bitmap): Float {
+        var sum = 0.0
+        var n = 0
+        for (y in 0 until wash.height) for (x in 0 until wash.width) {
+            val c = wash.getPixel(x, y)
+            sum += (0.2126 * Color.red(c) + 0.7152 * Color.green(c) + 0.0722 * Color.blue(c)) / 255.0
+            n++
+        }
+        val luma = if (n > 0) (sum / n).toFloat() else 0.5f
+        return (0.24f / luma.coerceAtLeast(0.05f)).coerceIn(0.3f, 0.9f)
     }
 
     private fun updateMusicArtwork(track: YmTrack?) {
@@ -4456,7 +4434,7 @@ class MainActivity : Activity() {
         cecState = !cecState
         val cmd = if (cecState) "standby" else "wake"
         sendCec(cmd)
-        tileCec.label.text = if (cecState) "ТВ: Выключен" else "ТВ: Включён"
+        tileCec.label.text = if (cecState) "Выключение отправлено" else "Включение отправлено"
     }
 
     private val visualizerStyles = listOf(
@@ -4482,7 +4460,7 @@ class MainActivity : Activity() {
         val (next, name) = visualizerStyles[(curIdx + 1) % visualizerStyles.size]
         LiveOrbState.visualizerStyle = next
         LiveOrbState.previewUntilMs = System.currentTimeMillis() + 8000L
-        tileVis.label.text = "Экран: $name"
+        tileVis.label.text = name
         Toast.makeText(this, "Визуализация экранчика: $name", Toast.LENGTH_SHORT).show()
         val body = JSONObject()
             .put("ledScreen", JSONObject().put("visualizerStyle", next))
@@ -5459,7 +5437,7 @@ class MainActivity : Activity() {
     private fun syncServiceChips() {
         if (::tvServicePersona.isInitialized) {
             val eff = LiveOrbState.effectiveName()
-            SpriteIcons.setBadge(tvServicePersona, R.drawable.ic_hw_mic_on, "Имя: $eff", 15, 6)
+            tvServicePersona.text = eff
         }
         if (::tvServiceTimers.isInitialized) {
             val ringing = lastRingingAlarmJson
@@ -5468,15 +5446,16 @@ class MainActivity : Activity() {
                 lastAlarmsJson?.optJSONObject(it)?.optBoolean("enabled", false) == true
             }
             val isRingingTimer = ringing?.optBoolean("isTimer", false) == true
-            val (icoRes, lbl) = when {
-                ringing != null && isRingingTimer -> R.drawable.ic_sp_timer to "Сработал таймер!"
-                ringing != null -> R.drawable.ic_sp_alarm to "Звонит будильник!"
-                tCount > 0 -> R.drawable.ic_sp_timer to "Таймеры ($tCount) · Буд: $aEnabled"
-                aEnabled > 0 -> R.drawable.ic_sp_alarm to "Будильники ($aEnabled)"
-                else -> R.drawable.ic_sp_timer to "Таймеры и будильники"
+            val lbl = when {
+                ringing != null && isRingingTimer -> "Сработал таймер!"
+                ringing != null -> "Звонит будильник!"
+                tCount > 0 && aEnabled > 0 -> "Таймеров: $tCount · будильников: $aEnabled"
+                tCount > 0 -> "Активных таймеров: $tCount"
+                aEnabled > 0 -> "Будильников: $aEnabled"
+                else -> "Нет активных"
             }
-            SpriteIcons.setBadge(tvServiceTimers, icoRes, lbl, 15, 6)
-            tvServiceTimers.setTextColor(Color.parseColor(if (ringing != null) "#FCA5A5" else "#E2E8F0"))
+            tvServiceTimers.text = lbl
+            tvServiceTimers.setTextColor(if (ringing != null) Color.parseColor("#FCA5A5") else UiTokens.TEXT_MUTED)
         }
     }
 

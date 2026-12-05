@@ -1,7 +1,5 @@
 package com.openstation.launcher
 
-import android.animation.ObjectAnimator
-import android.animation.ValueAnimator
 import android.annotation.SuppressLint
 import android.app.Activity
 import android.app.AlertDialog
@@ -10,7 +8,6 @@ import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.graphics.Bitmap
-import android.graphics.BitmapFactory
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
@@ -30,7 +27,6 @@ import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
-import android.view.animation.LinearInterpolator
 import android.view.inputmethod.EditorInfo
 import android.webkit.CookieManager
 import android.webkit.WebChromeClient
@@ -88,11 +84,9 @@ class YandexMusicActivity : Activity() {
     private lateinit var tabCollection: LinearLayout
     private lateinit var tabAuth: LinearLayout
 
-    // Hero Player views (BORK Vinyl × Duo Max)
-    private lateinit var ivVinyl: ImageView
+    // Hero player views (cover, track, transport)
     private lateinit var ivCover: ImageView
     private lateinit var viewCoverRim: View
-    private var vinylAnimator: ObjectAnimator? = null
     private var passportDialog: AlertDialog? = null
     private lateinit var tvSourceBadge: TextView
     private lateinit var tvCodecBadge: TextView
@@ -195,13 +189,11 @@ class YandexMusicActivity : Activity() {
             spotifyView?.onResume()
             spotifyView?.evaluateJavascript("window.spotifyVisible && window.spotifyVisible(true)", null)
         }
-        updateVinylAnimation()
     }
 
     override fun onPause() {
         spotifyView?.evaluateJavascript("window.spotifyVisible && window.spotifyVisible(false)", null)
         spotifyView?.onPause()
-        vinylAnimator?.pause()
         super.onPause()
     }
 
@@ -213,7 +205,6 @@ class YandexMusicActivity : Activity() {
             view.destroy()
         }
         spotifyView = null
-        vinylAnimator?.cancel()
         passportDialog?.dismiss()
         try { unregisterReceiver(stateReceiver) } catch (_: Throwable) {}
         try { unregisterReceiver(networkReceiver) } catch (_: Throwable) {}
@@ -322,7 +313,6 @@ class YandexMusicActivity : Activity() {
             spotifyView?.onPause()
             spotifyView?.visibility = View.GONE
         }
-        updateVinylAnimation()
         if (!persist) return
         explicitYandex = false
         val choice = ++providerChange
@@ -565,42 +555,36 @@ class YandexMusicActivity : Activity() {
         badgesRow.addView(tvSourceBadge)
         badgesRow.addView(tvCodecBadge)
 
-        // Turntable Vinyl + Sleeve Cover Composition
-        val vinylStage = FrameLayout(this).apply {
-            layoutParams = LinearLayout.LayoutParams(dp(232), dp(170)).apply {
-                bottomMargin = dp(12)
+        // Flat cover, same look as the Music home screen (no skeuomorphic vinyl behind it).
+        val coverStage = FrameLayout(this).apply {
+            elevation = dp(12).toFloat()
+            outlineProvider = object : android.view.ViewOutlineProvider() {
+                override fun getOutline(view: View, outline: android.graphics.Outline) {
+                    outline.setRoundRect(0, 0, view.width, view.height, dp(18).toFloat())
+                }
             }
-        }
-        ivVinyl = ImageView(this).apply {
-            setImageResource(R.drawable.sprite_vinyl_disc)
-            scaleType = ImageView.ScaleType.FIT_CENTER
-            layoutParams = FrameLayout.LayoutParams(dp(156), dp(156), Gravity.CENTER_VERTICAL).apply {
-                marginStart = dp(72)
+            layoutParams = LinearLayout.LayoutParams(dp(176), dp(176)).apply {
+                bottomMargin = dp(14)
             }
         }
         ivCover = ImageView(this).apply {
-            setImageResource(R.drawable.sprite_ym_emblem)
-            scaleType = ImageView.ScaleType.FIT_CENTER
-            SpatialUiKit.clipRounded(this, 16)
+            setImageResource(R.drawable.cover_placeholder)
+            scaleType = ImageView.ScaleType.FIT_XY
+            SpatialUiKit.clipRounded(this, 18)
             background = null
-            layoutParams = FrameLayout.LayoutParams(dp(164), dp(164), Gravity.CENTER_VERTICAL).apply {
-                marginStart = dp(6)
-            }
+            layoutParams = FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
         }
         viewCoverRim = View(this).apply {
             visibility = View.GONE
             background = GradientDrawable().apply {
                 setColor(Color.TRANSPARENT)
-                setStroke(dp(1), Color.parseColor("#77E8C686"))
-                cornerRadius = dp(16).toFloat()
+                setStroke(dp(1), Color.parseColor("#33FFFFFF"))
+                cornerRadius = dp(18).toFloat()
             }
-            layoutParams = FrameLayout.LayoutParams(dp(164), dp(164), Gravity.CENTER_VERTICAL).apply {
-                marginStart = dp(6)
-            }
+            layoutParams = FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
         }
-        vinylStage.addView(ivVinyl)
-        vinylStage.addView(ivCover)
-        vinylStage.addView(viewCoverRim)
+        coverStage.addView(ivCover)
+        coverStage.addView(viewCoverRim)
 
         tvTrackTitle = TextView(this).apply {
             text = "Готово к запуску"
@@ -712,7 +696,7 @@ class YandexMusicActivity : Activity() {
         }
 
         heroCard.addView(badgesRow)
-        heroCard.addView(vinylStage)
+        heroCard.addView(coverStage)
         heroCard.addView(tvTrackTitle)
         heroCard.addView(tvTrackArtist)
         heroCard.addView(progressTrack)
@@ -747,12 +731,6 @@ class YandexMusicActivity : Activity() {
         setContentView(rootFrame)
         switchTab(activeTab)
         btnMyWaveHero.post { btnMyWaveHero.requestFocus() }
-
-        vinylAnimator = ObjectAnimator.ofFloat(ivVinyl, View.ROTATION, 0f, 360f).apply {
-            duration = 9000L
-            repeatCount = ValueAnimator.INFINITE
-            interpolator = LinearInterpolator()
-        }
     }
 
     private fun buildWaveTab(): LinearLayout {
@@ -760,7 +738,7 @@ class YandexMusicActivity : Activity() {
 
         val moodTitle = TextView(this).apply {
             text = "НАСТРОЕНИЕ ВОЛНЫ"
-            setTextColor(Color.parseColor("#E8C686"))
+            setTextColor(Color.parseColor("#8FA3BF"))
             textSize = 11f
             letterSpacing = 0.08f
             typeface = Typeface.DEFAULT_BOLD
@@ -777,35 +755,38 @@ class YandexMusicActivity : Activity() {
                 bottomMargin = dp(12)
             }
         }
+        // Flat chips: vector icon in the mood's colour + label (no 3D medallions).
+        data class Mood(val mood: YmWaveMood, val iconRes: Int, val label: String, val tint: String)
         val moods = listOf(
-            Triple(YmWaveMood.ANY, R.drawable.sprite_mood_wave, "Моя волна"),
-            Triple(YmWaveMood.ENERGETIC, R.drawable.sprite_mood_energy, "Бодрая"),
-            Triple(YmWaveMood.FUN, R.drawable.sprite_mood_fun, "Весёлая"),
-            Triple(YmWaveMood.CALM, R.drawable.sprite_mood_calm, "Спокойная"),
-            Triple(YmWaveMood.SAD, R.drawable.sprite_mood_sad, "Грустная")
+            Mood(YmWaveMood.ANY, R.drawable.ic_wave, "Моя волна", "#F59E0B"),
+            Mood(YmWaveMood.ENERGETIC, R.drawable.ic_sp_bolt, "Бодрая", "#F97316"),
+            Mood(YmWaveMood.FUN, R.drawable.ic_mood_fun, "Весёлая", "#EC4899"),
+            Mood(YmWaveMood.CALM, R.drawable.ic_mood_calm, "Спокойная", "#38BDF8"),
+            Mood(YmWaveMood.SAD, R.drawable.ic_mood_sad, "Грустная", "#818CF8")
         )
-        moods.forEachIndexed { idx, (mood, iconRes, shortLabel) ->
+        moods.forEachIndexed { idx, (mood, iconRes, shortLabel, tintHex) ->
             val card = LinearLayout(this).apply {
-                orientation = LinearLayout.VERTICAL
+                orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER
-                setPadding(dp(4), dp(7), dp(4), dp(7))
-                setBackgroundResource(R.drawable.bg_tile)
+                setPadding(dp(6), 0, dp(6), 0)
+                setBackgroundResource(R.drawable.bg_pill)
                 isFocusable = true
                 isClickable = true
-                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                layoutParams = LinearLayout.LayoutParams(0, dp(38), 1f).apply {
                     if (idx < moods.lastIndex) marginEnd = dp(6)
                 }
                 setOnFocusChangeListener { v, hasFocus ->
-                    v.animate().scaleX(if (hasFocus) 1.04f else 1f).scaleY(if (hasFocus) 1.04f else 1f).setDuration(90).start()
+                    v.animate().scaleX(if (hasFocus) 1.05f else 1f).scaleY(if (hasFocus) 1.05f else 1f).setDuration(90).start()
                 }
                 setOnClickListener { startMyWave(mood.key) }
 
                 val iv = ImageView(this@YandexMusicActivity).apply {
-                    setImageBitmap(BitmapFactory.decodeResource(resources, iconRes,
-                        BitmapFactory.Options().apply { inSampleSize = 8 }))
+                    val d = getDrawable(iconRes)?.mutate()
+                    d?.setTint(Color.parseColor(tintHex))
+                    setImageDrawable(d)
                     scaleType = ImageView.ScaleType.FIT_CENTER
-                    layoutParams = LinearLayout.LayoutParams(dp(28), dp(28)).apply {
-                        bottomMargin = dp(4)
+                    layoutParams = LinearLayout.LayoutParams(dp(15), dp(15)).apply {
+                        marginEnd = dp(6)
                     }
                 }
                 val tv = TextView(this@YandexMusicActivity).apply {
@@ -1237,29 +1218,19 @@ class YandexMusicActivity : Activity() {
         }
     }
 
-    private fun updateVinylAnimation() {
-        if (selectedProvider == "yandex" && lastSnapshot.playing) {
-            vinylAnimator?.let {
-                if (!it.isStarted) it.start() else if (it.isPaused) it.resume()
-            }
-        } else {
-            vinylAnimator?.let { if (it.isRunning) it.pause() }
-        }
-    }
-
     private fun setCoverArt(bmp: Bitmap?) {
         if (bmp != null) {
             ivCover.scaleType = ImageView.ScaleType.CENTER_CROP
             ivCover.background = GradientDrawable().apply {
                 setColor(Color.parseColor("#111927"))
-                cornerRadius = dp(16).toFloat()
+                cornerRadius = dp(18).toFloat()
             }
             ivCover.setImageBitmap(bmp)
             viewCoverRim.visibility = View.VISIBLE
         } else {
-            ivCover.scaleType = ImageView.ScaleType.FIT_CENTER
+            ivCover.scaleType = ImageView.ScaleType.FIT_XY
             ivCover.background = null
-            ivCover.setImageResource(R.drawable.sprite_ym_emblem)
+            ivCover.setImageResource(R.drawable.cover_placeholder)
             viewCoverRim.visibility = View.GONE
         }
     }
@@ -1373,7 +1344,6 @@ class YandexMusicActivity : Activity() {
         }
         btnAuthLogout.visibility = if (s.account.loggedIn) View.VISIBLE else View.GONE
         btnQualityNormal.isSelected = true
-        updateVinylAnimation()
     }
 
     private fun renderTrackList(

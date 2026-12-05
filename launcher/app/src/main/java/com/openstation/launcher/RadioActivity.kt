@@ -158,9 +158,25 @@ class RadioActivity : Activity() {
     }
 
     private fun buildUi() {
-        val rootFrame = FrameLayout(this).apply {
-            setBackgroundResource(R.drawable.bg_screen_gradient)
-        }
+        val rootFrame = FrameLayout(this)
+        LiquidGlassKit.ensureInitialized(this)
+        rootFrame.addView(ImageView(this).apply {
+            val wall = LiquidGlassKit.sharpWallpaper
+            if (wall != null && !wall.isRecycled) setImageBitmap(wall) else setImageResource(R.drawable.wall_alpine_twilight)
+            scaleType = ImageView.ScaleType.CENTER_CROP
+            layoutParams = FrameLayout.LayoutParams(-1, -1)
+        })
+        rootFrame.addView(View(this).apply {
+            background = GradientDrawable(
+                GradientDrawable.Orientation.TOP_BOTTOM,
+                intArrayOf(
+                    Color.parseColor("#66050811"),
+                    Color.parseColor("#2A050811"),
+                    Color.parseColor("#77050811")
+                )
+            )
+            layoutParams = FrameLayout.LayoutParams(-1, -1)
+        })
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(24), dp(14), dp(24), dp(16))
@@ -406,22 +422,18 @@ class RadioActivity : Activity() {
     private fun makeNavPill(title: String, selected: Boolean, onClick: () -> Unit): TextView =
         TextView(this).apply {
             text = title
-            textSize = 13.5f
-            setTextColor(if (selected) Color.parseColor("#0B1120") else Color.parseColor("#E2E8F0"))
-            typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
+            textSize = 12.5f
+            setTextColor(Color.parseColor("#F1F5F9"))
+            typeface = Typeface.create("sans-serif-medium", if (selected) Typeface.BOLD else Typeface.NORMAL)
             isFocusable = true
             isClickable = true
-            setPadding(dp(14), dp(7), dp(14), dp(7))
-            background = GradientDrawable().apply {
-                cornerRadius = dp(18).toFloat()
-                setColor(Color.parseColor(if (selected) "#38BDF8" else "#1EFFFFFF"))
-                setStroke(dp(1), Color.parseColor(if (selected) "#7DD3FC" else "#2AFFFFFF"))
-            }
+            isSelected = selected
+            setPadding(dp(12), dp(7), dp(12), dp(7))
+            setBackgroundResource(R.drawable.bg_pill)
             setOnFocusChangeListener { v, hasFocus ->
-                val bg = v.background as? GradientDrawable ?: return@setOnFocusChangeListener
-                bg.setStroke(dp(if (hasFocus) 2 else 1), Color.parseColor(if (hasFocus) "#F8FAFC" else if (selected) "#7DD3FC" else "#2AFFFFFF"))
+                v.animate().scaleX(if (hasFocus) 1.05f else 1f).scaleY(if (hasFocus) 1.05f else 1f).setDuration(90).start()
             }
-            layoutParams = LinearLayout.LayoutParams(-2, -2).apply { marginEnd = dp(8) }
+            layoutParams = LinearLayout.LayoutParams(-2, -2).apply { marginEnd = dp(6) }
             setOnClickListener { onClick() }
         }
 
