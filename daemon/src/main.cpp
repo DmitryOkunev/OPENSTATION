@@ -68,7 +68,7 @@
 
 namespace {
 
-constexpr const char* kFirmwareVersion = "1.6.63";
+constexpr const char* kFirmwareVersion = "1.6.64";
 constexpr const char* kPostOtaWizardPath = "/data/local/openstation/post_ota_wizard.ver";
 constexpr const char* kLastBootedFwPath = "/data/local/openstation/.last_booted_fw_ver";
 constexpr const char* kVolumeTargetPath = "/data/local/openstation/volume_target";
@@ -5107,6 +5107,22 @@ fi
                     g_misc_repair_state.dismissed = true;
                 }
                 return HttpResponse::json("{\"ok\":true}");
+            }
+            if (req.method == "POST" && req.path == "/api/misc/convert") {
+                json::Value v;
+                if (!json::Parser::parse(req.body, v) || !v.is_obj() ||
+                    !(v.get("confirm") && v.get("confirm")->as_bool(false))) {
+                    return HttpResponse::json("{\"ok\":false,\"error\":\"explicit user confirmation required\"}", 400);
+                }
+                auto rep = openstation::hw::convert_legacy_misc_to_universal(openstation::hw::MiscPaths{});
+                refresh_misc_repair_status(/*allow_power_up=*/false);
+                json::Value out = json::Value::make_obj();
+                out["ok"] = json::Value::make_bool(rep.action != openstation::hw::MiscRepairAction::Failed);
+                out["converted"] = json::Value::make_bool(rep.wrote_flash);
+                out["detail"] = json::Value::make_str(rep.detail);
+                out["targetDtId"] = json::Value::make_str(rep.target_dt_id);
+                LOGI("Hardware", "misc convert request: %s", rep.detail.c_str());
+                return HttpResponse::json(out.dump(-1), rep.action == openstation::hw::MiscRepairAction::Failed ? 500 : 200);
             }
             if (req.method == "POST" && req.path == "/api/misc/flash") {
                 json::Value v;

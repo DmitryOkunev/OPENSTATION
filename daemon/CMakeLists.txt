@@ -161,6 +161,7 @@ if(OPENSTATION_BUILD_TESTS)
         listening_deadline_test
         live_turn_policy_test
         local_address_test
+        misc_universal_test
         loopback_channels_test
         ota_health_test
         playback_gap_policy_test

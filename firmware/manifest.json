@@ -1,46 +1,46 @@
 {
     "name":  "OpenStation Max",
     "device":  "yandexstation_2",
-    "version":  "1.6.63",
+    "version":  "1.6.64",
     "autonomous":  true,
-    "changelog":  "Новый главный экран: раздел «Музыка» переделан с нуля (большая обложка, фон в цвет трека, крупное управление, быстрый старт: Моя волна, Мне нравится, Чарт, Радио); раздел «Станция» — карточка станции с веб-пультом, слева приложения, справа плагины (OK — вкл/выкл, удержание OK — описание и действия); все настройки собраны в окне «Настройки OpenStation», настройки Android — одним пунктом.",
-    "buildTimeUtc":  "2026-12-05T12:04:31Z",
+    "changelog":  "Универсальный misc: вместо жёсткой строки загрузки (общий серийник X10PBB0005RM1K, без MAC, без recovery) в misc пишется одноразовая команда загрузчика — станция сохраняет свои серийник и MAC, работают recovery и сброс; ревизия платы задаётся через окружение U-Boot. Веб-пульт показывает старый misc и переводит его на универсальный по кнопке.",
+    "buildTimeUtc":  "2026-12-05T12:49:44Z",
     "files":  {
                   "daemon":  {
                                  "fileName":  "openstationd",
-                                 "size":  4756000,
-                                 "sha256":  "1d53d1db4c8267ad022be2690f884c4dacf8355e63ea8e0ac4b5561d70331349",
-                                 "url":  "https://github.com/Olegu621/OPENSTATION/releases/download/v1.6.63/openstationd"
+                                 "size":  4762272,
+                                 "sha256":  "0deaeeddc37fd77fbc63e66e8fe1fe063f0027c4018be9186bc011b04b92b3d6",
+                                 "url":  "https://github.com/Olegu621/OPENSTATION/releases/download/v1.6.64/openstationd"
                              },
                   "bootlogod":  {
                                     "fileName":  "bootlogod",
                                     "size":  658240,
                                     "sha256":  "a8dfc70e75bbaa80f4b1780245dff04f7300cc6829dc79b11540f63b9e6412b7",
-                                    "url":  "https://github.com/Olegu621/OPENSTATION/releases/download/v1.6.63/bootlogod"
+                                    "url":  "https://github.com/Olegu621/OPENSTATION/releases/download/v1.6.64/bootlogod"
                                 },
                   "launcher":  {
                                    "fileName":  "OpenStationLauncher.apk",
                                    "size":  30330656,
-                                   "sha256":  "6c804fa980079924db34c13b94ae2a13f0320b1dbf0c28ca5dd409895ffb88a4",
-                                   "url":  "https://github.com/Olegu621/OPENSTATION/releases/download/v1.6.63/OpenStationLauncher.apk"
+                                   "sha256":  "f7be3668f039a78ee68444f960ce367eff60901397dd1a909f0fa6f377b7c6c6",
+                                   "url":  "https://github.com/Olegu621/OPENSTATION/releases/download/v1.6.64/OpenStationLauncher.apk"
                                },
                   "ime":  {
                               "fileName":  "OpenStationIME.apk",
                               "size":  808538,
                               "sha256":  "631c074e5ee4c80fd23d081de2504abc99113c655364efe6f12de4813825e433",
-                              "url":  "https://github.com/Olegu621/OPENSTATION/releases/download/v1.6.63/OpenStationIME.apk"
+                              "url":  "https://github.com/Olegu621/OPENSTATION/releases/download/v1.6.64/OpenStationIME.apk"
                           },
                   "bootanimation":  {
                                         "fileName":  "bootanimation.zip",
                                         "size":  6708019,
                                         "sha256":  "3e9035ffae9cfa21aaab9cd413562bfa6980479e304dd0f511f7b8e248e07bdf",
-                                        "url":  "https://github.com/Olegu621/OPENSTATION/releases/download/v1.6.63/bootanimation.zip"
+                                        "url":  "https://github.com/Olegu621/OPENSTATION/releases/download/v1.6.64/bootanimation.zip"
                                     },
                   "bootlogo":  {
                                    "fileName":  "logo.img",
                                    "size":  2252608,
                                    "sha256":  "349bfd8074c83e7ddc8ef51bc88b9d3d93a3118871e1442866f1e82f17ffc444",
-                                   "url":  "https://github.com/Olegu621/OPENSTATION/releases/download/v1.6.63/logo.img"
+                                   "url":  "https://github.com/Olegu621/OPENSTATION/releases/download/v1.6.64/logo.img"
                                }
               }
 }

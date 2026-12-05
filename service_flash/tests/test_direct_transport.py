@@ -229,7 +229,14 @@ class TransportTests(unittest.TestCase):
             args_auto = argparse.Namespace(rom_dir=folder, revision='auto')
             with patch.object(f, 'check_worldcup_driver', return_value=True), patch.object(f, 'verify_rom'), patch.object(f, 'ensure_burn_mode', return_value=True), patch.object(f, 'aml_bulkcmd'), patch.object(f, 'flash_partition', side_effect=lambda name, *args: calls_auto.append(name)), patch.object(f, 'run_after_ubt', side_effect=lambda: calls_auto.append('after_ubt')):
                 f.run_flash(args_auto)
-            self.assertEqual(calls_auto, ['boot', 'dtbo', 'odm', 'product', 'vbmeta', 'vendor', 'system', 'after_ubt'])
+            # auto now writes the universal misc (no board pin) as well
+            self.assertEqual(calls_auto, ['boot', 'dtbo', 'odm', 'product', 'vbmeta', 'vendor', 'system', 'misc', 'after_ubt'])
+
+            calls_skip = []
+            args_skip = argparse.Namespace(rom_dir=folder, revision='skip')
+            with patch.object(f, 'check_worldcup_driver', return_value=True), patch.object(f, 'verify_rom'), patch.object(f, 'ensure_burn_mode', return_value=True), patch.object(f, 'aml_bulkcmd'), patch.object(f, 'flash_partition', side_effect=lambda name, *args: calls_skip.append(name)), patch.object(f, 'run_after_ubt', side_effect=lambda: calls_skip.append('after_ubt')):
+                f.run_flash(args_skip)
+            self.assertEqual(calls_skip, ['boot', 'dtbo', 'odm', 'product', 'vbmeta', 'vendor', 'system', 'after_ubt'])
 
             with patch.object(f, 'check_worldcup_driver', return_value=True), patch.object(f, 'verify_rom'), patch.object(f, 'ensure_burn_mode', return_value=True), patch.object(f, 'aml_bulkcmd'), patch.object(f, 'flash_partition', side_effect=RuntimeError('failed')), patch.object(f, 'run_after_ubt') as finish:
                 with self.assertRaises(RuntimeError): f.run_flash(args_explicit)
@@ -303,8 +310,9 @@ class TransportTests(unittest.TestCase):
         self.assertEqual(os.path.basename(p_0008), 'misc.img')
         self.assertEqual(os.path.basename(p_00052), 'misc.img')
         self.assertEqual(os.path.basename(p_00053), 'misc_00053.img')
-        self.assertIsNone(p_auto)
+        self.assertEqual(os.path.basename(p_auto), 'misc_universal.img')
         self.assertIsNone(p_skip)
+        self.assertIsNone(f.resolve_misc_image('none'))
 
     def test_bootrom_password_required_aborts_before_bl2_write(self):
         from pyamlboot_local import proto

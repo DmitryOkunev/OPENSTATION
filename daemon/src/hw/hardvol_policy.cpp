@@ -197,6 +197,8 @@ json::Value build_misc_repair_json(int64_t uptime_sec) {
     mr["currentRevision"] = Value::make_str(rep.current_revision);
     mr["recommendedRevision"] = Value::make_str(rep.recommended_revision);
     mr["currentMiscRevision"] = Value::make_str(rep.current_misc_revision);
+    mr["miscKind"] = Value::make_str(rep.misc_kind);
+    mr["legacySerial"] = Value::make_str(rep.legacy_misc_serial);
     mr["blockDevice"] = Value::make_str(rep.block_device);
     mr["flashStatus"] = Value::make_str(flash_status);
     mr["flashError"] = Value::make_str(flash_error);

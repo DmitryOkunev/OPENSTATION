@@ -63,7 +63,8 @@ class FlashWorkflowTests(unittest.TestCase):
                  patch.object(engine, "aml_bulkcmd", side_effect=lambda cmd, **kw: events_auto.append(cmd)), \
                  patch.object(engine, "flash_partition", side_effect=lambda name, *a: events_auto.append(name)):
                 engine.run_flash(args_auto)
-            self.assertEqual(events_auto, ["mmc dev 1", "store disprotect key", "boot", "dtbo", "odm", "product", "vbmeta", "vendor", "system", "after_ubt.bat"])
+            # auto writes the universal misc (env-only U-Boot command, no board pin)
+            self.assertEqual(events_auto, ["mmc dev 1", "store disprotect key", "boot", "dtbo", "odm", "product", "vbmeta", "vendor", "system", "misc", "after_ubt.bat"])
 
     def test_after_ubt_code_one_is_warning_but_other_errors_remain_errors(self):
         for code, expect_warning in ((0, False), (1, True)):

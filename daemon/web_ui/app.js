@@ -4186,6 +4186,17 @@
         (rec ? ` · Рекомендуется: ${formatMiscRevLabel(rec)}` : "");
       diag.className = "status-banner " + (mr.needsRepair ? "warn" : "ok");
     }
+    const legacy = $("miscLegacyBanner");
+    if (legacy) {
+      const isLegacy = mr.miscKind === "legacy";
+      legacy.style.display = isLegacy ? "" : "none";
+      if (isLegacy && $("miscLegacyText")) {
+        $("miscLegacyText").textContent =
+          `В misc записан старый образ: он подменяет параметры загрузки (серийник ${mr.legacySerial || "шаблонный"}, ` +
+          "без MAC-адреса, recovery и сброс к заводским не работают). Универсальный misc оставит станции её собственный " +
+          "серийник и MAC, ревизия платы сохранится. Изменения применятся после перезагрузки.";
+      }
+    }
 
     if (!selectedMiscRevision) {
       const fallback = rec || (mr.currentRevision !== "unknown" ? mr.currentRevision : "0008_00052");
@@ -4218,8 +4229,10 @@
     if (!mr) return;
     if ($("miscStatusHint")) {
       const chipLabel = mr.chip === "intel" ? "Intel" : (mr.chip === "realtek" ? "Realtek" : (mr.chip === "unisoc" ? "Unisoc" : "не определён"));
+      const kind = { legacy: "старый образ", universal: "универсальный", empty: "пусто (штатно)" }[mr.miscKind] || "";
       $("miscStatusHint").textContent =
-        `DT: ${mr.currentDtId || "?"} · чип: ${chipLabel} · Wi-Fi: ${mr.wifiOk ? "OK" : "Нет"} · BT: ${mr.btOk ? "OK" : "Нет"}`;
+        `DT: ${mr.currentDtId || "?"} · чип: ${chipLabel} · Wi-Fi: ${mr.wifiOk ? "OK" : "Нет"} · BT: ${mr.btOk ? "OK" : "Нет"}` +
+        (kind ? ` · misc: ${kind}` : "");
     }
     if ($("miscRepairModal")?.style.display === "flex") {
       renderMiscDiagIntoModal(mr);
@@ -4249,6 +4262,23 @@
   }
   if ($("btnMiscClose")) $("btnMiscClose").addEventListener("click", () => closeMiscRepairModal(true));
   if ($("btnMiscDismiss")) $("btnMiscDismiss").addEventListener("click", () => closeMiscRepairModal(true));
+  if ($("btnMiscConvert")) {
+    $("btnMiscConvert").addEventListener("click", async () => {
+      const btn = $("btnMiscConvert");
+      btn.disabled = true;
+      try {
+        const r = await api("/api/misc/convert", "POST", { confirm: true });
+        showToast(r.converted ? "misc переведён на универсальный — перезагрузите станцию" : (r.detail || "Без изменений"));
+        const fresh = await api("/api/misc/status");
+        if (state) state.miscRepair = fresh;
+        renderMiscDiagIntoModal(fresh);
+      } catch (e) {
+        showToast("Ошибка: " + (e?.message || e), true);
+      } finally {
+        btn.disabled = false;
+      }
+    });
+  }
   if ($("btnMiscFlashConfirm")) {
     $("btnMiscFlashConfirm").addEventListener("click", async () => {
       if (!selectedMiscRevision || miscFlashInFlight) return;

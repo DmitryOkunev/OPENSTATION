@@ -88,6 +88,11 @@ openstation::hw::MiscPaths make_base_paths(const std::string& root) {
 
 }  // namespace
 
+static std::vector<uint8_t> universal_over(std::vector<uint8_t> base, openstation::hw::MiscTarget t) {
+    assert(openstation::hw::write_bcb_command(base, openstation::hw::universal_command_for_target(t)));
+    return base;
+}
+
 int main() {
     using namespace openstation::hw;
 
@@ -134,7 +139,7 @@ int main() {
         assert(rep1.backup_created);
         assert(rep1.action == MiscRepairAction::UpdatedAndReboot);
         assert(reboots == 1);
-        assert(read_bytes(p.misc_block_by_name) == intel_img);
+        assert(read_bytes(p.misc_block_by_name) == universal_over(mod53_img, MiscTarget::Intel_Rev35f));
         assert(read_bytes(p.backup_path) == mod53_img);
 
         // Next run before reboot sees flash already equals intel_img -> NoOp, zero extra reboot or write
@@ -184,7 +189,7 @@ int main() {
         assert(rep.wrote_flash);
         assert(rep.action == MiscRepairAction::UpdatedAndReboot);
         assert(reboots == 1);
-        assert(read_bytes(p.misc_block_by_name) == mod53_img);
+        assert(read_bytes(p.misc_block_by_name) == universal_over(intel_img, MiscTarget::Mod00053_Rev375f));
     }
 
     // 6. 00053 Unisoc SDIO (0000:0000) with broken BT under rev35f -> repairs to misc_00053
@@ -203,7 +208,7 @@ int main() {
         assert(!rep.bt_ok);
         assert(rep.wrote_flash);
         assert(rep.action == MiscRepairAction::UpdatedNoReboot);
-        assert(read_bytes(p.misc_block_by_name) == mod53_img);
+        assert(read_bytes(p.misc_block_by_name) == universal_over(intel_img, MiscTarget::Mod00053_Rev375f));
     }
 
     // 7. Healthy Intel station on rev35f with blank stock misc -> NoOp (do not overwrite working box)
@@ -256,7 +261,7 @@ int main() {
         assert(rep.action == MiscRepairAction::UpdatedAndReboot);
         assert(rep.current_misc_revision == "00053");
         assert(reboots == 1);
-        assert(read_bytes(p.misc_block_by_name) == mod53_img);
+        assert(read_bytes(p.misc_block_by_name) == universal_over(intel_img, MiscTarget::Mod00053_Rev375f));
     }
 
     // 9. Healthy 00053 Realtek (wlan0 + /dev/ttyS1 + rev375f, NO /sys/class/bluetooth/hci*) -> healthy NoOp
@@ -377,9 +382,11 @@ int main() {
         assert(rep.wrote_flash);
         auto flashed = read_bytes(p.misc_block_by_name);
         std::string flashed_cmd(reinterpret_cast<const char*>(flashed.data() + 64), 1549 - 64);
-        assert(flashed_cmd.find("androidboot.serialno=" + custom) != std::string::npos);
-        assert(flashed_cmd.find("androidboot.deviceid=" + custom) != std::string::npos);
-        assert(flashed_cmd.find("g12a_s905x2_rev375f") != std::string::npos);
+        // Universal command: no bootargs/serial at all (U-Boot keeps the station's own identity).
+        assert(flashed_cmd.find("androidboot.serialno=") == std::string::npos);
+        assert(flashed_cmd.find("setenv bootargs") == std::string::npos);
+        assert(flashed_cmd.find("setenv aml_dt g12a_s905x2_rev375f;setenv hw_rev 5;") != std::string::npos);
+        assert(flashed_cmd.find("setenv avb2 1;") != std::string::npos);
     }
 
     // 15. ensure_misc_jtag_disabled patches legacy uboot-command lacking jtag= while preserving identity and [1549..] trailer
@@ -459,5 +466,35 @@ int main() {
     }
 
     std::printf("ALL_MISC_REPAIR_TESTS_PASSED\n");
+    // 16. Legacy misc (template serial, hard-coded bootargs) converts to the universal command
+    {
+        auto p = make_base_paths(root + "/t_convert_legacy");
+        std::vector<uint8_t> legacy = mod53_img;
+        legacy[2049] = 'A'; legacy[2050] = 'B'; legacy[2051] = '0';  // A/B control block must survive
+        write_bytes(p.misc_block_by_name, legacy);
+        auto rep = convert_legacy_misc_to_universal(p);
+        assert(rep.wrote_flash);
+        assert(rep.legacy_misc_serial == "X10PBB0005RM1K");
+        assert(rep.target == MiscTarget::Mod00053_Rev375f);
+        auto after = read_bytes(p.misc_block_by_name);
+        assert(after == universal_over(legacy, MiscTarget::Mod00053_Rev375f));
+        assert(after[2049] == 'A' && after[2050] == 'B' && after[2051] == '0');
+        const MiscInfo info = inspect_misc_block(after.data(), after.size());
+        assert(info.kind == MiscKind::Universal);
+        assert(info.dt_id == "g12a_s905x2_rev375f");
+        assert(identify_misc_revision_from_bytes(after.data(), after.size()) == "00053");
+
+        // Second run: already universal -> untouched
+        auto rep2 = convert_legacy_misc_to_universal(p);
+        assert(!rep2.wrote_flash);
+        assert(rep2.action == MiscRepairAction::NoOp);
+
+        // Empty misc -> untouched
+        std::vector<uint8_t> zeros(kMiscImageSize, 0x00u);
+        write_bytes(p.misc_block_by_name, zeros);
+        assert(!convert_legacy_misc_to_universal(p).wrote_flash);
+        assert(read_bytes(p.misc_block_by_name) == zeros);
+    }
+
     return 0;
 }

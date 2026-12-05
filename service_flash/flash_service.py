@@ -1470,23 +1470,29 @@ def ensure_burn_mode() -> bool:
     return False
 
 
+# Universal misc (env-only one-shot U-Boot command, see daemon/src/hw/misc_universal.hpp):
+# U-Boot keeps the station's own serial/MAC (keyman) and boot modes; the board-specific images
+# only pin aml_dt/hw_rev. Legacy images with hard-coded bootargs live in service_flash/legacy/.
 MISC_SHA256 = {
-    "misc.img": "5098a913e88fe03de53bf641cb7d8223636c27d16e92ed3da56186c7a1d1f37f",
-    "misc_00053.img": "c5bc962d38b53a57827c630e75a0d1a7b641638dc173f85a9be9700ab2d4b6a1",
+    "misc_universal.img": "379d259497e39ab59434258d724bf6923b38f4eee787e514aa0425f4c38ad539",
+    "misc.img": "510e16bca20b1f56804cee1c82b9877ac4f5edd51a40ecee4e64494b5e7b1e02",
+    "misc_00053.img": "62a42b40a56de8325e3b7c09e0f7c71b91597c85d4b91390873ee380f440ea0f",
 }
 
 
 def resolve_misc_image(revision="auto"):
-    """Выбирает и проверяет образ misc по явно указанной ревизии платы."""
+    """Выбирает и проверяет образ misc: универсальный (auto) или с привязкой к ревизии платы."""
     rev = (revision or "auto").strip().lower()
-    if rev in ("auto", "skip", "none", ""):
+    if rev in ("skip", "none"):
         return None
-    if rev in ("0008", "00052"):
+    if rev in ("auto", ""):
+        name = "misc_universal.img"
+    elif rev in ("0008", "00052"):
         name = "misc.img"
     elif rev == "00053":
         name = "misc_00053.img"
     else:
-        raise RuntimeError(f"Неизвестная ревизия платы '{revision}'; допустимы 0008, 00052, 00053 или auto")
+        raise RuntimeError(f"Неизвестная ревизия платы '{revision}'; допустимы 0008, 00052, 00053, auto или skip")
 
     path = os.path.join(SCRIPT_DIR, name)
     if os.path.isfile(path):
@@ -1552,7 +1558,7 @@ def run_flash(args):
             misc_error = ex
             emit("[ERROR] Не удалось записать misc: %s; выполняю оставшиеся команды after_ubt." % ex)
     else:
-        emit("[MISC] Ревизия платы не указана (auto): раздел misc оставлен без изменений (автонастройка при первом запуске).")
+        emit("[MISC] Запись misc пропущена по запросу (skip): раздел misc оставлен без изменений.")
         emit_progress(95, "Подготовка к завершению...")
 
     emit_progress(95, "Обязательный завершающий этап after_ubt...")

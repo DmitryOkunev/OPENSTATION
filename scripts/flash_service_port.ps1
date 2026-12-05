@@ -564,15 +564,21 @@ $vbmetaPath = Join-Path $ResolvedRomDir "vbmeta.img"
 $vendorPath = Join-Path $ResolvedRomDir "vendor.img"
 $systemPath = Join-Path $ResolvedRomDir "system.img"
 
+# Universal misc (env-only one-shot U-Boot command): only from service_flash, never legacy
+# images that may still sit in older ROM folders. auto -> no board pin (factory env decides).
+$miscName = switch ($Revision) {
+    "00053" { "misc_00053.img" }
+    { $_ -in @("0008", "00052") } { "misc.img" }
+    { $_ -in @("skip", "none") } { $null }
+    default { "misc_universal.img" }
+}
 $miscPath = $null
-if ($Revision -eq "00053") {
-    $miscCandidates = @(Join-Path $ResolvedRomDir "misc_00053.img", Join-Path $ServiceFlashDir "misc_00053.img")
-    $miscPath = $miscCandidates | Where-Object { Test-Path $_ } | Select-Object -First 1
-} elseif ($Revision -in @("0008", "00052")) {
-    $miscCandidates = @(Join-Path $ResolvedRomDir "misc.img", Join-Path $ServiceFlashDir "misc.img")
-    $miscPath = $miscCandidates | Where-Object { Test-Path $_ } | Select-Object -First 1
+if ($miscName) {
+    $miscPath = Join-Path $ServiceFlashDir $miscName
+    if (-not (Test-Path $miscPath)) { throw "Не найден образ $miscName в service_flash" }
+    Write-Host "  -> misc: $miscName (универсальная команда загрузчика; серийник и MAC станции сохраняются)" -ForegroundColor Cyan
 } else {
-    Write-Host "  -> Ревизия не выбрана ($Revision): раздел misc не перезаписывается (автоопределение при первом запуске)." -ForegroundColor Cyan
+    Write-Host "  -> Запись misc пропущена ($Revision)." -ForegroundColor Cyan
 }
 
 function Expand-BasePartitionsWithPython {
