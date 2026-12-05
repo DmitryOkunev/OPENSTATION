@@ -11,7 +11,7 @@ object StationAppsPolicy {
     const val PKG_VIRTUAL_MARKET_API = "com.openstation.market"
     const val PKG_VIRTUAL_MUSIC_API = "com.openstation.music"
     const val PKG_VIRTUAL_RADIO_API = "com.openstation.radio"
-    const val MARKET_LABEL = "Маркет приложений"
+    const val MARKET_LABEL = "Маркет"
     const val MARKET_SUBTITLE = "OPENSTATION APPS · APK"
 
     private val NON_HIDEABLE_MARKET_IDS = setOf(
