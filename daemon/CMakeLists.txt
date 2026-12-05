@@ -149,6 +149,7 @@ if(OPENSTATION_BUILD_TESTS)
         alsa_card_discovery_test
         alsa_mixer_policy_test
         apk_path_test
+        app_permission_policy_test
         apps_catalog_policy_test
         assistant_intents_test
         audio_recovery_policy_test

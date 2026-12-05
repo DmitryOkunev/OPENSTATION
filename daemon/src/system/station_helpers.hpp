@@ -90,6 +90,8 @@ ApkInstallOutcome install_apk_file(const std::string& apk_path, const std::strin
 bool ensure_openstation_ime_active(bool force_select = false, int wait_reg_sec = 8);
 json::Value get_openstation_ime_status_json();
 void grant_post_install_app_permissions(const std::string& pkg_name, bool launch_home_if_launcher = false);
+// Grants every runtime permission and special app-op an installed app requests (Market installs).
+void grant_all_requested_app_permissions(const std::string& pkg_name);
 
 std::string trim_ws_copy(const std::string& s);
 bool is_valid_dns_host(const std::string& host);

@@ -68,7 +68,7 @@
 
 namespace {
 
-constexpr const char* kFirmwareVersion = "1.6.60";
+constexpr const char* kFirmwareVersion = "1.6.61";
 constexpr const char* kPostOtaWizardPath = "/data/local/openstation/post_ota_wizard.ver";
 constexpr const char* kLastBootedFwPath = "/data/local/openstation/.last_booted_fw_ver";
 constexpr const char* kVolumeTargetPath = "/data/local/openstation/volume_target";
@@ -6365,6 +6365,11 @@ fi
                 ApkInstallOutcome res = install_apk_file(can_path, expected_pkg, 210);
                 if (delete_after) {
                     unlink(can_path.c_str());
+                }
+                if (res.ok && !expected_pkg.empty() && !openstation::is_protected_app_package(expected_pkg)) {
+                    // Market installs: hand the app every permission it asks for so it works on a
+                    // remote-only TV without permission dialogs.
+                    openstation::grant_all_requested_app_permissions(expected_pkg);
                 }
                 return finalize_pm_outcome(res.ok, res.timed_out, res.output);
             }

@@ -124,7 +124,7 @@ object MarketInstaller {
                 if (installedVer >= 0L) {
                     val installedSigs = MarketRepository.getInstalledSignatureDigests(appCtx.packageManager, app.packageName)
                     if (!MarketRepository.doSignaturesOverlap(installedSigs, inspection.signatures)) {
-                        throw IllegalStateException("Подпись APK не совпадает с уже установленной версией — обновление невозможно")
+                        throw IllegalStateException(SIGNATURE_CONFLICT_MESSAGE)
                     }
                 }
 
@@ -502,10 +502,20 @@ object MarketInstaller {
         }
     }
 
+    const val SIGNATURE_CONFLICT_MESSAGE = "Подпись APK не совпадает с уже установленной версией"
+
+    /** True when an install failed only because the installed copy is signed with a different key. */
+    fun isSignatureConflict(message: String): Boolean {
+        return message.contains(SIGNATURE_CONFLICT_MESSAGE) ||
+            message.contains("INSTALL_FAILED_UPDATE_INCOMPATIBLE") ||
+            message.contains("INSTALL_PARSE_FAILED_INCONSISTENT_CERTIFICATES") ||
+            message.contains("signatures do not match")
+    }
+
     private fun friendlyPmError(raw: String): String {
         return when {
             raw.contains("INSTALL_FAILED_UPDATE_INCOMPATIBLE") || raw.contains("INSTALL_PARSE_FAILED_INCONSISTENT_CERTIFICATES") ->
-                "Конфликт подписи APK с установленной версией"
+                SIGNATURE_CONFLICT_MESSAGE
             raw.contains("INSTALL_FAILED_VERSION_DOWNGRADE") ->
                 "Установлена более новая версия этого приложения"
             raw.contains("INSTALL_FAILED_INSUFFICIENT_STORAGE") ->
