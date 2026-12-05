@@ -77,6 +77,7 @@ class MainActivity : Activity() {
         private const val PKG_OPENSTATION_APPS = StationAppsPolicy.PKG_OPENSTATION_APPS
         private const val PKG_YANDEX_MUSIC = StationAppsPolicy.PKG_YANDEX_MUSIC
         private const val PKG_RADIO = StationAppsPolicy.PKG_RADIO
+        private const val APP_GRID_COLUMNS = 6
 
         @Volatile
         private var activeInstance: MainActivity? = null
@@ -181,7 +182,6 @@ class MainActivity : Activity() {
     private lateinit var tvHeroUser: TextView
     private lateinit var tvHeroReply: TextView
     private lateinit var tvHeroMicroHint: TextView
-    private val appAccentCache = HashMap<String, Int>()
 
     // Screen 0: Modular Liquid Glass Home Widgets (OFF by default)
     private lateinit var wLeftCol: LinearLayout
@@ -212,6 +212,8 @@ class MainActivity : Activity() {
     private lateinit var appInfoOverlay: FrameLayout
     private var appsDrawerOpen = false
     private var homeCustomOpen = false
+    // Control that opened the overlay modal; focus goes back to it on close.
+    private var overlayReturnFocus: View? = null
     private var appContextOpen = false
     private var appInfoOpen = false
     private var activeAppEntries: List<AppEntry> = emptyList()
@@ -243,6 +245,7 @@ class MainActivity : Activity() {
     private lateinit var tvTopDate: TextView
     private lateinit var tvTopWeather: TextView
     private lateinit var tvStatusLine: TextView
+    private val pageTabViews = HashMap<Int, TextView>()
     private lateinit var weatherOverlay: WeatherOverlayView
 
     // Screen 2: Duo Clock, QR & BORK Station 3D visual
@@ -661,8 +664,8 @@ class MainActivity : Activity() {
                 when (event.keyCode) {
                     KeyEvent.KEYCODE_DPAD_LEFT -> { moveReorderingApp(-1); return true }
                     KeyEvent.KEYCODE_DPAD_RIGHT -> { moveReorderingApp(+1); return true }
-                    KeyEvent.KEYCODE_DPAD_UP -> { moveReorderingApp(-5); return true }
-                    KeyEvent.KEYCODE_DPAD_DOWN -> { moveReorderingApp(+5); return true }
+                    KeyEvent.KEYCODE_DPAD_UP -> { moveReorderingApp(-APP_GRID_COLUMNS); return true }
+                    KeyEvent.KEYCODE_DPAD_DOWN -> { moveReorderingApp(+APP_GRID_COLUMNS); return true }
                     KeyEvent.KEYCODE_BACK -> { finishReorderMode(); return true }
                 }
             }
@@ -1037,7 +1040,34 @@ class MainActivity : Activity() {
             )
         }
 
+        // Centre: which of the three screens is shown (order matches left/right navigation)
+        val pageTabs = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            layoutParams = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                Gravity.CENTER
+            )
+        }
+        val pageNames = mapOf(1 to "Музыка и ТВ", 0 to "Алиса", 2 to "Станция")
+        for (pos in 0 until 3) {
+            val page = (0..2).first { HomePageOrder.position(it) == pos }
+            val tab = TextView(this).apply {
+                text = pageNames[page]
+                textSize = 11.5f
+                setPadding(dp(12), dp(4), dp(12), dp(4))
+                isFocusable = false
+                isClickable = true
+                setOnClickListener { if (currentPage != page) setPage(page, animate = true) }
+            }
+            pageTabViews[page] = tab
+            pageTabs.addView(tab)
+        }
+        updatePageTabs(currentPage)
+
         topBar.addView(topLeft)
+        topBar.addView(pageTabs)
         topBar.addView(tvStatusLine)
         shellCol.addView(topBar)
 
@@ -1552,6 +1582,8 @@ class MainActivity : Activity() {
             )
         }
         val col = LinearLayout(this).apply {
+            clipChildren = false
+            clipToPadding = false
             orientation = LinearLayout.VERTICAL
             setPadding(dp(26), dp(4), dp(26), dp(22))
         }
@@ -1776,7 +1808,9 @@ class MainActivity : Activity() {
         // Applications Grid
         col.addView(makeSectionTitle("Приложения", R.drawable.ic_yaos_apps))
         appsGrid = GridLayout(this).apply {
-            columnCount = 5
+            clipChildren = false
+            clipToPadding = false
+            columnCount = APP_GRID_COLUMNS
             useDefaultMargins = false
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
@@ -1803,47 +1837,50 @@ class MainActivity : Activity() {
             )
         }
         val col = LinearLayout(this).apply {
+            clipChildren = false
+            clipToPadding = false
             orientation = LinearLayout.VERTICAL
             setPadding(dp(26), dp(4), dp(26), dp(22))
         }
 
+        // ===== Block 1: station status card + quick hardware controls =====
         val topSplit = LinearLayout(this).apply {
+            clipChildren = false
+            clipToPadding = false
             orientation = LinearLayout.HORIZONTAL
             weightSum = 1.0f
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
-                dp(264)
-            ).apply {
-                bottomMargin = dp(16)
-            }
+                dp(206)
+            )
         }
 
-        // Large station artwork is behind the card's controls, not a foreground widget.
+        // Station card: identity + live status, web-remote QR and update/setup actions.
+        // The big duplicate clock/date was dropped: the header already shows both.
         val stationCardFrame = FrameLayout(this).apply {
             LiquidGlassKit.applyGlass(
                 this,
-                radiusDp = 22f,
-                baseTint = Color.parseColor("#54090E1A"),
-                focusTint = Color.parseColor("#76131D30"),
-                normalStroke = Color.parseColor("#18FFFFFF"),
-                focusStroke = Color.parseColor("#8C7DB8D6"),
+                radiusDp = UiTokens.CARD_RADIUS,
+                baseTint = UiTokens.CARD_TINT,
+                focusTint = UiTokens.CARD_FOCUS_TINT,
+                normalStroke = UiTokens.CARD_STROKE,
+                focusStroke = UiTokens.FOCUS_STROKE,
                 refractStrength = 1.0f
             )
             elevation = dp(6).toFloat()
-            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 0.44f).apply {
-                marginEnd = dp(14)
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 0.42f).apply {
+                marginEnd = dp(UiTokens.GAP)
             }
         }
-
         stationCardFrame.outlineProvider = object : ViewOutlineProvider() {
             override fun getOutline(view: View, outline: Outline) {
-                outline.setRoundRect(0, 0, view.width, view.height, dp(22).toFloat())
+                outline.setRoundRect(0, 0, view.width, view.height, dp(UiTokens.CARD_RADIUS.toInt()).toFloat())
             }
         }
         stationCardFrame.clipToOutline = true
         val stationHeroIv = ImageView(this).apply {
             scaleType = ImageView.ScaleType.FIT_END
-            alpha = 0.55f
+            alpha = 0.42f
         }
         stationCardFrame.addView(stationHeroIv, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
         thread(isDaemon = true) {
@@ -1868,44 +1905,39 @@ class MainActivity : Activity() {
         }
         stationCardFrame.addView(View(this).apply {
             background = GradientDrawable(GradientDrawable.Orientation.LEFT_RIGHT,
-                intArrayOf(0xd9142141.toInt(), 0x77142141, 0x44142141))
+                intArrayOf(0xE6101A33.toInt(), 0xA6101A33.toInt(), 0x40101A33))
         }, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
         val stationCard = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(16), dp(14), dp(16), dp(14))
+            setPadding(dp(18), dp(16), dp(18), dp(14))
         }
         stationCardFrame.addView(stationCard, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
 
-        val clockStationRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            layoutParams = LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                0,
-                1f
-            )
-        }
-        val clockQrCol = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
-        }
-        tvClock = TextView(this).apply {
-            text = "--:--"
-            setTextColor(Color.WHITE)
-            textSize = 42f
-            maxLines = 1
-            includeFontPadding = false
-            typeface = Typeface.create("sans-serif-light", Typeface.BOLD)
-            letterSpacing = 0.02f
-        }
-        tvDate = TextView(this).apply {
-            text = "..."
-            setTextColor(Color.parseColor("#94A3B8"))
-            textSize = 12f
+        // Kept (detached) because the clock ticker still updates them; the header shows time and date.
+        tvClock = TextView(this)
+        tvDate = TextView(this)
+
+        val tvStationTitle = TextView(this).apply {
+            text = "Яндекс Станция Макс"
+            setTextColor(UiTokens.TEXT_PRIMARY)
+            textSize = 17f
+            typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
             maxLines = 1
             ellipsize = TextUtils.TruncateAt.END
-            setPadding(0, dp(2), 0, dp(10))
         }
+        tvStationTelemetry = TextView(this).apply {
+            text = "Ожидание системы..."
+            setTextColor(UiTokens.TEXT_SECONDARY)
+            textSize = 11.5f
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+            setPadding(0, dp(4), 0, 0)
+        }
+        stationCard.addView(tvStationTitle)
+        stationCard.addView(tvStationTelemetry)
+        stationCard.addView(View(this).apply {
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f)
+        })
 
         val qrRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -1913,123 +1945,101 @@ class MainActivity : Activity() {
         }
         val qrFrame = LinearLayout(this).apply {
             setPadding(dp(4), dp(4), dp(4), dp(4))
-            alpha = 0.94f
             background = GradientDrawable().apply {
                 setColor(Color.parseColor("#F1F5F9"))
                 cornerRadius = dp(10).toFloat()
             }
         }
         ivQr = ImageView(this).apply {
-            layoutParams = LinearLayout.LayoutParams(dp(56), dp(56))
+            layoutParams = LinearLayout.LayoutParams(dp(58), dp(58))
             scaleType = ImageView.ScaleType.FIT_CENTER
         }
         qrFrame.addView(ivQr)
         val qrTxtCol = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(10), 0, 0, 0)
+            setPadding(dp(12), 0, 0, 0)
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
         }
-        val tvQrLbl = TextView(this).apply {
+        qrTxtCol.addView(TextView(this).apply {
             text = "Веб-пульт"
-            setTextColor(Color.parseColor("#F1F5F9"))
+            setTextColor(UiTokens.TEXT_PRIMARY)
             textSize = 12.5f
             typeface = Typeface.DEFAULT_BOLD
-        }
+        })
         tvIpLine = TextView(this).apply {
             text = "127.0.0.1:8080"
-            setTextColor(Color.parseColor("#38BDF8"))
-            textSize = 10.5f
-            maxLines = 1
-            ellipsize = TextUtils.TruncateAt.END
-        }
-        val tvQrSub = TextView(this).apply {
-            text = "Откройте на телефоне"
-            setTextColor(Color.parseColor("#94A3B8"))
-            textSize = 10f
-        }
-        qrTxtCol.addView(tvQrLbl)
-        qrTxtCol.addView(tvIpLine)
-        qrTxtCol.addView(tvQrSub)
-        qrRow.addView(qrFrame)
-        qrRow.addView(qrTxtCol)
-
-        clockQrCol.addView(tvClock)
-        clockQrCol.addView(tvDate)
-        clockQrCol.addView(qrRow)
-
-        clockStationRow.addView(clockQrCol)
-        stationCard.addView(clockStationRow)
-
-        val divider = View(this).apply {
-            setBackgroundColor(Color.parseColor("#1AFFFFFF"))
-            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(1)).apply {
-                topMargin = dp(8)
-                bottomMargin = dp(8)
-            }
-        }
-        tvStationTelemetry = TextView(this).apply {
-            text = "Ожидание системы..."
-            setTextColor(Color.parseColor("#CBD5E1"))
+            setTextColor(UiTokens.ACCENT)
             textSize = 11f
             maxLines = 1
             ellipsize = TextUtils.TruncateAt.END
-            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
-                marginEnd = dp(8)
-            }
         }
-        val btnWizard = TextView(this).apply {
-            text = "Мастер"
-            setTextColor(Color.parseColor("#090D16"))
-            textSize = 10.5f
-            typeface = Typeface.DEFAULT_BOLD
-            setPadding(dp(11), dp(4), dp(11), dp(4))
-            setBackgroundResource(R.drawable.bg_pill_gold)
-            isFocusable = true
-            isClickable = true
+        qrTxtCol.addView(tvIpLine)
+        qrTxtCol.addView(TextView(this).apply {
+            text = "Наведите камеру телефона"
+            setTextColor(UiTokens.TEXT_MUTED)
+            textSize = 10f
+        })
+        qrRow.addView(qrFrame)
+        qrRow.addView(qrTxtCol)
+        stationCard.addView(qrRow)
 
-            setOnClickListener { openSetupWizard(manual = true) }
-        }
-        val telemetryRow = LinearLayout(this).apply {
+        val actionRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply {
+                topMargin = dp(12)
+            }
         }
         btnOtaUpdate = TextView(this).apply {
             text = "OTA"
             setTextColor(Color.parseColor("#E2E8F0"))
-            textSize = 10.5f
+            textSize = 11f
             typeface = Typeface.DEFAULT_BOLD
-            setPadding(dp(10), dp(4), dp(10), dp(4))
+            setPadding(dp(12), dp(5), dp(12), dp(5))
             setBackgroundResource(R.drawable.bg_pill)
             isFocusable = true
             isClickable = true
             layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
-                marginEnd = dp(6)
+                marginEnd = dp(8)
             }
-
             setOnClickListener { openOtaDialog() }
         }
-        telemetryRow.addView(tvStationTelemetry)
-        telemetryRow.addView(btnOtaUpdate)
-        telemetryRow.addView(btnWizard)
-        stationCard.addView(divider)
-        stationCard.addView(telemetryRow)
+        val btnWizard = TextView(this).apply {
+            text = "Мастер настройки"
+            setTextColor(Color.parseColor("#E2E8F0"))
+            textSize = 11f
+            typeface = Typeface.DEFAULT_BOLD
+            setPadding(dp(12), dp(5), dp(12), dp(5))
+            setBackgroundResource(R.drawable.bg_pill)
+            isFocusable = true
+            isClickable = true
+            setOnClickListener { openSetupWizard(manual = true) }
+        }
+        actionRow.addView(btnOtaUpdate)
+        actionRow.addView(btnWizard)
+        stationCard.addView(actionRow)
         topSplit.addView(stationCardFrame)
 
-        // Right Card: 6 Consumer Quick Controls (3 rows x 2 columns)
+        // Quick hardware controls (3 rows x 2 columns)
         val hwPanel = LinearLayout(this).apply {
+            clipChildren = false
+            clipToPadding = false
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(16), dp(12), dp(16), dp(14))
+            setPadding(dp(16), dp(14), dp(16), dp(14))
             LiquidGlassKit.applyGlass(
                 this,
-                radiusDp = 22f,
-                baseTint = Color.parseColor("#54090E1A"),
-                focusTint = Color.parseColor("#76131D30"),
-                normalStroke = Color.parseColor("#18FFFFFF"),
-                focusStroke = Color.parseColor("#8C7DB8D6"),
+                radiusDp = UiTokens.CARD_RADIUS,
+                baseTint = UiTokens.CARD_TINT,
+                focusTint = UiTokens.CARD_FOCUS_TINT,
+                normalStroke = UiTokens.CARD_STROKE,
+                focusStroke = UiTokens.FOCUS_STROKE,
                 refractStrength = 1.0f
             )
             elevation = dp(6).toFloat()
-            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 0.56f)
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 0.58f)
         }
         hwPanel.addView(makeSectionTitle("Быстрое управление", R.drawable.ic_hw_chip))
 
@@ -2041,6 +2051,8 @@ class MainActivity : Activity() {
         tileCec = makeHwTile(R.drawable.ic_hw_tv, "ТВ: Вкл/Выкл") { toggleCec() }
 
         val hwGrid = LinearLayout(this).apply {
+            clipChildren = false
+            clipToPadding = false
             orientation = LinearLayout.VERTICAL
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
@@ -2051,6 +2063,8 @@ class MainActivity : Activity() {
         val hwTiles = listOf(tileRing, tileMute, tileRoute, tileEq, tileVis, tileCec)
         for (r in 0 until 3) {
             val rowLayout = LinearLayout(this).apply {
+                clipChildren = false
+                clipToPadding = false
                 orientation = LinearLayout.HORIZONTAL
                 layoutParams = LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT,
@@ -2077,94 +2091,48 @@ class MainActivity : Activity() {
         topSplit.addView(hwPanel)
         col.addView(topSplit)
 
-        // Quick Services Strip (Persona, Timers & Alarms, BLE Remote)
-        val serviceRow = LinearLayout(this).apply {
+        // ===== Block 2: station features (one consistent tile style, no per-chip colours) =====
+        col.addView(makeSectionTitle("Функции", R.drawable.ic_sp_sparkle).apply {
+            setPadding(dp(2), dp(18), 0, dp(8))
+        })
+        val featureRow = LinearLayout(this).apply {
+            clipChildren = false
+            clipToPadding = false
             orientation = LinearLayout.HORIZONTAL
-            layoutParams = LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                dp(36)
-            ).apply {
-                topMargin = dp(8)
-                bottomMargin = dp(2)
-            }
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(60))
         }
-        fun makeServiceChip(initialText: String, accentHex: String, iconRes: Int = 0, onClick: () -> Unit): Pair<LinearLayout, TextView> {
-            val tv = TextView(this).apply {
-                text = initialText
-                if (iconRes != 0) SpriteIcons.setStart(this, iconRes, 15, 6)
-                setTextColor(Color.parseColor(accentHex))
-                textSize = 11.5f
-                typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
-                maxLines = 1
-                ellipsize = TextUtils.TruncateAt.END
-            }
-            val box = LinearLayout(this).apply {
-                orientation = LinearLayout.HORIZONTAL
-                gravity = Gravity.CENTER
-                setPadding(dp(12), dp(4), dp(12), dp(4))
-                isFocusable = true
-                isClickable = true
-                LiquidGlassKit.applyGlass(
-                    this,
-                    radiusDp = 999f,
-                    baseTint = Color.parseColor("#5C0B1324"),
-                    focusTint = Color.parseColor("#99192948"),
-                    normalStroke = Color.parseColor("#24FFFFFF"),
-                    focusStroke = Color.parseColor("#8C7DB8D6")
-                )
-
-                setOnClickListener { onClick() }
-                addView(tv)
-            }
-            return box to tv
-        }
-        val (pBox, pTv) = makeServiceChip("Имя: ${LiveOrbState.effectiveName()}", "#7DD3FC", R.drawable.ic_hw_mic_on) {
+        val persona = makeFeatureTile(R.drawable.ic_hw_mic_on, "Имя: ${LiveOrbState.effectiveName()}", "Имя, голос и характер") {
             showAssistantPersonaModal()
         }
-        btnServicePersona = pBox
-        tvServicePersona = pTv
-        pBox.layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 0.9f).apply {
-            marginEnd = dp(6)
-        }
-        serviceRow.addView(pBox)
-
-        val (mktBox, _) = makeServiceChip("Маркет", "#E8C686", R.drawable.ic_market_app) {
-            launchMarket()
-        }
-        mktBox.setOnClickListener { launchMarket(mktBox) }
-        mktBox.layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 0.72f).apply {
-            marginEnd = dp(6)
-        }
-        serviceRow.addView(mktBox)
-
-        val (tmBox, tmTv) = makeServiceChip("Таймеры и будильники", "#E2E8F0", R.drawable.ic_sp_timer) {
+        btnServicePersona = persona.first
+        tvServicePersona = persona.second
+        val timers = makeFeatureTile(R.drawable.ic_sp_timer, "Таймеры и будильники", "Напоминания и звонки") {
             showTimersModal()
         }
-        btnServiceTimers = tmBox
-        tvServiceTimers = tmTv
-        tmBox.layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1.05f).apply {
-            marginEnd = dp(6)
-        }
-        serviceRow.addView(tmBox)
-
-        val (remBox, _) = makeServiceChip("Пульт BLE", "#CBD5E1", R.drawable.ic_sp_gamepad) {
+        btnServiceTimers = timers.first
+        tvServiceTimers = timers.second
+        val remote = makeFeatureTile(R.drawable.ic_sp_gamepad, "Пульт", "Подключение BLE-пульта") {
             startActivity(Intent(this, RemoteSetupActivity::class.java))
         }
-        remBox.layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 0.78f).apply {
-            marginEnd = dp(6)
-        }
-        serviceRow.addView(remBox)
-
-        val (blindBox, _) = makeServiceChip("Жесты и ИИ", "#93C5FD", R.drawable.ic_hw_eq) {
+        val gestures = makeFeatureTile(R.drawable.ic_sp_dpad, "Жесты и кнопки", "Управление без экрана") {
             showBlindControlsModal()
         }
-        blindBox.layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 0.85f)
-        serviceRow.addView(blindBox)
-        col.addView(serviceRow)
+        val featureTiles = listOf(persona.first, timers.first, remote.first, gestures.first)
+        featureTiles.forEachIndexed { idx, tile ->
+            tile.layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f).apply {
+                if (idx < featureTiles.lastIndex) marginEnd = dp(8)
+            }
+            featureRow.addView(tile)
+        }
+        col.addView(featureRow)
 
-        // System Settings Dock (5 unified monochrome spatial categories)
-        col.addView(makeSectionTitle("Настройки Android TV", R.drawable.ic_settings))
+        // ===== Block 3: Android system settings (deduplicated, Market lives with the apps) =====
+        col.addView(makeSectionTitle("Система", R.drawable.ic_settings).apply {
+            setPadding(dp(2), dp(18), 0, dp(8))
+        })
         val sysRow = LinearLayout(this).apply {
+            clipChildren = false
+            clipToPadding = false
             orientation = LinearLayout.HORIZONTAL
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
@@ -2172,35 +2140,32 @@ class MainActivity : Activity() {
             )
         }
         val sysItems = listOf(
-            SysItem(R.drawable.ic_hw_wifi, false, "Wi-Fi и сеть") {
+            SysItem(R.drawable.ic_hw_wifi, false, "Сеть") {
                 openSettingsIntent(Settings.ACTION_WIFI_SETTINGS, "com.android.tv.settings")
             },
             SysItem(R.drawable.ic_hw_bluetooth, false, "Bluetooth") {
                 openTvAccessories()
             },
-            SysItem(R.drawable.ic_hw_wifi, false, "Чип Wi-Fi/BT") {
-                miscRepairHelper.showManual()
+            SysItem(R.drawable.ic_hw_speaker, false, "Звук") {
+                openTvSoundSettings()
             },
             SysItem(R.drawable.ic_hw_keyboard, false, "Клавиатура") {
                 showKeyboardModal()
             },
-            SysItem(R.drawable.ic_hw_eq, false, "Звук и аудио") {
-                openTvSoundSettings()
-            },
-            SysItem(R.drawable.ic_settings, false, "Дата и время") {
+            SysItem(R.drawable.ic_sp_alarm, false, "Дата и время") {
                 openSettingsIntent(Settings.ACTION_DATE_SETTINGS, "com.android.tv.settings")
             },
-            SysItem(R.drawable.ic_hw_apps, false, "Приложения") {
-                openSettingsIntent(Settings.ACTION_MANAGE_APPLICATIONS_SETTINGS, "com.android.tv.settings")
+            SysItem(R.drawable.ic_hw_chip, false, "Диагностика") {
+                miscRepairHelper.showManual()
             },
-            SysItem(R.drawable.ic_settings, false, "Настройки TV") {
+            SysItem(R.drawable.ic_settings, false, "Все настройки") {
                 launchPackageName("com.android.tv.settings")
             }
         )
         sysItems.forEachIndexed { idx, item ->
             val card = makeSysTile(item.iconRes, item.isSprite, item.label, item.onClick)
             card.layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f).apply {
-                if (idx < sysItems.lastIndex) marginEnd = dp(6)
+                if (idx < sysItems.lastIndex) marginEnd = dp(8)
             }
             sysRow.addView(card)
         }
@@ -2324,10 +2289,26 @@ class MainActivity : Activity() {
         setPage(targetPage, animate = true)
     }
 
+    private fun updatePageTabs(active: Int) {
+        for ((page, tv) in pageTabViews) {
+            val on = page == active
+            tv.setTextColor(if (on) UiTokens.TEXT_PRIMARY else UiTokens.TEXT_MUTED)
+            tv.typeface = if (on) Typeface.create("sans-serif-medium", Typeface.BOLD) else Typeface.DEFAULT
+            tv.background = if (on) {
+                GradientDrawable().apply {
+                    setColor(Color.parseColor("#26FFFFFF"))
+                    setStroke(dp(1), Color.parseColor("#22FFFFFF"))
+                    cornerRadius = dp(999).toFloat()
+                }
+            } else null
+        }
+    }
+
     private fun setPage(targetIdx: Int, animate: Boolean) {
         val clamped = targetIdx.coerceIn(0, 2)
         val prevPage = currentPage
         currentPage = clamped
+        updatePageTabs(clamped)
 
         // Drop the old end-listener first: cancel() would fire it and snap to the new page mid-slide
         pageAnimator?.removeAllListeners()
@@ -2613,18 +2594,18 @@ class MainActivity : Activity() {
         setPadding(dp(2), 0, 0, dp(8))
         val iv = ImageView(this@MainActivity).apply {
             val d = getDrawable(iconRes)?.mutate()
-            d?.setTint(Color.parseColor("#94A3B8"))
+            d?.setTint(UiTokens.TEXT_SECTION)
             setImageDrawable(d)
             scaleType = ImageView.ScaleType.FIT_CENTER
             layoutParams = LinearLayout.LayoutParams(dp(14), dp(14)).apply {
-                marginEnd = dp(7)
+                marginEnd = dp(8)
             }
         }
         val tv = TextView(this@MainActivity).apply {
             text = label.uppercase(Locale.getDefault())
-            setTextColor(Color.parseColor("#94A3B8"))
-            textSize = 10.5f
-            letterSpacing = 0.09f
+            setTextColor(UiTokens.TEXT_SECTION)
+            textSize = 11f
+            letterSpacing = 0.1f
             typeface = Typeface.DEFAULT_BOLD
         }
         addView(iv)
@@ -2635,38 +2616,109 @@ class MainActivity : Activity() {
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(11), 0, dp(11), 0)
+            setPadding(dp(14), 0, dp(12), 0)
             LiquidGlassKit.applyGlass(
                 this,
-                radiusDp = 14f,
-                baseTint = Color.parseColor("#3A0A1120"),
-                focusTint = Color.parseColor("#7A1A2B48"),
-                normalStroke = Color.parseColor("#16FFFFFF"),
-                focusStroke = Color.parseColor("#667DB8D6"),
+                radiusDp = UiTokens.TILE_RADIUS,
+                baseTint = UiTokens.TILE_TINT,
+                focusTint = UiTokens.TILE_FOCUS_TINT,
+                normalStroke = UiTokens.TILE_STROKE,
+                focusStroke = UiTokens.FOCUS_STROKE,
                 refractStrength = 0.85f
             )
             isFocusable = true
             isClickable = true
             setOnClickListener { onClick() }
+            applyFocusScale(this)
         }
         val iv = ImageView(this).apply {
             setImageResource(iconRes)
             setColorFilter(Color.parseColor("#E2E8F0"), PorterDuff.Mode.SRC_IN)
             scaleType = ImageView.ScaleType.FIT_CENTER
-            layoutParams = LinearLayout.LayoutParams(dp(16), dp(16)).apply {
-                marginEnd = dp(8)
+            layoutParams = LinearLayout.LayoutParams(dp(17), dp(17)).apply {
+                marginEnd = dp(10)
             }
         }
         val tv = TextView(this).apply {
             text = initialText
-            setTextColor(Color.parseColor("#E2E8F0"))
-            textSize = 11.5f
+            setTextColor(UiTokens.TEXT_PRIMARY)
+            textSize = 12f
             maxLines = 1
             ellipsize = TextUtils.TruncateAt.END
         }
         root.addView(iv)
         root.addView(tv)
         return HwTileViews(root, iv, tv)
+    }
+
+    /** Grows a focused tile a little so the remote's position reads from across the room. */
+    private fun appsWord(n: Int): String {
+        val m100 = n % 100
+        val m10 = n % 10
+        return when {
+            m100 in 11..14 -> "приложений"
+            m10 == 1 -> "приложение"
+            m10 in 2..4 -> "приложения"
+            else -> "приложений"
+        }
+    }
+
+    private fun applyFocusScale(v: View, scale: Float = UiTokens.FOCUS_SCALE) {
+        val prev = v.onFocusChangeListener
+        v.setOnFocusChangeListener { view, hasFocus ->
+            prev?.onFocusChange(view, hasFocus)
+            view.animate()
+                .scaleX(if (hasFocus) scale else 1f)
+                .scaleY(if (hasFocus) scale else 1f)
+                .setDuration(120)
+                .start()
+        }
+    }
+
+    /** Feature tile: icon + title (updatable) on the first line, a muted explanation below. */
+    private fun makeFeatureTile(
+        iconRes: Int,
+        title: String,
+        subtitle: String,
+        onClick: () -> Unit
+    ): Pair<LinearLayout, TextView> {
+        val tvTitle = TextView(this).apply {
+            SpriteIcons.setBadge(this, iconRes, title, 15, 7)
+            setTextColor(UiTokens.TEXT_PRIMARY)
+            textSize = 12.5f
+            typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+        }
+        val tvSub = TextView(this).apply {
+            text = subtitle
+            setTextColor(UiTokens.TEXT_MUTED)
+            textSize = 10.5f
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+            setPadding(dp(22), dp(2), 0, 0)
+        }
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(14), dp(6), dp(12), dp(6))
+            LiquidGlassKit.applyGlass(
+                this,
+                radiusDp = UiTokens.TILE_RADIUS,
+                baseTint = UiTokens.TILE_TINT,
+                focusTint = UiTokens.TILE_FOCUS_TINT,
+                normalStroke = UiTokens.TILE_STROKE,
+                focusStroke = UiTokens.FOCUS_STROKE,
+                refractStrength = 0.85f
+            )
+            isFocusable = true
+            isClickable = true
+            setOnClickListener { onClick() }
+            addView(tvTitle)
+            addView(tvSub)
+        }
+        applyFocusScale(box)
+        return box to tvTitle
     }
 
     private fun makeIconBtn(iconRes: Int, tintColor: Int?, onClick: () -> Unit): IconBtnViews {
@@ -2728,17 +2780,18 @@ class MainActivity : Activity() {
             setPadding(dp(6), dp(8), dp(6), dp(8))
             LiquidGlassKit.applyGlass(
                 this,
-                radiusDp = 16f,
-                baseTint = Color.parseColor("#3A0A1120"),
-                focusTint = Color.parseColor("#7A1A2B48"),
-                normalStroke = Color.parseColor("#16FFFFFF"),
-                focusStroke = Color.parseColor("#8C7DB8D6"),
+                radiusDp = UiTokens.TILE_RADIUS,
+                baseTint = UiTokens.TILE_TINT,
+                focusTint = UiTokens.TILE_FOCUS_TINT,
+                normalStroke = UiTokens.TILE_STROKE,
+                focusStroke = UiTokens.FOCUS_STROKE,
                 refractStrength = 0.85f
             )
             isFocusable = true
             isClickable = true
 
             setOnClickListener { onClick() }
+            applyFocusScale(this)
 
             val iv = ImageView(this@MainActivity).apply {
                 setImageResource(iconRes)
@@ -2894,7 +2947,7 @@ class MainActivity : Activity() {
 
         val tileMargin = dp(5)
         val screenW = resources.displayMetrics.widthPixels - dp(52)
-        val colW = maxOf(dp(150), (screenW / 5) - tileMargin * 2)
+        val colW = maxOf(dp(124), (screenW / APP_GRID_COLUMNS) - tileMargin * 2)
 
         for (app in visible) {
             addAppTileToGrid(appsGrid, app, colW, tileMargin, screen1TileViews)
@@ -2916,8 +2969,8 @@ class MainActivity : Activity() {
                     ),
                     12
                 )
-                hiddenSet.isNotEmpty() -> "${visible.size} прилож. · ${hiddenSet.size} скрыто"
-                else -> "${visible.size} прилож. · удерж. OK меню"
+                hiddenSet.isNotEmpty() -> "${visible.size} ${appsWord(visible.size)} · ${hiddenSet.size} скрыто"
+                else -> "${visible.size} ${appsWord(visible.size)}"
             }
         }
 
@@ -2935,38 +2988,6 @@ class MainActivity : Activity() {
         postAsync("http://127.0.0.1:8080/api/apps/cache", appsJson)
     }
 
-    private fun extractAppAccentColor(pkg: String, icon: Drawable): Int {
-        appAccentCache[pkg]?.let { return it }
-        var res = Color.parseColor("#334155")
-        try {
-            val bmp = Bitmap.createBitmap(16, 16, Bitmap.Config.ARGB_8888)
-            val c = Canvas(bmp)
-            icon.setBounds(0, 0, 16, 16)
-            icon.draw(c)
-            var bestScore = -1f
-            var bestColor = res
-            val hsv = FloatArray(3)
-            for (y in 2 until 14 step 2) {
-                for (x in 2 until 14 step 2) {
-                    val px = bmp.getPixel(x, y)
-                    if (Color.alpha(px) < 180) continue
-                    Color.colorToHSV(px, hsv)
-                    if (hsv[2] > 0.22f && hsv[2] < 0.96f && hsv[1] > 0.18f) {
-                        val score = hsv[1] * hsv[2]
-                        if (score > bestScore) {
-                            bestScore = score
-                            bestColor = px
-                        }
-                    }
-                }
-            }
-            bmp.recycle()
-            if (bestScore > 0f) res = bestColor
-        } catch (_: Throwable) {
-        }
-        appAccentCache[pkg] = res
-        return res
-    }
 
     private fun addAppTileToGrid(
         grid: GridLayout,
@@ -2975,46 +2996,29 @@ class MainActivity : Activity() {
         tileMargin: Int,
         viewMap: MutableMap<String, View>
     ) {
-        val isPinnedApps = (app.pkg == PKG_OPENSTATION_APPS)
         val isMoving = (reorderingPkg == app.pkg)
-        val accent = extractAppAccentColor(app.pkg, app.icon)
-        val tintR = (Color.red(accent) * 0.22f + 9f).toInt().coerceIn(0, 255)
-        val tintG = (Color.green(accent) * 0.22f + 14f).toInt().coerceIn(0, 255)
-        val tintB = (Color.blue(accent) * 0.22f + 24f).toInt().coerceIn(0, 255)
-        val baseCardTint = when {
-            isMoving -> Color.argb(148, 30, 58, 96)
-            isPinnedApps -> Color.argb(136, 16, 36, 66)
-            else -> Color.argb(115, tintR, tintG, tintB)
-        }
-        val focusCardTint = when {
-            isPinnedApps -> Color.argb(190, 28, 62, 108)
-            else -> Color.argb(176, minOf(255, tintR + 24), minOf(255, tintG + 28), minOf(255, tintB + 36))
-        }
 
+        // One calm glass style for every app (per-icon colour tints made the grid look patchy).
         val card = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER
-            setPadding(dp(10), dp(10), dp(10), dp(9))
+            setPadding(dp(10), dp(12), dp(10), dp(10))
             tag = app.pkg
             LiquidGlassKit.applyGlass(
                 this,
                 radiusDp = 18f,
-                baseTint = baseCardTint,
-                focusTint = focusCardTint,
-                normalStroke = when {
-                    isMoving -> Color.parseColor("#93C5FD")
-                    isPinnedApps -> Color.parseColor("#447DD3FC")
-                    else -> Color.parseColor("#18FFFFFF")
-                },
-                focusStroke = Color.parseColor("#8C7DB8D6"),
-                refractStrength = if (isPinnedApps) 1.05f else 0.9f
+                baseTint = if (isMoving) Color.argb(148, 30, 58, 96) else UiTokens.TILE_TINT,
+                focusTint = UiTokens.TILE_FOCUS_TINT,
+                normalStroke = if (isMoving) Color.parseColor("#93C5FD") else UiTokens.TILE_STROKE,
+                focusStroke = UiTokens.FOCUS_STROKE,
+                refractStrength = 0.9f
             )
-            elevation = dp(if (isMoving || isPinnedApps) 8 else 4).toFloat()
+            elevation = dp(if (isMoving) 8 else 4).toFloat()
             isFocusable = true
             isClickable = true
             layoutParams = GridLayout.LayoutParams().apply {
                 width = colW
-                height = dp(96)
+                height = dp(100)
                 setMargins(tileMargin, tileMargin, tileMargin, tileMargin)
             }
         }
@@ -3027,28 +3031,28 @@ class MainActivity : Activity() {
                 }
             }
             clipToOutline = true
-            layoutParams = LinearLayout.LayoutParams(dp(44), dp(44))
+            layoutParams = LinearLayout.LayoutParams(dp(48), dp(48))
         }
         val tvName = TextView(this).apply {
             text = app.label
-            setTextColor(Color.parseColor("#F1F5F9"))
+            setTextColor(UiTokens.TEXT_PRIMARY)
             textSize = 12f
             gravity = Gravity.CENTER
-            typeface = Typeface.create("sans-serif-medium", if (isPinnedApps || app.isVirtual) Typeface.BOLD else Typeface.NORMAL)
+            typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
             maxLines = 1
             ellipsize = TextUtils.TruncateAt.END
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT
             ).apply {
-                topMargin = dp(7)
+                topMargin = dp(8)
             }
         }
         card.addView(iv)
         card.addView(tvName)
 
-        val showSub = isMoving || isPinnedApps || (app.subtitle != null && app.pkg != PKG_YANDEX_MUSIC)
-        if (showSub) {
+        // Subtitles were clipped on 100dp tiles; keep only the reorder hint.
+        if (isMoving) {
             val tvSub = TextView(this).apply {
                 text = when {
                     isMoving -> SpriteIcons.makeInlineText(
@@ -3074,9 +3078,9 @@ class MainActivity : Activity() {
 
         card.setOnFocusChangeListener { v, hasFocus ->
             v.animate()
-                .scaleX(if (hasFocus) 1.06f else 1f)
-                .scaleY(if (hasFocus) 1.06f else 1f)
-                .setDuration(110)
+                .scaleX(if (hasFocus) 1.07f else 1f)
+                .scaleY(if (hasFocus) 1.07f else 1f)
+                .setDuration(120)
                 .start()
         }
         card.setOnClickListener { launchApp(app, card) }
@@ -3711,6 +3715,11 @@ class MainActivity : Activity() {
                     tvHomeAuthBadge.setTextColor(Color.parseColor("#94A3B8"))
                 }
             }
+
+            // Progress and timer only make sense with a track; keep their space so the card doesn't jump.
+            val progressVis = if (tr != null) View.VISIBLE else View.INVISIBLE
+            pbHomeTrack.visibility = progressVis
+            tvHomeTrackTime.visibility = progressVis
 
             if (tr != null) {
                 tvHomeTrackTitle.text = tr.title
@@ -4559,15 +4568,14 @@ class MainActivity : Activity() {
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
         }
         val tvTitle = TextView(this).apply {
-            text = "ПРИЛОЖЕНИЯ СТАНЦИИ"
-            setTextColor(Color.WHITE)
-            textSize = 20f
-            letterSpacing = 0.06f
-            typeface = Typeface.DEFAULT_BOLD
+            text = "Приложения"
+            setTextColor(UiTokens.TEXT_PRIMARY)
+            textSize = 22f
+            typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
         }
         val tvSub = TextView(this).apply {
-            text = "Маркет приложений закреплён первым  ·  Удерживайте OK на плитке для меню (переместить, скрыть, удалить, инфо)"
-            setTextColor(Color.parseColor("#94A3B8"))
+            text = "Удерживайте OK на плитке — переместить, скрыть или удалить"
+            setTextColor(UiTokens.TEXT_MUTED)
             textSize = 11.5f
             setPadding(0, dp(2), 0, 0)
         }
@@ -4603,7 +4611,9 @@ class MainActivity : Activity() {
             )
         }
         drawerAppsGrid = GridLayout(this).apply {
-            columnCount = 5
+            clipChildren = false
+            clipToPadding = false
+            columnCount = APP_GRID_COLUMNS
             useDefaultMargins = false
             layoutParams = ViewGroup.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
@@ -5097,9 +5107,16 @@ class MainActivity : Activity() {
             homeCustomOverlay.visibility = View.GONE
             homeCustomOverlay.alpha = 0f
             homeCustomOverlay.removeAllViews()
+            overlayReturnFocus = null
             return
         }
-        focusPageControlDirect(currentPage)
+        val returnTo = overlayReturnFocus
+        overlayReturnFocus = null
+        if (returnTo != null && returnTo.isAttachedToWindow && returnTo.isShown && returnTo.isFocusable) {
+            returnTo.requestFocus()
+        } else {
+            focusPageControlDirect(currentPage)
+        }
         homeCustomOverlay.animate().cancel()
         homeCustomOverlay.animate()
             .alpha(0f)
@@ -5110,7 +5127,9 @@ class MainActivity : Activity() {
                     homeCustomOverlay.visibility = View.GONE
                     homeCustomOverlay.removeAllViews()
                     syncLayerFocusability()
-                    if (!appsDrawerOpen && !appContextOpen && !appInfoOpen && currentPage == 0) {
+                    if (!appsDrawerOpen && !appContextOpen && !appInfoOpen && currentPage == 0 &&
+                        (currentFocus == null || isViewInside(currentFocus!!, homeCustomOverlay))
+                    ) {
                         focusPageControlDirect(0)
                     }
                 }
@@ -5163,8 +5182,20 @@ class MainActivity : Activity() {
         )
     }
 
+    private fun isViewInside(v: View, ancestor: View): Boolean {
+        var p: Any? = v
+        while (p is View) {
+            if (p === ancestor) return true
+            p = p.parent
+        }
+        return false
+    }
+
     private fun presentOverlayModal(panel: View, initialFocus: View?) {
         if (!::homeCustomOverlay.isInitialized) return
+        if (!homeCustomOpen) {
+            overlayReturnFocus = currentFocus?.takeIf { !isViewInside(it, homeCustomOverlay) }
+        }
         homeCustomOverlay.removeAllViews()
         val scrim = View(this).apply {
             setBackgroundColor(Color.parseColor("#A6030711"))
