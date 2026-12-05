@@ -68,7 +68,7 @@
 
 namespace {
 
-constexpr const char* kFirmwareVersion = "1.6.59";
+constexpr const char* kFirmwareVersion = "1.6.60";
 constexpr const char* kPostOtaWizardPath = "/data/local/openstation/post_ota_wizard.ver";
 constexpr const char* kLastBootedFwPath = "/data/local/openstation/.last_booted_fw_ver";
 constexpr const char* kVolumeTargetPath = "/data/local/openstation/volume_target";
@@ -646,6 +646,9 @@ int main(int argc, char** argv) {
              mixer.cards_summary().c_str());
     }
     ensure_hardvol_passthrough_active(mixer);
+    // SY6045S channel gain depends on whether Android still applies its stock -4.25 dB speaker curve.
+    std::atomic<int> sy_channel_reg{openstation::sy6045s_channel_reg_for_volume_tables(
+        openstation::android_flat_volume_curve_active())};
     bool hp_init = false;
     mixer.get_bool("Headphones Jack", hp_init);
     {
@@ -811,6 +814,12 @@ int main(int argc, char** argv) {
         const bool ti_codec = (mixer.codec_family() == "ti_tas5825");
         auto set_amp_vols = [&](int w, int t, int h, bool force_w, bool force_t, bool force_h) {
             if (ti_codec) {
+                if (force_w || force_t) {
+                    mixer.set_int("Woofer Analog Playback Volume", kTas5825mAnalogUnityReg, -1);
+                    mixer.set_int("Tweeters Analog Playback Volume", kTas5825mAnalogUnityReg, -1);
+                    mixer.set_int("Woofer Digital Playback Volume", kTas5825mDigitalUnityReg, -1);
+                    mixer.set_int("Tweeters Digital Playback Volume", kTas5825mDigitalUnityReg, -1);
+                }
                 if (force_w || w != last_applied_woo) {
                     if (mixer.set_int("Woofer DSP Playback Volume", w, -1)) {
                         last_applied_woo = w;
@@ -828,6 +837,13 @@ int main(int argc, char** argv) {
                     }
                 }
                 return;
+            }
+            if (force_w || force_t || last_applied_woo < 0) {
+                const int sy_ch = sy_channel_reg.load();
+                mixer.set_int("Woofer Ch1 Playback Volume", sy_ch, -1);
+                mixer.set_int("Woofer Ch2 Playback Volume", sy_ch, -1);
+                mixer.set_int("Tweeters Ch1 Playback Volume", sy_ch, -1);
+                mixer.set_int("Tweeters Ch2 Playback Volume", sy_ch, -1);
             }
             if (force_w || w != last_applied_woo) {
                 if (mixer.set_int("Woofer Master Playback Volume", w, -1)) {
@@ -961,17 +977,37 @@ int main(int argc, char** argv) {
         const char* want_lb = openstation::loopback_source_for_revision(want_hdmi, mixer.hw_revision());
         const bool route_drift = (has_hdmi_mute && hdmi_mute != (!want_hdmi || want_muted)) ||
                                  (has_loopback && loopback_source != want_lb);
+        bool ch_drift = false;
+        const int sy_ch = sy_channel_reg.load();
+        if (!ti_codec) {
+            long cw1 = -1, ct1 = -1;
+            if ((mixer.get_int("Woofer Ch1 Playback Volume", cw1) && cw1 != sy_ch) ||
+                (mixer.get_int("Tweeters Ch1 Playback Volume", ct1) && ct1 != sy_ch)) {
+                ch_drift = true;
+            }
+        }
         if (hw_w != exp_woo || hw_t != exp_twe || hw_h != exp_hw_hp ||
-            sw_w != want_spk || sw_t != want_spk || sw_h != want_hp || route_drift) {
+            sw_w != want_spk || sw_t != want_spk || sw_h != want_hp || route_drift || ch_drift) {
             static auto last_drift_log = std::chrono::steady_clock::time_point::min();
             const auto log_now = std::chrono::steady_clock::now();
             if (log_now - last_drift_log >= std::chrono::seconds(5)) {
                 last_drift_log = log_now;
-                LOGW("Audio", "Reconciling external ALSA drift (vol %ld/%ld/%ld -> %d/%d/%d, sw %d/%d/%d -> %d/%d/%d, route_drift=%d)",
+                LOGW("Audio", "Reconciling external ALSA drift (vol %ld/%ld/%ld -> %d/%d/%d, sw %d/%d/%d -> %d/%d/%d, route_drift=%d, ch_drift=%d)",
                      hw_w, hw_t, hw_h, exp_woo, exp_twe, exp_hw_hp,
                      sw_w ? 1 : 0, sw_t ? 1 : 0, sw_h ? 1 : 0,
                      want_spk ? 1 : 0, want_spk ? 1 : 0, want_hp ? 1 : 0,
-                     route_drift ? 1 : 0);
+                     route_drift ? 1 : 0, ch_drift ? 1 : 0);
+            }
+            if (!ti_codec) {
+                mixer.set_int("Woofer Ch1 Playback Volume", sy_ch, -1);
+                mixer.set_int("Woofer Ch2 Playback Volume", sy_ch, -1);
+                mixer.set_int("Tweeters Ch1 Playback Volume", sy_ch, -1);
+                mixer.set_int("Tweeters Ch2 Playback Volume", sy_ch, -1);
+            } else {
+                mixer.set_int("Woofer Analog Playback Volume", kTas5825mAnalogUnityReg, -1);
+                mixer.set_int("Tweeters Analog Playback Volume", kTas5825mAnalogUnityReg, -1);
+                mixer.set_int("Woofer Digital Playback Volume", kTas5825mDigitalUnityReg, -1);
+                mixer.set_int("Tweeters Digital Playback Volume", kTas5825mDigitalUnityReg, -1);
             }
             mixer.set_int(kWooVolCtrl, exp_woo, -1);
             mixer.set_int(kTweVolCtrl, exp_twe, -1);
@@ -992,6 +1028,8 @@ int main(int argc, char** argv) {
                 LOGI("AlsaMixer", "Hardware card '%s' (card %d) appeared; initializing mixer and routes",
                      mixer.card_id().c_str(), mixer.card_index());
                 ensure_hardvol_passthrough_active(mixer);
+                sy_channel_reg.store(openstation::sy6045s_channel_reg_for_volume_tables(
+                    openstation::android_flat_volume_curve_active()));
                 reapply_current_volume_and_route(true, true);
                 return;
             }
@@ -1459,12 +1497,14 @@ int main(int argc, char** argv) {
                         vcmd["cmd"] = json::Value::make_str("volume_step");
                         vcmd["dir"] = json::Value::make_int(up ? 1 : -1);
                         vcmd["steps"] = json::Value::make_int(steps);
+                        vcmd["percent"] = json::Value::make_int(v);
                         vcmd["showUi"] = json::Value::make_bool(false);
                         vcmd["showOsd"] = json::Value::make_bool(true);
                         sent_udp = send_udp_json(8086, vcmd.dump(-1));
                         last_daemon_vol_cmd_ms.store(steady_ms_now());
                     }
                 }
+                note_user_volume(v, false);
                 leds.trigger_volume_osd(v);
                 if (!sent_udp) {
                     for (int s = 0; s < steps; ++s) {
@@ -4184,24 +4224,63 @@ a_st=$(getprop init.svc.audioserver 2>/dev/null | tr -d '\r\n')
 if [ -n "$h_st" ] || [ -n "$a_st" ]; then
     stop audioserver 2>/dev/null || true
     stop vendor.audio-hal-2-0 2>/dev/null || true
-    sleep 1
+    w=0
+    while [ $w -lt 4 ]; do
+        [ -z "$(pidof audioserver android.hardware.audio@2.0-service 2>/dev/null)" ] && break
+        w=$((w+1))
+        sleep 0.5
+    done
+    killall -9 audioserver android.hardware.audio@2.0-service 2>/dev/null || true
+    # Find capture holders via the kernel's per-substream owner_pid. Do NOT walk /proc/*/fd/* here:
+    # with ~2000 fds and one readlink fork each it takes ~40 s on the station, blowing the shell
+    # timeout after audioserver/audio-hal were already stopped.
+    for st in /proc/asound/card*/pcm*c/sub*/status; do
+        pid=$(sed -n 's/^owner_pid[^0-9]*\([0-9][0-9]*\).*/\1/p' "$st" 2>/dev/null)
+        [ -n "$pid" ] || continue
+        # Match the full argv[0] (comm is truncated to 15 chars) against the exact stock
+        # Yandex voice stack only; never kill arbitrary apps that merely contain "yandex".
+        argv0=$(tr '\0' '\n' < "/proc/$pid/cmdline" 2>/dev/null | head -n 1)
+        name=${argv0##*/}
+        case "$name" in
+            com.yandex.io.sdk|com.yandex.io.sdk:*|quasar|quasar_*|quasar-*)
+                kill -9 "$pid" 2>/dev/null || true
+                ;;
+        esac
+    done
+    sleep 0.5
     start vendor.audio-hal-2-0 2>/dev/null || true
-    sleep 1
-    start audioserver 2>/dev/null || true
     i=0
     while [ $i -lt 12 ]; do
+        h=$(getprop init.svc.vendor.audio-hal-2-0 2>/dev/null | tr -d '\r\n')
+        [ "$h" = "running" ] && break
+        i=$((i+1))
+        sleep 0.5
+    done
+    start audioserver 2>/dev/null || true
+    i=0
+    while [ $i -lt 16 ]; do
         h=$(getprop init.svc.vendor.audio-hal-2-0 2>/dev/null | tr -d '\r\n')
         a=$(getprop init.svc.audioserver 2>/dev/null | tr -d '\r\n')
         [ "$h" = "running" ] && [ "$a" = "running" ] && break
         i=$((i+1))
-        sleep 1
+        sleep 0.5
     done
+    sleep 0.4
     echo "AUDIO_RECOVER_OK:$h:$a"
 fi
 )SH";
-        ShellResult sr = run_shell_with_timeout(cmd, 20, 1024);
+        ShellResult sr = run_shell_with_timeout(cmd, 25, 1024);
         LOGW("Audio", "Android audio service recovery finished (rc=%d, out=%s)",
              sr.exit_code, trim_ws_copy(sr.output).c_str());
+        if (sr.output.find("AUDIO_RECOVER_OK:") == std::string::npos) {
+            // The script may have been killed after stopping the services: never leave audio dead.
+            ShellResult fix = run_shell_with_timeout(
+                "start vendor.audio-hal-2-0 2>/dev/null; start audioserver 2>/dev/null; sleep 1; "
+                "echo \"$(getprop init.svc.vendor.audio-hal-2-0):$(getprop init.svc.audioserver)\"",
+                8, 256);
+            LOGW("Audio", "Audio recovery did not complete; forced service start (%s)",
+                 trim_ws_copy(fix.output).c_str());
+        }
         if (!g_stop.load()) {
             if (!mixer.is_open()) {
                 mixer.init(-1);
@@ -5343,6 +5422,15 @@ fi
                 }
                 return HttpResponse::json("{\"error\":\"missing route\"}", 400);
             }
+            if (req.method == "POST" && req.path == "/api/audio/recover") {
+                recover_android_audio_services();
+                audio.request_capture_reopen(true);
+                json::Value out = json::Value::make_obj();
+                out["ok"] = json::Value::make_bool(true);
+                out["audio"] = audio.get_status_json();
+                out["mixer"] = mixer.get_status_json();
+                return HttpResponse::json(out.dump(-1));
+            }
             if (req.method == "POST" && req.path == "/api/audio/reload_eq") {
                 std::lock_guard<std::mutex> cfg_lock(config_apply_mu);
                 std::lock_guard<std::mutex> vol_lock(vol_apply_mu);
@@ -5922,13 +6010,17 @@ fi
                     android_vol_max.store(std::clamp(m->as_int(15), 1, 200));
                 }
                 bool show_osd = v.get("showOsd") ? v.get("showOsd")->as_bool(true) : true;
+                bool is_bt_phone = false;
+                if (const auto* src = v.get("source"); src && src->is_str() && src->as_str() == "bt_phone") {
+                    is_bt_phone = true;
+                }
                 int applied_pct = 0;
                 bool suppressed = false;
                 bool should_note_user_vol = false;
                 {
                     std::lock_guard<std::mutex> lk(vol_apply_mu);
                     int64_t age_ms = steady_ms_now() - last_daemon_vol_cmd_ms.load();
-                    if (age_ms >= 0 && age_ms < 900) {
+                    if (!is_bt_phone && age_ms >= 0 && age_ms < 900) {
                         suppressed = true;
                     } else {
                         int pct = volume_osd_pct.load();

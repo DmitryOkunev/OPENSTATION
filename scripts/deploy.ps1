@@ -449,7 +449,7 @@ bc=$(getprop sys.boot_completed | tr -d '\r')
     throw "Таймаут ожидания готовности Android (sys.boot_completed=1, system_server, settings, pm) ($TimeoutSec сек)"
 }
 
-Write-Host "=== OpenStation Max v1.6.59 Deploy ===" -ForegroundColor Cyan
+Write-Host "=== OpenStation Max v1.6.60 Deploy ===" -ForegroundColor Cyan
 $pureDirectSsh = ($Transport -eq "ssh") -and (-not [string]::IsNullOrWhiteSpace($SshHost)) -and ($SshHost -notin @("127.0.0.1", "localhost")) -and (-not $DeviceSerial)
 try {
     $AdbPath = Resolve-AdbExecutable -Requested $AdbPath
@@ -831,14 +831,14 @@ if [ ! -f /data/local/openstation/backup/orig_setup.txt ]; then
         echo "user_setup_complete=$(settings get secure user_setup_complete | tr -d '\r')"
     } > /data/local/openstation/backup/orig_setup.txt
 fi
-for hv in hardvol_sy.xml hardvol_ti.xml; do
+for hv in hardvol_sy.xml hardvol_ti.xml device_volume_tables.xml; do
     if [ ! -f "/data/local/openstation/backup/$hv" ] && [ -f "/vendor/etc/$hv" ] && ! grep -q "OPENSTATION_" "/vendor/etc/$hv" 2>/dev/null; then
         cp -f "/vendor/etc/$hv" "/data/local/openstation/backup/$hv" 2>/dev/null || true
         chmod 644 "/data/local/openstation/backup/$hv" 2>/dev/null || true
     fi
 done
 chmod 755 /data/local/openstation /data/local/openstation/backup
-for bf in rc_local.sh hardvol_sy.xml bootanimation.zip.stock bootlogod.stock logo.img.stock device_owner_2.xml device_owner.xml device_policies.xml users_0.xml orig_ime.txt orig_setup.txt; do
+for bf in rc_local.sh hardvol_sy.xml hardvol_ti.xml device_volume_tables.xml bootanimation.zip.stock bootlogod.stock logo.img.stock device_owner_2.xml device_owner.xml device_policies.xml users_0.xml orig_ime.txt orig_setup.txt; do
     if [ -f "/data/local/openstation/backup/$bf" ]; then
         echo "$bf"
     fi
@@ -1035,6 +1035,45 @@ EOF
         mount -o ro,remount /vendor 2>/dev/null || mount -o remount,ro /vendor || true
     fi
 done
+if [ -f "/vendor/etc/device_volume_tables.xml" ] && ! grep -q "OPENSTATION_FLAT_VOLUME_CURVE" "/vendor/etc/device_volume_tables.xml" 2>/dev/null; then
+    mkdir -p /data/local/openstation/backup
+    if ! grep -q "OPENSTATION_" "/vendor/etc/device_volume_tables.xml" 2>/dev/null; then
+        if [ ! -f "/data/local/openstation/backup/device_volume_tables.xml" ] || grep -q "OPENSTATION_" "/data/local/openstation/backup/device_volume_tables.xml" 2>/dev/null; then
+            cp -f "/vendor/etc/device_volume_tables.xml" "/data/local/openstation/backup/device_volume_tables.xml"
+            chmod 644 "/data/local/openstation/backup/device_volume_tables.xml" 2>/dev/null || true
+        fi
+    fi
+    mount -o rw,remount /vendor 2>/dev/null || mount -o remount,rw /vendor
+    cat <<'EOF' > "/vendor/etc/device_volume_tables.xml.tmp"
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- OPENSTATION_FLAT_VOLUME_CURVE: prevent Android AudioFlinger double-attenuation on top of hardware amp curve -->
+<volumes>
+    <reference name="SPEAKER_VOLUME_CURVE_WITH_EQ_HEADROOM">
+        <point>1,0</point>
+        <point>100,0</point>
+    </reference>
+    <reference name="SPEAKER_VOLUME_CURVE_DEFAULT">
+        <point>1,0</point>
+        <point>100,0</point>
+    </reference>
+    <reference name="HEADSET_VOLUME_CURVE_WITH_EQ_HEADROOM">
+        <point>1,0</point>
+        <point>100,0</point>
+    </reference>
+    <reference name="HEADSET_VOLUME_CURVE_DEFAULT">
+        <point>1,0</point>
+        <point>100,0</point>
+    </reference>
+</volumes>
+EOF
+    chown 0:0 "/vendor/etc/device_volume_tables.xml.tmp" 2>/dev/null || true
+    chmod 644 "/vendor/etc/device_volume_tables.xml.tmp"
+    mv -f "/vendor/etc/device_volume_tables.xml.tmp" "/vendor/etc/device_volume_tables.xml"
+    chcon u:object_r:vendor_configs_file:s0 "/vendor/etc/device_volume_tables.xml" 2>/dev/null || true
+    restorecon "/vendor/etc/device_volume_tables.xml" 2>/dev/null || true
+    sync
+    mount -o ro,remount /vendor 2>/dev/null || mount -o remount,ro /vendor || true
+fi
 '@
 
 if ($BootAnimZip -and (Test-Path $BootAnimZip)) {
@@ -1885,7 +1924,7 @@ if (-not $manifestPushed) {
     $genMf = [ordered]@{
         name         = "OpenStation Max"
         device       = "yandexstation_2"
-        version      = "1.6.59"
+        version      = "1.6.60"
         autonomous   = $true
         buildTimeUtc = [DateTime]::UtcNow.ToString("yyyy-MM-ddTHH:mm:ssZ")
         files        = $genFiles
@@ -1988,7 +2027,7 @@ if ($checkText -match 'inet\s+(\d+\.\d+\.\d+\.\d+)/') {
 
 Write-Host ""
 Write-Host "========================================================================" -ForegroundColor Green
-Write-Host "  OpenStation Max v1.6.59 УСПЕШНО ПРОШИТА!" -ForegroundColor Green
+Write-Host "  OpenStation Max v1.6.60 УСПЕШНО ПРОШИТА!" -ForegroundColor Green
 Write-Host "  Веб-пульт и Мастер: http://${stationIp}:8080/#wizard" -ForegroundColor Cyan
 Write-Host "  mDNS в локальной сети: http://station-max.local:8080" -ForegroundColor Cyan
 Write-Host "  Wi-Fi ADB: adb connect ${stationIp}:5555" -ForegroundColor Cyan

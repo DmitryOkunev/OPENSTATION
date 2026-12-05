@@ -41,6 +41,7 @@ public:
     void set_mic_muted(bool muted);
     void set_capture_enabled(bool enabled);
     bool capture_enabled() const { return capture_enabled_.load(); }
+    void request_capture_reopen(bool reset_recovery_backoff = false);
 
     void set_ws_audio_sink(WsAudioCallback cb);
     // Invoked once per playback chunk after start (used for first-sound startup volume ramp).
@@ -119,9 +120,13 @@ private:
     std::atomic<int> active_channels_{0};
     std::atomic<int> active_sample_rate_{0};
     std::atomic<int> hal_recoveries_{0};
+    std::atomic<bool> hal_recovery_exhausted_{false};
+    std::atomic<bool> hal_recovery_gave_up_{false};
+    std::atomic<bool> manual_recovery_requested_{false};
     std::string capture_backend_ = "initializing";
     std::string capture_error_;
     std::string capture_error_detail_;
+    std::string capture_busy_holder_;
     std::string playback_error_;
     std::string playback_error_detail_;
     std::string aaudio_capture_error_;

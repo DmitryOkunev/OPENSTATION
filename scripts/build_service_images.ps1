@@ -1009,6 +1009,34 @@ EOF
         chcon u:object_r:vendor_configs_file:s0 "$MNT/etc/$hv" 2>/dev/null || true
     fi
 done
+if [ -f "$MNT/etc/device_volume_tables.xml" ]; then
+    cat <<'EOF' > "$MNT/etc/device_volume_tables.xml.tmp"
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- OPENSTATION_FLAT_VOLUME_CURVE: prevent Android AudioFlinger double-attenuation on top of hardware amp curve -->
+<volumes>
+    <reference name="SPEAKER_VOLUME_CURVE_WITH_EQ_HEADROOM">
+        <point>1,0</point>
+        <point>100,0</point>
+    </reference>
+    <reference name="SPEAKER_VOLUME_CURVE_DEFAULT">
+        <point>1,0</point>
+        <point>100,0</point>
+    </reference>
+    <reference name="HEADSET_VOLUME_CURVE_WITH_EQ_HEADROOM">
+        <point>1,0</point>
+        <point>100,0</point>
+    </reference>
+    <reference name="HEADSET_VOLUME_CURVE_DEFAULT">
+        <point>1,0</point>
+        <point>100,0</point>
+    </reference>
+</volumes>
+EOF
+    chown 0:0 "$MNT/etc/device_volume_tables.xml.tmp"
+    chmod 644 "$MNT/etc/device_volume_tables.xml.tmp"
+    mv -f "$MNT/etc/device_volume_tables.xml.tmp" "$MNT/etc/device_volume_tables.xml"
+    chcon u:object_r:vendor_configs_file:s0 "$MNT/etc/device_volume_tables.xml" 2>/dev/null || true
+fi
 
 # Установка автономного post-script проверки и авто-ремонта misc (/vendor/bin/post_fix_misc.sh)
 if [ -f "$BUILD/payload/meta/post_fix_misc.sh" ]; then

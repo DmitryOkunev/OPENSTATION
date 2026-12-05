@@ -62,10 +62,40 @@ int main() {
         t += AudioRecoveryTracker::kCooldownMs + 5000;
     }
 
-    // Fourth attempt without healthy reset stays capped.
+    // After kMaxConsecutiveRestarts, fast retries are exhausted and extended cooldown applies.
+    assert(tracker.recovery_exhausted());
+    assert(tracker.active_cooldown_ms() == AudioRecoveryTracker::kExtendedCooldownMs);
     for (int i = 0; i < AudioRecoveryTracker::kFailureThreshold + 2; ++i) {
         assert(!tracker.record_failure(CaptureFailureKind::Busy, true, true, false, true, t + i * 1000));
     }
+
+    // Once extended cooldown expires, one gentle background retry is allowed instead of staying wedged forever.
+    // Failures accumulated during the cooldown already exceed the threshold, so it fires on the first one.
+    t += AudioRecoveryTracker::kExtendedCooldownMs + 5000;
+    assert(tracker.record_failure(CaptureFailureKind::Busy, true, true, false, true, t + 10000));
+    assert(tracker.recovery_attempts == AudioRecoveryTracker::kMaxConsecutiveRestarts + 1);
+
+    // Slow retries are bounded too: after kMaxExtendedRestarts the tracker gives up for good.
+    while (!tracker.recovery_gave_up()) {
+        t += AudioRecoveryTracker::kExtendedCooldownMs + 5000;
+        for (int i = 0; i < AudioRecoveryTracker::kFailureThreshold - 1; ++i) {
+            assert(!tracker.record_failure(CaptureFailureKind::Busy, true, true, false, true, t + i * 1000));
+        }
+        assert(tracker.record_failure(CaptureFailureKind::Busy, true, true, false, true, t + 10000));
+    }
+    assert(tracker.recovery_attempts ==
+           AudioRecoveryTracker::kMaxConsecutiveRestarts + AudioRecoveryTracker::kMaxExtendedRestarts);
+    t += AudioRecoveryTracker::kExtendedCooldownMs * 10;
+    for (int i = 0; i < AudioRecoveryTracker::kFailureThreshold * 3; ++i) {
+        assert(!tracker.record_failure(CaptureFailureKind::Busy, true, true, false, true, t + i * 1000));
+    }
+
+    // Manual recovery / reset_backoff clears exhausted state immediately.
+    tracker.reset_backoff();
+    assert(!tracker.recovery_exhausted());
+    assert(!tracker.recovery_gave_up());
+    assert(tracker.recovery_attempts == 0);
+    assert(tracker.active_cooldown_ms() == AudioRecoveryTracker::kCooldownMs);
 
     // Healthy audio resets both consecutive failures and attempt budget.
     tracker.on_healthy_audio();
@@ -134,6 +164,33 @@ int main() {
         assert(!mon.feed(inspect_capture_chunk(zeros, 320), true));
         assert(!mon.stalled_aaudio());
         assert(!mon.dead_raw_alsa());
+    }
+
+    // Proc ALSA holder inspection helpers
+    {
+        using openstation::format_proc_holder_label;
+        using openstation::is_pcm_capture_dev_path;
+        using openstation::parse_proc_asound_owner_pid;
+        const std::string running_status =
+            "state: RUNNING\n"
+            "owner_pid   : 4123\n"
+            "trigger_time: 12.345\n";
+        assert(parse_proc_asound_owner_pid(running_status) == 4123);
+        assert(parse_proc_asound_owner_pid("closed\n") == -1);
+        assert(parse_proc_asound_owner_pid("owner_pid : 0\n") == -1);
+
+        assert(is_pcm_capture_dev_path("/dev/snd/pcmC0D1c", 0));
+        assert(is_pcm_capture_dev_path("/dev/snd/pcmC0D0c", -1));
+        assert(!is_pcm_capture_dev_path("/dev/snd/pcmC0D1p", 0));
+        assert(!is_pcm_capture_dev_path("/dev/snd/pcmC1D1c", 0));
+        assert(!is_pcm_capture_dev_path("/dev/snd/controlC0", 0));
+
+        const std::string hal_cmdline =
+            std::string("/vendor/bin/hw/android.hardware.audio@2.0-service") + '\0' + "-f";
+        assert(format_proc_holder_label("audio.service", hal_cmdline, 552) ==
+               "android.hardware.audio@2.0-service (pid 552)");
+        assert(format_proc_holder_label("audioserver\n", "", 918) == "audioserver (pid 918)");
+        assert(format_proc_holder_label("", "", 0) == "unknown");
     }
     return 0;
 }

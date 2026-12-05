@@ -7,9 +7,12 @@
 
 #include <aaudio/AAudio.h>
 #include <algorithm>
+#include <cctype>
 #include <cerrno>
 #include <cmath>
+#include <cstdio>
 #include <cstring>
+#include <dirent.h>
 #include <dlfcn.h>
 #include <fcntl.h>
 #include <sound/asound.h>
@@ -40,6 +43,70 @@ bool check_pcm_card_present(std::string* out_cards_summary = nullptr, int* out_c
     if (out_cards_summary) *out_cards_summary = probe.cards_summary;
     if (out_card_idx) *out_card_idx = probe.hw_card_index();
     return hw::hw_pcm_capture_or_playback_node_exists(probe);
+}
+
+std::string find_alsa_capture_holder(int hw_card_index, int64_t self_pid) {
+    auto describe_pid = [](int64_t pid) -> std::string {
+        const std::string base = "/proc/" + std::to_string(pid);
+        return format_proc_holder_label(
+            hw::read_text_bounded((base + "/comm").c_str(), 128),
+            hw::read_text_bounded((base + "/cmdline").c_str(), 512),
+            pid);
+    };
+
+    if (hw_card_index >= 0) {
+        const std::string card_dir = "/proc/asound/card" + std::to_string(hw_card_index);
+        if (DIR* d = ::opendir(card_dir.c_str())) {
+            while (struct dirent* ent = ::readdir(d)) {
+                const char* n = ent->d_name;
+                if (std::strncmp(n, "pcm", 3) != 0) continue;
+                const size_t len = std::strlen(n);
+                if (len < 5 || n[len - 1] != 'c') continue;
+                const std::string sub_path = card_dir + "/" + n + "/sub0/status";
+                const int64_t owner = parse_proc_asound_owner_pid(hw::read_text_bounded(sub_path.c_str(), 1024));
+                if (owner > 0 && owner != self_pid) {
+                    ::closedir(d);
+                    return describe_pid(owner);
+                }
+            }
+            ::closedir(d);
+        }
+    }
+
+    if (DIR* proc = ::opendir("/proc")) {
+        while (struct dirent* pent = ::readdir(proc)) {
+            if (!std::isdigit(static_cast<unsigned char>(pent->d_name[0]))) continue;
+            bool all_digits = true;
+            for (const char* p = pent->d_name; *p; ++p) {
+                if (!std::isdigit(static_cast<unsigned char>(*p))) {
+                    all_digits = false;
+                    break;
+                }
+            }
+            if (!all_digits) continue;
+            const int64_t pid = std::atoll(pent->d_name);
+            if (pid <= 0 || pid == self_pid) continue;
+            const std::string fd_dir = std::string("/proc/") + pent->d_name + "/fd";
+            DIR* fds = ::opendir(fd_dir.c_str());
+            if (!fds) continue;
+            while (struct dirent* fent = ::readdir(fds)) {
+                if (fent->d_name[0] == '.') continue;
+                char target[256] {};
+                const ssize_t r = ::readlink((fd_dir + "/" + fent->d_name).c_str(), target, sizeof(target) - 1);
+                if (r > 0) {
+                    target[r] = '\0';
+                    if (is_pcm_capture_dev_path(target, hw_card_index)) {
+                        ::closedir(fds);
+                        ::closedir(proc);
+                        return describe_pid(pid);
+                    }
+                }
+            }
+            ::closedir(fds);
+        }
+        ::closedir(proc);
+    }
+    return "";
 }
 
 int64_t steady_now_ms() {
@@ -366,6 +433,15 @@ void AudioEngine::set_mic_muted(bool muted) {
 void AudioEngine::set_capture_enabled(bool enabled) {
     bool prev = capture_enabled_.exchange(enabled);
     if (prev != enabled) reopen_capture_.store(true);
+}
+
+void AudioEngine::request_capture_reopen(bool reset_recovery_backoff) {
+    if (reset_recovery_backoff) {
+        manual_recovery_requested_.store(true);
+        hal_recovery_exhausted_.store(false);
+        hal_recovery_gave_up_.store(false);
+    }
+    reopen_capture_.store(true);
 }
 
 void AudioEngine::set_ws_audio_sink(WsAudioCallback cb) {
@@ -932,7 +1008,9 @@ bool AudioEngine::run_alsa_capture_session(int retry_after_seconds, int* out_err
     for (size_t cand_idx = 0; cand_idx < candidates.size(); ++cand_idx) {
         const auto& cand = candidates[cand_idx];
         const bool has_fallback_cand = (cand_idx + 1 < candidates.size());
-        for (const auto& att : attempts) {
+        int busy_grace_tries = 0;
+        for (size_t att_idx = 0; att_idx < sizeof(attempts) / sizeof(attempts[0]); ++att_idx) {
+            const auto& att = attempts[att_idx];
             unsigned int try_per = (att.rate == 48000) ? 1024u : 512u;
             std::string stage_err;
             errno = 0;
@@ -962,6 +1040,19 @@ bool AudioEngine::run_alsa_capture_session(int retry_after_seconds, int* out_err
                 break;
             }
             const int e = errno ? errno : EIO;
+            if ((e == EBUSY || e == EAGAIN) && att_idx == 0 && busy_grace_tries < 2 &&
+                running_.load() && capture_enabled_.load() && !reopen_capture_.load()) {
+                ++busy_grace_tries;
+                std::this_thread::sleep_for(std::chrono::milliseconds(160));
+                errno = 0;
+                cand_fd = open_alsa_pcm(cand.dev_path.c_str(), true, att.rate, att.ch, att.fmt,
+                                        try_per, 4, &try_per, &stage_err);
+                if (cand_fd >= 0) {
+                    --att_idx;
+                    ::close(cand_fd);
+                    continue;
+                }
+            }
             if (first_stage_err.empty() && !stage_err.empty()) {
                 first_stage_err = stage_err;
             }
@@ -990,21 +1081,28 @@ bool AudioEngine::run_alsa_capture_session(int retry_after_seconds, int* out_err
         std::string cards_sum = asound_probe.cards_summary;
         int cur_idx = hw_card;
         const bool card_present = check_pcm_card_present(&cards_sum, &cur_idx);
+        const std::string holder = saw_busy ? find_alsa_capture_holder(cur_idx, static_cast<int64_t>(::getpid())) : "";
         {
             std::lock_guard<std::mutex> lk(stat_mu_);
             capture_backend_ = "alsa_unavailable";
             capture_error_ = capture_error_code(err);
+            capture_busy_holder_ = holder;
             pcm_card_present_ = card_present;
             hw_card_index_ = cur_idx;
             cards_summary_ = cards_sum;
             aaudio_capture_error_ = aaudio_err;
             capture_error_detail_ = first_stage_err;
+            if (!holder.empty()) {
+                if (!capture_error_detail_.empty()) capture_error_detail_ += "; ";
+                capture_error_detail_ += "holder: " + holder;
+            }
             if (!aaudio_err.empty()) {
                 if (!capture_error_detail_.empty()) capture_error_detail_ += "; ";
                 capture_error_detail_ += "aaudio: " + aaudio_err;
             }
         }
-        LOGW("AudioEngine", "Direct ALSA capture unavailable on card %d (%s), retrying", hw_card, first_stage_err.c_str());
+        LOGW("AudioEngine", "Direct ALSA capture unavailable on card %d (%s%s%s), retrying",
+             hw_card, first_stage_err.c_str(), holder.empty() ? "" : ", holder=", holder.c_str());
         std::this_thread::sleep_for(std::chrono::milliseconds(300));
         return false;
     }
@@ -1037,6 +1135,7 @@ bool AudioEngine::run_alsa_capture_session(int retry_after_seconds, int* out_err
         capture_backend_ = backend_tag;
         capture_error_.clear();
         capture_error_detail_.clear();
+        capture_busy_holder_.clear();
         aaudio_capture_error_ = aaudio_err;
         pcm_card_present_ = true;
         hw_card_index_ = hw_card;
@@ -1121,9 +1220,12 @@ void AudioEngine::capture_loop() {
     AudioRecoveryTracker recovery_tracker;
 
     auto trigger_hal_recovery_if_needed = [&](CaptureFailureKind kind) {
-        if (recovery_tracker.record_failure(
-                kind, check_pcm_card_present(), capture_enabled_.load(),
-                mic_muted_.load(), is_android_boot_completed(), steady_now_ms())) {
+        const bool triggered = recovery_tracker.record_failure(
+            kind, check_pcm_card_present(), capture_enabled_.load(),
+            mic_muted_.load(), is_android_boot_completed(), steady_now_ms());
+        hal_recovery_exhausted_.store(recovery_tracker.recovery_exhausted());
+        hal_recovery_gave_up_.store(recovery_tracker.recovery_gave_up());
+        if (triggered) {
             hal_recoveries_.fetch_add(1);
             LOGW("AudioEngine", "Android audio HAL/audioserver wedged on hardware card; triggering clean recovery (#%d)",
                  hal_recoveries_.load());
@@ -1134,6 +1236,11 @@ void AudioEngine::capture_loop() {
     };
 
     while (running_.load()) {
+        if (manual_recovery_requested_.exchange(false)) {
+            recovery_tracker.reset_backoff();
+            hal_recovery_exhausted_.store(false);
+            hal_recovery_gave_up_.store(false);
+        }
         if (reopen_capture_.exchange(false)) {
             prefer_alsa_after_silence = false;
             alsa_pinned_after_vqe_failure = false;
@@ -1163,6 +1270,8 @@ void AudioEngine::capture_loop() {
             const bool alsa_ok = run_alsa_capture_session(0, &alsa_err, last_vqe_silence_err, mode, &alsa_live);
             if (alsa_ok && alsa_live) {
                 recovery_tracker.on_healthy_audio();
+                hal_recovery_exhausted_.store(false);
+                hal_recovery_gave_up_.store(false);
             } else if (!alsa_ok && alsa_err != 0) {
                 trigger_hal_recovery_if_needed(classify_capture_errno(alsa_err));
             }
@@ -1180,6 +1289,8 @@ void AudioEngine::capture_loop() {
             if (alsa_ok && alsa_live) {
                 prev_alsa_was_live = true;
                 recovery_tracker.on_healthy_audio();
+                hal_recovery_exhausted_.store(false);
+                hal_recovery_gave_up_.store(false);
             }
             if (!running_.load() || !capture_enabled_.load() || reopen_capture_.load()) continue;
             if (std::chrono::steady_clock::now() - started >= std::chrono::seconds(kVqeRetrySeconds - 2)) {
@@ -1264,12 +1375,16 @@ void AudioEngine::capture_loop() {
             }
             LOGW("AudioEngine", "Cannot open AAudio capture stream (%s), trying direct ALSA fallback...",
                  last_aaudio_err.c_str());
+            // Give audioserver/AudioFlinger time to close HAL input handles after failed AAudio teardown.
+            std::this_thread::sleep_for(std::chrono::milliseconds(220));
             int alsa_err = 0;
             bool alsa_live = false;
             const bool alsa_ok = run_alsa_capture_session(kVqeRetrySeconds, &alsa_err, last_aaudio_err, mode, &alsa_live);
             if (alsa_ok && alsa_live) {
                 prev_alsa_was_live = true;
                 recovery_tracker.on_healthy_audio();
+                hal_recovery_exhausted_.store(false);
+                hal_recovery_gave_up_.store(false);
             } else if (!alsa_ok) {
                 trigger_hal_recovery_if_needed(classify_capture_errno(alsa_err));
             }
@@ -1324,9 +1439,12 @@ void AudioEngine::capture_loop() {
                     vqe_silence_streak = 0;
                     last_vqe_silence_err.clear();
                     recovery_tracker.on_healthy_audio();
+                    hal_recovery_exhausted_.store(false);
+                    hal_recovery_gave_up_.store(false);
                     std::lock_guard<std::mutex> lk(stat_mu_);
                     capture_error_.clear();
                     capture_error_detail_.clear();
+                    capture_busy_holder_.clear();
                     aaudio_capture_error_.clear();
                     pcm_card_present_ = true;
                 }
@@ -1361,6 +1479,7 @@ void AudioEngine::capture_loop() {
         g_aa.stream_close(stream);
         active_channels_.store(0);
         if (try_alsa_on_silence && running_.load() && capture_enabled_.load() && !reopen_capture_.load()) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(220));
             ++vqe_silence_streak;
             last_vqe_silence_err = stall_reason;
             if (prev_alsa_was_live && vqe_silence_streak >= 2) {
@@ -1461,7 +1580,7 @@ void AudioEngine::play_wake_chime() {
         double env = 1.0;
         if (local < 240) env = local / 240.0;
         else if (local > seg_len - 480) env = std::max(0.0, (seg_len - local) / 480.0);
-        int16_t v = static_cast<int16_t>(std::sin(phase) * env * 5000.0);
+        int16_t v = static_cast<int16_t>(std::sin(phase) * env * 11500.0);
         pcm[i * 2] = v;
         pcm[i * 2 + 1] = v;
     }
@@ -1484,7 +1603,7 @@ void AudioEngine::play_error_chime() {
         double env = 1.0;
         if (local < 240) env = local / 240.0;
         else if (local > seg_len - 560) env = std::max(0.0, (seg_len - local) / 560.0);
-        int16_t v = static_cast<int16_t>(std::sin(phase) * env * 4500.0);
+        int16_t v = static_cast<int16_t>(std::sin(phase) * env * 9500.0);
         pcm[i * 2] = v;
         pcm[i * 2 + 1] = v;
     }
@@ -1557,7 +1676,7 @@ void AudioEngine::play_startup_chime() {
         double sub_f = 48.0 + 17.41 * std::min(1.0, t / 0.85);
         sub_phase += 2.0 * kPi * sub_f / sr;
         double sub_env = (t < 0.08) ? (t / 0.08) : std::exp(-(t - 0.08) * 1.45);
-        double sub_s = std::sin(sub_phase) * sub_env * 3800.0;
+        double sub_s = std::sin(sub_phase) * sub_env * 5200.0;
 
         double l_sum = sub_s;
         double r_sum = sub_s;
@@ -1571,8 +1690,8 @@ void AudioEngine::play_startup_chime() {
                 double s = (std::sin(2.0 * kPi * n.freq * dt) + 0.16 * std::sin(4.0 * kPi * n.freq * dt)) * env * n.amp;
                 double g_l = 0.5 * (1.0 - n.pan * 0.6);
                 double g_r = 0.5 * (1.0 + n.pan * 0.6);
-                l_sum += s * g_l * 1.45;
-                r_sum += s * g_r * 1.45;
+                l_sum += s * g_l * 2.05;
+                r_sum += s * g_r * 2.05;
             }
         }
         l_sum *= master_fade;
@@ -1623,7 +1742,7 @@ void AudioEngine::play_bt_chime(const std::string& kind) {
                 double atk = std::min(1.0, dt / 0.008);
                 double rel = std::min(1.0, (tn.start_s + tn.dur_s - t) / 0.08);
                 double dec = std::exp(-dt * 4.5);
-                sum += std::sin(2.0 * kPi * tn.freq * dt) * atk * rel * dec * tn.amp;
+                sum += std::sin(2.0 * kPi * tn.freq * dt) * atk * rel * dec * (tn.amp * 1.9);
             }
         }
         int16_t v = static_cast<int16_t>(std::clamp(static_cast<int>(std::lround(sum)), -30000, 30000));
@@ -2214,6 +2333,7 @@ json::Value AudioEngine::get_status_json() {
         obj["backend"] = Value::make_str(capture_backend_);
         obj["captureError"] = Value::make_str(capture_error_);
         obj["captureErrorDetail"] = Value::make_str(capture_error_detail_);
+        obj["captureBusyHolder"] = Value::make_str(capture_busy_holder_);
         obj["playbackError"] = Value::make_str(playback_error_);
         obj["playbackErrorDetail"] = Value::make_str(playback_error_detail_);
         obj["aaudioCaptureError"] = Value::make_str(aaudio_capture_error_);
@@ -2227,6 +2347,9 @@ json::Value AudioEngine::get_status_json() {
         }
     }
     obj["halRecoveries"] = Value::make_int(hal_recoveries_.load());
+    obj["halRecoveryExhausted"] = Value::make_bool(hal_recovery_exhausted_.load());
+    obj["halRecoveryGaveUp"] = Value::make_bool(hal_recovery_gave_up_.load());
+    obj["halRecoveryMaxAttempts"] = Value::make_int(AudioRecoveryTracker::kMaxConsecutiveRestarts);
     obj["channelRms"] = std::move(meters);
     return obj;
 }

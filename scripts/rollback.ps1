@@ -258,7 +258,7 @@ if [ -f /data/local/openstation/backup/disabled_apks.list ]; then
     done < /data/local/openstation/backup/disabled_apks.list
 fi
 
-for hv in hardvol_sy.xml hardvol_ti.xml; do
+for hv in hardvol_sy.xml hardvol_ti.xml device_volume_tables.xml; do
     if [ -f "/data/local/openstation/backup/$hv" ]; then
         cp -f "/data/local/openstation/backup/$hv" "/vendor/etc/$hv"
         chown 0:0 "/vendor/etc/$hv" 2>/dev/null || true

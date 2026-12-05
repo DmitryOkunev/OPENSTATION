@@ -336,6 +336,30 @@ echo "aloop_removed=$aloop_removed hw_found=$hw_found"
     return after_probe.has_hw_card();
 }
 
+namespace {
+
+constexpr const char* kDeviceVolumeTablesPath = "/vendor/etc/device_volume_tables.xml";
+
+std::string read_small_vendor_file(const std::string& p) {
+    std::string cur;
+    if (FILE* f = fopen(p.c_str(), "rb")) {
+        char buf[1024];
+        size_t n = 0;
+        while ((n = fread(buf, 1, sizeof(buf), f)) > 0) {
+            cur.append(buf, n);
+            if (cur.size() >= 64 * 1024) break;
+        }
+        fclose(f);
+    }
+    return cur;
+}
+
+} // namespace
+
+bool android_flat_volume_curve_active() {
+    return is_openstation_flat_volume_tables(read_small_vendor_file(kDeviceVolumeTablesPath));
+}
+
 bool ensure_hardvol_passthrough_active(AlsaMixer& mixer) {
     const std::string fam = mixer.codec_family();
     long chk = 0;
@@ -349,140 +373,141 @@ bool ensure_hardvol_passthrough_active(AlsaMixer& mixer) {
 
     const char* xml_name = is_ti ? "hardvol_ti.xml" : "hardvol_sy.xml";
     const std::string xml_path = std::string("/vendor/etc/") + xml_name;
-    std::string cur;
-    if (FILE* f = fopen(xml_path.c_str(), "rb")) {
-        char buf[1024];
-        size_t n = 0;
-        while ((n = fread(buf, 1, sizeof(buf), f)) > 0) {
-            cur.append(buf, n);
-            if (cur.size() >= 64 * 1024) break;
-        }
-        fclose(f);
-    } else {
+    std::string cur = read_small_vendor_file(xml_path);
+    if (cur.empty()) {
+        return false;
+    }
+    const bool need_hardvol = (cur.find("OPENSTATION_PASSTHROUGH") == std::string::npos);
+
+    std::string cur_vol_tables = read_small_vendor_file(kDeviceVolumeTablesPath);
+    const bool need_flat_vol = !cur_vol_tables.empty() && !is_openstation_flat_volume_tables(cur_vol_tables);
+
+    if (!need_hardvol && !need_flat_vol) {
         return false;
     }
 
-    if (cur.find("OPENSTATION_PASSTHROUGH") != std::string::npos) {
-        return false;
-    }
-
-    LOGI("Audio", "Migrating %s to OPENSTATION_PASSTHROUGH so audio-hal never overwrites %s curve...",
-         xml_path.c_str(), is_ti ? "TAS5825M" : "SY6045S");
-    const std::string cmd = std::string("XML_NAME=\"") + xml_name + "\"\n" + R"SH(
+    LOGI("Audio", "Migrating audio XML policies (hardvol=%d -> %s, flat_vol=%d) so audio-hal/AudioFlinger never attenuate %s curve...",
+         need_hardvol ? 1 : 0, xml_path.c_str(), need_flat_vol ? 1 : 0, is_ti ? "TAS5825M" : "SY6045S");
+    const std::string cmd = std::string("XML_NAME=\"") + xml_name + "\" NEED_HARDVOL=" +
+                            (need_hardvol ? "1" : "0") + " NEED_FLAT_VOL=" +
+                            (need_flat_vol ? "1" : "0") + "\n" + R"SH(
 XML_PATH="/vendor/etc/$XML_NAME"
 BACKUP_PATH="/data/local/openstation/backup/$XML_NAME"
 PASS_TMP="/data/local/openstation/hardvol_passthrough.xml"
+VOL_PATH="/vendor/etc/device_volume_tables.xml"
+VOL_BACKUP="/data/local/openstation/backup/device_volume_tables.xml"
+VOL_TMP="/data/local/openstation/device_volume_tables_flat.xml"
 mkdir -p /data/local/openstation/backup
-if [ -f "$XML_PATH" ] && ! grep -q "OPENSTATION_" "$XML_PATH" 2>/dev/null; then
-    if [ ! -f "$BACKUP_PATH" ] || grep -q "OPENSTATION_" "$BACKUP_PATH" 2>/dev/null; then
-        cp -f "$XML_PATH" "$BACKUP_PATH" 2>/dev/null || true
-        chmod 644 "$BACKUP_PATH" 2>/dev/null || true
+if [ "$NEED_HARDVOL" -eq 1 ]; then
+    if [ -f "$XML_PATH" ] && ! grep -q "OPENSTATION_" "$XML_PATH" 2>/dev/null; then
+        if [ ! -f "$BACKUP_PATH" ] || grep -q "OPENSTATION_" "$BACKUP_PATH" 2>/dev/null; then
+            cp -f "$XML_PATH" "$BACKUP_PATH" 2>/dev/null || true
+            chmod 644 "$BACKUP_PATH" 2>/dev/null || true
+        fi
     fi
-fi
-cat <<'EOF' > "$PASS_TMP"
+    cat <<'EOF' > "$PASS_TMP"
 <?xml version="1.0" encoding="UTF-8"?>
 <!-- OPENSTATION_PASSTHROUGH: OpenStation Max daemon drives SY6045S/TAS5825M/ES8156 curve + trims -->
 <hardvol>
 </hardvol>
 EOF
-chmod 644 "$PASS_TMP" 2>/dev/null || true
+    chmod 644 "$PASS_TMP" 2>/dev/null || true
+fi
+if [ "$NEED_FLAT_VOL" -eq 1 ]; then
+    if [ -f "$VOL_PATH" ] && ! grep -q "OPENSTATION_" "$VOL_PATH" 2>/dev/null; then
+        if [ ! -f "$VOL_BACKUP" ] || grep -q "OPENSTATION_" "$VOL_BACKUP" 2>/dev/null; then
+            cp -f "$VOL_PATH" "$VOL_BACKUP" 2>/dev/null || true
+            chmod 644 "$VOL_BACKUP" 2>/dev/null || true
+        fi
+    fi
+    cat <<'EOF' > "$VOL_TMP"
+)SH" + openstation_flat_volume_tables_xml() + R"SH(EOF
+    chmod 644 "$VOL_TMP" 2>/dev/null || true
+fi
 
 applied=0
 if mount -o rw,remount /vendor 2>/dev/null || mount -o remount,rw /vendor 2>/dev/null; then
-    if cp -f "$PASS_TMP" "${XML_PATH}.tmp" 2>/dev/null; then
+    if [ "$NEED_HARDVOL" -eq 1 ] && cp -f "$PASS_TMP" "${XML_PATH}.tmp" 2>/dev/null; then
         chown 0:0 "${XML_PATH}.tmp" 2>/dev/null || true
         chmod 644 "${XML_PATH}.tmp" 2>/dev/null || true
         mv -f "${XML_PATH}.tmp" "$XML_PATH" 2>/dev/null || true
         chcon u:object_r:vendor_configs_file:s0 "$XML_PATH" 2>/dev/null || true
         restorecon "$XML_PATH" 2>/dev/null || true
-        sync
     fi
+    if [ "$NEED_FLAT_VOL" -eq 1 ] && cp -f "$VOL_TMP" "${VOL_PATH}.tmp" 2>/dev/null; then
+        chown 0:0 "${VOL_PATH}.tmp" 2>/dev/null || true
+        chmod 644 "${VOL_PATH}.tmp" 2>/dev/null || true
+        mv -f "${VOL_PATH}.tmp" "$VOL_PATH" 2>/dev/null || true
+        chcon u:object_r:vendor_configs_file:s0 "$VOL_PATH" 2>/dev/null || true
+        restorecon "$VOL_PATH" 2>/dev/null || true
+    fi
+    sync
     mount -o ro,remount /vendor 2>/dev/null || mount -o remount,ro /vendor 2>/dev/null || true
-    grep -q "OPENSTATION_PASSTHROUGH" "$XML_PATH" 2>/dev/null && applied=1
 fi
 
-if [ "$applied" -eq 0 ]; then
+hv_done=0; fv_done=0; hv_bind=0
+if [ "$NEED_HARDVOL" -eq 1 ] && grep -q "OPENSTATION_PASSTHROUGH" "$XML_PATH" 2>/dev/null; then hv_done=1; fi
+if [ "$NEED_FLAT_VOL" -eq 1 ] && grep -q "OPENSTATION_FLAT_VOLUME_CURVE" "$VOL_PATH" 2>/dev/null; then fv_done=1; fi
+if [ "$NEED_HARDVOL" -eq 1 ] && [ "$hv_done" -eq 0 ]; then
     mount -o bind "$PASS_TMP" "$XML_PATH" 2>/dev/null || true
-    grep -q "OPENSTATION_PASSTHROUGH" "$XML_PATH" 2>/dev/null && applied=2
+    if grep -q "OPENSTATION_PASSTHROUGH" "$XML_PATH" 2>/dev/null; then hv_done=1; hv_bind=1; fi
+fi
+# The flat volume curve is deliberately never bind-mounted: a bind mount does not survive reboot,
+# so a read-only /vendor would force an audioserver restart on every boot. Without it the daemon
+# keeps the SY6045S AudioFlinger compensation (see sy6045s_channel_reg_for_volume_tables).
+if [ "$hv_done" -eq 1 ] || [ "$fv_done" -eq 1 ]; then
+    applied=1
 fi
 
 if [ "$applied" -ne 0 ]; then
     h_st=$(getprop init.svc.vendor.audio-hal-2-0 2>/dev/null | tr -d '\r\n')
     a_st=$(getprop init.svc.audioserver 2>/dev/null | tr -d '\r\n')
     if [ -n "$h_st" ] || [ -n "$a_st" ]; then
-        stop vendor.audio-hal-2-0 2>/dev/null || true
         stop audioserver 2>/dev/null || true
-        sleep 1
+        stop vendor.audio-hal-2-0 2>/dev/null || true
+        w=0
+        while [ $w -lt 4 ]; do
+            [ -z "$(pidof audioserver android.hardware.audio@2.0-service 2>/dev/null)" ] && break
+            w=$((w+1))
+            sleep 0.5
+        done
+        killall -9 audioserver android.hardware.audio@2.0-service 2>/dev/null || true
+        sleep 0.5
         start vendor.audio-hal-2-0 2>/dev/null || true
+        i=0
+        while [ $i -lt 12 ]; do
+            h=$(getprop init.svc.vendor.audio-hal-2-0 2>/dev/null | tr -d '\r\n')
+            [ "$h" = "running" ] && break
+            i=$((i+1))
+            sleep 0.5
+        done
         start audioserver 2>/dev/null || true
         i=0
-        while [ $i -lt 15 ]; do
+        while [ $i -lt 16 ]; do
             h=$(getprop init.svc.vendor.audio-hal-2-0 2>/dev/null | tr -d '\r\n')
             a=$(getprop init.svc.audioserver 2>/dev/null | tr -d '\r\n')
             [ "$h" = "running" ] && [ "$a" = "running" ] && break
             i=$((i+1))
-            sleep 1
+            sleep 0.5
         done
     fi
-    echo "PASSTHROUGH_OK:$applied"
+    echo "PASSTHROUGH_OK:hv=$hv_done,hv_bind=$hv_bind,flat_vol=$fv_done"
 else
     echo "PASSTHROUGH_FAIL"
 fi
 )SH";
     ShellResult sr = run_shell_with_timeout(cmd, 25, 2048);
     if (sr.output.find("PASSTHROUGH_OK:") != std::string::npos) {
-        LOGI("Audio", "hardvol passthrough active (%s)", sr.output.c_str());
+        LOGI("Audio", "Audio XML policy migration applied (%s)", sr.output.c_str());
         return true;
     }
-    LOGW("Audio", "hardvol passthrough migration failed (rc=%d, out=%s)", sr.exit_code, sr.output.c_str());
+    LOGW("Audio", "Audio XML policy migration failed (rc=%d, out=%s)", sr.exit_code, sr.output.c_str());
     return false;
 }
 
-int interpolate_piecewise(int pct, const int pts[][2], size_t n) {
-    if (pct <= pts[0][0]) return pts[0][1];
-    if (pct >= pts[n - 1][0]) return pts[n - 1][1];
-    for (size_t i = 0; i + 1 < n; ++i) {
-        int x0 = pts[i][0], y0 = pts[i][1];
-        int x1 = pts[i + 1][0], y1 = pts[i + 1][1];
-        if (pct >= x0 && pct <= x1) {
-            int dx = x1 - x0;
-            if (dx <= 0) return y1;
-            double t = static_cast<double>(pct - x0) / static_cast<double>(dx);
-            return static_cast<int>(std::lround(y0 + t * (y1 - y0)));
-        }
-    }
-    return pts[n - 1][1];
-}
-
-int curve_base_speaker_reg(int pct) {
-    static constexpr int kCurve[][2] = {
-        {0, 3}, {1, 112}, {2, 118}, {5, 131}, {10, 146},
-        {20, 166}, {35, 188}, {50, 208}, {70, 229}, {85, 243}, {100, 255}
-    };
-    return interpolate_piecewise(std::clamp(pct, 0, 100), kCurve, sizeof(kCurve) / sizeof(kCurve[0]));
-}
-
-int curve_base_headphone_reg(int pct) {
-    static constexpr int kCurve[][2] = {
-        {0, 0}, {1, 60}, {5, 78}, {10, 94}, {20, 112},
-        {35, 132}, {50, 150}, {70, 170}, {85, 182}, {100, 193}
-    };
-    return interpolate_piecewise(std::clamp(pct, 0, 100), kCurve, sizeof(kCurve) / sizeof(kCurve[0]));
-}
-
 void compute_amp_curve(int pct, const AudioConfig& acfg, int& out_woo, int& out_twe, int& out_hp) {
-    int p = std::clamp(pct, 0, 100);
-    if (p <= 0) {
-        out_woo = 3;
-        out_twe = 3;
-        out_hp = 0;
-        return;
-    }
-    int base_spk = curve_base_speaker_reg(p);
-    int base_hp = curve_base_headphone_reg(p);
-    out_woo = std::clamp(base_spk + std::clamp(acfg.woofer_trim, -40, 40), 3, 255);
-    out_twe = std::clamp(base_spk + std::clamp(acfg.tweeters_trim, -40, 40), 3, 255);
-    out_hp = std::clamp(base_hp + std::clamp(acfg.headphone_trim, -40, 40), 1, 255);
+    compute_amp_curve_regs(pct, acfg.woofer_trim, acfg.tweeters_trim, acfg.headphone_trim,
+                           out_woo, out_twe, out_hp);
 }
 
 bool read_android_setting_from_xml(const std::string& xml, const std::string& key, int& out_val) {
