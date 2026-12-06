@@ -28,6 +28,7 @@
 #include "ota/ota_manager.hpp"
 #include "plugins/dsp_plugin.hpp"
 #include "plugins/volume_curve_plugin.hpp"
+#include "system/startup_volume_policy.hpp"
 #include "plugins/plugin_manager.hpp"
 #include "system/apps_catalog_policy.hpp"
 #include "system/station_helpers.hpp"
@@ -69,7 +70,7 @@
 
 namespace {
 
-constexpr const char* kFirmwareVersion = "1.6.67";
+constexpr const char* kFirmwareVersion = "1.6.68";
 constexpr const char* kPostOtaWizardPath = "/data/local/openstation/post_ota_wizard.ver";
 constexpr const char* kLastBootedFwPath = "/data/local/openstation/.last_booted_fw_ver";
 constexpr const char* kVolumeTargetPath = "/data/local/openstation/volume_target";
@@ -444,6 +445,8 @@ int main(int argc, char** argv) {
     // last user volume (target) on the first sound. The target is persisted because
     // Android's own volume is overwritten by the startup value.
     std::atomic<int> startup_volume_target{-1};
+    // Loudest volume allowed while the station comes up (audio.startup_max_volume on power-on, else 100).
+    std::atomic<int> startup_max_pct{100};
     std::atomic<bool> startup_ramp_pending{false};
     std::atomic<bool> startup_ramp_cancel{false};
     std::mutex startup_ramp_mu;
@@ -1275,7 +1278,7 @@ int main(int argc, char** argv) {
     // remembered target on the first sound (TTS, chime or launcher playback).
     auto maybe_start_startup_ramp = [&]() {
         if (!startup_ramp_pending.exchange(false)) return;
-        const int target = startup_volume_target.load();
+        const int target = openstation::startup_boot_target(startup_volume_target.load(), startup_max_pct.load());
         const int from = volume_osd_pct.load();
         if (target <= from) return;
         std::lock_guard<std::mutex> rlk(startup_ramp_mu);
@@ -1303,12 +1306,25 @@ int main(int argc, char** argv) {
     startup_ramp_trigger = maybe_start_startup_ramp;
     audio.set_first_sound_cb(maybe_start_startup_ramp);
     {
-        const int target = startup_volume_target.load();
+        double uptime_s = -1.0;
+        if (FILE* uf = fopen("/proc/uptime", "r")) {
+            if (fscanf(uf, "%lf", &uptime_s) != 1) uptime_s = -1.0;
+            fclose(uf);
+        }
+        const bool cold_boot = openstation::is_cold_boot(uptime_s);
+        startup_max_pct.store(openstation::startup_cap_pct(cold_boot, cfg.audio.startup_max_volume));
+        const int last = startup_volume_target.load();
+        const int target = openstation::startup_boot_target(last, startup_max_pct.load());
         const int start = std::clamp(cfg.audio.startup_volume, 0, 100);
         if (start < target) {
             startup_ramp_pending.store(true);
             set_android_volume_pct(start, false, nullptr, nullptr, nullptr, /*from_ramp=*/true);
-            LOGI("Audio", "Startup volume %d%%, will ramp to %d%% on first sound", start, target);
+            LOGI("Audio", "Startup volume %d%%, will ramp to %d%% on first sound (last %d%%, power-on cap %d%%, uptime %.0fs)",
+                 start, target, last, startup_max_pct.load(), uptime_s);
+        } else if (target != volume_osd_pct.load()) {
+            // No ramp needed: still pin the volume explicitly so Android's restored value is not kept.
+            set_android_volume_pct(target, false, nullptr, nullptr, nullptr, /*from_ramp=*/true);
+            LOGI("Audio", "Startup volume %d%% (last %d%%, power-on cap %d%%)", target, last, startup_max_pct.load());
         }
     }
 
@@ -2091,7 +2107,7 @@ int main(int argc, char** argv) {
             probe_android_stream_music(route_snap, inputs.headphone_plugged(), probe_pct, probe_max);
             // While a startup ramp is pending the daemon must stay at the startup
             // volume; the probed value is already preserved in startup_volume_target.
-            if (!startup_ramp_pending.load()) volume_osd_pct.store(probe_pct);
+            if (!startup_ramp_pending.load()) volume_osd_pct.store(std::min(probe_pct, startup_max_pct.load()));
             android_vol_max.store(probe_max);
         }
         reapply_current_volume_and_route(true, true);
@@ -6058,6 +6074,7 @@ fi
                 int applied_pct = 0;
                 bool suppressed = false;
                 bool should_note_user_vol = false;
+                int resync_android_pct = -1;
                 {
                     std::lock_guard<std::mutex> lk(vol_apply_mu);
                     int64_t age_ms = steady_ms_now() - last_daemon_vol_cmd_ms.load();
@@ -6070,9 +6087,20 @@ fi
                             // Keep startup volume before the first sound; background Android sync must not bypass it.
                             pct = volume_osd_pct.load();
                         } else if (const auto* p = v.get("percent"); p && p->is_num()) {
-                            pct = std::clamp(p->as_int(pct), 0, 100);
-                            volume_osd_pct.store(pct);
-                            if (!first_sync || show_osd) should_note_user_vol = true;
+                            const int android_pct = std::clamp(p->as_int(pct), 0, 100);
+                            if (openstation::reject_android_boot_volume(first_sync, show_osd, android_pct,
+                                                                        startup_max_pct.load())) {
+                                // Power-on: Android restored a louder stream volume than the station may
+                                // start at. Keep the daemon's volume and push it back to Android.
+                                pct = volume_osd_pct.load();
+                                resync_android_pct = pct;
+                                LOGI("Audio", "Ignoring Android's restored %d%% at power-on (cap %d%%); keeping %d%%",
+                                     android_pct, startup_max_pct.load(), pct);
+                            } else {
+                                pct = android_pct;
+                                volume_osd_pct.store(pct);
+                                if (!first_sync || show_osd) should_note_user_vol = true;
+                            }
                         }
                         apply_curve_unlocked(pct, first_sync, true, false);
                         reconcile_unlocked();
@@ -6081,6 +6109,9 @@ fi
                 }
                 if (suppressed) {
                     return HttpResponse::json("{\"ok\":true,\"suppressed\":true}");
+                }
+                if (resync_android_pct >= 0) {
+                    set_android_volume_pct(resync_android_pct, false, nullptr, nullptr, nullptr, /*from_ramp=*/true);
                 }
                 if (should_note_user_vol) {
                     note_user_volume(applied_pct, false);

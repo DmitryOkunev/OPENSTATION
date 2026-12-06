@@ -245,7 +245,8 @@
         eqBands: currentEqBands,
         micSensitivity: parseInt($("micSensitivity")?.value || "85", 10),
         captureMode: $("captureMode")?.value || "aaudio",
-        startupVolume: Math.max(0, Math.min(100, parseInt($("startupVolume")?.value ?? "2", 10) || 0))
+        startupVolume: Math.max(0, Math.min(100, parseInt($("startupVolume")?.value ?? "2", 10) || 0)),
+        startupMaxVolume: Math.max(1, Math.min(100, parseInt($("startupMaxVolume")?.value ?? "30", 10) || 30))
       };
     }
 
@@ -1160,6 +1161,7 @@
       }
       if ($("captureMode")) $("captureMode").value = cfg.audio?.captureMode || "aaudio";
       if ($("startupVolume")) $("startupVolume").value = cfg.audio?.startupVolume ?? 2;
+      if ($("startupMaxVolume")) $("startupMaxVolume").value = cfg.audio?.startupMaxVolume ?? 30;
       if (Array.isArray(cfg.audio?.eqBands) && cfg.audio.eqBands.length >= 10) {
         currentEqBands = cfg.audio.eqBands.slice(0, 10);
         updateEqSliders();
@@ -1286,7 +1288,7 @@
   function sectionForControlId(id) {
     if (id.startsWith("ring")) return "ledRing";
     if (id.startsWith("scr") || id === "clockStyle" || id === "visualizerStyle" || id === "autoMusicVisualizer") return "ledScreen";
-    if (id === "eqPreset" || id === "bassBoost" || id === "micSensitivity" || id === "captureMode" || id === "startupVolume") return "audio";
+    if (id === "eqPreset" || id === "bassBoost" || id === "micSensitivity" || id === "captureMode" || id === "startupVolume" || id === "startupMaxVolume") return "audio";
     if (id === "locCity") return "location";
     if (id.startsWith("act") || id.startsWith("remote") || id.startsWith("rotary")) return "input";
     if (id.startsWith("ast")) return "assistant";
@@ -1632,7 +1634,7 @@
   [
     "ringColor", "ringSecColor", "ringAutoBrightness",
     "scrMode", "scrText", "scrColor", "scrAutoBri", "clockStyle", "visualizerStyle", "autoMusicVisualizer",
-    "eqPreset", "captureMode", "startupVolume", "actShort", "actLong", "remoteShort", "remoteLong", "remoteDouble",
+    "eqPreset", "captureMode", "startupVolume", "startupMaxVolume", "actShort", "actLong", "remoteShort", "remoteLong", "remoteDouble",
     "remoteLeftLong", "remoteRightLong", "remoteBackLong", "remotePlayDouble",
     "rotaryInvert", "rotaryStep", "locCity",
     "wyoEn", "wyoAlways", "astEnabled", "astMode", "astVoice", "astModel",

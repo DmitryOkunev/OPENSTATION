@@ -1153,9 +1153,16 @@ void FramebufferHw::render_screen(double t_sec, const LedScreenConfig& cfg) {
     } else if ((scr_has_override || music_vis_active) && bl < std::max(1, max_bl / 3)) {
         bl = std::max(1, max_bl / 3);
     }
-    if (last_fb5_bl_ < 0 || std::abs(bl - last_fb5_bl_) >= 2 || ((bl == 0) != (last_fb5_bl_ == 0))) {
-        write_backlight(fb5_.bl_path, bl, max_bl);
-        last_fb5_bl_ = bl;
+    // Ease the backlight instead of jumping: notifications raising the floor, auto-brightness steps
+    // (lux is polled every 2 s) and sleep fades all glide. A freshly (re)opened screen snaps.
+    if (last_fb5_bl_ < 0) scr_bl_smooth_ = -1.0f;
+    scr_bl_target_ = bl;
+    scr_bl_smooth_ = smooth_backlight_step(scr_bl_smooth_, static_cast<float>(bl), static_cast<float>(dt_sec));
+    int bl_out = std::clamp(static_cast<int>(std::lround(scr_bl_smooth_)), 0, max_bl);
+    if (bl > 0 && bl_out < 1) bl_out = 1;
+    if (last_fb5_bl_ < 0 || bl_out != last_fb5_bl_) {
+        write_backlight(fb5_.bl_path, bl_out, max_bl);
+        last_fb5_bl_ = bl_out;
     }
 
     uint32_t W = fb5_.xres;
@@ -1202,12 +1209,25 @@ void FramebufferHw::render_screen(double t_sec, const LedScreenConfig& cfg) {
         scene_key = "mode:" + cfg.mode;
     }
 
+    if (scene_key.rfind("clock:", 0) != 0) {
+        clock_last_minute_key_ = -1;  // re-entering the clock shows the current time, no stale flip
+        clock_flip_from_.clear();
+    }
+    auto is_face_scene = [&](const std::string& k) {
+        return k.rfind("voice:", 0) == 0 || (k == "face" && cfg.mode == "face");
+    };
     if (scene_key != last_scene_key_) {
-        if (!last_scene_key_.empty()) {
+        if (!last_scene_key_.empty() && is_face_scene(scene_key) && is_face_scene(last_scene_key_)) {
+            // Idle face <-> listening/thinking/speaking: the face rig itself morphs continuously, a
+            // cross-fade against a frozen snapshot would only add a ghost of the old eyes.
+            scr_prev_frame_ = scr_curr_frame_;
+            scene_trans_start_ = now;
+            scene_trans_dur_sec_ = 0.0;
+        } else if (!last_scene_key_.empty()) {
             scr_prev_frame_ = scr_curr_frame_;
             scene_trans_start_ = now;
             if (scene_key == "osd" || last_scene_key_ == "osd") {
-                scene_trans_dur_sec_ = 0.14;
+                scene_trans_dur_sec_ = 0.18;
             } else if (scene_key.rfind("voice:", 0) == 0 || last_scene_key_.rfind("voice:", 0) == 0 ||
                        scene_key == "face" || last_scene_key_ == "face") {
                 scene_trans_dur_sec_ = 0.28;
@@ -1288,7 +1308,7 @@ void FramebufferHw::render_screen(double t_sec, const LedScreenConfig& cfg) {
 
     auto draw_text_subpixel = [&](const std::string& txt, double start_x, int start_y, Rgb c, bool edge_fade) {
         auto cps = utf8_to_codepoints(txt);
-        double cursor = start_x;
+        double cursor = crisp_subpixel_x(start_x);
         for (uint32_t cp : cps) {
             const uint8_t* cols = lookup_glyph(cp);
             for (int cx = 0; cx < 5; ++cx) {
@@ -2382,6 +2402,14 @@ void FramebufferHw::render_screen(double t_sec, const LedScreenConfig& cfg) {
         int s = std::clamp(tm_now.tm_sec, 0, 59);
         float colon_k = 0.30f + 0.70f * (0.5f + 0.5f * std::cos(static_cast<float>(subsec * kPi * 2.0)));
         const std::string& cs = cfg.clock_style;
+        // Minute flip: remember the last clock frame; when h:m changes, the new digits roll in.
+        const int minute_key = h * 60 + m;
+        if (clock_last_minute_key_ >= 0 && minute_key != clock_last_minute_key_ &&
+            clock_prev_target_.size() == npix) {
+            clock_flip_from_ = clock_prev_target_;
+            clock_flip_start_t_ = t_sec;
+        }
+        clock_last_minute_key_ = minute_key;
 
         if (cs == "bold" || cs == "yandex1" || cs == "yandex2" || cs == "yandex3") {
             // Glyphs transcribed from the clock GIF fonts in stock firmware 5000000921.
@@ -2578,13 +2606,29 @@ void FramebufferHw::render_screen(double t_sec, const LedScreenConfig& cfg) {
             int sx = static_cast<int>(W) > txt_w ? static_cast<int>((W - txt_w) / 2) : 0;
             draw_text_col(tbuf, sx, top_y, col);
         }
+        // Pixels that differ between the old and new minute roll in row by row (top -> bottom).
+        if (clock_flip_from_.size() == npix && t_sec - clock_flip_start_t_ < kClockFlipTotalSec) {
+            const double since = t_sec - clock_flip_start_t_;
+            for (uint32_t y = 0; y < H; ++y) {
+                const float k = clock_flip_progress(since, static_cast<int>(y), static_cast<int>(H));
+                for (uint32_t x = 0; x < W; ++x) {
+                    const size_t idx = static_cast<size_t>(y) * W + x;
+                    const FloatRgb& a = clock_flip_from_[idx];
+                    FloatRgb& b = target[idx];
+                    b.r = perceptual_mix(a.r, b.r, k);
+                    b.g = perceptual_mix(a.g, b.g, k);
+                    b.b = perceptual_mix(a.b, b.b, k);
+                }
+            }
+        }
+        clock_prev_target_ = target;
     } else if (cfg.mode == "face") {
         render_face_scene(0);
     } else if (cfg.mode == "text") {
         int txt_w = measure_text_pixel_width(cfg.text);
         if (txt_w <= static_cast<int>(W)) {
             scroll_px_f_ = 0.0;
-            draw_text_subpixel(cfg.text, static_cast<double>(W - txt_w) * 0.5, top_y, col, false);
+            draw_text_subpixel(cfg.text, std::floor(static_cast<double>(W - txt_w) * 0.5), top_y, col, false);
         } else {
             double px_per_sec = 5.0 + (cfg.scroll_speed / 100.0) * 28.0;
             double span = static_cast<double>(txt_w + static_cast<int>(W));
@@ -2655,11 +2699,12 @@ void FramebufferHw::render_screen(double t_sec, const LedScreenConfig& cfg) {
     for (uint32_t y = 0; y < H; ++y) {
         for (uint32_t x = 0; x < W; ++x) {
             size_t idx = static_cast<size_t>(y) * W + x;
-            FloatRgb blended{
-                scr_prev_frame_[idx].r * inv_alpha + target[idx].r * alpha,
-                scr_prev_frame_[idx].g * inv_alpha + target[idx].g * alpha,
-                scr_prev_frame_[idx].b * inv_alpha + target[idx].b * alpha
-            };
+            FloatRgb blended = target[idx];
+            if (inv_alpha > 0.0f) {
+                blended.r = perceptual_mix(scr_prev_frame_[idx].r, target[idx].r, alpha);
+                blended.g = perceptual_mix(scr_prev_frame_[idx].g, target[idx].g, alpha);
+                blended.b = perceptual_mix(scr_prev_frame_[idx].b, target[idx].b, alpha);
+            }
             scr_curr_frame_[idx] = blended;
             uint8_t r = static_cast<uint8_t>(std::clamp(static_cast<int>(std::lround(blended.r)), 0, 255));
             uint8_t g = static_cast<uint8_t>(std::clamp(static_cast<int>(std::lround(blended.g)), 0, 255));
@@ -2678,6 +2723,7 @@ void FramebufferHw::worker_loop() {
     auto last_fb5_probe_tp = clock::now() - std::chrono::seconds(5);
     auto last_fb5_health_tp = clock::now();
     auto last_fb5_refresh_tp = clock::now();
+    auto next_frame_tp = clock::now();
 
     while (running_.load()) {
         auto now = clock::now();
@@ -2791,23 +2837,31 @@ void FramebufferHw::worker_loop() {
                                     trans_active || weather_active || music_active || ota_active_;
             bool ring_static = (rcfg.mode == "off" || rcfg.mode == "solid");
             bool scr_has = fb5_present_.load();
-            bool clock_smooth = (scfg.mode == "clock" &&
-                                 (scfg.clock_style == "neon" || scfg.clock_style == "seconds" ||
-                                  scfg.clock_style == "binary" || scfg.clock_style == "minimal" ||
-                                  scfg.clock_style == "retro"));
+            // Every style with a breathing colon / moving element renders at full rate so the pulse is
+            // smooth; only the plain "classic" text clock (hard 1 Hz colon blink) idles at 10 fps.
+            bool clock_smooth = (scfg.mode == "clock" && scfg.clock_style != "classic");
             bool continuous_anim = (scfg.mode == "face" || scfg.mode == "snake" ||
                                     scfg.mode == "text" || scfg.mode == "spectrum");
             bool scr_static = (!scr_has || scfg.mode == "off" || (scfg.mode == "clock" && !clock_smooth));
+            const bool bl_ramping = scr_has && scr_bl_target_ >= 0 &&
+                                    std::fabs(scr_bl_smooth_ - static_cast<float>(scr_bl_target_)) > 0.5f;
+            const bool clock_flipping = (scfg.mode == "clock") && (t_sec - clock_flip_start_t_ < kClockFlipTotalSec + 0.05);
             bool active_scr_motion = music_active || trans_active || weather_active || startup_active_lk ||
                                      bt_active_lk || task_active_lk || ota_active_ || continuous_anim ||
                                      clock_smooth || (voice_state_ != VoiceVisualState::Idle) ||
-                                     (now < scr_text_until_) || (now < osd_until_);
-            int sleep_ms = active_scr_motion ? 25 : 55;
-            if (!transient_active && ring_static && scr_static) {
+                                     (now < scr_text_until_) || (now < osd_until_) || bl_ramping || clock_flipping;
+            int sleep_ms = active_scr_motion ? 20 : 55;
+            if (!transient_active && ring_static && scr_static && !bl_ramping && !clock_flipping) {
                 sleep_ms = (scr_has && scfg.mode == "clock") ? 100 : 500;
             }
+            // Fixed cadence: frames are paced from deadlines, not "render time + sleep", so motion
+            // does not stutter when one frame takes longer. Resync after stalls or wake-ups.
+            const auto period = std::chrono::milliseconds(sleep_ms);
+            next_frame_tp += period;
+            const auto after = clock::now();
+            if (next_frame_tp <= after || next_frame_tp - after > period) next_frame_tp = after + period;
             uint64_t seen_seq = wake_seq_;
-            cv_.wait_for(lk, std::chrono::milliseconds(sleep_ms), [&] {
+            cv_.wait_until(lk, next_frame_tp, [&] {
                 return !running_.load() || wake_seq_ != seen_seq;
             });
         }

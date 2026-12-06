@@ -206,6 +206,7 @@ void DaemonConfig::sanitize_and_validate() {
     audio.pdm_filter = std::clamp(audio.pdm_filter, 0, 4);
     audio.mic_sensitivity = std::clamp(audio.mic_sensitivity, 10, 100);
     audio.startup_volume = std::clamp(audio.startup_volume, 0, 100);
+    audio.startup_max_volume = std::clamp(audio.startup_max_volume, 1, 100);
     if (audio.capture_mode == "alsa" || audio.capture_mode == "alsa16") {
         audio.capture_mode = "alsa_16ch";
     } else if (audio.capture_mode == "pcm1" || audio.capture_mode == "d1c") {
@@ -427,6 +428,7 @@ json::Value DaemonConfig::to_json() const {
     au["nsEnable"] = Value::make_bool(audio.ns_enable);
     au["micSensitivity"] = Value::make_int(audio.mic_sensitivity);
     au["startupVolume"] = Value::make_int(audio.startup_volume);
+    au["startupMaxVolume"] = Value::make_int(audio.startup_max_volume);
     au["micMuted"] = Value::make_bool(audio.mic_muted);
     au["captureMode"] = Value::make_str(audio.capture_mode);
     au["primaryMicChannel"] = Value::make_int(audio.primary_mic_channel);
@@ -630,6 +632,7 @@ void DaemonConfig::from_json(const json::Value& v) {
             has_mic_sens = true;
         }
         if (auto* x = au->get("startupVolume"); x && x->is_num()) audio.startup_volume = x->as_int();
+        if (auto* x = au->get("startupMaxVolume"); x && x->is_num()) audio.startup_max_volume = x->as_int();
         if (auto* x = au->get("micMuted"); x && x->is_bool()) audio.mic_muted = x->as_bool();
         if (auto* x = au->get("captureMode"); x && x->is_str()) audio.capture_mode = x->as_str();
         if (auto* x = au->get("primaryMicChannel"); x && x->is_num()) {

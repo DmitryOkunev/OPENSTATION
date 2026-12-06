@@ -172,6 +172,7 @@ if(OPENSTATION_BUILD_TESTS)
         screen_animation_policy_test
         smart_dns_test
         spotify_track_match_test
+        startup_volume_policy_test
         sntp_packet_test
         timezone_db_test
         voice_gain_policy_test

@@ -122,8 +122,12 @@ int main() {
         print_face_ascii("IdleHappy", px);
         assert(px[static_cast<size_t>(11 * 25 + 6)].g == 0); // carved upward arc at eye bottom center
 
-        // Speaking modulates lower smile & warms colors
-        const FaceFrame sf = step_face_rig(rig, 3, t + 0.03, 0.03f, 0.90f, 20.0f);
+        // Speaking modulates lower smile & warms colors (expressions morph in over ~0.3 s)
+        FaceFrame sf{};
+        for (int i = 0; i < 10; ++i) {
+            t += 0.03;
+            sf = step_face_rig(rig, 3, t, 0.03f, 0.90f, 20.0f);
+        }
         assert(sf.mood == FaceMood::Speaking);
         assert(sf.lower_smile > 0.3f);
         assert(sf.voice_level > 0.3f);
@@ -160,5 +164,83 @@ int main() {
     }
 
     std::printf("ANIM_TEST_OK\n");
+    // 8. Smoothness helpers for the LED screen (v1.6.69)
+    {
+        // Whole-pixel centring for static text (odd leftover width no longer lands on x.5).
+        assert(std::fabs(compute_marquee_scroll_x(1.0, 12, 25, 16.0, false) - 6.0) < 1e-9);
+
+        // Crisp sub-pixel: exact pixels stay put, early/late fractions snap, the step is monotonic.
+        assert(crisp_subpixel_x(5.0) == 5.0);
+        assert(crisp_subpixel_x(5.2) == 5.0);
+        assert(crisp_subpixel_x(5.85) == 6.0);
+        assert(std::fabs(crisp_subpixel_x(5.5) - 5.5) < 1e-9);
+        assert(std::fabs(crisp_subpixel_x(-3.2) - (-3.0)) < 1e-9);  // left of the screen as well
+        assert(std::fabs(crisp_subpixel_x(-3.85) - (-4.0)) < 1e-9);
+        double prev = -100.0;
+        for (int i = 0; i <= 1000; ++i) {
+            const double v = crisp_subpixel_x(-5.0 + i * 0.013);
+            assert(v >= prev - 1e-12);
+            prev = v;
+        }
+
+        // Perceptual mix: endpoints exact, equal pixels untouched, hand-over has no bright double exposure.
+        assert(perceptual_mix(200.0f, 50.0f, 0.0f) == 200.0f);
+        assert(std::fabs(perceptual_mix(200.0f, 50.0f, 1.0f) - 50.0f) < 1e-3f);
+        assert(std::fabs(perceptual_mix(120.0f, 120.0f, 0.37f) - 120.0f) < 1e-3f);
+        const float out_px = perceptual_mix(255.0f, 0.0f, 0.5f);
+        const float in_px = perceptual_mix(0.0f, 255.0f, 0.5f);
+        assert(out_px < 127.5f && in_px < 127.5f);   // linear would show both at 50% (~73% perceived)
+        assert(out_px + in_px > 100.0f);            // ...but the screen does not go dark either
+
+        // Clock flip: rows start top to bottom, every row completes within the total time.
+        assert(clock_flip_progress(0.0, 0, 16) == 0.0f);
+        assert(clock_flip_progress(0.15, 0, 16) > clock_flip_progress(0.15, 15, 16));
+        for (int y = 0; y < 16; ++y) assert(clock_flip_progress(kClockFlipTotalSec + 1e-6, y, 16) == 1.0f);
+        assert(clock_flip_progress(-1.0, 3, 16) == 0.0f);
+
+        // Backlight easing: first value snaps, then glides (up faster than down), lands exactly.
+        float bl = smooth_backlight_step(-1.0f, 40.0f, 0.02f);
+        assert(bl == 40.0f);
+        bl = smooth_backlight_step(bl, 120.0f, 0.02f);
+        assert(bl > 40.0f && bl < 80.0f);
+        for (int i = 0; i < 200; ++i) bl = smooth_backlight_step(bl, 120.0f, 0.02f);
+        assert(bl == 120.0f);
+        const float down = smooth_backlight_step(120.0f, 20.0f, 0.02f);
+        const float up = smooth_backlight_step(20.0f, 120.0f, 0.02f);
+        assert((120.0f - down) < (up - 20.0f));
+
+        // Blink lid: starts and ends open, closes in the first 40%, continuous.
+        assert(std::fabs(face_blink_lid(0.0f) - 1.0f) < 1e-6f);
+        assert(face_blink_lid(0.40f) < 0.07f);
+        assert(face_blink_lid(1.0f) > 0.999f);
+        for (int i = 1; i <= 100; ++i) {
+            assert(std::fabs(face_blink_lid(i / 100.0f) - face_blink_lid((i - 1) / 100.0f)) < 0.08f);
+        }
+
+        // Expression morph: calm -> listening glides over several frames instead of snapping.
+        FaceRigState rig;
+        FaceFrame f{};
+        double t = 0.0;
+        for (int i = 0; i < 60; ++i, t += 0.02) f = step_face_rig(rig, 0, t, 0.02f, 0.0f, 20.0f);
+        const float calm_core_r = f.core[0];
+        assert(f.has_colors);
+        f = step_face_rig(rig, 2, t, 0.02f, 0.0f, 20.0f);  // thinking: purple rim, top lid cut
+        const float first_rim_r = f.rim[0];
+        assert(f.mood == FaceMood::Thinking);
+        assert(first_rim_r < 60.0f);  // still close to the calm cyan rim after one frame (target 115)
+        for (int i = 0; i < 60; ++i) { t += 0.02; f = step_face_rig(rig, 2, t, 0.02f, 0.0f, 20.0f); }
+        assert(f.rim[0] > 105.0f);  // ...and reaches the thinking palette after ~1 s
+        assert(std::fabs(calm_core_r - 95.0f) < 1.0f);
+
+        // Rendering a hand-built frame (no smoothed colours) still uses the mood palette.
+        std::array<MatrixRgb, 25 * 16> px{};
+        FaceFrame hf{};
+        hf.mood = FaceMood::IdleHappy;
+        render_face_matrix(hf, 0.0, 25, 16, px.data());
+        bool any_mint = false;
+        for (const auto& c : px) any_mint = any_mint || (c.g > 200 && c.r < 140 && c.b < 250 && c.b > 150);
+        assert(any_mint);
+    }
+
     return 0;
 }
