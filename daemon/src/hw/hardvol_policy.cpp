@@ -1,6 +1,7 @@
 #include "hw/hardvol_policy.hpp"
 
 #include "hw/alsa_card_discovery.hpp"
+#include "hw/rtw_sdio_heal.hpp"
 #include "system/station_helpers.hpp"
 #include "utils/logger.hpp"
 
@@ -10,6 +11,9 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <ctime>
+#include <net/if.h>
+#include <sys/klog.h>
 #include <sys/stat.h>
 #include <sys/system_properties.h>
 #include <thread>
@@ -19,7 +23,126 @@ namespace openstation {
 
 MiscRepairUiState g_misc_repair_state;
 
+namespace {
+
+// Serializes everything that may pulse /vendor/bin/wifi_power or reload Wi-Fi modules
+// (misc diagnosis with power-up, wireless repair, RTL8822ES self-heal) across daemon threads.
+std::mutex g_wireless_hw_mu;
+
+constexpr const char* kRtwHealStatePath = "/data/local/openstation/.rtw_heal_state";
+
+std::string read_text_head(const char* path, size_t max_bytes = 4096) {
+    std::string out;
+    if (FILE* f = fopen(path, "rb")) {
+        char buf[1024];
+        size_t n = 0;
+        while (out.size() < max_bytes && (n = fread(buf, 1, sizeof(buf), f)) > 0) out.append(buf, n);
+        fclose(f);
+    }
+    return out;
+}
+
+std::string read_kernel_log() {
+    int size = klogctl(10 /* SYSLOG_ACTION_SIZE_BUFFER */, nullptr, 0);
+    if (size <= 0 || size > (16 << 20)) size = 1 << 20;
+    std::string buf(static_cast<size_t>(size), '\0');
+    const int n = klogctl(3 /* SYSLOG_ACTION_READ_ALL */, buf.data(), size);
+    if (n <= 0) return {};
+    buf.resize(static_cast<size_t>(n));
+    return buf;
+}
+
+double kernel_uptime_s() {
+    timespec ts {};
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return static_cast<double>(ts.tv_sec) + static_cast<double>(ts.tv_nsec) / 1e9;
+}
+
+bool kernel_module_loaded(const std::string& name) {
+    const std::string mods = "\n" + read_text_head("/proc/modules", 256 * 1024);
+    return mods.find("\n" + name + " ") != std::string::npos;
+}
+
+std::string current_boot_id() {
+    std::string id = read_text_head("/proc/sys/kernel/random/boot_id", 128);
+    while (!id.empty() && (id.back() == '\n' || id.back() == '\r' || id.back() == ' ')) id.pop_back();
+    return id;
+}
+
+// Survives openstationd restarts (OTA, crash) within one boot so stale log lines never re-trigger.
+void load_rtw_heal_state(const std::string& boot_id, int& heals, double& healed_at) {
+    heals = 0;
+    healed_at = -1.0;
+    char id[128] = {0};
+    int h = 0;
+    double at = -1.0;
+    const std::string raw = read_text_head(kRtwHealStatePath, 256);
+    if (!boot_id.empty() && std::sscanf(raw.c_str(), "%127s %d %lf", id, &h, &at) == 3 && boot_id == id) {
+        heals = h;
+        healed_at = at;
+    }
+}
+
+void save_rtw_heal_state(const std::string& boot_id, int heals, double healed_at) {
+    if (boot_id.empty()) return;
+    char line[256];
+    std::snprintf(line, sizeof(line), "%s %d %.3f\n", boot_id.c_str(), heals, healed_at);
+    write_text_file_atomic(kRtwHealStatePath, line);
+}
+
+hw::RtwHealInputs probe_rtw_state() {
+    hw::RtwHealInputs in;
+    in.realtek_chip = (hw::detail::scan_buses_once(hw::MiscPaths{}) == hw::WirelessChip::Realtek);
+    in.driver_loaded = kernel_module_loaded("88x2es");
+    struct stat st {};
+    in.wlan0_present = (::stat("/sys/class/net/wlan0", &st) == 0);
+    if (in.wlan0_present) {
+        const unsigned long flags = std::strtoul(read_text_head("/sys/class/net/wlan0/flags", 64).c_str(), nullptr, 16);
+        in.wlan0_up = (flags & IFF_UP) != 0;
+    }
+    in.last_surprise_ts = hw::last_rtw_surprise_removal_ts(read_kernel_log());
+    return in;
+}
+
+// RTL8822ES (00053 Realtek) watchdog: if 88x2es lost its SDIO chip during boot (bSurpriseRemoved),
+// do the verified clean reload. Polls for a few minutes after start; no-op on Intel/Unisoc boards.
+void watch_realtek_sdio_health() {
+    if (hw::detail::scan_buses_once(hw::MiscPaths{}) != hw::WirelessChip::Realtek) return;
+
+    const std::string boot_id = current_boot_id();
+    int heals = 0;
+    double healed_at = -1.0;
+    load_rtw_heal_state(boot_id, heals, healed_at);
+
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::minutes(4);
+    while (!g_stop.load() && std::chrono::steady_clock::now() < deadline && heals < hw::kRtwMaxHealsPerBoot) {
+        if (!file_exists_plain("/data/local/openstation/ota_apply.sh")) {
+            hw::RtwHealInputs in = probe_rtw_state();
+            in.heals_done = heals;
+            in.healed_at_ts = healed_at;
+            if (hw::rtw_sdio_needs_heal(in)) {
+                std::lock_guard<std::mutex> lk(g_wireless_hw_mu);
+                ++heals;
+                healed_at = kernel_uptime_s();
+                save_rtw_heal_state(boot_id, heals, healed_at);
+                LOGW("Hardware",
+                     "RTL8822ES lost its SDIO chip (bSurpriseRemoved at %.1fs, wlan0=%d up=%d); clean reload #%d",
+                     in.last_surprise_ts, in.wlan0_present ? 1 : 0, in.wlan0_up ? 1 : 0, heals);
+                const ShellResult sr = run_shell_with_timeout(hw::realtek_clean_reload_sh(), 45, 1024);
+                LOGI("Hardware", "RTL8822ES clean reload finished (rc=%d, out=%s)",
+                     sr.exit_code, trim_ws_copy(sr.output).c_str());
+            }
+        }
+        for (int i = 0; i < 20 && !g_stop.load(); ++i) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(500));
+        }
+    }
+}
+
+}  // namespace
+
 void repair_wireless_hardware_if_needed() {
+    std::lock_guard<std::mutex> hw_lk(g_wireless_hw_mu);
     auto path_exists = [](const char* p) {
         struct stat st {};
         return ::stat(p, &st) == 0;
@@ -86,12 +209,16 @@ void repair_wireless_hardware_if_needed() {
 
         // RTL8822ES needs a clean off->on reset before insmod 88x2es.ko if wlan0 failed to probe,
         // and must NEVER receive a redundant wifi_power 1 pulse while wlan0/88x2es is already active.
+        // After the pulse the SDIO card must re-enumerate and settle before 88x2es probes it,
+        // otherwise the driver loses the chip (bSurpriseRemoved) and wlan0 stays dead.
         std::string repair_sh =
             "if [ \"$(getprop init.svc.btlinux-1.0 | tr -d '\\r\\n')\" = \"running\" ]; then stop btlinux-1.0 2>/dev/null || true; fi; ";
         if (!had_wlan0) {
             repair_sh +=
                 "if grep -q '^88x2es ' /proc/modules 2>/dev/null; then rmmod 88x2es 2>/dev/null || true; sleep 1; fi; "
-                "if [ -x /vendor/bin/wifi_power ]; then /vendor/bin/wifi_power 0 >/dev/null 2>&1 || true; sleep 1; /vendor/bin/wifi_power 1 >/dev/null 2>&1 || true; fi; "
+                "if [ -x /vendor/bin/wifi_power ] && ! grep -q '^88x2es ' /proc/modules 2>/dev/null; then "
+                "/vendor/bin/wifi_power 0 >/dev/null 2>&1 || true; sleep 1; /vendor/bin/wifi_power 1 >/dev/null 2>&1 || true; " +
+                hw::realtek_wait_sdio_sh() + "fi; "
                 "for m in /vendor/lib/modules/cfg80211.ko /vendor/lib/modules/mac80211.ko /vendor/lib/modules/88x2es.ko; do "
                 "  b=$(basename \"$m\" .ko); "
                 "  [ -f \"$m\" ] && ! grep -q \"^${b} \" /proc/modules 2>/dev/null && insmod \"$m\" 2>/dev/null || true; "
@@ -149,7 +276,11 @@ void repair_wireless_hardware_if_needed() {
 }
 
 hw::MiscRepairReport refresh_misc_repair_status(bool allow_power_up) {
-    auto rep = hw::diagnose_misc_status(hw::MiscPaths{}, allow_power_up);
+    hw::MiscRepairReport rep;
+    {
+        std::lock_guard<std::mutex> hw_lk(g_wireless_hw_mu);
+        rep = hw::diagnose_misc_status(hw::MiscPaths{}, allow_power_up);
+    }
     std::lock_guard<std::mutex> lk(g_misc_repair_state.mu);
     if (!g_misc_repair_state.flashing) {
         g_misc_repair_state.report = rep;
@@ -224,14 +355,14 @@ void startup_misc_and_wireless_hardware() {
     refresh_misc_repair_status(/*allow_power_up=*/true);
     repair_wireless_hardware_if_needed();
     auto rep = refresh_misc_repair_status(/*allow_power_up=*/false);
-    if (!rep.needs_repair) {
-        return;
+    if (rep.needs_repair) {
+        LOGW("Hardware",
+             "Wireless hardware check flagged mismatch/failure (wifi=%d bt=%d dt_match=%d chip=%s cur_dt=%s rec_rev=%s); auto-flash disabled, awaiting UI/manual action if needed",
+             rep.wifi_ok ? 1 : 0, rep.bt_ok ? 1 : 0, rep.dt_matches ? 1 : 0,
+             hw::chip_name(rep.chip), rep.current_dt_id.c_str(), rep.recommended_revision.c_str());
     }
 
-    LOGW("Hardware",
-         "Wireless hardware check flagged mismatch/failure (wifi=%d bt=%d dt_match=%d chip=%s cur_dt=%s rec_rev=%s); auto-flash disabled, awaiting UI/manual action if needed",
-         rep.wifi_ok ? 1 : 0, rep.bt_ok ? 1 : 0, rep.dt_matches ? 1 : 0,
-         hw::chip_name(rep.chip), rep.current_dt_id.c_str(), rep.recommended_revision.c_str());
+    watch_realtek_sdio_health();
 }
 
 bool repair_jtag_audio_conflict_if_needed() {
