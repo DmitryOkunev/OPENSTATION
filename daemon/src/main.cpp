@@ -27,6 +27,7 @@
 #include "ota/ota_health.hpp"
 #include "ota/ota_manager.hpp"
 #include "plugins/dsp_plugin.hpp"
+#include "plugins/volume_curve_plugin.hpp"
 #include "plugins/plugin_manager.hpp"
 #include "system/apps_catalog_policy.hpp"
 #include "system/station_helpers.hpp"
@@ -68,7 +69,7 @@
 
 namespace {
 
-constexpr const char* kFirmwareVersion = "1.6.66";
+constexpr const char* kFirmwareVersion = "1.6.67";
 constexpr const char* kPostOtaWizardPath = "/data/local/openstation/post_ota_wizard.ver";
 constexpr const char* kLastBootedFwPath = "/data/local/openstation/.last_booted_fw_ver";
 constexpr const char* kVolumeTargetPath = "/data/local/openstation/volume_target";
@@ -681,6 +682,7 @@ int main(int argc, char** argv) {
     int last_applied_woo = -1;
     int last_applied_twe = -1;
     int last_applied_hp = -1;
+    int last_applied_sy_ch = -1;
     bool has_last_mute_state = false;
     bool last_applied_muted = false;
     std::atomic<bool> first_vol_state_seen{false};
@@ -800,9 +802,10 @@ int main(int argc, char** argv) {
         int p = std::clamp(pct, 0, 100);
         int woo = 3, twe = 3, hp = 0;
         std::string route_snap;
+        const bool ti_codec = (mixer.codec_family() == "ti_tas5825");
         {
             std::lock_guard<std::mutex> clk(cfg_mu);
-            compute_amp_curve(p, cfg.audio, woo, twe, hp);
+            compute_amp_curve(p, cfg.audio, woo, twe, hp, /*split_to_channels=*/!ti_codec);
             cfg.audio.woofer_volume = woo;
             cfg.audio.tweeters_volume = twe;
             cfg.audio.headphone_volume = hp;
@@ -811,7 +814,6 @@ int main(int argc, char** argv) {
         request_hdmi_route(route_snap == "hdmi");
         bool hp_plugged = inputs.headphone_plugged();
         bool want_muted = (p <= 0);
-        const bool ti_codec = (mixer.codec_family() == "ti_tas5825");
         auto set_amp_vols = [&](int w, int t, int h, bool force_w, bool force_t, bool force_h) {
             if (ti_codec) {
                 if (force_w || force_t) {
@@ -838,12 +840,13 @@ int main(int argc, char** argv) {
                 }
                 return;
             }
-            if (force_w || force_t || last_applied_woo < 0) {
-                const int sy_ch = sy_channel_reg.load();
+            const int sy_ch = openstation::sy6045s_channel_reg_for_pct(sy_channel_reg.load(), p);
+            if (force_w || force_t || last_applied_woo < 0 || sy_ch != last_applied_sy_ch) {
                 mixer.set_int("Woofer Ch1 Playback Volume", sy_ch, -1);
                 mixer.set_int("Woofer Ch2 Playback Volume", sy_ch, -1);
                 mixer.set_int("Tweeters Ch1 Playback Volume", sy_ch, -1);
                 mixer.set_int("Tweeters Ch2 Playback Volume", sy_ch, -1);
+                last_applied_sy_ch = sy_ch;
             }
             if (force_w || w != last_applied_woo) {
                 if (mixer.set_int("Woofer Master Playback Volume", w, -1)) {
@@ -927,9 +930,10 @@ int main(int argc, char** argv) {
         int cur_pct = volume_osd_pct.load();
         int exp_woo = 3, exp_twe = 3, exp_hp = 0;
         std::string route_snap;
+        const bool ti_codec = (mixer.codec_family() == "ti_tas5825");
         {
             std::lock_guard<std::mutex> clk(cfg_mu);
-            compute_amp_curve(cur_pct, cfg.audio, exp_woo, exp_twe, exp_hp);
+            compute_amp_curve(cur_pct, cfg.audio, exp_woo, exp_twe, exp_hp, /*split_to_channels=*/!ti_codec);
             cfg.audio.woofer_volume = exp_woo;
             cfg.audio.tweeters_volume = exp_twe;
             cfg.audio.headphone_volume = exp_hp;
@@ -945,7 +949,6 @@ int main(int argc, char** argv) {
         bool want_hp = !want_muted &&
                        (route_snap == "headphones" || route_snap == "both" ||
                         (route_snap == "auto" && hp_plugged));
-        const bool ti_codec = (mixer.codec_family() == "ti_tas5825");
         const char* kWooVolCtrl = ti_codec ? "Woofer DSP Playback Volume" : "Woofer Master Playback Volume";
         const char* kTweVolCtrl = ti_codec ? "Tweeters DSP Playback Volume" : "Tweeters Master Playback Volume";
         const char* kHpVolCtrl = ti_codec ? "Headphone HPA Volume" : "Headphone DAC Playback Volume";
@@ -978,7 +981,7 @@ int main(int argc, char** argv) {
         const bool route_drift = (has_hdmi_mute && hdmi_mute != (!want_hdmi || want_muted)) ||
                                  (has_loopback && loopback_source != want_lb);
         bool ch_drift = false;
-        const int sy_ch = sy_channel_reg.load();
+        const int sy_ch = openstation::sy6045s_channel_reg_for_pct(sy_channel_reg.load(), cur_pct);
         if (!ti_codec) {
             long cw1 = -1, ct1 = -1;
             if ((mixer.get_int("Woofer Ch1 Playback Volume", cw1) && cw1 != sy_ch) ||
@@ -1017,6 +1020,7 @@ int main(int argc, char** argv) {
         last_applied_woo = exp_woo;
         last_applied_twe = exp_twe;
         last_applied_hp = exp_hp;
+        if (!ti_codec) last_applied_sy_ch = sy_ch;
         last_applied_muted = want_muted;
         has_last_mute_state = true;
     };
@@ -4128,6 +4132,23 @@ int main(int argc, char** argv) {
 
     auto dsp_plugin = std::make_shared<openstation::DspPlugin>();
     plugins.register_native_plugin(dsp_plugin);
+    // "Плавная громкость": quiet low end of the volume slider. Settings changes re-apply the current
+    // volume at once (same percent, so a pending startup ramp is unaffected); saved settings loaded by
+    // plugins.init() only update the curve, and the regular volume apply picks them up.
+    std::atomic<bool> volume_curve_live{false};
+    auto volume_curve_plugin = std::make_shared<openstation::VolumeCurvePlugin>();
+    {
+        openstation::VolumeCurveHost vch;
+        vch.apply_curve = [&](const openstation::QuietLowEnd& q) {
+            openstation::set_quiet_low_end(q);
+            if (volume_curve_live.load()) {
+                reapply_current_volume_and_route(/*force_vol=*/true, /*apply_route_now=*/false);
+            }
+        };
+        vch.current_pct = [&]() { return volume_osd_pct.load(); };
+        volume_curve_plugin->set_host(std::move(vch));
+    }
+    plugins.register_native_plugin(volume_curve_plugin);
 
     PluginCallbacks pcb;
     pcb.execute_builtin_tool = [&](const std::string& tname, const json::Value& targs) -> json::Value {
@@ -4183,6 +4204,10 @@ int main(int argc, char** argv) {
     dsp_plugin->set_host_callbacks(std::move(dsp_host));
 
     plugins.init("/data/local/openstation/plugins", std::move(pcb));
+    volume_curve_live.store(true);
+    if (openstation::get_quiet_low_end().enabled) {
+        reapply_current_volume_and_route(/*force_vol=*/true, /*apply_route_now=*/false);
+    }
 
     DaemonConfig start_cfg;
     {

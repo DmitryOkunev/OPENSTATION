@@ -1,46 +1,46 @@
 {
   "name": "OpenStation Max",
   "device": "yandexstation_2",
-  "version": "1.6.66",
+  "version": "1.6.67",
   "autonomous": true,
-  "changelog": "Исправлен Wi-Fi на станциях YNDX-00053 с модулем Realtek RTL8822ES: драйвер больше не теряет модуль при загрузке (bSurpriseRemoved, wlan0 не поднимается). Служба сама замечает потерю модуля и делает чистый перезапуск драйвера с ожиданием готовности SDIO.",
-  "buildTimeUtc": "2026-12-06T09:39:18Z",
+  "changelog": "Новый плагин «Плавная громкость»: низ громкости становится по-настоящему тихим (на 1% станция еле слышна), дальше звук плавно нарастает и к выбранному проценту выходит на обычную громкость; максимум не меняется. Режимы Мягко / Тихо / Шёпот и ручная настройка в разделе Плагины.",
+  "buildTimeUtc": "2026-12-06T10:05:42Z",
   "files": {
     "daemon": {
       "fileName": "openstationd",
-      "size": 4773256,
-      "sha256": "8241e9911eaa15f997dd70a8b5480d272a79dfeaf0073b058340d780e8b09c66",
-      "url": "https://github.com/Olegu621/OPENSTATION/releases/download/v1.6.66/openstationd"
+      "size": 4810584,
+      "sha256": "d24dc6a0bec3977217b89edd143b62748c4c5692ea4f9c09cf252cec430f5bed",
+      "url": "https://github.com/Olegu621/OPENSTATION/releases/download/v1.6.67/openstationd"
     },
     "bootlogod": {
       "fileName": "bootlogod",
       "size": 658240,
       "sha256": "a8dfc70e75bbaa80f4b1780245dff04f7300cc6829dc79b11540f63b9e6412b7",
-      "url": "https://github.com/Olegu621/OPENSTATION/releases/download/v1.6.66/bootlogod"
+      "url": "https://github.com/Olegu621/OPENSTATION/releases/download/v1.6.67/bootlogod"
     },
     "launcher": {
       "fileName": "OpenStationLauncher.apk",
-      "size": 30332112,
-      "sha256": "000b754c63ab200f3889b2c1e879cc29e6351f68a49729e7c76e9214603b7169",
-      "url": "https://github.com/Olegu621/OPENSTATION/releases/download/v1.6.66/OpenStationLauncher.apk"
+      "size": 30332108,
+      "sha256": "7066045856ce00b8c390e37d3adcb4af7d82836326f5158b138b90b8d19f48b3",
+      "url": "https://github.com/Olegu621/OPENSTATION/releases/download/v1.6.67/OpenStationLauncher.apk"
     },
     "ime": {
       "fileName": "OpenStationIME.apk",
       "size": 808538,
       "sha256": "631c074e5ee4c80fd23d081de2504abc99113c655364efe6f12de4813825e433",
-      "url": "https://github.com/Olegu621/OPENSTATION/releases/download/v1.6.66/OpenStationIME.apk"
+      "url": "https://github.com/Olegu621/OPENSTATION/releases/download/v1.6.67/OpenStationIME.apk"
     },
     "bootanimation": {
       "fileName": "bootanimation.zip",
       "size": 6708019,
       "sha256": "3e9035ffae9cfa21aaab9cd413562bfa6980479e304dd0f511f7b8e248e07bdf",
-      "url": "https://github.com/Olegu621/OPENSTATION/releases/download/v1.6.66/bootanimation.zip"
+      "url": "https://github.com/Olegu621/OPENSTATION/releases/download/v1.6.67/bootanimation.zip"
     },
     "bootlogo": {
       "fileName": "logo.img",
       "size": 2252608,
       "sha256": "349bfd8074c83e7ddc8ef51bc88b9d3d93a3118871e1442866f1e82f17ffc444",
-      "url": "https://github.com/Olegu621/OPENSTATION/releases/download/v1.6.66/logo.img"
+      "url": "https://github.com/Olegu621/OPENSTATION/releases/download/v1.6.67/logo.img"
     }
   }
 }

@@ -552,7 +552,7 @@
 
   function bindDetailModal(pl) {
     currentModalPluginId = pl.id;
-    $("plModalTitle").textContent = (pl.icon ? pl.icon + " " : "") + (pl.name || pl.id);
+    $("plModalTitle").textContent = (pl.icon && !pl.icon.startsWith("/") ? pl.icon + " " : "") + (pl.name || pl.id);
     $("plModalBadge").textContent = "v" + (pl.version || "1.0.0");
     $("plModalSub").textContent = `ID: ${pl.id} · Автор: ${pl.author || "Local"}`;
     $("plModalDesc").textContent = pl.description || "";
@@ -590,12 +590,33 @@
           inp = document.createElement("input");
           inp.type = f.type === "secret" ? "password" : (f.type === "number" ? "number" : "text");
           inp.value = f.type === "secret" ? "" : String(val);
+          if (f.type === "number") {
+            if (typeof f.min === "number") inp.min = String(f.min);
+            if (typeof f.max === "number") inp.max = String(f.max);
+            inp.step = typeof f.step === "number" ? String(f.step) : "1";
+          }
         }
         inp.dataset.plSettingKey = f.key;
         inp.dataset.plSettingType = f.type || "string";
         row.appendChild(inp);
         settingsBox.appendChild(row);
       });
+    }
+
+    const curve = pl.runtime && Array.isArray(pl.runtime.curve) ? pl.runtime.curve : null;
+    if (curve && curve.length) {
+      const fmt = (v) => (Number(v) || 0).toFixed(1).replace("-", "−");
+      const box = document.createElement("div");
+      box.className = "form-row";
+      const lbl = document.createElement("label");
+      lbl.textContent = "Громкость динамиков: обычная → с плагином (дБ от максимума)";
+      const txt = document.createElement("div");
+      txt.className = "pl-meta";
+      txt.style.lineHeight = "1.6";
+      txt.textContent = curve.map((r) => `${r.pct}%: ${fmt(r.stockDb)} → ${fmt(r.pluginDb)}`).join(" · ");
+      box.appendChild(lbl);
+      box.appendChild(txt);
+      settingsBox.appendChild(box);
     }
 
     const actBox = $("plModalActionsBox");

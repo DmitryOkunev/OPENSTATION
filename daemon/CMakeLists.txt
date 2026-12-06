@@ -67,6 +67,7 @@ if(ANDROID)
         src/ota/ota_manager.cpp
         src/plugins/plugin_manager.cpp
         src/plugins/dsp_plugin.cpp
+        src/plugins/volume_curve_plugin.cpp
         src/web/http_ws_server.cpp
         "${WEB_ASSETS_HDR}"
     )
@@ -184,6 +185,11 @@ if(OPENSTATION_BUILD_TESTS)
     openstation_add_test(assistant_personality_config_test
         tests/assistant_personality_config_test.cpp
         src/config.cpp
+    )
+
+    openstation_add_test(volume_curve_test
+        tests/volume_curve_test.cpp
+        src/plugins/volume_curve_plugin.cpp
     )
 
     openstation_add_test(zigbee_protocol_test

@@ -638,9 +638,32 @@ fi
     return false;
 }
 
-void compute_amp_curve(int pct, const AudioConfig& acfg, int& out_woo, int& out_twe, int& out_hp) {
+namespace {
+std::mutex g_quiet_mu;
+QuietLowEnd g_quiet;
+}  // namespace
+
+void set_quiet_low_end(const QuietLowEnd& q) {
+    std::lock_guard<std::mutex> lk(g_quiet_mu);
+    g_quiet = clamp_quiet_low_end(q);
+}
+
+QuietLowEnd get_quiet_low_end() {
+    std::lock_guard<std::mutex> lk(g_quiet_mu);
+    return g_quiet;
+}
+
+int sy6045s_channel_reg_for_pct(int base_reg, int pct) {
+    const int extra = quiet_low_end_extra_steps(pct, get_quiet_low_end());
+    return std::clamp(base_reg + quiet_channel_share_steps(extra, /*split_to_channels=*/true), 0, 255);
+}
+
+void compute_amp_curve(int pct, const AudioConfig& acfg, int& out_woo, int& out_twe, int& out_hp,
+                       bool split_to_channels) {
+    const int extra = quiet_low_end_extra_steps(pct, get_quiet_low_end());
     compute_amp_curve_regs(pct, acfg.woofer_trim, acfg.tweeters_trim, acfg.headphone_trim,
-                           out_woo, out_twe, out_hp);
+                           out_woo, out_twe, out_hp,
+                           quiet_master_share_steps(extra, split_to_channels), extra);
 }
 
 bool read_android_setting_from_xml(const std::string& xml, const std::string& key, int& out_val) {
