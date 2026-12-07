@@ -197,6 +197,14 @@ private:
     FaceRigState face_rig_{};
     SnakeArenaState snake_arena_{};
     double scroll_px_f_ = 0.0;
+    // Eased front-screen backlight (worker thread owned): target vs. value actually written.
+    float scr_bl_smooth_ = -1.0f;
+    int scr_bl_target_ = -1;
+    // Clock minute flip: snapshot of the clock frame before the minute changed + flip start time.
+    int clock_last_minute_key_ = -1;
+    double clock_flip_start_t_ = -10.0;
+    std::vector<FloatRgb> clock_prev_target_;
+    std::vector<FloatRgb> clock_flip_from_;
 
     FbDevice fb4_;
     FbDevice fb5_;

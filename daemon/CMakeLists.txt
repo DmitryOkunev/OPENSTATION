@@ -52,6 +52,7 @@ if(ANDROID)
         src/assistant/proxy_selector.cpp
         src/assistant/wake_word.cpp
         src/assistant/offline_asr.cpp
+        src/assistant/dictation_manager.cpp
         src/assistant/timer_manager.cpp
         src/assistant/assistant_manager.cpp
         src/wyoming/wyoming_server.cpp
@@ -68,6 +69,7 @@ if(ANDROID)
         src/ota/ota_manager.cpp
         src/plugins/plugin_manager.cpp
         src/plugins/dsp_plugin.cpp
+        src/plugins/volume_curve_plugin.cpp
         src/web/http_ws_server.cpp
         "${WEB_ASSETS_HDR}"
     )
@@ -173,24 +175,30 @@ if(OPENSTATION_BUILD_TESTS)
         alsa_card_discovery_test
         alsa_mixer_policy_test
         apk_path_test
+        app_permission_policy_test
         apps_catalog_policy_test
         assistant_intents_test
         audio_recovery_policy_test
+        dictation_policy_test
         framebuffer_pixel_test
         ha_client_test
+        hardvol_policy_test
         hdmi_route_worker_test
         led_ring_policy_test
         listening_deadline_test
         live_turn_policy_test
         local_address_test
+        misc_universal_test
         loopback_channels_test
         ota_health_test
         playback_gap_policy_test
         quick_media_commands_test
         remote_keys_test
+        rtw_sdio_heal_test
         screen_animation_policy_test
         smart_dns_test
         spotify_track_match_test
+        startup_volume_policy_test
         sntp_packet_test
         timezone_db_test
         voice_gain_policy_test
@@ -204,6 +212,11 @@ if(OPENSTATION_BUILD_TESTS)
     openstation_add_test(assistant_personality_config_test
         tests/assistant_personality_config_test.cpp
         src/config.cpp
+    )
+
+    openstation_add_test(volume_curve_test
+        tests/volume_curve_test.cpp
+        src/plugins/volume_curve_plugin.cpp
     )
 
     openstation_add_test(zigbee_protocol_test

@@ -453,7 +453,8 @@ object LiquidGlassKit {
             innerRimPath.reset()
             innerRimPath.addRoundRect(innerRectF, max(1f, rad - pad), max(1f, rad - pad), Path.Direction.CW)
 
-            val bevelWidth = max(6f, min(w, h) * 0.14f).coerceAtMost(22f) * refractStrength
+            // Thin bevel: a wide refracted ring read as a second frame inside every tile.
+            val bevelWidth = max(4f, min(w, h) * 0.08f).coerceAtMost(12f) * refractStrength
             bevelPaint.strokeWidth = bevelWidth
             val bHalf = bevelWidth * 0.45f
             bevelRectF.set(bHalf, bHalf, max(bHalf + 1f, w - bHalf), max(bHalf + 1f, h - bHalf))
@@ -548,13 +549,13 @@ object LiquidGlassKit {
                 canvas.drawRect(0f, 0f, w, h, interiorPaint)
 
                 // Optical bevel perimeter refraction ring (visibly bends backdrop along edges)
-                val zoomBevel = 1f + (if (isFocusedState) 0.22f else 0.16f) * refractStrength
+                val zoomBevel = 1f + (if (isFocusedState) 0.12f else 0.07f) * refractStrength
                 bevelMatrix.reset()
                 bevelMatrix.setScale(sx, sy)
                 bevelMatrix.postTranslate(-loc[0].toFloat(), -loc[1].toFloat())
                 bevelMatrix.postScale(zoomBevel, zoomBevel, cx, cy)
                 bevelShader?.setLocalMatrix(bevelMatrix)
-                bevelPaint.alpha = min(255, (glassAlpha * 0.92f).toInt())
+                bevelPaint.alpha = min(255, (glassAlpha * 0.7f).toInt())
                 canvas.drawPath(bevelPath, bevelPaint)
             }
 

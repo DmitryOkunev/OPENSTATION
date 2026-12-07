@@ -70,6 +70,7 @@ struct AudioConfig {
     bool ns_enable = true;
     int mic_sensitivity = 85;          // 10..100% far-field mic & wake-word sensitivity
     int startup_volume = 2;            // 0..100% volume at daemon start, ramps to the target on first sound
+    int startup_max_volume = 30;       // 1..100% loudest volume the station may come up at after power-on
     bool mic_muted = false;
     std::string capture_mode = "aaudio"; // aaudio (stock 1ch 16k libyandexvqe hardware DSP), alsa_16ch, or alsa_pcm1 (prefer D1c)
     int primary_mic_channel = -1;      // 0..15 or -1 = 7-mic array beamform average

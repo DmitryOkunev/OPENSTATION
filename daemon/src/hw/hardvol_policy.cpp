@@ -1,6 +1,7 @@
 #include "hw/hardvol_policy.hpp"
 
 #include "hw/alsa_card_discovery.hpp"
+#include "hw/rtw_sdio_heal.hpp"
 #include "system/station_helpers.hpp"
 #include "utils/logger.hpp"
 
@@ -10,6 +11,9 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <ctime>
+#include <net/if.h>
+#include <sys/klog.h>
 #include <sys/stat.h>
 #include <sys/system_properties.h>
 #include <thread>
@@ -19,7 +23,126 @@ namespace openstation {
 
 MiscRepairUiState g_misc_repair_state;
 
+namespace {
+
+// Serializes everything that may pulse /vendor/bin/wifi_power or reload Wi-Fi modules
+// (misc diagnosis with power-up, wireless repair, RTL8822ES self-heal) across daemon threads.
+std::mutex g_wireless_hw_mu;
+
+constexpr const char* kRtwHealStatePath = "/data/local/openstation/.rtw_heal_state";
+
+std::string read_text_head(const char* path, size_t max_bytes = 4096) {
+    std::string out;
+    if (FILE* f = fopen(path, "rb")) {
+        char buf[1024];
+        size_t n = 0;
+        while (out.size() < max_bytes && (n = fread(buf, 1, sizeof(buf), f)) > 0) out.append(buf, n);
+        fclose(f);
+    }
+    return out;
+}
+
+std::string read_kernel_log() {
+    int size = klogctl(10 /* SYSLOG_ACTION_SIZE_BUFFER */, nullptr, 0);
+    if (size <= 0 || size > (16 << 20)) size = 1 << 20;
+    std::string buf(static_cast<size_t>(size), '\0');
+    const int n = klogctl(3 /* SYSLOG_ACTION_READ_ALL */, buf.data(), size);
+    if (n <= 0) return {};
+    buf.resize(static_cast<size_t>(n));
+    return buf;
+}
+
+double kernel_uptime_s() {
+    timespec ts {};
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return static_cast<double>(ts.tv_sec) + static_cast<double>(ts.tv_nsec) / 1e9;
+}
+
+bool kernel_module_loaded(const std::string& name) {
+    const std::string mods = "\n" + read_text_head("/proc/modules", 256 * 1024);
+    return mods.find("\n" + name + " ") != std::string::npos;
+}
+
+std::string current_boot_id() {
+    std::string id = read_text_head("/proc/sys/kernel/random/boot_id", 128);
+    while (!id.empty() && (id.back() == '\n' || id.back() == '\r' || id.back() == ' ')) id.pop_back();
+    return id;
+}
+
+// Survives openstationd restarts (OTA, crash) within one boot so stale log lines never re-trigger.
+void load_rtw_heal_state(const std::string& boot_id, int& heals, double& healed_at) {
+    heals = 0;
+    healed_at = -1.0;
+    char id[128] = {0};
+    int h = 0;
+    double at = -1.0;
+    const std::string raw = read_text_head(kRtwHealStatePath, 256);
+    if (!boot_id.empty() && std::sscanf(raw.c_str(), "%127s %d %lf", id, &h, &at) == 3 && boot_id == id) {
+        heals = h;
+        healed_at = at;
+    }
+}
+
+void save_rtw_heal_state(const std::string& boot_id, int heals, double healed_at) {
+    if (boot_id.empty()) return;
+    char line[256];
+    std::snprintf(line, sizeof(line), "%s %d %.3f\n", boot_id.c_str(), heals, healed_at);
+    write_text_file_atomic(kRtwHealStatePath, line);
+}
+
+hw::RtwHealInputs probe_rtw_state() {
+    hw::RtwHealInputs in;
+    in.realtek_chip = (hw::detail::scan_buses_once(hw::MiscPaths{}) == hw::WirelessChip::Realtek);
+    in.driver_loaded = kernel_module_loaded("88x2es");
+    struct stat st {};
+    in.wlan0_present = (::stat("/sys/class/net/wlan0", &st) == 0);
+    if (in.wlan0_present) {
+        const unsigned long flags = std::strtoul(read_text_head("/sys/class/net/wlan0/flags", 64).c_str(), nullptr, 16);
+        in.wlan0_up = (flags & IFF_UP) != 0;
+    }
+    in.last_surprise_ts = hw::last_rtw_surprise_removal_ts(read_kernel_log());
+    return in;
+}
+
+// RTL8822ES (00053 Realtek) watchdog: if 88x2es lost its SDIO chip during boot (bSurpriseRemoved),
+// do the verified clean reload. Polls for a few minutes after start; no-op on Intel/Unisoc boards.
+void watch_realtek_sdio_health() {
+    if (hw::detail::scan_buses_once(hw::MiscPaths{}) != hw::WirelessChip::Realtek) return;
+
+    const std::string boot_id = current_boot_id();
+    int heals = 0;
+    double healed_at = -1.0;
+    load_rtw_heal_state(boot_id, heals, healed_at);
+
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::minutes(4);
+    while (!g_stop.load() && std::chrono::steady_clock::now() < deadline && heals < hw::kRtwMaxHealsPerBoot) {
+        if (!file_exists_plain("/data/local/openstation/ota_apply.sh")) {
+            hw::RtwHealInputs in = probe_rtw_state();
+            in.heals_done = heals;
+            in.healed_at_ts = healed_at;
+            if (hw::rtw_sdio_needs_heal(in)) {
+                std::lock_guard<std::mutex> lk(g_wireless_hw_mu);
+                ++heals;
+                healed_at = kernel_uptime_s();
+                save_rtw_heal_state(boot_id, heals, healed_at);
+                LOGW("Hardware",
+                     "RTL8822ES lost its SDIO chip (bSurpriseRemoved at %.1fs, wlan0=%d up=%d); clean reload #%d",
+                     in.last_surprise_ts, in.wlan0_present ? 1 : 0, in.wlan0_up ? 1 : 0, heals);
+                const ShellResult sr = run_shell_with_timeout(hw::realtek_clean_reload_sh(), 45, 1024);
+                LOGI("Hardware", "RTL8822ES clean reload finished (rc=%d, out=%s)",
+                     sr.exit_code, trim_ws_copy(sr.output).c_str());
+            }
+        }
+        for (int i = 0; i < 20 && !g_stop.load(); ++i) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(500));
+        }
+    }
+}
+
+}  // namespace
+
 void repair_wireless_hardware_if_needed() {
+    std::lock_guard<std::mutex> hw_lk(g_wireless_hw_mu);
     auto path_exists = [](const char* p) {
         struct stat st {};
         return ::stat(p, &st) == 0;
@@ -86,12 +209,16 @@ void repair_wireless_hardware_if_needed() {
 
         // RTL8822ES needs a clean off->on reset before insmod 88x2es.ko if wlan0 failed to probe,
         // and must NEVER receive a redundant wifi_power 1 pulse while wlan0/88x2es is already active.
+        // After the pulse the SDIO card must re-enumerate and settle before 88x2es probes it,
+        // otherwise the driver loses the chip (bSurpriseRemoved) and wlan0 stays dead.
         std::string repair_sh =
             "if [ \"$(getprop init.svc.btlinux-1.0 | tr -d '\\r\\n')\" = \"running\" ]; then stop btlinux-1.0 2>/dev/null || true; fi; ";
         if (!had_wlan0) {
             repair_sh +=
                 "if grep -q '^88x2es ' /proc/modules 2>/dev/null; then rmmod 88x2es 2>/dev/null || true; sleep 1; fi; "
-                "if [ -x /vendor/bin/wifi_power ]; then /vendor/bin/wifi_power 0 >/dev/null 2>&1 || true; sleep 1; /vendor/bin/wifi_power 1 >/dev/null 2>&1 || true; fi; "
+                "if [ -x /vendor/bin/wifi_power ] && ! grep -q '^88x2es ' /proc/modules 2>/dev/null; then "
+                "/vendor/bin/wifi_power 0 >/dev/null 2>&1 || true; sleep 1; /vendor/bin/wifi_power 1 >/dev/null 2>&1 || true; " +
+                hw::realtek_wait_sdio_sh() + "fi; "
                 "for m in /vendor/lib/modules/cfg80211.ko /vendor/lib/modules/mac80211.ko /vendor/lib/modules/88x2es.ko; do "
                 "  b=$(basename \"$m\" .ko); "
                 "  [ -f \"$m\" ] && ! grep -q \"^${b} \" /proc/modules 2>/dev/null && insmod \"$m\" 2>/dev/null || true; "
@@ -149,7 +276,11 @@ void repair_wireless_hardware_if_needed() {
 }
 
 hw::MiscRepairReport refresh_misc_repair_status(bool allow_power_up) {
-    auto rep = hw::diagnose_misc_status(hw::MiscPaths{}, allow_power_up);
+    hw::MiscRepairReport rep;
+    {
+        std::lock_guard<std::mutex> hw_lk(g_wireless_hw_mu);
+        rep = hw::diagnose_misc_status(hw::MiscPaths{}, allow_power_up);
+    }
     std::lock_guard<std::mutex> lk(g_misc_repair_state.mu);
     if (!g_misc_repair_state.flashing) {
         g_misc_repair_state.report = rep;
@@ -197,6 +328,8 @@ json::Value build_misc_repair_json(int64_t uptime_sec) {
     mr["currentRevision"] = Value::make_str(rep.current_revision);
     mr["recommendedRevision"] = Value::make_str(rep.recommended_revision);
     mr["currentMiscRevision"] = Value::make_str(rep.current_misc_revision);
+    mr["miscKind"] = Value::make_str(rep.misc_kind);
+    mr["legacySerial"] = Value::make_str(rep.legacy_misc_serial);
     mr["blockDevice"] = Value::make_str(rep.block_device);
     mr["flashStatus"] = Value::make_str(flash_status);
     mr["flashError"] = Value::make_str(flash_error);
@@ -222,14 +355,14 @@ void startup_misc_and_wireless_hardware() {
     refresh_misc_repair_status(/*allow_power_up=*/true);
     repair_wireless_hardware_if_needed();
     auto rep = refresh_misc_repair_status(/*allow_power_up=*/false);
-    if (!rep.needs_repair) {
-        return;
+    if (rep.needs_repair) {
+        LOGW("Hardware",
+             "Wireless hardware check flagged mismatch/failure (wifi=%d bt=%d dt_match=%d chip=%s cur_dt=%s rec_rev=%s); auto-flash disabled, awaiting UI/manual action if needed",
+             rep.wifi_ok ? 1 : 0, rep.bt_ok ? 1 : 0, rep.dt_matches ? 1 : 0,
+             hw::chip_name(rep.chip), rep.current_dt_id.c_str(), rep.recommended_revision.c_str());
     }
 
-    LOGW("Hardware",
-         "Wireless hardware check flagged mismatch/failure (wifi=%d bt=%d dt_match=%d chip=%s cur_dt=%s rec_rev=%s); auto-flash disabled, awaiting UI/manual action if needed",
-         rep.wifi_ok ? 1 : 0, rep.bt_ok ? 1 : 0, rep.dt_matches ? 1 : 0,
-         hw::chip_name(rep.chip), rep.current_dt_id.c_str(), rep.recommended_revision.c_str());
+    watch_realtek_sdio_health();
 }
 
 bool repair_jtag_audio_conflict_if_needed() {
@@ -336,6 +469,30 @@ echo "aloop_removed=$aloop_removed hw_found=$hw_found"
     return after_probe.has_hw_card();
 }
 
+namespace {
+
+constexpr const char* kDeviceVolumeTablesPath = "/vendor/etc/device_volume_tables.xml";
+
+std::string read_small_vendor_file(const std::string& p) {
+    std::string cur;
+    if (FILE* f = fopen(p.c_str(), "rb")) {
+        char buf[1024];
+        size_t n = 0;
+        while ((n = fread(buf, 1, sizeof(buf), f)) > 0) {
+            cur.append(buf, n);
+            if (cur.size() >= 64 * 1024) break;
+        }
+        fclose(f);
+    }
+    return cur;
+}
+
+} // namespace
+
+bool android_flat_volume_curve_active() {
+    return is_openstation_flat_volume_tables(read_small_vendor_file(kDeviceVolumeTablesPath));
+}
+
 bool ensure_hardvol_passthrough_active(AlsaMixer& mixer) {
     const std::string fam = mixer.codec_family();
     long chk = 0;
@@ -349,140 +506,164 @@ bool ensure_hardvol_passthrough_active(AlsaMixer& mixer) {
 
     const char* xml_name = is_ti ? "hardvol_ti.xml" : "hardvol_sy.xml";
     const std::string xml_path = std::string("/vendor/etc/") + xml_name;
-    std::string cur;
-    if (FILE* f = fopen(xml_path.c_str(), "rb")) {
-        char buf[1024];
-        size_t n = 0;
-        while ((n = fread(buf, 1, sizeof(buf), f)) > 0) {
-            cur.append(buf, n);
-            if (cur.size() >= 64 * 1024) break;
-        }
-        fclose(f);
-    } else {
+    std::string cur = read_small_vendor_file(xml_path);
+    if (cur.empty()) {
+        return false;
+    }
+    const bool need_hardvol = (cur.find("OPENSTATION_PASSTHROUGH") == std::string::npos);
+
+    std::string cur_vol_tables = read_small_vendor_file(kDeviceVolumeTablesPath);
+    const bool need_flat_vol = !cur_vol_tables.empty() && !is_openstation_flat_volume_tables(cur_vol_tables);
+
+    if (!need_hardvol && !need_flat_vol) {
         return false;
     }
 
-    if (cur.find("OPENSTATION_PASSTHROUGH") != std::string::npos) {
-        return false;
-    }
-
-    LOGI("Audio", "Migrating %s to OPENSTATION_PASSTHROUGH so audio-hal never overwrites %s curve...",
-         xml_path.c_str(), is_ti ? "TAS5825M" : "SY6045S");
-    const std::string cmd = std::string("XML_NAME=\"") + xml_name + "\"\n" + R"SH(
+    LOGI("Audio", "Migrating audio XML policies (hardvol=%d -> %s, flat_vol=%d) so audio-hal/AudioFlinger never attenuate %s curve...",
+         need_hardvol ? 1 : 0, xml_path.c_str(), need_flat_vol ? 1 : 0, is_ti ? "TAS5825M" : "SY6045S");
+    const std::string cmd = std::string("XML_NAME=\"") + xml_name + "\" NEED_HARDVOL=" +
+                            (need_hardvol ? "1" : "0") + " NEED_FLAT_VOL=" +
+                            (need_flat_vol ? "1" : "0") + "\n" + R"SH(
 XML_PATH="/vendor/etc/$XML_NAME"
 BACKUP_PATH="/data/local/openstation/backup/$XML_NAME"
 PASS_TMP="/data/local/openstation/hardvol_passthrough.xml"
+VOL_PATH="/vendor/etc/device_volume_tables.xml"
+VOL_BACKUP="/data/local/openstation/backup/device_volume_tables.xml"
+VOL_TMP="/data/local/openstation/device_volume_tables_flat.xml"
 mkdir -p /data/local/openstation/backup
-if [ -f "$XML_PATH" ] && ! grep -q "OPENSTATION_" "$XML_PATH" 2>/dev/null; then
-    if [ ! -f "$BACKUP_PATH" ] || grep -q "OPENSTATION_" "$BACKUP_PATH" 2>/dev/null; then
-        cp -f "$XML_PATH" "$BACKUP_PATH" 2>/dev/null || true
-        chmod 644 "$BACKUP_PATH" 2>/dev/null || true
+if [ "$NEED_HARDVOL" -eq 1 ]; then
+    if [ -f "$XML_PATH" ] && ! grep -q "OPENSTATION_" "$XML_PATH" 2>/dev/null; then
+        if [ ! -f "$BACKUP_PATH" ] || grep -q "OPENSTATION_" "$BACKUP_PATH" 2>/dev/null; then
+            cp -f "$XML_PATH" "$BACKUP_PATH" 2>/dev/null || true
+            chmod 644 "$BACKUP_PATH" 2>/dev/null || true
+        fi
     fi
-fi
-cat <<'EOF' > "$PASS_TMP"
+    cat <<'EOF' > "$PASS_TMP"
 <?xml version="1.0" encoding="UTF-8"?>
 <!-- OPENSTATION_PASSTHROUGH: OpenStation Max daemon drives SY6045S/TAS5825M/ES8156 curve + trims -->
 <hardvol>
 </hardvol>
 EOF
-chmod 644 "$PASS_TMP" 2>/dev/null || true
+    chmod 644 "$PASS_TMP" 2>/dev/null || true
+fi
+if [ "$NEED_FLAT_VOL" -eq 1 ]; then
+    if [ -f "$VOL_PATH" ] && ! grep -q "OPENSTATION_" "$VOL_PATH" 2>/dev/null; then
+        if [ ! -f "$VOL_BACKUP" ] || grep -q "OPENSTATION_" "$VOL_BACKUP" 2>/dev/null; then
+            cp -f "$VOL_PATH" "$VOL_BACKUP" 2>/dev/null || true
+            chmod 644 "$VOL_BACKUP" 2>/dev/null || true
+        fi
+    fi
+    cat <<'EOF' > "$VOL_TMP"
+)SH" + openstation_flat_volume_tables_xml() + R"SH(EOF
+    chmod 644 "$VOL_TMP" 2>/dev/null || true
+fi
 
 applied=0
 if mount -o rw,remount /vendor 2>/dev/null || mount -o remount,rw /vendor 2>/dev/null; then
-    if cp -f "$PASS_TMP" "${XML_PATH}.tmp" 2>/dev/null; then
+    if [ "$NEED_HARDVOL" -eq 1 ] && cp -f "$PASS_TMP" "${XML_PATH}.tmp" 2>/dev/null; then
         chown 0:0 "${XML_PATH}.tmp" 2>/dev/null || true
         chmod 644 "${XML_PATH}.tmp" 2>/dev/null || true
         mv -f "${XML_PATH}.tmp" "$XML_PATH" 2>/dev/null || true
         chcon u:object_r:vendor_configs_file:s0 "$XML_PATH" 2>/dev/null || true
         restorecon "$XML_PATH" 2>/dev/null || true
-        sync
     fi
+    if [ "$NEED_FLAT_VOL" -eq 1 ] && cp -f "$VOL_TMP" "${VOL_PATH}.tmp" 2>/dev/null; then
+        chown 0:0 "${VOL_PATH}.tmp" 2>/dev/null || true
+        chmod 644 "${VOL_PATH}.tmp" 2>/dev/null || true
+        mv -f "${VOL_PATH}.tmp" "$VOL_PATH" 2>/dev/null || true
+        chcon u:object_r:vendor_configs_file:s0 "$VOL_PATH" 2>/dev/null || true
+        restorecon "$VOL_PATH" 2>/dev/null || true
+    fi
+    sync
     mount -o ro,remount /vendor 2>/dev/null || mount -o remount,ro /vendor 2>/dev/null || true
-    grep -q "OPENSTATION_PASSTHROUGH" "$XML_PATH" 2>/dev/null && applied=1
 fi
 
-if [ "$applied" -eq 0 ]; then
+hv_done=0; fv_done=0; hv_bind=0
+if [ "$NEED_HARDVOL" -eq 1 ] && grep -q "OPENSTATION_PASSTHROUGH" "$XML_PATH" 2>/dev/null; then hv_done=1; fi
+if [ "$NEED_FLAT_VOL" -eq 1 ] && grep -q "OPENSTATION_FLAT_VOLUME_CURVE" "$VOL_PATH" 2>/dev/null; then fv_done=1; fi
+if [ "$NEED_HARDVOL" -eq 1 ] && [ "$hv_done" -eq 0 ]; then
     mount -o bind "$PASS_TMP" "$XML_PATH" 2>/dev/null || true
-    grep -q "OPENSTATION_PASSTHROUGH" "$XML_PATH" 2>/dev/null && applied=2
+    if grep -q "OPENSTATION_PASSTHROUGH" "$XML_PATH" 2>/dev/null; then hv_done=1; hv_bind=1; fi
+fi
+# The flat volume curve is deliberately never bind-mounted: a bind mount does not survive reboot,
+# so a read-only /vendor would force an audioserver restart on every boot. Without it the daemon
+# keeps the SY6045S AudioFlinger compensation (see sy6045s_channel_reg_for_volume_tables).
+if [ "$hv_done" -eq 1 ] || [ "$fv_done" -eq 1 ]; then
+    applied=1
 fi
 
 if [ "$applied" -ne 0 ]; then
     h_st=$(getprop init.svc.vendor.audio-hal-2-0 2>/dev/null | tr -d '\r\n')
     a_st=$(getprop init.svc.audioserver 2>/dev/null | tr -d '\r\n')
     if [ -n "$h_st" ] || [ -n "$a_st" ]; then
-        stop vendor.audio-hal-2-0 2>/dev/null || true
         stop audioserver 2>/dev/null || true
-        sleep 1
+        stop vendor.audio-hal-2-0 2>/dev/null || true
+        w=0
+        while [ $w -lt 4 ]; do
+            [ -z "$(pidof audioserver android.hardware.audio@2.0-service 2>/dev/null)" ] && break
+            w=$((w+1))
+            sleep 0.5
+        done
+        killall -9 audioserver android.hardware.audio@2.0-service 2>/dev/null || true
+        sleep 0.5
         start vendor.audio-hal-2-0 2>/dev/null || true
+        i=0
+        while [ $i -lt 12 ]; do
+            h=$(getprop init.svc.vendor.audio-hal-2-0 2>/dev/null | tr -d '\r\n')
+            [ "$h" = "running" ] && break
+            i=$((i+1))
+            sleep 0.5
+        done
         start audioserver 2>/dev/null || true
         i=0
-        while [ $i -lt 15 ]; do
+        while [ $i -lt 16 ]; do
             h=$(getprop init.svc.vendor.audio-hal-2-0 2>/dev/null | tr -d '\r\n')
             a=$(getprop init.svc.audioserver 2>/dev/null | tr -d '\r\n')
             [ "$h" = "running" ] && [ "$a" = "running" ] && break
             i=$((i+1))
-            sleep 1
+            sleep 0.5
         done
     fi
-    echo "PASSTHROUGH_OK:$applied"
+    echo "PASSTHROUGH_OK:hv=$hv_done,hv_bind=$hv_bind,flat_vol=$fv_done"
 else
     echo "PASSTHROUGH_FAIL"
 fi
 )SH";
     ShellResult sr = run_shell_with_timeout(cmd, 25, 2048);
     if (sr.output.find("PASSTHROUGH_OK:") != std::string::npos) {
-        LOGI("Audio", "hardvol passthrough active (%s)", sr.output.c_str());
+        LOGI("Audio", "Audio XML policy migration applied (%s)", sr.output.c_str());
         return true;
     }
-    LOGW("Audio", "hardvol passthrough migration failed (rc=%d, out=%s)", sr.exit_code, sr.output.c_str());
+    LOGW("Audio", "Audio XML policy migration failed (rc=%d, out=%s)", sr.exit_code, sr.output.c_str());
     return false;
 }
 
-int interpolate_piecewise(int pct, const int pts[][2], size_t n) {
-    if (pct <= pts[0][0]) return pts[0][1];
-    if (pct >= pts[n - 1][0]) return pts[n - 1][1];
-    for (size_t i = 0; i + 1 < n; ++i) {
-        int x0 = pts[i][0], y0 = pts[i][1];
-        int x1 = pts[i + 1][0], y1 = pts[i + 1][1];
-        if (pct >= x0 && pct <= x1) {
-            int dx = x1 - x0;
-            if (dx <= 0) return y1;
-            double t = static_cast<double>(pct - x0) / static_cast<double>(dx);
-            return static_cast<int>(std::lround(y0 + t * (y1 - y0)));
-        }
-    }
-    return pts[n - 1][1];
+namespace {
+std::mutex g_quiet_mu;
+QuietLowEnd g_quiet;
+}  // namespace
+
+void set_quiet_low_end(const QuietLowEnd& q) {
+    std::lock_guard<std::mutex> lk(g_quiet_mu);
+    g_quiet = clamp_quiet_low_end(q);
 }
 
-int curve_base_speaker_reg(int pct) {
-    static constexpr int kCurve[][2] = {
-        {0, 3}, {1, 112}, {2, 118}, {5, 131}, {10, 146},
-        {20, 166}, {35, 188}, {50, 208}, {70, 229}, {85, 243}, {100, 255}
-    };
-    return interpolate_piecewise(std::clamp(pct, 0, 100), kCurve, sizeof(kCurve) / sizeof(kCurve[0]));
+QuietLowEnd get_quiet_low_end() {
+    std::lock_guard<std::mutex> lk(g_quiet_mu);
+    return g_quiet;
 }
 
-int curve_base_headphone_reg(int pct) {
-    static constexpr int kCurve[][2] = {
-        {0, 0}, {1, 60}, {5, 78}, {10, 94}, {20, 112},
-        {35, 132}, {50, 150}, {70, 170}, {85, 182}, {100, 193}
-    };
-    return interpolate_piecewise(std::clamp(pct, 0, 100), kCurve, sizeof(kCurve) / sizeof(kCurve[0]));
+int sy6045s_channel_reg_for_pct(int base_reg, int pct) {
+    const int extra = quiet_low_end_extra_steps(pct, get_quiet_low_end());
+    return std::clamp(base_reg + quiet_channel_share_steps(extra, /*split_to_channels=*/true), 0, 255);
 }
 
-void compute_amp_curve(int pct, const AudioConfig& acfg, int& out_woo, int& out_twe, int& out_hp) {
-    int p = std::clamp(pct, 0, 100);
-    if (p <= 0) {
-        out_woo = 3;
-        out_twe = 3;
-        out_hp = 0;
-        return;
-    }
-    int base_spk = curve_base_speaker_reg(p);
-    int base_hp = curve_base_headphone_reg(p);
-    out_woo = std::clamp(base_spk + std::clamp(acfg.woofer_trim, -40, 40), 3, 255);
-    out_twe = std::clamp(base_spk + std::clamp(acfg.tweeters_trim, -40, 40), 3, 255);
-    out_hp = std::clamp(base_hp + std::clamp(acfg.headphone_trim, -40, 40), 1, 255);
+void compute_amp_curve(int pct, const AudioConfig& acfg, int& out_woo, int& out_twe, int& out_hp,
+                       bool split_to_channels) {
+    const int extra = quiet_low_end_extra_steps(pct, get_quiet_low_end());
+    compute_amp_curve_regs(pct, acfg.woofer_trim, acfg.tweeters_trim, acfg.headphone_trim,
+                           out_woo, out_twe, out_hp,
+                           quiet_master_share_steps(extra, split_to_channels), extra);
 }
 
 bool read_android_setting_from_xml(const std::string& xml, const std::string& key, int& out_val) {

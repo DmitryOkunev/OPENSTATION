@@ -63,6 +63,14 @@ cat /sys/devices/platform/pcba_ids/pcba_ids_drv/pcba_ids
 
 ---
 
+### 2.3. Как U-Boot собирает параметры ядра и зачем нужен `misc` (универсальный misc, v1.6.64)
+- `preboot` -> `run storeargs` (из env: `initargs`, `jtag=${jtag}`, `androidboot.hardware.revision=${hw_rev}`, `androidboot.hardware.amlogic_dt_id=${aml_dt}`, яркость кольца/экрана) -> `run cmdline_keys` (серийник/MAC/deviceid из keyman) -> `bcb uboot-command` -> `switch_bootmode` -> `storeboot`. DTB ядра выбирается по `${aml_dt}`.
+- `bcb uboot-command` выполняет команду из `misc` (тег `uboot-command` по смещению 0, текст по смещению 64) **один раз** и очищает её. Блок A/B (`AB0`) лежит со смещения 2048 и не трогается.
+- Старые образы (`service_flash/legacy/`) делали `setenv bootargs "..."` с шаблонным серийником `X10PBB0005RM1K`, без MAC, `androidboot.selinux=permissive`, `vbmeta.skip=1` и сразу `bootm` — в обход `switch_bootmode` (recovery/сброс не работали) и без смены DTB ядра (`aml_dt`).
+- Универсальная команда (`daemon/src/hw/misc_universal.hpp`): `setenv silent 0;setenv lock 10000000;setenv avb2 1;setenv jtag disable;[setenv aml_dt X;setenv hw_rev N;]saveenv;`. Проверено на живой станции: команда выполняется, `saveenv` сохраняет env, misc очищается, cmdline остаётся штатным.
+- `avb2 1` + разблокировка + наш `vbmeta` (флаги 2) — проверенная комбинация: U-Boot передаёт параметры AVB, загрузка «orange». При `avb2 0` раздел `vendor` (в DT fstab `fsmgr_flags=wait,avb`) монтируется только с `androidboot.vbmeta.skip=1`, который добавляли старые образы.
+- В Android от `amlogic_dt_id` зависит BT HAL: `btlinux-1.0` (Intel: dvt/pvt/rev3/rev3f/rev35f) или `vendor.bluetooth-1-0` (Realtek/Unisoc: rev375f/rev376f); аудио-HAL смотрит `hardware.revision`.
+
 ## 3. Как стартует аудиосистема, Wi-Fi и I2C в ядре
 
 ### 3.1. Критическая цепочка инициализации звука (почему появляется `0:Loopback`)

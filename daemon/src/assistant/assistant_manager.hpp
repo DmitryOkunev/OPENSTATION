@@ -120,7 +120,7 @@ private:
     mutable std::mutex cfg_mu_;
     AssistantCallbacks cb_;
     WakeWordEngine wake_word_;
-    OfflineAsr local_asr_;
+    OfflineAsr& local_asr_ = OfflineAsr::shared();
     std::atomic<bool> local_asr_ready_{false};
     std::mutex quick_worker_mu_;
     std::thread quick_worker_;

@@ -4,6 +4,7 @@
 #include <cerrno>
 #include <cstddef>
 #include <cstdint>
+#include <string>
 
 namespace openstation {
 
@@ -169,6 +170,10 @@ struct AudioRecoveryTracker {
     static constexpr int kFailureThreshold = 6;
     static constexpr int kMaxConsecutiveRestarts = 3;
     static constexpr int64_t kCooldownMs = 90000;
+    static constexpr int64_t kExtendedCooldownMs = 600000;
+    // Slow background retries after the fast budget is spent. Each one restarts audioserver and
+    // interrupts playback, so after this many the tracker stops until healthy audio or a manual reset.
+    static constexpr int kMaxExtendedRestarts = 3;
 
     int consecutive_busy_failures = 0;
     int recovery_attempts = 0;
@@ -177,6 +182,24 @@ struct AudioRecoveryTracker {
     void on_healthy_audio() {
         consecutive_busy_failures = 0;
         recovery_attempts = 0;
+    }
+
+    void reset_backoff() {
+        consecutive_busy_failures = 0;
+        recovery_attempts = 0;
+        last_recovery_ms = 0;
+    }
+
+    bool recovery_exhausted() const {
+        return recovery_attempts >= kMaxConsecutiveRestarts;
+    }
+
+    bool recovery_gave_up() const {
+        return recovery_attempts >= kMaxConsecutiveRestarts + kMaxExtendedRestarts;
+    }
+
+    int64_t active_cooldown_ms() const {
+        return recovery_exhausted() ? kExtendedCooldownMs : kCooldownMs;
     }
 
     bool record_failure(CaptureFailureKind kind,
@@ -197,14 +220,15 @@ struct AudioRecoveryTracker {
             return false;
         }
 
+        if (recovery_gave_up()) {
+            return false;
+        }
         ++consecutive_busy_failures;
         if (consecutive_busy_failures < kFailureThreshold) {
             return false;
         }
-        if (recovery_attempts >= kMaxConsecutiveRestarts) {
-            return false;
-        }
-        if (last_recovery_ms > 0 && (now_ms - last_recovery_ms) < kCooldownMs) {
+        const int64_t cooldown = active_cooldown_ms();
+        if (last_recovery_ms > 0 && (now_ms - last_recovery_ms) < cooldown) {
             return false;
         }
 
@@ -214,5 +238,81 @@ struct AudioRecoveryTracker {
         return true;
     }
 };
+
+inline int64_t parse_proc_asound_owner_pid(const std::string& status_text) {
+    const size_t pos = status_text.find("owner_pid");
+    if (pos == std::string::npos) return -1;
+    const size_t colon = status_text.find(':', pos);
+    if (colon == std::string::npos) return -1;
+    size_t cur = colon + 1;
+    while (cur < status_text.size() && (status_text[cur] == ' ' || status_text[cur] == '\t')) {
+        ++cur;
+    }
+    if (cur >= status_text.size()) return -1;
+    int64_t pid = 0;
+    bool any_digit = false;
+    while (cur < status_text.size() && status_text[cur] >= '0' && status_text[cur] <= '9') {
+        any_digit = true;
+        pid = pid * 10 + (status_text[cur] - '0');
+        ++cur;
+    }
+    return (any_digit && pid > 0) ? pid : -1;
+}
+
+inline bool is_pcm_capture_dev_path(const std::string& path, int hw_card_index) {
+    const std::string prefix = "/dev/snd/pcmC";
+    if (path.rfind(prefix, 0) != 0) return false;
+    const size_t card_start = prefix.size();
+    size_t d_pos = card_start;
+    while (d_pos < path.size() && path[d_pos] >= '0' && path[d_pos] <= '9') {
+        ++d_pos;
+    }
+    if (d_pos == card_start || d_pos >= path.size() || path[d_pos] != 'D') return false;
+    int card = 0;
+    for (size_t i = card_start; i < d_pos; ++i) {
+        card = card * 10 + (path[i] - '0');
+    }
+    if (hw_card_index >= 0 && card != hw_card_index) return false;
+    size_t end = d_pos + 1;
+    if (end >= path.size() || path[end] < '0' || path[end] > '9') return false;
+    while (end < path.size() && path[end] >= '0' && path[end] <= '9') {
+        ++end;
+    }
+    if (end >= path.size() || path[end] != 'c') return false;
+    return end + 1 == path.size() || path[end + 1] == ' ';
+}
+
+inline std::string format_proc_holder_label(const std::string& comm,
+                                            const std::string& cmdline,
+                                            int64_t pid) {
+    auto trim = [](std::string s) {
+        while (!s.empty() && (s.back() == '\0' || s.back() == '\r' || s.back() == '\n' || s.back() == ' ')) {
+            s.pop_back();
+        }
+        size_t i = 0;
+        while (i < s.size() && s[i] == ' ') ++i;
+        if (i > 0) s.erase(0, i);
+        return s;
+    };
+    std::string c_cmd = cmdline;
+    for (char& ch : c_cmd) {
+        if (ch == '\0') ch = ' ';
+    }
+    c_cmd = trim(c_cmd);
+    if (!c_cmd.empty()) {
+        const size_t sp = c_cmd.find(' ');
+        if (sp != std::string::npos) c_cmd.resize(sp);
+        const size_t slash = c_cmd.rfind('/');
+        if (slash != std::string::npos && slash + 1 < c_cmd.size()) {
+            c_cmd = c_cmd.substr(slash + 1);
+        }
+    }
+    std::string name = !c_cmd.empty() ? c_cmd : trim(comm);
+    if (name.empty()) name = "unknown";
+    if (pid > 0) {
+        return name + " (pid " + std::to_string(pid) + ")";
+    }
+    return name;
+}
 
 } // namespace openstation

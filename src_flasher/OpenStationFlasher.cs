@@ -441,17 +441,17 @@ namespace OpenStationFlasher
             revGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
             revGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
 
-            _revCard0008 = CreateRevisionOption("YNDX-00052 / 0008*", "SY6045 Intel · НЕ для ранних 0008 TI", "0008");
+            _revCard0008 = CreateRevisionOption("YNDX-00052 / 0008*", "SY6045 Intel · плата rev35f · НЕ для ранних 0008 TI", "0008");
             _revCard0008.Margin = new Thickness(0, 0, 5, 0);
             Grid.SetColumn(_revCard0008, 0);
             revGrid.Children.Add(_revCard0008);
 
-            _revCard00053 = CreateRevisionOption("YNDX-00053", "Realtek/Unisoc · misc_00053", "00053");
+            _revCard00053 = CreateRevisionOption("YNDX-00053", "Realtek/Unisoc · плата rev375f", "00053");
             _revCard00053.Margin = new Thickness(3, 0, 3, 0);
             Grid.SetColumn(_revCard00053, 1);
             revGrid.Children.Add(_revCard00053);
 
-            _revCardAuto = CreateRevisionOption("Авто (рекомендуется)", "Не менять misc · безопасно для 0008 TI", "auto");
+            _revCardAuto = CreateRevisionOption("Авто (рекомендуется)", "Универсальный misc · подходит всем ревизиям", "auto");
             _revCardAuto.Margin = new Thickness(5, 0, 0, 0);
             Grid.SetColumn(_revCardAuto, 2);
             revGrid.Children.Add(_revCardAuto);
@@ -1211,10 +1211,10 @@ namespace OpenStationFlasher
             string selectedRev = "auto";
             Dispatcher.Invoke(() => selectedRev = _selectedRevision);
             string revSummary = selectedRev == "0008"
-                ? "YNDX-00052 / 0008 (SY6045S Intel -> запись misc.img; НЕ выбирайте для ранних YNDX-0008 TI!)"
+                ? "YNDX-00052 / 0008 (SY6045S Intel -> универсальный misc с платой rev35f; НЕ выбирайте для ранних YNDX-0008 TI!)"
                 : (selectedRev == "00053"
-                    ? "YNDX-00053 (Realtek/Unisoc -> запись misc_00053.img)"
-                    : "Авто (раздел misc не перезаписывается — безопасно для всех ревизий)");
+                    ? "YNDX-00053 (Realtek/Unisoc -> универсальный misc с платой rev375f)"
+                    : "Авто (универсальный misc: серийник, MAC и ревизия платы берутся из самой станции — подходит всем ревизиям)");
             bool proceed = false;
             Dispatcher.Invoke(() =>
             {

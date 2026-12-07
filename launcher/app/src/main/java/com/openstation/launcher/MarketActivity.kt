@@ -810,6 +810,18 @@ class MarketActivity : Activity() {
             return scroll
         }
 
+        val updateAllBar = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL or Gravity.END
+            setPadding(0, 0, 0, dp(10))
+        }
+        var btnUpdateAll: View? = null
+        btnUpdateAll = MarketUiKit.createPill(this, "Обновить всё (${updates.size})", PillStyle.GOLD) {
+            startBatchUpdate(updates, btnUpdateAll)
+        }
+        updateAllBar.addView(btnUpdateAll)
+        col.addView(updateAllBar)
+
         for (app in updates) {
             val curName = MarketRepository.getInstalledVersionName(packageManager, app.packageName)
             val row = makeGlassListRow(
@@ -1669,10 +1681,117 @@ class MarketActivity : Activity() {
                             closeModal()
                             openUnknownSourcesSettings()
                         }
+                    } else if (MarketInstaller.isSignatureConflict(message) &&
+                        MarketRepository.getInstalledVersionCode(packageManager, app.packageName) >= 0L
+                    ) {
+                        // Catalog moved to the developer's official build (e.g. from a re-signed YaOS copy):
+                        // Android only accepts it after removing the old copy.
+                        tvStats.text = "Новая версия подписана другим ключом разработчика. Обновиться можно только " +
+                            "переустановкой — настройки и данные приложения будут удалены. Нажмите «Назад», чтобы отменить."
+                        btnAction.text = "Переустановить"
+                        btnAction.setOnClickListener { reinstallCatalogApp(app, rowAnchor) }
                     }
                 }
             }
         )
+    }
+
+    private fun reinstallCatalogApp(app: MarketApp, rowAnchor: View?) {
+        closeModal()
+        Toast.makeText(this, "Удаляю старую версию ${app.name}...", Toast.LENGTH_SHORT).show()
+        MarketInstaller.uninstallPackage(this, app.packageName, MarketPrefs.isPreferDaemonRoot(this)) { ok, msg ->
+            if (ok) {
+                startCatalogInstall(app, rowAnchor)
+            } else {
+                Toast.makeText(this, "Не удалось удалить ${app.name}: $msg", Toast.LENGTH_LONG).show()
+                refreshInstalledListAsync()
+            }
+        }
+    }
+
+    private fun startBatchUpdate(apps: List<MarketApp>, anchor: View?) {
+        if (apps.isEmpty() || activeTaskRunning) return
+        val cancelFlag = AtomicBoolean(false)
+        activeTaskCancel = cancelFlag
+        activeTaskRunning = true
+        val v = buildProgressModalViews("Обновление приложений", cancelFlag)
+        showModal(v.root, anchor, 540)
+        v.btnAction.requestFocus()
+
+        val updated = mutableListOf<String>()
+        val needReinstall = mutableListOf<String>()
+        val failed = mutableListOf<String>()
+
+        fun finish() {
+            activeTaskRunning = false
+            v.pb.isIndeterminate = false
+            v.pb.progress = 100
+            v.tvTitle.text = if (cancelFlag.get()) "Обновление остановлено" else "Обновление завершено"
+            val ok = failed.isEmpty() && needReinstall.isEmpty()
+            v.tvStage.setTextColor(Color.parseColor(if (ok) "#34D399" else "#E8C686"))
+            v.tvStage.text = "Обновлено: ${updated.size} из ${apps.size}"
+            val lines = mutableListOf<String>()
+            if (needReinstall.isNotEmpty()) {
+                lines += "Нужна переустановка (другая подпись): ${needReinstall.joinToString()} — " +
+                    "обновите их по одному на вкладке «Обновления»."
+            }
+            if (failed.isNotEmpty()) lines += "Ошибки: ${failed.joinToString("; ")}"
+            v.tvStats.text = lines.joinToString("\n")
+            v.btnAction.text = "Закрыть"
+            refreshInstalledListAsync()
+        }
+
+        fun next(i: Int) {
+            if (i >= apps.size || cancelFlag.get()) {
+                finish()
+                return
+            }
+            val app = apps[i]
+            v.tvTitle.text = "Обновление ${i + 1} из ${apps.size}: ${app.name}"
+            v.pb.isIndeterminate = true
+            v.tvStats.text = "v${MarketRepository.getInstalledVersionName(packageManager, app.packageName)} → v${app.versionName}"
+            MarketInstaller.installFromCatalog(
+                context = this,
+                app = app,
+                preferDaemonRoot = MarketPrefs.isPreferDaemonRoot(this),
+                cancelled = cancelFlag,
+                listener = object : MarketInstaller.TaskListener {
+                    override fun onStage(event: InstallStageEvent) {
+                        when (event.stage) {
+                            "download" -> {
+                                v.tvStage.text = "Загрузка APK..."
+                                v.pb.isIndeterminate = event.totalBytes <= 0L
+                                if (!v.pb.isIndeterminate) v.pb.progress = event.progressPct
+                            }
+                            "verify" -> {
+                                v.tvStage.text = "Проверка SHA-256..."
+                                v.pb.isIndeterminate = true
+                            }
+                            "install" -> {
+                                v.tvStage.text = "Установка и выдача разрешений..."
+                                v.pb.isIndeterminate = true
+                            }
+                        }
+                    }
+
+                    override fun onSuccess(message: String) {
+                        updated += app.name
+                        next(i + 1)
+                    }
+
+                    override fun onError(message: String, needsUnknownSourcesPermission: Boolean) {
+                        if (MarketInstaller.isSignatureConflict(message)) {
+                            needReinstall += app.name
+                        } else {
+                            failed += "${app.name}: $message"
+                        }
+                        next(i + 1)
+                    }
+                }
+            )
+        }
+
+        next(0)
     }
 
     private fun startLocalApkInstall(apkFile: File, label: String, anchor: View?) {

@@ -4,6 +4,7 @@
 #include "assistant/tls_ws_client.hpp"
 #include "net/http_client.hpp"
 #include "ota/apk_path.hpp"
+#include "system/app_permission_policy.hpp"
 #include "utils/logger.hpp"
 
 #include <algorithm>
@@ -903,6 +904,21 @@ json::Value get_openstation_ime_status_json() {
     out["defaultIme"] = Value::make_str(def_ime);
     out["showWithHardKeyboard"] = Value::make_bool(trim_ws_copy(hard_res.output) == "1");
     return out;
+}
+
+void grant_all_requested_app_permissions(const std::string& pkg_name) {
+    if (!is_safe_shell_token(pkg_name)) return;
+    const ShellResult dump = run_argv_with_timeout({"/system/bin/dumpsys", "package", pkg_name}, 15, 512 * 1024);
+    if (dump.output.find("requested permissions:") == std::string::npos) {
+        LOGW("Apps", "Permission auto-grant skipped for %s: package not found in dumpsys", pkg_name.c_str());
+        return;
+    }
+    const std::string script = build_grant_all_permissions_script(pkg_name, dump.output);
+    if (script.empty()) return;
+    const ShellResult r = run_shell_with_timeout(script, 90, 1024);
+    const size_t n_perms = parse_requested_permissions(dump.output).size();
+    LOGI("Apps", "Auto-granted permissions for %s (%zu requested, rc=%d%s)", pkg_name.c_str(), n_perms,
+         r.exit_code, r.output.find("GRANT_DONE") != std::string::npos ? "" : ", incomplete");
 }
 
 void grant_post_install_app_permissions(const std::string& pkg_name, bool launch_home_if_launcher) {

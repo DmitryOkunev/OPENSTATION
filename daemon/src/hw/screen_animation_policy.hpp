@@ -42,7 +42,8 @@ inline double compute_marquee_scroll_x(double elapsed_sec,
                                        double speed_px_per_sec,
                                        bool one_shot) {
     if (text_w <= screen_w) {
-        return static_cast<double>(screen_w - text_w) * 0.5;
+        // Whole-pixel centring: a half-pixel offset would split every glyph column across two LEDs.
+        return std::floor(static_cast<double>(screen_w - text_w) * 0.5);
     }
     const double span = static_cast<double>(text_w + std::max(1, screen_w));
     const double raw = std::max(0.0, elapsed_sec) * std::max(1.0, speed_px_per_sec);
@@ -68,6 +69,50 @@ inline float smooth_scalar_step(float current, float target, float dt_sec, float
     const float dt = std::clamp(dt_sec, 0.001f, 0.25f);
     const float k = 1.0f - std::exp(-dt * std::max(0.1f, rate));
     return current + (target - current) * k;
+}
+
+// Crisp sub-pixel motion for scrolling text on the LED matrix. A plain linear split between two
+// columns smears every glyph into a double image for most of each pixel step. This keeps glyphs
+// pixel-sharp ~60% of the time and slides them to the next column with a short eased blend, so the
+// motion still reads as continuous.
+inline double crisp_subpixel_x(double x) {
+    const double base = std::floor(x);
+    const double frac = x - base;
+    const double t = std::clamp((frac - 0.30) / 0.40, 0.0, 1.0);
+    return base + t * t * (3.0 - 2.0 * t);
+}
+
+// Cross-fade in square-root (≈ perceptual) space. On LEDs a linear 50/50 mix of two different frames
+// looks like ~73% of each, so mid-fade both scenes are visible at once as a bright double exposure.
+// Mixing sqrt values keeps the total perceived light about constant and hands over more cleanly;
+// pixels that are equal in both frames are unchanged.
+inline float perceptual_mix(float a, float b, float t) {
+    const float u = std::clamp(t, 0.0f, 1.0f);
+    const float sa = std::sqrt(std::max(0.0f, a));
+    const float sb = std::sqrt(std::max(0.0f, b));
+    const float v = sa + (sb - sa) * u;
+    return v * v;
+}
+
+// Minute flip on the clock: changed digit pixels roll in top-to-bottom. Row `y` starts its own short
+// fade `stagger` seconds after the row above, so the new time "pours" in instead of popping.
+inline float clock_flip_progress(double since_flip_sec, int y, int height,
+                                 double row_fade_sec = 0.22, double total_stagger_sec = 0.30) {
+    if (since_flip_sec < 0.0) return 0.0f;
+    const double delay = (height > 1) ? total_stagger_sec * static_cast<double>(y) / (height - 1) : 0.0;
+    const double t = std::clamp((since_flip_sec - delay) / std::max(0.01, row_fade_sec), 0.0, 1.0);
+    return static_cast<float>(t * t * (3.0 - 2.0 * t));
+}
+inline constexpr double kClockFlipTotalSec = 0.22 + 0.30;
+
+// Backlight easing: brightness never pops when a notification raises the floor or the room
+// light changes. Rises in ~0.25 s, falls in ~0.6 s.
+inline float smooth_backlight_step(float current, float target, float dt_sec) {
+    if (current < 0.0f) return target;
+    const float rate = (target > current) ? 12.0f : 5.0f;
+    float next = smooth_scalar_step(current, target, dt_sec, rate);
+    if (std::fabs(next - target) < 0.6f) next = target;
+    return next;
 }
 
 inline uint32_t anim_lcg(uint32_t& s) {
@@ -98,7 +143,54 @@ struct FaceFrame {
     float gaze_x = 0.0f;           // kept in [-1.5..+1.5]
     float gaze_y = 0.0f;
     float voice_level = 0.0f;      // 0..1 vocal envelope for Speaking/Listening
+    // Smoothed palette from step_face_rig (mood colours morph instead of snapping).
+    // Frames built by hand leave has_colors=false and get the mood palette in render_face_matrix.
+    bool has_colors = false;
+    float rim[3] = {0.0f, 170.0f, 255.0f};
+    float core[3] = {95.0f, 240.0f, 255.0f};
+    float sheen[3] = {205.0f, 252.0f, 255.0f};
 };
+
+struct FacePalette {
+    float rim[3];
+    float core[3];
+    float sheen[3];
+};
+
+inline FacePalette face_mood_palette(FaceMood mood, float voice_level) {
+    FacePalette p{{0, 170, 255}, {95, 240, 255}, {205, 252, 255}};
+    switch (mood) {
+        case FaceMood::IdleHappy:
+            p = FacePalette{{0, 225, 175}, {95, 255, 215}, {220, 255, 240}};
+            break;
+        case FaceMood::IdleSleepy:
+            p = FacePalette{{18, 92, 185}, {42, 138, 215}, {115, 185, 235}};
+            break;
+        case FaceMood::Listening:
+            p = FacePalette{{0, 198, 255}, {125, 248, 255}, {235, 255, 255}};
+            break;
+        case FaceMood::Thinking:
+            p = FacePalette{{115, 78, 255}, {105, 195, 255}, {215, 236, 255}};
+            break;
+        case FaceMood::Speaking: {
+            const float warm = 0.15f + std::clamp(voice_level, 0.0f, 1.0f) * 0.65f;
+            const float rim_a[3] = {0, 205, 225}, rim_b[3] = {255, 168, 68};
+            const float core_a[3] = {110, 245, 255}, core_b[3] = {255, 230, 145};
+            for (int i = 0; i < 3; ++i) {
+                p.rim[i] = rim_a[i] + (rim_b[i] - rim_a[i]) * warm;
+                p.core[i] = core_a[i] + (core_b[i] - core_a[i]) * warm;
+            }
+            p.sheen[0] = 255;
+            p.sheen[1] = 250;
+            p.sheen[2] = 230;
+            break;
+        }
+        case FaceMood::IdleCalm:
+        default:
+            break;
+    }
+    return p;
+}
 
 struct FaceRigState {
     uint32_t rng = 0xA11CE25u;
@@ -128,7 +220,31 @@ struct FaceRigState {
     double curious_until = -1.0;
     double next_curious_at = 4.5;
     float spk_env = 0.0f;
+
+    // Expression morph: every mood-dependent shape/colour parameter eases toward its target, so mood
+    // changes (calm -> happy, idle -> listening, ...) glide over ~0.3 s instead of snapping in one frame.
+    bool morph_init = false;
+    float m_rx = 3.25f, m_ry = 4.25f;
+    float m_lsc = 1.0f, m_rsc = 1.0f;
+    float m_upper = 0.0f, m_lupper = 0.0f, m_rupper = 0.0f;
+    float m_brow = 0.0f, m_smile = 0.0f;
+    float m_rim[3] = {0.0f, 170.0f, 255.0f};
+    float m_core[3] = {95.0f, 240.0f, 255.0f};
+    float m_sheen[3] = {205.0f, 252.0f, 255.0f};
 };
+
+// Blink lid curve: quick ease-in-out close (first 40%), softer ease-out open. u in [0,1].
+inline float face_blink_lid(float u) {
+    u = std::clamp(u, 0.0f, 1.0f);
+    constexpr float kClose = 0.40f;
+    if (u < kClose) {
+        const float c = u / kClose;
+        return 1.0f - 0.94f * (c * c * (3.0f - 2.0f * c));
+    }
+    const float o = (u - kClose) / (1.0f - kClose);
+    const float ease_out = 1.0f - (1.0f - o) * (1.0f - o);
+    return 0.06f + 0.94f * ease_out;
+}
 
 struct MatrixRgb {
     uint8_t r = 0;
@@ -244,7 +360,7 @@ inline FaceFrame step_face_rig(FaceRigState& rig,
     if (!rig.blinking && now_sec >= rig.next_blink_at) {
         rig.blinking = true;
         rig.blink_age = 0.0;
-        rig.blink_duration = 0.19 + anim_rand01(rig.rng) * 0.04;
+        rig.blink_duration = 0.24 + anim_rand01(rig.rng) * 0.06;
         if (!rig.double_blink_queued && anim_rand01(rig.rng) < 0.24f) {
             rig.double_blink_queued = true;
             rig.next_blink_at = now_sec + rig.blink_duration + 0.12;
@@ -261,12 +377,7 @@ inline FaceFrame step_face_rig(FaceRigState& rig,
             rig.blinking = false;
             lid_open = 1.0f;
         } else {
-            const float u = static_cast<float>(rig.blink_age / rig.blink_duration);
-            if (u < 0.35f) {
-                lid_open = 1.0f - 0.94f * smoothstep01(u / 0.35f);
-            } else {
-                lid_open = 0.06f + 0.94f * smoothstep01((u - 0.35f) / 0.65f);
-            }
+            lid_open = face_blink_lid(static_cast<float>(rig.blink_age / rig.blink_duration));
         }
     }
 
@@ -352,6 +463,46 @@ inline FaceFrame step_face_rig(FaceRigState& rig,
         }
     }
 
+    // Ease every mood-dependent parameter toward its target (snap on the very first frame).
+    {
+        const FacePalette pal = face_mood_palette(out.mood, rig.spk_env);
+        // ~0.3 s to settle; voice-driven Speaking shapes follow faster so lip-sync stays lively.
+        const float rate = (out.mood == FaceMood::Speaking) ? 20.0f : 9.0f;
+        auto ease = [&](float& cur, float tgt) {
+            cur = rig.morph_init ? smooth_scalar_step(cur, tgt, dt, rate) : tgt;
+        };
+        ease(rig.m_rx, base_rx);
+        ease(rig.m_ry, base_ry);
+        ease(rig.m_lsc, out.left_ry_scale);
+        ease(rig.m_rsc, out.right_ry_scale);
+        ease(rig.m_upper, out.upper_cut);
+        ease(rig.m_lupper, out.left_upper);
+        ease(rig.m_rupper, out.right_upper);
+        ease(rig.m_brow, out.brow_tilt);
+        ease(rig.m_smile, out.lower_smile);
+        for (int i = 0; i < 3; ++i) {
+            ease(rig.m_rim[i], pal.rim[i]);
+            ease(rig.m_core[i], pal.core[i]);
+            ease(rig.m_sheen[i], pal.sheen[i]);
+        }
+        rig.morph_init = true;
+        base_rx = rig.m_rx;
+        base_ry = rig.m_ry;
+        out.left_ry_scale = rig.m_lsc;
+        out.right_ry_scale = rig.m_rsc;
+        out.upper_cut = rig.m_upper;
+        out.left_upper = rig.m_lupper;
+        out.right_upper = rig.m_rupper;
+        out.brow_tilt = rig.m_brow;
+        out.lower_smile = rig.m_smile;
+        out.has_colors = true;
+        for (int i = 0; i < 3; ++i) {
+            out.rim[i] = rig.m_rim[i];
+            out.core[i] = rig.m_core[i];
+            out.sheen[i] = rig.m_sheen[i];
+        }
+    }
+
     out.lid_open = std::clamp(lid_open * wake_scale, 0.14f, 1.15f);
     const float squash = (1.0f - std::clamp(lid_open, 0.0f, 1.0f)) * 0.44f;
     out.eye_rx = base_rx + squash;
@@ -390,32 +541,18 @@ inline void render_face_matrix(const FaceFrame& f,
         };
     };
 
-    MatrixRgb rim_col{0, 170, 255};
-    MatrixRgb core_col{95, 240, 255};
-    MatrixRgb sheen_col{205, 252, 255};
-
-    if (f.mood == FaceMood::IdleHappy) {
-        rim_col = MatrixRgb{0, 225, 175};
-        core_col = MatrixRgb{95, 255, 215};
-        sheen_col = MatrixRgb{220, 255, 240};
-    } else if (f.mood == FaceMood::IdleSleepy) {
-        rim_col = MatrixRgb{18, 92, 185};
-        core_col = MatrixRgb{42, 138, 215};
-        sheen_col = MatrixRgb{115, 185, 235};
-    } else if (f.mood == FaceMood::Listening) {
-        rim_col = MatrixRgb{0, 198, 255};
-        core_col = MatrixRgb{125, 248, 255};
-        sheen_col = MatrixRgb{235, 255, 255};
-    } else if (f.mood == FaceMood::Thinking) {
-        rim_col = MatrixRgb{115, 78, 255};
-        core_col = MatrixRgb{105, 195, 255};
-        sheen_col = MatrixRgb{215, 236, 255};
-    } else if (f.mood == FaceMood::Speaking) {
-        const float warm = 0.15f + f.voice_level * 0.65f;
-        rim_col = lerp_c(MatrixRgb{0, 205, 225}, MatrixRgb{255, 168, 68}, warm);
-        core_col = lerp_c(MatrixRgb{110, 245, 255}, MatrixRgb{255, 230, 145}, warm);
-        sheen_col = MatrixRgb{255, 250, 230};
-    }
+    auto to_rgb = [](const float c[3]) {
+        return MatrixRgb{static_cast<uint8_t>(std::clamp(c[0] + 0.5f, 0.0f, 255.0f)),
+                         static_cast<uint8_t>(std::clamp(c[1] + 0.5f, 0.0f, 255.0f)),
+                         static_cast<uint8_t>(std::clamp(c[2] + 0.5f, 0.0f, 255.0f))};
+    };
+    const FacePalette mood_pal = face_mood_palette(f.mood, f.voice_level);
+    const MatrixRgb rim_col = to_rgb(f.has_colors ? f.rim : mood_pal.rim);
+    const MatrixRgb core_col = to_rgb(f.has_colors ? f.core : mood_pal.core);
+    const MatrixRgb sheen_col = to_rgb(f.has_colors ? f.sheen : mood_pal.sheen);
+    // Closed-lid glow and the happy crescent fade in/out continuously with the lid (no threshold pops).
+    const float closed_k = smoothstep01((0.46f - f.lid_open) / 0.32f);
+    const float smile_k = smoothstep01((f.lid_open - 0.18f) / 0.30f);
 
     const float eye_cxs[2] = {f.left_cx, f.right_cx};
     const float eye_cys[2] = {f.left_cy, f.right_cy};
@@ -453,8 +590,8 @@ inline void render_face_matrix(const FaceFrame& f,
                 }
 
                 // Happy upward crescent curve lifts the bottom inward so eye arches joyfully (^ ^)
-                if (f.lower_smile > 0.02f && f.lid_open > 0.35f) {
-                    const float arch = f.lower_smile * (0.98f - 0.82f * nx * nx);
+                if (f.lower_smile * smile_k > 0.02f) {
+                    const float arch = f.lower_smile * smile_k * (0.98f - 0.82f * nx * nx);
                     const float bot_limit = 1.0f - std::max(0.0f, arch);
                     alpha *= smoothstep01((bot_limit - ny) * 2.8f);
                 }
@@ -466,8 +603,8 @@ inline void render_face_matrix(const FaceFrame& f,
                 const float top_glow = std::clamp(0.55f - ny * 0.45f, 0.0f, 1.0f);
                 MatrixRgb col = lerp_c(rim_col, core_col, 0.35f + inner * 0.65f);
                 col = lerp_c(col, sheen_col, top_glow * 0.24f);
-                if (f.lid_open < 0.32f) {
-                    col = lerp_c(core_col, sheen_col, 0.55f);
+                if (closed_k > 0.0f) {
+                    col = lerp_c(col, lerp_c(core_col, sheen_col, 0.55f), closed_k);
                 }
                 add_px(x, y, col.r * alpha, col.g * alpha, col.b * alpha);
             }

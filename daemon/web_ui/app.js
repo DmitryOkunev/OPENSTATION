@@ -245,7 +245,8 @@
         eqBands: currentEqBands,
         micSensitivity: parseInt($("micSensitivity")?.value || "85", 10),
         captureMode: $("captureMode")?.value || "aaudio",
-        startupVolume: Math.max(0, Math.min(100, parseInt($("startupVolume")?.value ?? "2", 10) || 0))
+        startupVolume: Math.max(0, Math.min(100, parseInt($("startupVolume")?.value ?? "2", 10) || 0)),
+        startupMaxVolume: Math.max(1, Math.min(100, parseInt($("startupMaxVolume")?.value ?? "30", 10) || 30))
       };
     }
 
@@ -999,9 +1000,26 @@
         diagMsg = `Нет звуковой карты AML-AUGESOUND (/dev/snd/pcmC* отсутствует${dtNow}${cs}${i2cNow}): проверьте ревизию misc/DTB (YNDX-0008 rev1/2 TI vs SY6045S rev3/4/5) или шлейф/питание платы микрофонов и усилителей.`;
       } else {
         const parts = [];
+        const curCaptureMode = cfg.audio?.captureMode || $("captureMode")?.value || "aaudio";
         if (eng.backend === "alsa_unavailable" && capErr) {
           if (capErr === "device_busy") {
-            parts.push("Микрофон занят зависшей аудиослужбой Android (EBUSY). Выполняется автовосстановление audio-hal/audioserver...");
+            const holder = eng.captureBusyHolder ? `, устройство держит ${eng.captureBusyHolder}` : "";
+            if (eng.halRecoveryExhausted || eng.halRecoveryGaveUp) {
+              const maxAtt = eng.halRecoveryMaxAttempts || 3;
+              const actionHint = curCaptureMode === "aaudio"
+                ? "Нажмите «Перезапустить аудиослужбу Android» или переключитесь на прямой ALSA."
+                : "Нажмите «Перезапустить аудиослужбу Android» или перезагрузите станцию, если служба не освобождает устройство.";
+              const retryNote = eng.halRecoveryGaveUp
+                ? "Автоматические попытки исчерпаны — дальше только вручную."
+                : `Быстрый автоперезапуск (${maxAtt}/${maxAtt}) не освободил устройство — повтор через 10 мин.`;
+              parts.push(
+                `Микрофон занят зависшей аудиослужбой Android (EBUSY)${holder}. ${retryNote} ${actionHint}`
+              );
+            } else {
+              parts.push(
+                `Микрофон занят зависшей аудиослужбой Android (EBUSY)${holder}. Выполняется автовосстановление audio-hal/audioserver...`
+              );
+            }
           } else if (capErr === "permission_denied") {
             parts.push(`Нет прав на захват микрофона (${capErr}): ${capDetail || "проверьте SELinux/доступ к /dev/snd"}`);
           } else {
@@ -1015,6 +1033,17 @@
       }
       $("micDiagHint").textContent = diagMsg;
       $("micDiagHint").style.display = diagMsg ? "" : "none";
+      if ($("micDiagActions")) {
+        const showActions = !!diagMsg && (
+          (eng.backend === "alsa_unavailable" && capErr && capErr !== "permission_denied") ||
+          !!eng.halRecoveryExhausted || !!eng.halRecoveryGaveUp
+        );
+        $("micDiagActions").style.display = showActions ? "flex" : "none";
+        if ($("btnSwitchDirectAlsa")) {
+          const curMode = cfg.audio?.captureMode || $("captureMode")?.value || "aaudio";
+          $("btnSwitchDirectAlsa").style.display = (curMode === "aaudio") ? "" : "none";
+        }
+      }
     }
 
     // Update 24 SVG LEDs
@@ -1132,6 +1161,7 @@
       }
       if ($("captureMode")) $("captureMode").value = cfg.audio?.captureMode || "aaudio";
       if ($("startupVolume")) $("startupVolume").value = cfg.audio?.startupVolume ?? 2;
+      if ($("startupMaxVolume")) $("startupMaxVolume").value = cfg.audio?.startupMaxVolume ?? 30;
       if (Array.isArray(cfg.audio?.eqBands) && cfg.audio.eqBands.length >= 10) {
         currentEqBands = cfg.audio.eqBands.slice(0, 10);
         updateEqSliders();
@@ -1258,7 +1288,7 @@
   function sectionForControlId(id) {
     if (id.startsWith("ring")) return "ledRing";
     if (id.startsWith("scr") || id === "clockStyle" || id === "visualizerStyle" || id === "autoMusicVisualizer") return "ledScreen";
-    if (id === "eqPreset" || id === "bassBoost" || id === "micSensitivity" || id === "captureMode" || id === "startupVolume") return "audio";
+    if (id === "eqPreset" || id === "bassBoost" || id === "micSensitivity" || id === "captureMode" || id === "startupVolume" || id === "startupMaxVolume") return "audio";
     if (id === "locCity") return "location";
     if (id.startsWith("act") || id.startsWith("remote") || id.startsWith("rotary")) return "input";
     if (id.startsWith("ast")) return "assistant";
@@ -1604,7 +1634,7 @@
   [
     "ringColor", "ringSecColor", "ringAutoBrightness",
     "scrMode", "scrText", "scrColor", "scrAutoBri", "clockStyle", "visualizerStyle", "autoMusicVisualizer",
-    "eqPreset", "captureMode", "startupVolume", "actShort", "actLong", "remoteShort", "remoteLong", "remoteDouble",
+    "eqPreset", "captureMode", "startupVolume", "startupMaxVolume", "actShort", "actLong", "remoteShort", "remoteLong", "remoteDouble",
     "remoteLeftLong", "remoteRightLong", "remoteBackLong", "remotePlayDouble",
     "rotaryInvert", "rotaryStep", "locCity",
     "wyoEn", "wyoAlways", "astEnabled", "astMode", "astVoice", "astModel",
@@ -1861,6 +1891,45 @@
         showToast("Тест матричных светодиодов запущен (3.5 сек)");
       } catch (e) {
         showToast("Ошибка теста: " + e.message, true);
+      }
+    });
+  }
+
+  if ($("btnRecoverAudio")) {
+    $("btnRecoverAudio").addEventListener("click", async () => {
+      const btn = $("btnRecoverAudio");
+      btn.disabled = true;
+      try {
+        await api("/api/audio/recover", "POST", {});
+        showToast("Аудиослужба перезапущена — переподключаем микрофон");
+        applyTelemetry(await api("/api/status"), false);
+        setTimeout(async () => {
+          try { applyTelemetry(await api("/api/status"), false); } catch {}
+        }, 1200);
+      } catch (e) {
+        showToast("Ошибка перезапуска аудиослужбы: " + e.message, true);
+      } finally {
+        btn.disabled = false;
+      }
+    });
+  }
+
+  if ($("btnSwitchDirectAlsa")) {
+    $("btnSwitchDirectAlsa").addEventListener("click", async () => {
+      const btn = $("btnSwitchDirectAlsa");
+      btn.disabled = true;
+      try {
+        const next = await api("/api/config", "POST", { audio: { captureMode: "alsa_16ch" } });
+        if ($("captureMode")) $("captureMode").value = "alsa_16ch";
+        applyTelemetry(next, false);
+        showToast("Включён прямой захват ALSA 16ch");
+        setTimeout(async () => {
+          try { applyTelemetry(await api("/api/status"), false); } catch {}
+        }, 1000);
+      } catch (e) {
+        showToast("Ошибка переключения на ALSA: " + e.message, true);
+      } finally {
+        btn.disabled = false;
       }
     });
   }
@@ -4222,6 +4291,17 @@
         (rec ? ` · Рекомендуется: ${formatMiscRevLabel(rec)}` : "");
       diag.className = "status-banner " + (mr.needsRepair ? "warn" : "ok");
     }
+    const legacy = $("miscLegacyBanner");
+    if (legacy) {
+      const isLegacy = mr.miscKind === "legacy";
+      legacy.style.display = isLegacy ? "" : "none";
+      if (isLegacy && $("miscLegacyText")) {
+        $("miscLegacyText").textContent =
+          `В misc записан старый образ: он подменяет параметры загрузки (серийник ${mr.legacySerial || "шаблонный"}, ` +
+          "без MAC-адреса, recovery и сброс к заводским не работают). Универсальный misc оставит станции её собственный " +
+          "серийник и MAC, ревизия платы сохранится. Изменения применятся после перезагрузки.";
+      }
+    }
 
     if (!selectedMiscRevision) {
       const fallback = rec || (mr.currentRevision !== "unknown" ? mr.currentRevision : "0008_00052");
@@ -4254,8 +4334,10 @@
     if (!mr) return;
     if ($("miscStatusHint")) {
       const chipLabel = mr.chip === "intel" ? "Intel" : (mr.chip === "realtek" ? "Realtek" : (mr.chip === "unisoc" ? "Unisoc" : "не определён"));
+      const kind = { legacy: "старый образ", universal: "универсальный", empty: "пусто (штатно)" }[mr.miscKind] || "";
       $("miscStatusHint").textContent =
-        `DT: ${mr.currentDtId || "?"} · чип: ${chipLabel} · Wi-Fi: ${mr.wifiOk ? "OK" : "Нет"} · BT: ${mr.btOk ? "OK" : "Нет"}`;
+        `DT: ${mr.currentDtId || "?"} · чип: ${chipLabel} · Wi-Fi: ${mr.wifiOk ? "OK" : "Нет"} · BT: ${mr.btOk ? "OK" : "Нет"}` +
+        (kind ? ` · misc: ${kind}` : "");
     }
     if ($("miscRepairModal")?.style.display === "flex") {
       renderMiscDiagIntoModal(mr);
@@ -4285,6 +4367,23 @@
   }
   if ($("btnMiscClose")) $("btnMiscClose").addEventListener("click", () => closeMiscRepairModal(true));
   if ($("btnMiscDismiss")) $("btnMiscDismiss").addEventListener("click", () => closeMiscRepairModal(true));
+  if ($("btnMiscConvert")) {
+    $("btnMiscConvert").addEventListener("click", async () => {
+      const btn = $("btnMiscConvert");
+      btn.disabled = true;
+      try {
+        const r = await api("/api/misc/convert", "POST", { confirm: true });
+        showToast(r.converted ? "misc переведён на универсальный — перезагрузите станцию" : (r.detail || "Без изменений"));
+        const fresh = await api("/api/misc/status");
+        if (state) state.miscRepair = fresh;
+        renderMiscDiagIntoModal(fresh);
+      } catch (e) {
+        showToast("Ошибка: " + (e?.message || e), true);
+      } finally {
+        btn.disabled = false;
+      }
+    });
+  }
   if ($("btnMiscFlashConfirm")) {
     $("btnMiscFlashConfirm").addEventListener("click", async () => {
       if (!selectedMiscRevision || miscFlashInFlight) return;

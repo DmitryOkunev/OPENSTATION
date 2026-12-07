@@ -27,6 +27,8 @@
 #include <sys/system_properties.h>
 #endif
 
+#include "hw/misc_universal.hpp"
+
 namespace openstation::hw {
 
 #include "misc_repair_data.inc"
@@ -81,7 +83,9 @@ struct MiscRepairReport {
     std::string target_dt_id;
     std::string current_revision;      // "0008_00052" | "00053" | "unknown"
     std::string recommended_revision;  // "0008_00052" | "00053" | ""
-    std::string current_misc_revision; // "0008_00052" | "00053" | "unknown"
+    std::string current_misc_revision; // "0008_00052" | "00053" | "universal" | "unknown"
+    std::string misc_kind = "empty";   // empty | universal | legacy | other
+    std::string legacy_misc_serial;    // serial hard-coded by an old (legacy) misc image, if any
     bool wifi_ok = false;
     bool bt_ok = false;
     bool dt_matches = true;
@@ -447,6 +451,21 @@ inline std::string revision_id_for_target(MiscTarget target) {
     return "";
 }
 
+inline int hw_rev_for_target(MiscTarget target) {
+    switch (target) {
+        case MiscTarget::Intel_Rev35f: return 4;
+        case MiscTarget::Mod00053_Rev375f: return 5;
+        case MiscTarget::None: return 0;
+    }
+    return 0;
+}
+
+/** Universal env-only command pinning `target`'s board (or none: factory env stays in force). */
+inline std::string universal_command_for_target(MiscTarget target) {
+    if (target == MiscTarget::None) return build_universal_misc_command();
+    return build_universal_misc_command(target_dt_id(target), hw_rev_for_target(target));
+}
+
 inline std::string revision_for_dt_id(const std::string& dt_id) {
     if (dt_id.empty()) return "unknown";
     if (dt_id.find("rev375f") != std::string::npos || dt_id.find("rev376f") != std::string::npos) {
@@ -637,6 +656,13 @@ inline std::string identify_misc_revision_from_bytes(const uint8_t* data, size_t
     const std::string sha = detail::Sha256::digest_hex(data, kMiscImageSize);
     if (sha == kMiscIntel1MSha256) return "0008_00052";
     if (sha == kMisc000531MSha256) return "00053";
+    const MiscInfo info = inspect_misc_block(data, len);
+    if (info.kind == MiscKind::Universal) {
+        return info.dt_id.empty() ? "universal" : revision_for_dt_id(info.dt_id);
+    }
+    if (info.kind == MiscKind::Legacy && !info.dt_id.empty()) {
+        return revision_for_dt_id(info.dt_id);
+    }
     return "unknown";
 }
 
@@ -674,6 +700,9 @@ inline MiscRepairReport diagnose_misc_status(const MiscPaths& paths = MiscPaths{
             std::vector<uint8_t> cur(kMiscImageSize, 0x00u);
             if (detail::read_exact_at(fd, 0, cur.data(), cur.size())) {
                 report.current_misc_revision = identify_misc_revision_from_bytes(cur.data(), cur.size());
+                const MiscInfo info = inspect_misc_block(cur.data(), cur.size());
+                report.misc_kind = misc_kind_name(info.kind);
+                if (info.kind == MiscKind::Legacy) report.legacy_misc_serial = info.serial;
                 if (report.target != MiscTarget::None) {
                     report.flash_matched_target = (report.current_misc_revision == report.recommended_revision);
                 }
@@ -699,58 +728,6 @@ inline MiscRepairReport diagnose_misc_status(const MiscPaths& paths = MiscPaths{
 }
 
 namespace detail {
-
-inline std::string extract_cmdline_token(const uint8_t* buf, size_t max_len, const char* key) {
-    if (!buf || max_len <= 64 || !key) return "";
-    std::string area(reinterpret_cast<const char*>(buf + 64), max_len - 64);
-    size_t nul = area.find('\0');
-    if (nul != std::string::npos) area.resize(nul);
-    size_t pos = area.find(key);
-    if (pos == std::string::npos) return "";
-    size_t vstart = pos + std::strlen(key);
-    size_t vend = area.find_first_of(" \t\r\n\";", vstart);
-    if (vend == std::string::npos) vend = area.size();
-    std::string val = area.substr(vstart, vend - vstart);
-    if (val.size() < 6 || val.size() > 32) return "";
-    for (unsigned char c : val) {
-        if (!((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' || c == '-')) {
-            return "";
-        }
-    }
-    return val;
-}
-
-inline void preserve_device_identity_in_misc(const std::vector<uint8_t>& orig_buf, std::vector<uint8_t>& target_img) {
-    if (orig_buf.size() < 1549 || target_img.size() < 1549) return;
-    static constexpr const char* kTemplateSerial = "X10PBB0005RM1K";
-    std::string orig_sn = extract_cmdline_token(orig_buf.data(), 1549, "androidboot.serialno=");
-    std::string orig_did = extract_cmdline_token(orig_buf.data(), 1549, "androidboot.deviceid=");
-    if (orig_sn == kTemplateSerial) orig_sn.clear();
-    if (orig_did == kTemplateSerial) orig_did.clear();
-    if (orig_sn.empty() && orig_did.empty()) return;
-
-    std::string cmd(reinterpret_cast<const char*>(target_img.data() + 64), 1549 - 64);
-    size_t nul = cmd.find('\0');
-    if (nul != std::string::npos) cmd.resize(nul);
-
-    auto replace_tok = [&](const std::string& from, const std::string& to) {
-        size_t p = cmd.find(from);
-        if (p != std::string::npos) cmd.replace(p, from.size(), to);
-    };
-    if (!orig_sn.empty()) {
-        replace_tok(std::string("androidboot.serialno=") + kTemplateSerial, "androidboot.serialno=" + orig_sn);
-    }
-    if (!orig_did.empty()) {
-        replace_tok(std::string("androidboot.deviceid=") + kTemplateSerial, "androidboot.deviceid=" + orig_did);
-    } else if (!orig_sn.empty()) {
-        replace_tok(std::string("androidboot.deviceid=") + kTemplateSerial, "androidboot.deviceid=" + orig_sn);
-    }
-
-    if (cmd.size() + 1 <= (1549 - 64)) {
-        std::memset(target_img.data() + 64, 0, 1549 - 64);
-        std::memcpy(target_img.data() + 64, cmd.data(), cmd.size());
-    }
-}
 
 inline bool commit_misc_image_with_backup_and_verify(
     int fd,
@@ -812,13 +789,6 @@ inline void write_verified_misc_image_internal(
         return;
     }
 
-    std::vector<uint8_t> target_img;
-    if (!build_verified_misc_image(target, target_img)) {
-        report.action = MiscRepairAction::Failed;
-        report.detail = "Embedded misc image SHA-256 verification failed";
-        return;
-    }
-
     report.block_device = resolve_misc_block_device(paths);
     if (report.block_device.empty()) {
         report.action = MiscRepairAction::Failed;
@@ -854,8 +824,15 @@ inline void write_verified_misc_image_internal(
         return;
     }
 
-    // Keep unique station serialno/deviceid if present on real hardware, without altering synthetic images.
-    preserve_device_identity_in_misc(current_buf, target_img);
+    // Universal env-only command: U-Boot keeps the station's own serial/MAC (keyman) and boot
+    // modes; only the 2 KiB bootloader message changes, the A/B control block after it is kept.
+    std::vector<uint8_t> target_img = current_buf;
+    if (!write_bcb_command(target_img, universal_command_for_target(target))) {
+        ::close(fd);
+        report.action = MiscRepairAction::Failed;
+        report.detail = "Failed to build universal misc command";
+        return;
+    }
 
     if (std::memcmp(current_buf.data(), target_img.data(), kMiscImageSize) == 0) {
         report.flash_matched_target = true;
@@ -961,6 +938,77 @@ inline MiscRepairReport flash_verified_misc_target(
         /*use_reboot_guard=*/false,
         /*reboot_if_already_matching=*/allow_reboot,
         reboot_hook);
+    return report;
+}
+
+/**
+ * Replaces an old (legacy) misc image — hard-coded `setenv bootargs` with a template serial —
+ * by the universal env-only command, keeping the board the legacy image pinned. Only acts on a
+ * legacy block; empty/universal/other misc is left untouched. Never reboots on its own.
+ */
+inline MiscRepairReport convert_legacy_misc_to_universal(const MiscPaths& paths = MiscPaths{}) {
+    MiscRepairReport report;
+    detail::DirLockGuard lock(paths.lock_dir_path);
+    if (!paths.lock_dir_path.empty() && !lock.locked) {
+        report.action = MiscRepairAction::Failed;
+        report.detail = "Another misc repair operation is already in progress";
+        return report;
+    }
+    report.block_device = resolve_misc_block_device(paths);
+    if (report.block_device.empty()) {
+        report.action = MiscRepairAction::Failed;
+        report.detail = "misc block device not found";
+        return report;
+    }
+    int fd = ::open(report.block_device.c_str(), O_RDWR | O_CLOEXEC);
+    if (fd < 0) {
+        report.action = MiscRepairAction::Failed;
+        report.detail = "Failed to open misc block device for read/write";
+        return report;
+    }
+    std::vector<uint8_t> current_buf(kMiscImageSize, 0x00u);
+    if (!detail::read_exact_at(fd, 0, current_buf.data(), current_buf.size())) {
+        ::close(fd);
+        report.action = MiscRepairAction::Failed;
+        report.detail = "Failed to read existing misc block";
+        return report;
+    }
+    const MiscInfo info = inspect_misc_block(current_buf.data(), current_buf.size());
+    report.misc_kind = misc_kind_name(info.kind);
+    if (info.kind != MiscKind::Legacy) {
+        ::close(fd);
+        report.action = MiscRepairAction::NoOp;
+        report.detail = "misc is not a legacy image; untouched";
+        return report;
+    }
+    report.legacy_misc_serial = info.serial;
+    const std::string rev = revision_for_dt_id(info.dt_id);
+    report.target = (rev == "0008_00052") ? MiscTarget::Intel_Rev35f
+                  : (rev == "00053") ? MiscTarget::Mod00053_Rev375f : MiscTarget::None;
+    report.target_dt_id = target_dt_id(report.target);
+
+    std::vector<uint8_t> target_img = current_buf;
+    if (!write_bcb_command(target_img, universal_command_for_target(report.target)) ||
+        !detail::commit_misc_image_with_backup_and_verify(
+            fd, paths, current_buf, target_img,
+            "Failed writing universal misc",
+            "misc write verification failed; rolled back",
+            "misc write verification failed; rollback failed",
+            report)) {
+        ::close(fd);
+        if (report.action != MiscRepairAction::Failed) {
+            report.action = MiscRepairAction::Failed;
+            report.detail = "Failed to build universal misc command";
+        }
+        return report;
+    }
+    ::close(fd);
+    ::sync();
+    report.wrote_flash = true;
+    report.misc_kind = "universal";
+    report.current_misc_revision = report.target == MiscTarget::None ? "universal" : revision_id_for_target(report.target);
+    report.action = MiscRepairAction::UpdatedNoReboot;
+    report.detail = "Legacy misc replaced by universal command (applied on next reboot)";
     return report;
 }
 

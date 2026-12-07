@@ -1,5 +1,6 @@
 #include "assistant/assistant_intents.hpp"
 #include "assistant/assistant_manager.hpp"
+#include "assistant/dictation_manager.hpp"
 #include "assistant/focus_helper_dex.hpp"
 #include "assistant/timer_manager.hpp"
 #include "assistant/tls_ws_client.hpp"
@@ -28,6 +29,8 @@
 #include "ota/ota_health.hpp"
 #include "ota/ota_manager.hpp"
 #include "plugins/dsp_plugin.hpp"
+#include "plugins/volume_curve_plugin.hpp"
+#include "system/startup_volume_policy.hpp"
 #include "plugins/plugin_manager.hpp"
 #include "system/apps_catalog_policy.hpp"
 #include "system/station_helpers.hpp"
@@ -69,7 +72,7 @@
 
 namespace {
 
-constexpr const char* kFirmwareVersion = "1.6.59";
+constexpr const char* kFirmwareVersion = "1.6.69";
 constexpr const char* kPostOtaWizardPath = "/data/local/openstation/post_ota_wizard.ver";
 constexpr const char* kLastBootedFwPath = "/data/local/openstation/.last_booted_fw_ver";
 constexpr const char* kVolumeTargetPath = "/data/local/openstation/volume_target";
@@ -444,6 +447,8 @@ int main(int argc, char** argv) {
     // last user volume (target) on the first sound. The target is persisted because
     // Android's own volume is overwritten by the startup value.
     std::atomic<int> startup_volume_target{-1};
+    // Loudest volume allowed while the station comes up (audio.startup_max_volume on power-on, else 100).
+    std::atomic<int> startup_max_pct{100};
     std::atomic<bool> startup_ramp_pending{false};
     std::atomic<bool> startup_ramp_cancel{false};
     std::mutex startup_ramp_mu;
@@ -477,6 +482,7 @@ int main(int argc, char** argv) {
     InputMonitor inputs;
     AudioEngine audio;
     AssistantManager assistant;
+    DictationManager dictation(OfflineAsr::shared());
     TimerManager timers;
     WyomingServer wyoming;
     MdnsResponder mdns;
@@ -647,6 +653,9 @@ int main(int argc, char** argv) {
              mixer.cards_summary().c_str());
     }
     ensure_hardvol_passthrough_active(mixer);
+    // SY6045S channel gain depends on whether Android still applies its stock -4.25 dB speaker curve.
+    std::atomic<int> sy_channel_reg{openstation::sy6045s_channel_reg_for_volume_tables(
+        openstation::android_flat_volume_curve_active())};
     bool hp_init = false;
     mixer.get_bool("Headphones Jack", hp_init);
     {
@@ -679,6 +688,7 @@ int main(int argc, char** argv) {
     int last_applied_woo = -1;
     int last_applied_twe = -1;
     int last_applied_hp = -1;
+    int last_applied_sy_ch = -1;
     bool has_last_mute_state = false;
     bool last_applied_muted = false;
     std::atomic<bool> first_vol_state_seen{false};
@@ -798,9 +808,10 @@ int main(int argc, char** argv) {
         int p = std::clamp(pct, 0, 100);
         int woo = 3, twe = 3, hp = 0;
         std::string route_snap;
+        const bool ti_codec = (mixer.codec_family() == "ti_tas5825");
         {
             std::lock_guard<std::mutex> clk(cfg_mu);
-            compute_amp_curve(p, cfg.audio, woo, twe, hp);
+            compute_amp_curve(p, cfg.audio, woo, twe, hp, /*split_to_channels=*/!ti_codec);
             cfg.audio.woofer_volume = woo;
             cfg.audio.tweeters_volume = twe;
             cfg.audio.headphone_volume = hp;
@@ -809,9 +820,14 @@ int main(int argc, char** argv) {
         request_hdmi_route(route_snap == "hdmi");
         bool hp_plugged = inputs.headphone_plugged();
         bool want_muted = (p <= 0);
-        const bool ti_codec = (mixer.codec_family() == "ti_tas5825");
         auto set_amp_vols = [&](int w, int t, int h, bool force_w, bool force_t, bool force_h) {
             if (ti_codec) {
+                if (force_w || force_t) {
+                    mixer.set_int("Woofer Analog Playback Volume", kTas5825mAnalogUnityReg, -1);
+                    mixer.set_int("Tweeters Analog Playback Volume", kTas5825mAnalogUnityReg, -1);
+                    mixer.set_int("Woofer Digital Playback Volume", kTas5825mDigitalUnityReg, -1);
+                    mixer.set_int("Tweeters Digital Playback Volume", kTas5825mDigitalUnityReg, -1);
+                }
                 if (force_w || w != last_applied_woo) {
                     if (mixer.set_int("Woofer DSP Playback Volume", w, -1)) {
                         last_applied_woo = w;
@@ -829,6 +845,14 @@ int main(int argc, char** argv) {
                     }
                 }
                 return;
+            }
+            const int sy_ch = openstation::sy6045s_channel_reg_for_pct(sy_channel_reg.load(), p);
+            if (force_w || force_t || last_applied_woo < 0 || sy_ch != last_applied_sy_ch) {
+                mixer.set_int("Woofer Ch1 Playback Volume", sy_ch, -1);
+                mixer.set_int("Woofer Ch2 Playback Volume", sy_ch, -1);
+                mixer.set_int("Tweeters Ch1 Playback Volume", sy_ch, -1);
+                mixer.set_int("Tweeters Ch2 Playback Volume", sy_ch, -1);
+                last_applied_sy_ch = sy_ch;
             }
             if (force_w || w != last_applied_woo) {
                 if (mixer.set_int("Woofer Master Playback Volume", w, -1)) {
@@ -912,9 +936,10 @@ int main(int argc, char** argv) {
         int cur_pct = volume_osd_pct.load();
         int exp_woo = 3, exp_twe = 3, exp_hp = 0;
         std::string route_snap;
+        const bool ti_codec = (mixer.codec_family() == "ti_tas5825");
         {
             std::lock_guard<std::mutex> clk(cfg_mu);
-            compute_amp_curve(cur_pct, cfg.audio, exp_woo, exp_twe, exp_hp);
+            compute_amp_curve(cur_pct, cfg.audio, exp_woo, exp_twe, exp_hp, /*split_to_channels=*/!ti_codec);
             cfg.audio.woofer_volume = exp_woo;
             cfg.audio.tweeters_volume = exp_twe;
             cfg.audio.headphone_volume = exp_hp;
@@ -930,7 +955,6 @@ int main(int argc, char** argv) {
         bool want_hp = !want_muted &&
                        (route_snap == "headphones" || route_snap == "both" ||
                         (route_snap == "auto" && hp_plugged));
-        const bool ti_codec = (mixer.codec_family() == "ti_tas5825");
         const char* kWooVolCtrl = ti_codec ? "Woofer DSP Playback Volume" : "Woofer Master Playback Volume";
         const char* kTweVolCtrl = ti_codec ? "Tweeters DSP Playback Volume" : "Tweeters Master Playback Volume";
         const char* kHpVolCtrl = ti_codec ? "Headphone HPA Volume" : "Headphone DAC Playback Volume";
@@ -962,17 +986,37 @@ int main(int argc, char** argv) {
         const char* want_lb = openstation::loopback_source_for_revision(want_hdmi, mixer.hw_revision());
         const bool route_drift = (has_hdmi_mute && hdmi_mute != (!want_hdmi || want_muted)) ||
                                  (has_loopback && loopback_source != want_lb);
+        bool ch_drift = false;
+        const int sy_ch = openstation::sy6045s_channel_reg_for_pct(sy_channel_reg.load(), cur_pct);
+        if (!ti_codec) {
+            long cw1 = -1, ct1 = -1;
+            if ((mixer.get_int("Woofer Ch1 Playback Volume", cw1) && cw1 != sy_ch) ||
+                (mixer.get_int("Tweeters Ch1 Playback Volume", ct1) && ct1 != sy_ch)) {
+                ch_drift = true;
+            }
+        }
         if (hw_w != exp_woo || hw_t != exp_twe || hw_h != exp_hw_hp ||
-            sw_w != want_spk || sw_t != want_spk || sw_h != want_hp || route_drift) {
+            sw_w != want_spk || sw_t != want_spk || sw_h != want_hp || route_drift || ch_drift) {
             static auto last_drift_log = std::chrono::steady_clock::time_point::min();
             const auto log_now = std::chrono::steady_clock::now();
             if (log_now - last_drift_log >= std::chrono::seconds(5)) {
                 last_drift_log = log_now;
-                LOGW("Audio", "Reconciling external ALSA drift (vol %ld/%ld/%ld -> %d/%d/%d, sw %d/%d/%d -> %d/%d/%d, route_drift=%d)",
+                LOGW("Audio", "Reconciling external ALSA drift (vol %ld/%ld/%ld -> %d/%d/%d, sw %d/%d/%d -> %d/%d/%d, route_drift=%d, ch_drift=%d)",
                      hw_w, hw_t, hw_h, exp_woo, exp_twe, exp_hw_hp,
                      sw_w ? 1 : 0, sw_t ? 1 : 0, sw_h ? 1 : 0,
                      want_spk ? 1 : 0, want_spk ? 1 : 0, want_hp ? 1 : 0,
-                     route_drift ? 1 : 0);
+                     route_drift ? 1 : 0, ch_drift ? 1 : 0);
+            }
+            if (!ti_codec) {
+                mixer.set_int("Woofer Ch1 Playback Volume", sy_ch, -1);
+                mixer.set_int("Woofer Ch2 Playback Volume", sy_ch, -1);
+                mixer.set_int("Tweeters Ch1 Playback Volume", sy_ch, -1);
+                mixer.set_int("Tweeters Ch2 Playback Volume", sy_ch, -1);
+            } else {
+                mixer.set_int("Woofer Analog Playback Volume", kTas5825mAnalogUnityReg, -1);
+                mixer.set_int("Tweeters Analog Playback Volume", kTas5825mAnalogUnityReg, -1);
+                mixer.set_int("Woofer Digital Playback Volume", kTas5825mDigitalUnityReg, -1);
+                mixer.set_int("Tweeters Digital Playback Volume", kTas5825mDigitalUnityReg, -1);
             }
             mixer.set_int(kWooVolCtrl, exp_woo, -1);
             mixer.set_int(kTweVolCtrl, exp_twe, -1);
@@ -982,6 +1026,7 @@ int main(int argc, char** argv) {
         last_applied_woo = exp_woo;
         last_applied_twe = exp_twe;
         last_applied_hp = exp_hp;
+        if (!ti_codec) last_applied_sy_ch = sy_ch;
         last_applied_muted = want_muted;
         has_last_mute_state = true;
     };
@@ -993,6 +1038,8 @@ int main(int argc, char** argv) {
                 LOGI("AlsaMixer", "Hardware card '%s' (card %d) appeared; initializing mixer and routes",
                      mixer.card_id().c_str(), mixer.card_index());
                 ensure_hardvol_passthrough_active(mixer);
+                sy_channel_reg.store(openstation::sy6045s_channel_reg_for_volume_tables(
+                    openstation::android_flat_volume_curve_active()));
                 reapply_current_volume_and_route(true, true);
                 return;
             }
@@ -1234,7 +1281,7 @@ int main(int argc, char** argv) {
     // remembered target on the first sound (TTS, chime or launcher playback).
     auto maybe_start_startup_ramp = [&]() {
         if (!startup_ramp_pending.exchange(false)) return;
-        const int target = startup_volume_target.load();
+        const int target = openstation::startup_boot_target(startup_volume_target.load(), startup_max_pct.load());
         const int from = volume_osd_pct.load();
         if (target <= from) return;
         std::lock_guard<std::mutex> rlk(startup_ramp_mu);
@@ -1262,12 +1309,25 @@ int main(int argc, char** argv) {
     startup_ramp_trigger = maybe_start_startup_ramp;
     audio.set_first_sound_cb(maybe_start_startup_ramp);
     {
-        const int target = startup_volume_target.load();
+        double uptime_s = -1.0;
+        if (FILE* uf = fopen("/proc/uptime", "r")) {
+            if (fscanf(uf, "%lf", &uptime_s) != 1) uptime_s = -1.0;
+            fclose(uf);
+        }
+        const bool cold_boot = openstation::is_cold_boot(uptime_s);
+        startup_max_pct.store(openstation::startup_cap_pct(cold_boot, cfg.audio.startup_max_volume));
+        const int last = startup_volume_target.load();
+        const int target = openstation::startup_boot_target(last, startup_max_pct.load());
         const int start = std::clamp(cfg.audio.startup_volume, 0, 100);
         if (start < target) {
             startup_ramp_pending.store(true);
             set_android_volume_pct(start, false, nullptr, nullptr, nullptr, /*from_ramp=*/true);
-            LOGI("Audio", "Startup volume %d%%, will ramp to %d%% on first sound", start, target);
+            LOGI("Audio", "Startup volume %d%%, will ramp to %d%% on first sound (last %d%%, power-on cap %d%%, uptime %.0fs)",
+                 start, target, last, startup_max_pct.load(), uptime_s);
+        } else if (target != volume_osd_pct.load()) {
+            // No ramp needed: still pin the volume explicitly so Android's restored value is not kept.
+            set_android_volume_pct(target, false, nullptr, nullptr, nullptr, /*from_ramp=*/true);
+            LOGI("Audio", "Startup volume %d%% (last %d%%, power-on cap %d%%)", target, last, startup_max_pct.load());
         }
     }
 
@@ -1423,6 +1483,16 @@ int main(int argc, char** argv) {
             step_android_volume_pct(-6, true);
         }
     };
+    // Remote voice key while the OpenStation keyboard is on screen: dictate into the text field
+    // instead of starting the assistant (the keyboard owns the dictation state and the field).
+    auto toggle_keyboard_dictation = [&]() -> bool {
+        if (!dictation.keyboard_shown() || !is_udp_port_bound(8085)) return false;
+        json::Value cmd = json::Value::make_obj();
+        cmd["cmd"] = json::Value::make_str("dictation_toggle");
+        if (!send_udp_json(8085, cmd.dump(-1))) return false;
+        LOGI("Dictation", "Remote voice key -> keyboard dictation");
+        return true;
+    };
     inputs.start([&](HwEventType ev) {
         DaemonConfig c;
         {
@@ -1460,12 +1530,14 @@ int main(int argc, char** argv) {
                         vcmd["cmd"] = json::Value::make_str("volume_step");
                         vcmd["dir"] = json::Value::make_int(up ? 1 : -1);
                         vcmd["steps"] = json::Value::make_int(steps);
+                        vcmd["percent"] = json::Value::make_int(v);
                         vcmd["showUi"] = json::Value::make_bool(false);
                         vcmd["showOsd"] = json::Value::make_bool(true);
                         sent_udp = send_udp_json(8086, vcmd.dump(-1));
                         last_daemon_vol_cmd_ms.store(steady_ms_now());
                     }
                 }
+                note_user_volume(v, false);
                 leds.trigger_volume_osd(v);
                 if (!sent_udp) {
                     for (int s = 0; s < steps; ++s) {
@@ -1524,6 +1596,10 @@ int main(int argc, char** argv) {
                 break;
             }
             case HwEventType::RemoteAssistantDown: {
+                if (c.input.remote_long == "push_to_talk" && !remote_voice_held.load() &&
+                    toggle_keyboard_dictation()) {
+                    break;
+                }
                 if (c.input.remote_long == "push_to_talk" && !remote_voice_held.load()) {
                     if (c.assistant.enabled && c.assistant.mode == "gemini" && remote_voice_available.load() &&
                         ensure_launcher_service_udp(8086) && assistant.begin_remote_turn()) {
@@ -1539,6 +1615,7 @@ int main(int argc, char** argv) {
             }
             case HwEventType::RemoteAssistant: {
                 if (c.input.remote_long == "push_to_talk" || remote_voice_held.load()) break;
+                if (toggle_keyboard_dictation()) break;
                 execute_input_action(c.input.remote_short, c);
                 break;
             }
@@ -2048,7 +2125,7 @@ int main(int argc, char** argv) {
             probe_android_stream_music(route_snap, inputs.headphone_plugged(), probe_pct, probe_max);
             // While a startup ramp is pending the daemon must stay at the startup
             // volume; the probed value is already preserved in startup_volume_target.
-            if (!startup_ramp_pending.load()) volume_osd_pct.store(probe_pct);
+            if (!startup_ramp_pending.load()) volume_osd_pct.store(std::min(probe_pct, startup_max_pct.load()));
             android_vol_max.store(probe_max);
         }
         reapply_current_volume_and_route(true, true);
@@ -4089,6 +4166,23 @@ int main(int argc, char** argv) {
 
     auto dsp_plugin = std::make_shared<openstation::DspPlugin>();
     plugins.register_native_plugin(dsp_plugin);
+    // "Плавная громкость": quiet low end of the volume slider. Settings changes re-apply the current
+    // volume at once (same percent, so a pending startup ramp is unaffected); saved settings loaded by
+    // plugins.init() only update the curve, and the regular volume apply picks them up.
+    std::atomic<bool> volume_curve_live{false};
+    auto volume_curve_plugin = std::make_shared<openstation::VolumeCurvePlugin>();
+    {
+        openstation::VolumeCurveHost vch;
+        vch.apply_curve = [&](const openstation::QuietLowEnd& q) {
+            openstation::set_quiet_low_end(q);
+            if (volume_curve_live.load()) {
+                reapply_current_volume_and_route(/*force_vol=*/true, /*apply_route_now=*/false);
+            }
+        };
+        vch.current_pct = [&]() { return volume_osd_pct.load(); };
+        volume_curve_plugin->set_host(std::move(vch));
+    }
+    plugins.register_native_plugin(volume_curve_plugin);
 
     PluginCallbacks pcb;
     pcb.execute_builtin_tool = [&](const std::string& tname, const json::Value& targs) -> json::Value {
@@ -4144,6 +4238,10 @@ int main(int argc, char** argv) {
     dsp_plugin->set_host_callbacks(std::move(dsp_host));
 
     plugins.init("/data/local/openstation/plugins", std::move(pcb));
+    volume_curve_live.store(true);
+    if (openstation::get_quiet_low_end().enabled) {
+        reapply_current_volume_and_route(/*force_vol=*/true, /*apply_route_now=*/false);
+    }
 
     DaemonConfig start_cfg;
     {
@@ -4151,6 +4249,35 @@ int main(int argc, char** argv) {
         start_cfg = cfg;
     }
     assistant.start(start_cfg.assistant, std::move(acb));
+
+    DictationCallbacks dcb;
+    dcb.send_event = [&](const json::Value& evt) {
+        send_udp_json(8085, evt.dump(-1));
+    };
+    dcb.set_listening = [&](bool listening) {
+        if (assistant.is_active() || wyoming.is_streaming()) return;
+        leds.set_voice_state(listening ? VoiceVisualState::Listening : VoiceVisualState::Idle);
+        set_music_duck(listening);
+    };
+    dcb.play_start_chime = [&]() {
+        bool chime = true;
+        {
+            std::lock_guard<std::mutex> lk(cfg_mu);
+            chime = cfg.assistant.chime_enabled;
+        }
+        if (chime) audio.play_wake_chime();
+    };
+    dcb.play_error_chime = [&]() {
+        audio.play_error_chime();
+    };
+    dcb.mic_muted = [&]() {
+        std::lock_guard<std::mutex> lk(cfg_mu);
+        return cfg.audio.mic_muted;
+    };
+    dcb.before_start = [&]() {
+        if (assistant.is_active()) assistant.stop_session("keyboard_dictation");
+    };
+    dictation.start(std::move(dcb));
 
     wyoming.start(
         start_cfg.wyoming,
@@ -4185,24 +4312,63 @@ a_st=$(getprop init.svc.audioserver 2>/dev/null | tr -d '\r\n')
 if [ -n "$h_st" ] || [ -n "$a_st" ]; then
     stop audioserver 2>/dev/null || true
     stop vendor.audio-hal-2-0 2>/dev/null || true
-    sleep 1
+    w=0
+    while [ $w -lt 4 ]; do
+        [ -z "$(pidof audioserver android.hardware.audio@2.0-service 2>/dev/null)" ] && break
+        w=$((w+1))
+        sleep 0.5
+    done
+    killall -9 audioserver android.hardware.audio@2.0-service 2>/dev/null || true
+    # Find capture holders via the kernel's per-substream owner_pid. Do NOT walk /proc/*/fd/* here:
+    # with ~2000 fds and one readlink fork each it takes ~40 s on the station, blowing the shell
+    # timeout after audioserver/audio-hal were already stopped.
+    for st in /proc/asound/card*/pcm*c/sub*/status; do
+        pid=$(sed -n 's/^owner_pid[^0-9]*\([0-9][0-9]*\).*/\1/p' "$st" 2>/dev/null)
+        [ -n "$pid" ] || continue
+        # Match the full argv[0] (comm is truncated to 15 chars) against the exact stock
+        # Yandex voice stack only; never kill arbitrary apps that merely contain "yandex".
+        argv0=$(tr '\0' '\n' < "/proc/$pid/cmdline" 2>/dev/null | head -n 1)
+        name=${argv0##*/}
+        case "$name" in
+            com.yandex.io.sdk|com.yandex.io.sdk:*|quasar|quasar_*|quasar-*)
+                kill -9 "$pid" 2>/dev/null || true
+                ;;
+        esac
+    done
+    sleep 0.5
     start vendor.audio-hal-2-0 2>/dev/null || true
-    sleep 1
-    start audioserver 2>/dev/null || true
     i=0
     while [ $i -lt 12 ]; do
+        h=$(getprop init.svc.vendor.audio-hal-2-0 2>/dev/null | tr -d '\r\n')
+        [ "$h" = "running" ] && break
+        i=$((i+1))
+        sleep 0.5
+    done
+    start audioserver 2>/dev/null || true
+    i=0
+    while [ $i -lt 16 ]; do
         h=$(getprop init.svc.vendor.audio-hal-2-0 2>/dev/null | tr -d '\r\n')
         a=$(getprop init.svc.audioserver 2>/dev/null | tr -d '\r\n')
         [ "$h" = "running" ] && [ "$a" = "running" ] && break
         i=$((i+1))
-        sleep 1
+        sleep 0.5
     done
+    sleep 0.4
     echo "AUDIO_RECOVER_OK:$h:$a"
 fi
 )SH";
-        ShellResult sr = run_shell_with_timeout(cmd, 20, 1024);
+        ShellResult sr = run_shell_with_timeout(cmd, 25, 1024);
         LOGW("Audio", "Android audio service recovery finished (rc=%d, out=%s)",
              sr.exit_code, trim_ws_copy(sr.output).c_str());
+        if (sr.output.find("AUDIO_RECOVER_OK:") == std::string::npos) {
+            // The script may have been killed after stopping the services: never leave audio dead.
+            ShellResult fix = run_shell_with_timeout(
+                "start vendor.audio-hal-2-0 2>/dev/null; start audioserver 2>/dev/null; sleep 1; "
+                "echo \"$(getprop init.svc.vendor.audio-hal-2-0):$(getprop init.svc.audioserver)\"",
+                8, 256);
+            LOGW("Audio", "Audio recovery did not complete; forced service start (%s)",
+                 trim_ws_copy(fix.output).c_str());
+        }
         if (!g_stop.load()) {
             if (!mixer.is_open()) {
                 mixer.init(-1);
@@ -4216,6 +4382,11 @@ fi
     audio.start(
         start_cfg.audio,
         [&](const int16_t* pcm, size_t count, float rms, bool vqe_input) {
+            // Keyboard dictation owns the microphone while it records (no wake word, no assistant).
+            if (dictation.capturing()) {
+                dictation.feed(pcm, count, rms, audio.processed_noise_level());
+                return;
+            }
             DaemonConfig c_snap;
             {
                 std::lock_guard<std::mutex> lk(cfg_mu);
@@ -4232,7 +4403,7 @@ fi
             leds.set_spectrum(bands);
         },
         [&]() {
-            return !assistant.is_active() && !wyoming.is_streaming();
+            return !assistant.is_active() && !wyoming.is_streaming() && !dictation.capturing();
         },
         recover_android_audio_services);
 
@@ -5032,6 +5203,22 @@ fi
                 }
                 return HttpResponse::json("{\"ok\":true}");
             }
+            if (req.method == "POST" && req.path == "/api/misc/convert") {
+                json::Value v;
+                if (!json::Parser::parse(req.body, v) || !v.is_obj() ||
+                    !(v.get("confirm") && v.get("confirm")->as_bool(false))) {
+                    return HttpResponse::json("{\"ok\":false,\"error\":\"explicit user confirmation required\"}", 400);
+                }
+                auto rep = openstation::hw::convert_legacy_misc_to_universal(openstation::hw::MiscPaths{});
+                refresh_misc_repair_status(/*allow_power_up=*/false);
+                json::Value out = json::Value::make_obj();
+                out["ok"] = json::Value::make_bool(rep.action != openstation::hw::MiscRepairAction::Failed);
+                out["converted"] = json::Value::make_bool(rep.wrote_flash);
+                out["detail"] = json::Value::make_str(rep.detail);
+                out["targetDtId"] = json::Value::make_str(rep.target_dt_id);
+                LOGI("Hardware", "misc convert request: %s", rep.detail.c_str());
+                return HttpResponse::json(out.dump(-1), rep.action == openstation::hw::MiscRepairAction::Failed ? 500 : 200);
+            }
             if (req.method == "POST" && req.path == "/api/misc/flash") {
                 json::Value v;
                 if (!json::Parser::parse(req.body, v) || !v.is_obj()) {
@@ -5346,6 +5533,15 @@ fi
                 }
                 return HttpResponse::json("{\"error\":\"missing route\"}", 400);
             }
+            if (req.method == "POST" && req.path == "/api/audio/recover") {
+                recover_android_audio_services();
+                audio.request_capture_reopen(true);
+                json::Value out = json::Value::make_obj();
+                out["ok"] = json::Value::make_bool(true);
+                out["audio"] = audio.get_status_json();
+                out["mixer"] = mixer.get_status_json();
+                return HttpResponse::json(out.dump(-1));
+            }
             if (req.method == "POST" && req.path == "/api/audio/reload_eq") {
                 std::lock_guard<std::mutex> cfg_lock(config_apply_mu);
                 std::lock_guard<std::mutex> vol_lock(vol_apply_mu);
@@ -5441,6 +5637,39 @@ fi
             if (req.method == "POST" && req.path == "/api/assistant/stop") {
                 assistant.stop_session("webui_stop");
                 return HttpResponse::json("{\"ok\":true}");
+            }
+            if (req.path.rfind("/api/dictation/", 0) == 0) {
+                // OpenStation keyboard microphone key (local speech recognition).
+                json::Value v;
+                json::Parser::parse(req.body, v);
+                const std::string session = (v.get("session") && v.get("session")->is_str())
+                                                ? v.get("session")->as_str() : "";
+                json::Value res = json::Value::make_obj();
+                if (req.method == "POST" && req.path == "/api/dictation/start") {
+                    std::string err;
+                    const bool ok = dictation.begin(session, err);
+                    res["ok"] = json::Value::make_bool(ok);
+                    if (!ok) res["error"] = json::Value::make_str(err);
+                    return HttpResponse::json(res.dump(-1), ok ? 200 : 409);
+                }
+                if (req.method == "POST" && req.path == "/api/dictation/stop") {
+                    std::string text;
+                    const bool ok = dictation.finish(session, text);
+                    res["ok"] = json::Value::make_bool(ok);
+                    if (ok) res["text"] = json::Value::make_str(text);
+                    return HttpResponse::json(res.dump(-1), ok ? 200 : 404);
+                }
+                if (req.method == "POST" && req.path == "/api/dictation/cancel") {
+                    dictation.cancel(session);
+                    return HttpResponse::json("{\"ok\":true}");
+                }
+                if (req.method == "POST" && req.path == "/api/dictation/keyboard") {
+                    dictation.set_keyboard_shown(v.get("shown") && v.get("shown")->as_bool(false));
+                    return HttpResponse::json("{\"ok\":true}");
+                }
+                if (req.method == "GET" && req.path == "/api/dictation/status") {
+                    return HttpResponse::json(dictation.status_json().dump(-1));
+                }
             }
             if (req.method == "POST" && req.path == "/api/assistant/text") {
                 json::Value v;
@@ -5925,13 +6154,18 @@ fi
                     android_vol_max.store(std::clamp(m->as_int(15), 1, 200));
                 }
                 bool show_osd = v.get("showOsd") ? v.get("showOsd")->as_bool(true) : true;
+                bool is_bt_phone = false;
+                if (const auto* src = v.get("source"); src && src->is_str() && src->as_str() == "bt_phone") {
+                    is_bt_phone = true;
+                }
                 int applied_pct = 0;
                 bool suppressed = false;
                 bool should_note_user_vol = false;
+                int resync_android_pct = -1;
                 {
                     std::lock_guard<std::mutex> lk(vol_apply_mu);
                     int64_t age_ms = steady_ms_now() - last_daemon_vol_cmd_ms.load();
-                    if (age_ms >= 0 && age_ms < 900) {
+                    if (!is_bt_phone && age_ms >= 0 && age_ms < 900) {
                         suppressed = true;
                     } else {
                         int pct = volume_osd_pct.load();
@@ -5940,9 +6174,20 @@ fi
                             // Keep startup volume before the first sound; background Android sync must not bypass it.
                             pct = volume_osd_pct.load();
                         } else if (const auto* p = v.get("percent"); p && p->is_num()) {
-                            pct = std::clamp(p->as_int(pct), 0, 100);
-                            volume_osd_pct.store(pct);
-                            if (!first_sync || show_osd) should_note_user_vol = true;
+                            const int android_pct = std::clamp(p->as_int(pct), 0, 100);
+                            if (openstation::reject_android_boot_volume(first_sync, show_osd, android_pct,
+                                                                        startup_max_pct.load())) {
+                                // Power-on: Android restored a louder stream volume than the station may
+                                // start at. Keep the daemon's volume and push it back to Android.
+                                pct = volume_osd_pct.load();
+                                resync_android_pct = pct;
+                                LOGI("Audio", "Ignoring Android's restored %d%% at power-on (cap %d%%); keeping %d%%",
+                                     android_pct, startup_max_pct.load(), pct);
+                            } else {
+                                pct = android_pct;
+                                volume_osd_pct.store(pct);
+                                if (!first_sync || show_osd) should_note_user_vol = true;
+                            }
                         }
                         apply_curve_unlocked(pct, first_sync, true, false);
                         reconcile_unlocked();
@@ -5951,6 +6196,9 @@ fi
                 }
                 if (suppressed) {
                     return HttpResponse::json("{\"ok\":true,\"suppressed\":true}");
+                }
+                if (resync_android_pct >= 0) {
+                    set_android_volume_pct(resync_android_pct, false, nullptr, nullptr, nullptr, /*from_ramp=*/true);
                 }
                 if (should_note_user_vol) {
                     note_user_volume(applied_pct, false);
@@ -6276,6 +6524,11 @@ fi
                 ApkInstallOutcome res = install_apk_file(can_path, expected_pkg, 210);
                 if (delete_after) {
                     unlink(can_path.c_str());
+                }
+                if (res.ok && !expected_pkg.empty() && !openstation::is_protected_app_package(expected_pkg)) {
+                    // Market installs: hand the app every permission it asks for so it works on a
+                    // remote-only TV without permission dialogs.
+                    openstation::grant_all_requested_app_permissions(expected_pkg);
                 }
                 return finalize_pm_outcome(res.ok, res.timed_out, res.output);
             }
@@ -6870,6 +7123,7 @@ fi
         std::lock_guard<std::mutex> rlk(startup_ramp_mu);
         if (startup_ramp_thread.joinable()) startup_ramp_thread.join();
     }
+    dictation.stop();
     audio.stop();
     timers.stop();
     assistant.stop();

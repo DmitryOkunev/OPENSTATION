@@ -1009,6 +1009,34 @@ EOF
         chcon u:object_r:vendor_configs_file:s0 "$MNT/etc/$hv" 2>/dev/null || true
     fi
 done
+if [ -f "$MNT/etc/device_volume_tables.xml" ]; then
+    cat <<'EOF' > "$MNT/etc/device_volume_tables.xml.tmp"
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- OPENSTATION_FLAT_VOLUME_CURVE: prevent Android AudioFlinger double-attenuation on top of hardware amp curve -->
+<volumes>
+    <reference name="SPEAKER_VOLUME_CURVE_WITH_EQ_HEADROOM">
+        <point>1,0</point>
+        <point>100,0</point>
+    </reference>
+    <reference name="SPEAKER_VOLUME_CURVE_DEFAULT">
+        <point>1,0</point>
+        <point>100,0</point>
+    </reference>
+    <reference name="HEADSET_VOLUME_CURVE_WITH_EQ_HEADROOM">
+        <point>1,0</point>
+        <point>100,0</point>
+    </reference>
+    <reference name="HEADSET_VOLUME_CURVE_DEFAULT">
+        <point>1,0</point>
+        <point>100,0</point>
+    </reference>
+</volumes>
+EOF
+    chown 0:0 "$MNT/etc/device_volume_tables.xml.tmp"
+    chmod 644 "$MNT/etc/device_volume_tables.xml.tmp"
+    mv -f "$MNT/etc/device_volume_tables.xml.tmp" "$MNT/etc/device_volume_tables.xml"
+    chcon u:object_r:vendor_configs_file:s0 "$MNT/etc/device_volume_tables.xml" 2>/dev/null || true
+fi
 
 # Установка автономного post-script проверки и авто-ремонта misc (/vendor/bin/post_fix_misc.sh)
 if [ -f "$BUILD/payload/meta/post_fix_misc.sh" ]; then
@@ -1101,10 +1129,23 @@ case "$CHIP_TYPE" in
         rmmod 88x2es 2>/dev/null || true
         sleep 1
       fi
-      if [ -x /vendor/bin/wifi_power ]; then
+      # Never cut power under a loaded 88x2es. After the pulse the SDIO card must re-enumerate
+      # and settle before 88x2es probes it, otherwise the driver loses the chip (bSurpriseRemoved).
+      if [ -x /vendor/bin/wifi_power ] && ! grep -q '^88x2es ' /proc/modules 2>/dev/null; then
         /vendor/bin/wifi_power 0 >/dev/null 2>&1 || true
         sleep 1
         /vendor/bin/wifi_power 1 >/dev/null 2>&1 || true
+        rt_n=0
+        while [ $rt_n -lt 60 ]; do
+          rt_ok=0
+          for rt_d in /sys/bus/sdio/devices/*; do
+            [ "$(cat "$rt_d/vendor" 2>/dev/null)" = 0x024c ] && [ "$(cat "$rt_d/device" 2>/dev/null)" = 0xa822 ] && rt_ok=1
+          done
+          [ "$rt_ok" = 1 ] && break
+          rt_n=$((rt_n + 1))
+          sleep 0.1
+        done
+        sleep 3
       fi
     fi
     load_ko /vendor/lib/modules/cfg80211.ko
