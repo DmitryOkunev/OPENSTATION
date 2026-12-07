@@ -1,5 +1,6 @@
 #include "assistant/assistant_intents.hpp"
 #include "assistant/assistant_manager.hpp"
+#include "assistant/dictation_manager.hpp"
 #include "assistant/focus_helper_dex.hpp"
 #include "assistant/timer_manager.hpp"
 #include "assistant/tls_ws_client.hpp"
@@ -70,7 +71,7 @@
 
 namespace {
 
-constexpr const char* kFirmwareVersion = "1.6.68";
+constexpr const char* kFirmwareVersion = "1.6.69";
 constexpr const char* kPostOtaWizardPath = "/data/local/openstation/post_ota_wizard.ver";
 constexpr const char* kLastBootedFwPath = "/data/local/openstation/.last_booted_fw_ver";
 constexpr const char* kVolumeTargetPath = "/data/local/openstation/volume_target";
@@ -480,6 +481,7 @@ int main(int argc, char** argv) {
     InputMonitor inputs;
     AudioEngine audio;
     AssistantManager assistant;
+    DictationManager dictation(OfflineAsr::shared());
     TimerManager timers;
     WyomingServer wyoming;
     MdnsResponder mdns;
@@ -1480,6 +1482,16 @@ int main(int argc, char** argv) {
             step_android_volume_pct(-6, true);
         }
     };
+    // Remote voice key while the OpenStation keyboard is on screen: dictate into the text field
+    // instead of starting the assistant (the keyboard owns the dictation state and the field).
+    auto toggle_keyboard_dictation = [&]() -> bool {
+        if (!dictation.keyboard_shown() || !is_udp_port_bound(8085)) return false;
+        json::Value cmd = json::Value::make_obj();
+        cmd["cmd"] = json::Value::make_str("dictation_toggle");
+        if (!send_udp_json(8085, cmd.dump(-1))) return false;
+        LOGI("Dictation", "Remote voice key -> keyboard dictation");
+        return true;
+    };
     inputs.start([&](HwEventType ev) {
         DaemonConfig c;
         {
@@ -1583,6 +1595,10 @@ int main(int argc, char** argv) {
                 break;
             }
             case HwEventType::RemoteAssistantDown: {
+                if (c.input.remote_long == "push_to_talk" && !remote_voice_held.load() &&
+                    toggle_keyboard_dictation()) {
+                    break;
+                }
                 if (c.input.remote_long == "push_to_talk" && !remote_voice_held.load()) {
                     if (c.assistant.enabled && c.assistant.mode == "gemini" && remote_voice_available.load() &&
                         ensure_launcher_service_udp(8086) && assistant.begin_remote_turn()) {
@@ -1598,6 +1614,7 @@ int main(int argc, char** argv) {
             }
             case HwEventType::RemoteAssistant: {
                 if (c.input.remote_long == "push_to_talk" || remote_voice_held.load()) break;
+                if (toggle_keyboard_dictation()) break;
                 execute_input_action(c.input.remote_short, c);
                 break;
             }
@@ -4232,6 +4249,35 @@ int main(int argc, char** argv) {
     }
     assistant.start(start_cfg.assistant, std::move(acb));
 
+    DictationCallbacks dcb;
+    dcb.send_event = [&](const json::Value& evt) {
+        send_udp_json(8085, evt.dump(-1));
+    };
+    dcb.set_listening = [&](bool listening) {
+        if (assistant.is_active() || wyoming.is_streaming()) return;
+        leds.set_voice_state(listening ? VoiceVisualState::Listening : VoiceVisualState::Idle);
+        set_music_duck(listening);
+    };
+    dcb.play_start_chime = [&]() {
+        bool chime = true;
+        {
+            std::lock_guard<std::mutex> lk(cfg_mu);
+            chime = cfg.assistant.chime_enabled;
+        }
+        if (chime) audio.play_wake_chime();
+    };
+    dcb.play_error_chime = [&]() {
+        audio.play_error_chime();
+    };
+    dcb.mic_muted = [&]() {
+        std::lock_guard<std::mutex> lk(cfg_mu);
+        return cfg.audio.mic_muted;
+    };
+    dcb.before_start = [&]() {
+        if (assistant.is_active()) assistant.stop_session("keyboard_dictation");
+    };
+    dictation.start(std::move(dcb));
+
     wyoming.start(
         start_cfg.wyoming,
         [&](const int16_t* samples, size_t frames, int rate, int ch) {
@@ -4335,6 +4381,11 @@ fi
     audio.start(
         start_cfg.audio,
         [&](const int16_t* pcm, size_t count, float rms, bool vqe_input) {
+            // Keyboard dictation owns the microphone while it records (no wake word, no assistant).
+            if (dictation.capturing()) {
+                dictation.feed(pcm, count, rms, audio.processed_noise_level());
+                return;
+            }
             DaemonConfig c_snap;
             {
                 std::lock_guard<std::mutex> lk(cfg_mu);
@@ -4351,7 +4402,7 @@ fi
             leds.set_spectrum(bands);
         },
         [&]() {
-            return !assistant.is_active() && !wyoming.is_streaming();
+            return !assistant.is_active() && !wyoming.is_streaming() && !dictation.capturing();
         },
         recover_android_audio_services);
 
@@ -5583,6 +5634,39 @@ fi
             if (req.method == "POST" && req.path == "/api/assistant/stop") {
                 assistant.stop_session("webui_stop");
                 return HttpResponse::json("{\"ok\":true}");
+            }
+            if (req.path.rfind("/api/dictation/", 0) == 0) {
+                // OpenStation keyboard microphone key (local speech recognition).
+                json::Value v;
+                json::Parser::parse(req.body, v);
+                const std::string session = (v.get("session") && v.get("session")->is_str())
+                                                ? v.get("session")->as_str() : "";
+                json::Value res = json::Value::make_obj();
+                if (req.method == "POST" && req.path == "/api/dictation/start") {
+                    std::string err;
+                    const bool ok = dictation.begin(session, err);
+                    res["ok"] = json::Value::make_bool(ok);
+                    if (!ok) res["error"] = json::Value::make_str(err);
+                    return HttpResponse::json(res.dump(-1), ok ? 200 : 409);
+                }
+                if (req.method == "POST" && req.path == "/api/dictation/stop") {
+                    std::string text;
+                    const bool ok = dictation.finish(session, text);
+                    res["ok"] = json::Value::make_bool(ok);
+                    if (ok) res["text"] = json::Value::make_str(text);
+                    return HttpResponse::json(res.dump(-1), ok ? 200 : 404);
+                }
+                if (req.method == "POST" && req.path == "/api/dictation/cancel") {
+                    dictation.cancel(session);
+                    return HttpResponse::json("{\"ok\":true}");
+                }
+                if (req.method == "POST" && req.path == "/api/dictation/keyboard") {
+                    dictation.set_keyboard_shown(v.get("shown") && v.get("shown")->as_bool(false));
+                    return HttpResponse::json("{\"ok\":true}");
+                }
+                if (req.method == "GET" && req.path == "/api/dictation/status") {
+                    return HttpResponse::json(dictation.status_json().dump(-1));
+                }
             }
             if (req.method == "POST" && req.path == "/api/assistant/text") {
                 json::Value v;
@@ -7036,6 +7120,7 @@ fi
         std::lock_guard<std::mutex> rlk(startup_ramp_mu);
         if (startup_ramp_thread.joinable()) startup_ramp_thread.join();
     }
+    dictation.stop();
     audio.stop();
     timers.stop();
     assistant.stop();

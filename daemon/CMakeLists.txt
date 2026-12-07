@@ -52,6 +52,7 @@ if(ANDROID)
         src/assistant/proxy_selector.cpp
         src/assistant/wake_word.cpp
         src/assistant/offline_asr.cpp
+        src/assistant/dictation_manager.cpp
         src/assistant/timer_manager.cpp
         src/assistant/assistant_manager.cpp
         src/wyoming/wyoming_server.cpp
@@ -154,6 +155,7 @@ if(OPENSTATION_BUILD_TESTS)
         apps_catalog_policy_test
         assistant_intents_test
         audio_recovery_policy_test
+        dictation_policy_test
         framebuffer_pixel_test
         ha_client_test
         hardvol_policy_test
