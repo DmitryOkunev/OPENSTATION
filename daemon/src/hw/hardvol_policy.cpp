@@ -336,6 +336,10 @@ json::Value build_misc_repair_json(int64_t uptime_sec) {
     mr["recommendedRevision"] = Value::make_str(rep.recommended_revision);
     mr["currentMiscRevision"] = Value::make_str(rep.current_misc_revision);
     mr["miscKind"] = Value::make_str(rep.misc_kind);
+    mr["miscReadable"] = Value::make_bool(rep.misc_readable);
+    mr["restoreDtId"] = Value::make_str(rep.restore_dt_id);
+    mr["restoreRevision"] = Value::make_str(hw::revision_id_for_target(hw::saved_misc_target(rep.restore_dt_id)));
+    mr["restoreFromImage"] = Value::make_bool(rep.restore_from_image);
     mr["legacySerial"] = Value::make_str(rep.legacy_misc_serial);
     mr["blockDevice"] = Value::make_str(rep.block_device);
     mr["flashStatus"] = Value::make_str(flash_status);

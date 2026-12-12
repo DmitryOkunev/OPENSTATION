@@ -94,6 +94,9 @@ struct MiscRepairReport {
     std::string recommended_revision;  // "0008_00052" | "00053" | ""
     std::string current_misc_revision; // "0008_00052" | "00053" | "universal" | "unknown"
     std::string misc_kind = "empty";   // empty | universal | legacy | other
+    std::string restore_dt_id;         // Exact profile saved before a change, never inferred from model 8
+    bool restore_from_image = false;
+    bool misc_readable = false;
     std::string legacy_misc_serial;    // serial hard-coded by an old (legacy) misc image, if any
     bool wifi_ok = false;
     bool bt_ok = false;
@@ -540,6 +543,8 @@ inline std::string universal_command_for_target(MiscTarget target, const std::st
         const std::string dt = dt_override.rfind("g12a_s905x2_", 0) == 0 ? dt_override : "g12a_s905x2_" + dt_override;
         return build_universal_misc_command(dt, ti_hw_rev_for_dt(dt));
     }
+    if (target == MiscTarget::Mod00053 && dt_override == "g12a_s905x2_rev375f")
+        return build_universal_misc_command(dt_override, hw_rev_for_target(target));
     return build_universal_misc_command(target_dt_id(target), hw_rev_for_target(target));
 }
 
@@ -816,6 +821,93 @@ inline std::string resolve_misc_block_device(const MiscPaths& paths) {
     return "";
 }
 
+// A consumed bootloader message can be blank even though the board profile was
+// changed. Only restore an exact known profile. Never replay a saved boot command.
+inline MiscTarget saved_misc_target(const std::string& dt) {
+    if (dt == target_dt_id(MiscTarget::Intel_Rev35f)) return MiscTarget::Intel_Rev35f;
+    if (dt == target_dt_id(MiscTarget::Mod00053) || dt == "g12a_s905x2_rev375f")
+        return MiscTarget::Mod00053;
+    if (dt.rfind("g12a_s905x2_", 0) == 0 && ti_hw_rev_for_dt(dt) > 0) return MiscTarget::Ti0008;
+    return MiscTarget::None;
+}
+
+namespace detail {
+inline bool read_misc_backup(const std::string& path, std::vector<uint8_t>& data) {
+    int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+    if (fd < 0) return false;
+    struct stat st {};
+    data.resize(kMiscImageSize);
+    const bool ok = ::fstat(fd, &st) == 0 && S_ISREG(st.st_mode) &&
+        st.st_size == static_cast<off_t>(data.size()) && read_exact_at(fd, 0, data.data(), data.size());
+    ::close(fd);
+    return ok;
+}
+
+inline std::string profile_record(const std::string& dt, const std::vector<uint8_t>& image) {
+    const std::string binding = dt + ":" + Sha256::digest_hex(image.data(), image.size());
+    return dt + "\n" + Sha256::digest_hex(reinterpret_cast<const uint8_t*>(binding.data()), binding.size()) + "\n";
+}
+
+inline std::string restore_profile(const MiscPaths& paths, bool& from_image) {
+    from_image = false;
+    std::vector<uint8_t> saved;
+    if (!read_misc_backup(paths.backup_path, saved)) return {};
+    const std::string side = paths.backup_path + ".profile";
+    struct stat st {};
+    if (::lstat(side.c_str(), &st) == 0) {
+        if (!S_ISREG(st.st_mode) || st.st_size > 128) return {};
+        std::string record;
+        if (!read_small_text(side, record, 129)) return {};
+        const auto dt = record.substr(0, record.find('\n'));
+        if (saved_misc_target(dt) == MiscTarget::None || record != profile_record(dt, saved)) return {};
+        return dt;
+    }
+    if (errno != ENOENT) return {};
+    // Older builds stored no profile. Recognize only exact OpenStation templates.
+    const auto info = inspect_misc_block(saved.data(), saved.size());
+    const auto target = saved_misc_target(info.dt_id);
+    if (target == MiscTarget::None) return {};
+    std::vector<uint8_t> known(kBcbBlockSize);
+    if (info.kind == MiscKind::Universal) {
+        if (!write_bcb_command(known, universal_command_for_target(target, info.dt_id))) return {};
+    } else if (info.kind == MiscKind::Legacy) {
+        if (!build_verified_misc_image(target, known)) return {};
+    } else return {};
+    if (std::memcmp(known.data(), saved.data(), kBcbBlockSize) != 0) return {};
+    from_image = true;
+    return info.dt_id;
+}
+
+inline bool save_profile_once(const MiscPaths& paths, const MiscRepairReport& report,
+                              const std::vector<uint8_t>& original) {
+    if (!report.wifi_ok || saved_misc_target(report.loaded_dt_id) == MiscTarget::None ||
+        report.loaded_dt_id != report.current_dt_id) return true;
+    std::string link;
+    if (!read_small_text(paths.sys_net + "/wlan0/operstate", link, 32) || trim_ascii(link) != "up")
+        return true;
+    const auto file = paths.backup_path + ".profile";
+    if (!report.backup_created) {
+        struct stat st {};
+        if (::lstat(file.c_str(), &st) == 0) {
+            bool from_image = false;
+            return !restore_profile(paths, from_image).empty();
+        }
+        // Do not replace a historical snapshot that already identifies a board.
+        if (errno != ENOENT || inspect_misc_block(original.data(), original.size()).kind != MiscKind::Empty)
+            return true;
+    }
+    const auto record = profile_record(report.loaded_dt_id, original);
+    const int fd = ::open(file.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+    if (fd < 0) return false;
+    const bool ok = write_exact_at(fd, 0, reinterpret_cast<const uint8_t*>(record.data()), record.size());
+    ::close(fd);
+    bool from_image = false;
+    if (ok && restore_profile(paths, from_image) == report.loaded_dt_id) return true;
+    ::unlink(file.c_str());
+    return false;
+}
+} // namespace detail
+
 inline std::string identify_misc_revision_from_bytes(const uint8_t* data, size_t len) {
     if (!data || len < kMiscImageSize) return "unknown";
     const std::string sha = detail::Sha256::digest_hex(data, kMiscImageSize);
@@ -860,12 +952,14 @@ inline MiscRepairReport diagnose_misc_status(const MiscPaths& paths = MiscPaths{
     report.bt_ok = is_bt_hardware_present(paths, report.chip, report.dt_matches);
     report.block_device = resolve_misc_block_device(paths);
 
+    report.restore_dt_id = detail::restore_profile(paths, report.restore_from_image);
     report.current_misc_revision = "unknown";
     if (!report.block_device.empty()) {
         int fd = ::open(report.block_device.c_str(), O_RDONLY);
         if (fd >= 0) {
             std::vector<uint8_t> cur(kMiscImageSize, 0x00u);
             if (detail::read_exact_at(fd, 0, cur.data(), cur.size())) {
+                report.misc_readable = true;
                 report.current_misc_revision = identify_misc_revision_from_bytes(cur.data(), cur.size());
                 const MiscInfo info = inspect_misc_block(cur.data(), cur.size());
                 report.misc_kind = misc_kind_name(info.kind);
@@ -892,8 +986,7 @@ inline MiscRepairReport diagnose_misc_status(const MiscPaths& paths = MiscPaths{
     } else if (!report.dt_matches) {
         report.detail = "Текущий DTB не совпадает с обнаруженным беспроводным чипом";
     } else if (report.ti_audio && report.target != MiscTarget::Ti0008) {
-        report.detail = "Усилители Silergy не отвечают, а плата — модель 8: возможно, это ранняя 0008 с усилителями TI. "
-                        "Если звука нет, попробуйте профиль «Ранняя 0008 (TI)»";
+        report.detail = "Усилители Silergy не отвечают. Это не подтверждает наличие TI. Не меняйте профиль только из-за отсутствия звука.";
     } else {
         report.detail = "Wi-Fi, Bluetooth и DTB ревизии работают штатно";
     }
@@ -912,10 +1005,11 @@ inline bool commit_misc_image_with_backup_and_verify(
     const char* rollback_err,
     MiscRepairReport& report) {
     // Preserve first-time backup of original misc before overwriting.
-    if (!paths.backup_path.empty() && !path_exists_plain(paths.backup_path)) {
+    struct stat backup_stat {};
+    if (!paths.backup_path.empty() && ::lstat(paths.backup_path.c_str(), &backup_stat) != 0 && errno == ENOENT) {
         ensure_parent_dir(paths.backup_path);
-        const std::string btmp = paths.backup_path + ".tmp";
-        int bfd = ::open(btmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0600);
+        const std::string btmp = paths.backup_path + ".tmp." + std::to_string(::getpid());
+        int bfd = ::open(btmp.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
         if (bfd >= 0) {
             if (write_exact_at(bfd, 0, current_buf.data(), current_buf.size())) {
                 ::close(bfd);
@@ -931,16 +1025,40 @@ inline bool commit_misc_image_with_backup_and_verify(
         }
     }
 
-    if (!write_exact_at(fd, 0, target_buf.data(), target_buf.size())) {
+    if (!paths.backup_path.empty()) {
+        std::vector<uint8_t> backup;
+        if (!read_misc_backup(paths.backup_path, backup) ||
+            (report.backup_created && backup != current_buf) || !save_profile_once(paths, report, backup)) {
+            report.action = MiscRepairAction::Failed;
+            report.detail = "Не удалось проверить резервную копию misc. Запись отменена.";
+            return false;
+        }
+    }
+
+    // Only the bootloader message changes. Preserve live slot metadata after it.
+    std::array<uint8_t, kBcbBlockSize> before{};
+    if (!read_exact_at(fd, 0, before.data(), before.size()) ||
+        std::memcmp(before.data(), current_buf.data(), before.size()) != 0) {
         report.action = MiscRepairAction::Failed;
-        report.detail = write_err;
+        report.detail = "Состояние misc изменилось. Запись отменена.";
+        return false;
+    }
+    if (!write_exact_at(fd, 0, target_buf.data(), kBcbBlockSize)) {
+        report.action = MiscRepairAction::Failed;
+        std::vector<uint8_t> original(kBcbBlockSize);
+        const bool restored = write_exact_at(fd, 0, current_buf.data(), original.size()) &&
+            read_exact_at(fd, 0, original.data(), original.size()) &&
+            !std::memcmp(original.data(), current_buf.data(), original.size());
+        report.detail = restored ? write_err : rollback_err;
         return false;
     }
 
-    std::vector<uint8_t> verify_buf(kMiscImageSize, 0x00u);
+    std::vector<uint8_t> verify_buf(kBcbBlockSize, 0x00u);
     if (!read_exact_at(fd, 0, verify_buf.data(), verify_buf.size()) ||
-        std::memcmp(verify_buf.data(), target_buf.data(), kMiscImageSize) != 0) {
-        const bool rb_ok = write_exact_at(fd, 0, current_buf.data(), current_buf.size());
+        std::memcmp(verify_buf.data(), target_buf.data(), kBcbBlockSize) != 0) {
+        const bool rb_ok = write_exact_at(fd, 0, current_buf.data(), kBcbBlockSize) &&
+            read_exact_at(fd, 0, verify_buf.data(), kBcbBlockSize) &&
+            !std::memcmp(verify_buf.data(), current_buf.data(), kBcbBlockSize);
         report.action = MiscRepairAction::Failed;
         report.detail = rb_ok ? verify_err : rollback_err;
         return false;
@@ -995,6 +1113,13 @@ inline void write_verified_misc_image_internal(
         ::close(fd);
         report.action = MiscRepairAction::Failed;
         report.detail = "Failed to read existing misc block";
+        return;
+    }
+
+    if (inspect_misc_block(current_buf.data(), current_buf.size()).kind == MiscKind::Other) {
+        ::close(fd);
+        report.action = MiscRepairAction::Failed;
+        report.detail = "В misc обнаружена служебная команда. Запись отменена.";
         return;
     }
 
@@ -1086,7 +1211,8 @@ inline MiscRepairReport flash_verified_misc_target(
     const MiscPaths& paths = MiscPaths{},
     bool allow_reboot = false,
     const std::function<void()>& reboot_hook = nullptr,
-    const std::string& dt_override = "") {
+    const std::string& dt_override = "",
+    bool restoring = false) {
     MiscRepairReport report;
     detail::DirLockGuard lock(paths.lock_dir_path);
     if (!paths.lock_dir_path.empty() && !lock.locked) {
@@ -1096,11 +1222,25 @@ inline MiscRepairReport flash_verified_misc_target(
         return report;
     }
 
+    report.loaded_dt_id = read_loaded_dt_id(paths);
+    if (restoring) {
+        const auto saved = detail::restore_profile(paths, report.restore_from_image);
+        if (saved.empty() || saved != dt_override || saved_misc_target(saved) != explicit_target) {
+            report.action = MiscRepairAction::Failed;
+            report.detail = "Сохранённый профиль не найден или изменился. Обновите диагностику.";
+            return report;
+        }
+        if (report.loaded_dt_id == saved && read_current_dt_id(paths) == saved) {
+            report.detail = "Сохранённый профиль уже активен.";
+            return report;
+        }
+    }
     report.chip = detect_wireless_chip(paths, false);
     report.target = explicit_target;
     report.target_dt_id = (explicit_target == MiscTarget::Ti0008 && ti_hw_rev_for_dt(dt_override) > 0)
                               ? (dt_override.rfind("g12a_s905x2_", 0) == 0 ? dt_override : "g12a_s905x2_" + dt_override)
                               : target_dt_id(explicit_target);
+    if (restoring) report.target_dt_id = dt_override;
     const MiscTarget board = board_target(paths, report.chip);
     report.recommended_revision = revision_id_for_target(board);
     report.current_dt_id = read_current_dt_id(paths);

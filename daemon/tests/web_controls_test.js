@@ -232,3 +232,21 @@ test("volume keeps the latest edit, respects the night cap and rolls back a fail
   assert.equal(ui.$("dashPercent").textContent,"12%");
   assert.equal(ui.$("volQuick").value,12);
 });
+
+test("misc restore requires readable state and a matching active profile to skip writing",()=>{
+  const source = fragment("app.js","function miscBlockReason(", "function selectMiscRevision(");
+  const scope = {state:{ota:{}},miscFlashInFlight:false};
+  vm.runInNewContext(source,scope);
+  const {miscBlockReason,savedProfileActive} = scope;
+  const dt = "g12a_s905x2_rev35f";
+  const mr = {miscReadable:true,miscKind:"empty",currentDtId:dt,loadedDtId:dt};
+  assert.ok(miscBlockReason({}));
+  assert.ok(miscBlockReason({...mr,miscKind:"other"}));
+  assert.ok(miscBlockReason({...mr,flashing:true}));
+  assert.equal(miscBlockReason(mr),"");
+  assert.equal(savedProfileActive(mr),false);
+  assert.equal(savedProfileActive({...mr,restoreDtId:dt}),true);
+  assert.equal(savedProfileActive({...mr,restoreDtId:dt,loadedDtId:"g12a_s905x2_rev3f"}),false);
+  scope.state.ota.awaitingBoot=true;
+  assert.ok(miscBlockReason(mr));
+});

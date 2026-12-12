@@ -2151,3 +2151,12 @@ body.os-alert-visible .sidebar { height: calc(100vh - 44px); }
 .room-panel .js-room-info { margin: 10px 0; color: #d3e6fd; }
 .room-panel .js-room-info:empty { display: none; }
 .room-panel .hint { margin: 8px 0; }
+
+.misc-restore {margin:12px 0;padding:14px;border:1px solid #80d5f64d;border-radius:16px;background:#48aaff0c}
+.misc-restore h3,.misc-manual-title {margin:0 0 8px;font-size:1rem}
+#miscRestoreHint {font-size:.87rem;line-height:1.45;color:#d7e3f3;margin:0 0 10px;overflow-wrap:anywhere}
+#btnMiscRestore {max-width:100%;white-space:normal;overflow-wrap:anywhere}
+#btnMiscRestore.active {border-color:#6ce4f9;color:#91f5ff;background:#15546d}
+#btnMiscRestore[hidden] {display:none}
+#miscRepairModal .wizard-footer {flex-wrap:wrap}
+#btnMiscFlashConfirm {white-space:normal}

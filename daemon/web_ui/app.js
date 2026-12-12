@@ -1401,7 +1401,7 @@
       if (d.ota?.state === "error") {
         showToast("Откат OTA: " + (d.ota.error || d.ota.lastError || "ошибка обновления"), true);
       } else {
-        showToast("Прошивка OpenStation Max v" + (d.firmwareVersion || "2.0.2") + " активна!");
+        showToast("Прошивка OpenStation Max v" + (d.firmwareVersion || "2.0.3") + " активна!");
         if (isPostOtaValid(d) && $("wizardModal")?.style.display !== "flex") {
           openWizard(1);
         }
@@ -2909,7 +2909,7 @@
             applyOtaState(msg.data, state?.firmwareVersion);
             if (msg.data?.state === "up_to_date" && msg.data?.progressPct === 100 && !msg.data?.updateAvailable && otaPendingRestart) {
               otaPendingRestart = false;
-              showToast("Прошивка обновлена до v" + (msg.data.installedVersion || "2.0.2"));
+              showToast("Прошивка обновлена до v" + (msg.data.installedVersion || "2.0.3"));
               if (isPostOtaValid(state) && $("wizardModal")?.style.display !== "flex") {
                 openWizard(1);
               }
@@ -3390,7 +3390,7 @@
     const ast = d.assistant || {};
     const ww = ast.wakeWord || {};
     const m = d.music || {};
-    const fw = d.firmwareVersion || "2.0.2";
+    const fw = d.firmwareVersion || "2.0.3";
 
     if ($("wizFwBadge")) {
       $("wizFwBadge").textContent = `v${fw}`;
@@ -3945,7 +3945,7 @@
     });
   }
   async function triggerOtaInstall(force) {
-    const ver = state?.ota?.latestVersion || state?.firmwareVersion || "2.0.2";
+    const ver = state?.ota?.latestVersion || state?.firmwareVersion || "2.0.3";
     const msg = force
       ? `Скачать и переустановить OpenStation Max v${ver}? Все ваши ключи и настройки сохранятся.`
       : `Установить обновление OpenStation Max v${ver}? Все ваши ключи и настройки сохранятся.`;
@@ -4732,6 +4732,9 @@
 
   // ===================== Wi-Fi / Bluetooth Misc Revision Repair =====================
   let selectedMiscRevision = "";
+  let selectedRestoreDt = "";
+  let miscInfo = null;
+  let miscStatusRequest = 0;
   let miscModalAutoShown = false;
   let miscFlashInFlight = false;
 
@@ -4742,19 +4745,51 @@
     return "не определена";
   }
 
-  function selectMiscRevision(rev) {
+  function miscBlockReason(mr) {
+    if (!mr?.miscReadable) return "Не удалось прочитать misc. Обновите диагностику.";
+    if (mr.miscKind === "other") return "В misc есть служебная команда. Запись недоступна.";
+    if (mr.flashing || miscFlashInFlight) return "Запись уже выполняется.";
+    if (state?.ota?.busy || state?.ota?.awaitingBoot) return "Дождитесь завершения обновления.";
+    return "";
+  }
+
+  function savedProfileActive(mr) {
+    return !!mr?.restoreDtId && mr.restoreDtId === mr.currentDtId && mr.loadedDtId === mr.restoreDtId;
+  }
+
+  function selectMiscRevision(rev, restoreDt = "") {
+    selectedRestoreDt = restoreDt;
+    $("btnMiscRestore").classList.toggle("active",!!restoreDt);
+    $("btnMiscRestore").setAttribute("aria-pressed",String(!!restoreDt));
     selectedMiscRevision = (rev === "0008_00052" || rev === "00053" || rev === "0008_ti") ? rev : "";
     document.querySelectorAll("#miscRevCards .misc-rev-card").forEach((c) => {
-      c.classList.toggle("active", c.dataset.rev === selectedMiscRevision);
+      c.classList.toggle("active", !restoreDt && c.dataset.rev === selectedMiscRevision);
     });
-    if ($("miscTiVariantRow")) $("miscTiVariantRow").style.display = selectedMiscRevision === "0008_ti" ? "" : "none";
+    if ($("miscTiVariantRow")) $("miscTiVariantRow").style.display = selectedMiscRevision === "0008_ti" && !restoreDt ? "" : "none";
     if ($("btnMiscFlashConfirm")) {
-      $("btnMiscFlashConfirm").disabled = !selectedMiscRevision || miscFlashInFlight;
+      $("btnMiscFlashConfirm").disabled = !selectedMiscRevision || !!miscBlockReason(miscInfo);
+      $("btnMiscFlashConfirm").textContent = restoreDt ? "Восстановить и перезагрузить" : "Прошить misc и перезагрузить";
     }
   }
 
   function renderMiscDiagIntoModal(mr) {
     if (!mr) return;
+    miscInfo = mr;
+    const block = miscBlockReason(mr);
+    const restore = $("btnMiscRestore");
+    const hasSaved = !!(mr.restoreDtId && mr.restoreRevision);
+    const same = savedProfileActive(mr);
+    if (selectedRestoreDt && (!hasSaved || mr.restoreDtId !== selectedRestoreDt || same))
+      selectMiscRevision("");
+    restore.hidden = !hasSaved || same;
+    restore.disabled = !!block || !hasSaved || same;
+    restore.textContent = "Выбрать " + formatMiscRevLabel(mr.restoreRevision);
+    const source = mr.restoreFromImage ? "Профиль из старой копии misc" : "Профиль до изменения";
+    $("miscRestoreHint").textContent = block || (same
+      ? "Сохранённый профиль " + mr.restoreDtId + " уже активен."
+      : hasSaved ? source + " — " + mr.restoreDtId + ". Восстановится только профиль оборудования. Заводская ОС не устанавливается."
+      : "Прежний профиль не удалось подтвердить. Выберите его вручную ниже, только если точно знаете, какой работал до смены. По номеру 0008 определить профиль нельзя.");
+    $("btnMiscFlashConfirm").disabled = !selectedMiscRevision || !!block;
     const rec = mr.recommendedRevision || "";
     if ($("miscRec0008")) $("miscRec0008").style.display = rec === "0008_00052" ? "inline-flex" : "none";
     if ($("miscRec00053")) $("miscRec00053").style.display = rec === "00053" ? "inline-flex" : "none";
@@ -4784,7 +4819,7 @@
         ` · Чип: ${chipLabel}` +
         (rec ? ` · Рекомендуется: ${formatMiscRevLabel(rec)}` : "") +
         (mr.tiAudio && rec !== "0008_ti"
-          ? " · Похоже на раннюю 0008 с усилителями TI: если звука нет, выберите «Ранняя 0008 (TI)»"
+          ? " · Нет ответа от усилителей. Это не подтверждает наличие TI. Не меняйте профиль только из-за отсутствия звука."
           : "");
       diag.className = "status-banner " + (mr.needsRepair ? "warn" : "ok");
     }
@@ -4800,16 +4835,14 @@
       }
     }
 
-    if (!selectedMiscRevision) {
-      const fallback = rec || (mr.currentRevision !== "unknown" ? mr.currentRevision : "0008_00052");
-      selectMiscRevision(fallback);
-    }
   }
 
   function openMiscRepairModal(mr) {
     const modal = $("miscRepairModal");
     if (!modal) return;
-    if (mr) renderMiscDiagIntoModal(mr);
+    selectMiscRevision("");
+    renderMiscDiagIntoModal(mr || {});
+    modal.querySelector(".misc-modal-body").scrollTop = 0;
     if ($("miscFlashBanner")) {
       $("miscFlashBanner").style.display = "none";
       $("miscFlashBanner").textContent = "";
@@ -4818,6 +4851,8 @@
   }
 
   async function closeMiscRepairModal(sendDismiss) {
+    if (miscFlashInFlight) return;
+    ++miscStatusRequest;
     const modal = $("miscRepairModal");
     if (modal) modal.style.display = "none";
     miscModalAutoShown = true;
@@ -4851,17 +4886,27 @@
   document.querySelectorAll("#miscRevCards .misc-rev-card").forEach((card) => {
     card.addEventListener("click", () => selectMiscRevision(card.dataset.rev || ""));
   });
-  if ($("btnOpenMiscModal")) {
-    $("btnOpenMiscModal").addEventListener("click", async () => {
-      selectedMiscRevision = "";
-      openMiscRepairModal(state?.miscRepair || null);
-      try {
-        const fresh = await api("/api/misc/status");
-        if (state) state.miscRepair = fresh;
-        renderMiscDiagIntoModal(fresh);
-      } catch {}
-    });
+  $("btnMiscRestore").onclick = () => {
+    if (!miscBlockReason(miscInfo) && miscInfo.restoreDtId && !savedProfileActive(miscInfo))
+      selectMiscRevision(miscInfo.restoreRevision,miscInfo.restoreDtId);
+  };
+  async function openMiscSettings(chooseSaved) {
+    if (miscFlashInFlight) return;
+    const request = ++miscStatusRequest;
+    openMiscRepairModal(state?.miscRepair);
+    try {
+      const fresh = await api("/api/misc/status");
+      if (request !== miscStatusRequest) return;
+      if (state) state.miscRepair = fresh;
+      renderMiscDiagIntoModal(fresh);
+      if (chooseSaved && !selectedMiscRevision && !$("btnMiscRestore").disabled)
+        selectMiscRevision(fresh.restoreRevision,fresh.restoreDtId);
+    } catch {
+      if (request === miscStatusRequest) renderMiscDiagIntoModal({});
+    }
   }
+  $("btnOpenMiscModal").onclick = () => openMiscSettings(false);
+  $("btnOpenMiscRestore").onclick = () => openMiscSettings(true);
   if ($("btnMiscClose")) $("btnMiscClose").addEventListener("click", () => closeMiscRepairModal(true));
   if ($("btnMiscDismiss")) $("btnMiscDismiss").addEventListener("click", () => closeMiscRepairModal(true));
   if ($("btnMiscConvert")) {
@@ -4883,8 +4928,23 @@
   }
   if ($("btnMiscFlashConfirm")) {
     $("btnMiscFlashConfirm").addEventListener("click", async () => {
-      if (!selectedMiscRevision || miscFlashInFlight) return;
+      if (!selectedMiscRevision || miscBlockReason(miscInfo)) return;
+      const restoring = !!selectedRestoreDt;
+      const rev = selectedMiscRevision;
+      const label = formatMiscRevLabel(rev);
+      const body = { revision: rev, confirm: true };
+      if (restoring) body.dtId = selectedRestoreDt;
+      else if (rev === "0008_ti") body.dtId = $("miscTiVariant").value;
+      const target = label + (body.dtId ? " · " + body.dtId : "");
+      const message = (restoring ? "Вернуть сохранённый профиль " : "Установить профиль вручную ") +
+        target + "?\n\nСейчас — " + (miscInfo.loadedDtId || miscInfo.currentDtId || "неизвестно") +
+        ".\nСтанция сразу перезагрузится. При неверном выборе могут пропасть Wi-Fi, Bluetooth и звук. " +
+        "Проверьте доступ по Ethernet. Продолжить?";
+      if (!confirm(message)) return;
       miscFlashInFlight = true;
+      $("btnMiscRestore").disabled = $("btnMiscConvert").disabled = $("btnMiscClose").disabled = true;
+      $("miscTiVariant").disabled = true;
+      document.querySelectorAll("#miscRevCards button").forEach(el => {el.disabled = true;});
       $("btnMiscFlashConfirm").disabled = true;
       if ($("btnMiscDismiss")) $("btnMiscDismiss").disabled = true;
       const fb = $("miscFlashBanner");
@@ -4894,9 +4954,8 @@
         fb.textContent = `Прошивка misc для ревизии ${formatMiscRevLabel(selectedMiscRevision)}...`;
       }
       try {
-        const body = { revision: selectedMiscRevision, confirm: true };
-        if (selectedMiscRevision === "0008_ti" && $("miscTiVariant")) body.dtId = $("miscTiVariant").value;
-        const r = await api("/api/misc/flash", "POST", body);
+        const r = await api(restoring ? "/api/misc/restore" : "/api/misc/flash", "POST", body);
+        if (!r.ok) throw Error(r.error || "Запись отменена");
         if (fb) {
           fb.className = "status-banner ok";
           fb.textContent = r.rebooting
@@ -4906,7 +4965,11 @@
         showToast("misc прошит, станция перезагружается...");
       } catch (e) {
         miscFlashInFlight = false;
-        $("btnMiscFlashConfirm").disabled = false;
+        $("btnMiscConvert").disabled = $("btnMiscClose").disabled = false;
+        $("miscTiVariant").disabled = false;
+        document.querySelectorAll("#miscRevCards button").forEach(el => {el.disabled = false;});
+        selectMiscRevision("");
+        renderMiscDiagIntoModal(miscInfo || {});
         if ($("btnMiscDismiss")) $("btnMiscDismiss").disabled = false;
         if (fb) {
           fb.className = "status-banner err";

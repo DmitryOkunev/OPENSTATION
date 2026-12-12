@@ -1,46 +1,46 @@
 {
   "name": "OpenStation Max",
   "device": "yandexstation_2",
-  "version": "2.0.2",
+  "version": "2.0.3",
   "autonomous": true,
-  "changelog": "OpenStation Max v2.0.2 — нажмите на громкость в верхней панели или на процент на главной, чтобы открыть вертикальный ползунок. Кнопка «Без звука» отключает воспроизведение звука без изменения состояния микрофона. Повторное нажатие возвращает прежнюю громкость. В простом режиме убрана пустая карточка Wyoming и MQTT.",
-  "buildTimeUtc": "2026-12-12T15:51:26Z",
+  "changelog": "OpenStation Max v2.0.3 — кнопка «Вернуть заводской misc» в веб-панели и на ТВ. Восстанавливается только сохранённый аппаратный профиль. Добавлены проверка резервной копии и подтверждение перед перезагрузкой. Если профиль не удалось определить, доступен ручной выбор. Пропажа звука сама по себе больше не служит основанием для рекомендации TI.",
+  "buildTimeUtc": "2026-12-12T17:34:38Z",
   "files": {
     "daemon": {
       "fileName": "openstationd",
-      "size": 6067752,
-      "sha256": "45e1c2eab4e827367596936ed3b3020e342d20d08fca1a28900a5ec3d97800cf",
-      "url": "https://github.com/Olegu621/OPENSTATION/releases/download/v2.0.2/openstationd"
+      "size": 6087688,
+      "sha256": "237432b516834f8313aabe54e8a0d83dd57ce568308089fd5181d1548c27dff0",
+      "url": "https://github.com/Olegu621/OPENSTATION/releases/download/v2.0.3/openstationd"
     },
     "bootlogod": {
       "fileName": "bootlogod",
       "size": 658240,
       "sha256": "a8dfc70e75bbaa80f4b1780245dff04f7300cc6829dc79b11540f63b9e6412b7",
-      "url": "https://github.com/Olegu621/OPENSTATION/releases/download/v2.0.2/bootlogod"
+      "url": "https://github.com/Olegu621/OPENSTATION/releases/download/v2.0.3/bootlogod"
     },
     "launcher": {
       "fileName": "OpenStationLauncher.apk",
-      "size": 31645212,
-      "sha256": "04500beefb6f75e25980a462182c092c888420ade19f9545b80f117de76b2d84",
-      "url": "https://github.com/Olegu621/OPENSTATION/releases/download/v2.0.2/OpenStationLauncher.apk"
+      "size": 31646140,
+      "sha256": "75e7b0cf407716add6b0491e1b241cb3aecce7c4f64ef73033fbe6f63ecb2c35",
+      "url": "https://github.com/Olegu621/OPENSTATION/releases/download/v2.0.3/OpenStationLauncher.apk"
     },
     "ime": {
       "fileName": "OpenStationIME.apk",
       "size": 818703,
       "sha256": "e52df66d84f776b0b7cfe453549bf3c7aab94caa4cd845c4a3d0087f3a9346c1",
-      "url": "https://github.com/Olegu621/OPENSTATION/releases/download/v2.0.2/OpenStationIME.apk"
+      "url": "https://github.com/Olegu621/OPENSTATION/releases/download/v2.0.3/OpenStationIME.apk"
     },
     "bootanimation": {
       "fileName": "bootanimation.zip",
       "size": 6708019,
       "sha256": "3e9035ffae9cfa21aaab9cd413562bfa6980479e304dd0f511f7b8e248e07bdf",
-      "url": "https://github.com/Olegu621/OPENSTATION/releases/download/v2.0.2/bootanimation.zip"
+      "url": "https://github.com/Olegu621/OPENSTATION/releases/download/v2.0.3/bootanimation.zip"
     },
     "bootlogo": {
       "fileName": "logo.img",
       "size": 2252608,
       "sha256": "349bfd8074c83e7ddc8ef51bc88b9d3d93a3118871e1442866f1e82f17ffc444",
-      "url": "https://github.com/Olegu621/OPENSTATION/releases/download/v2.0.2/logo.img"
+      "url": "https://github.com/Olegu621/OPENSTATION/releases/download/v2.0.3/logo.img"
     }
   }
 }

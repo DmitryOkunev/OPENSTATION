@@ -71,6 +71,7 @@ openstation::hw::MiscPaths make_base_paths(const std::string& root) {
     p.dev_tty_bt0 = root + "/dev/ttyBT0";
     p.dev_tty_s1 = root + "/dev/ttyS1";
     p.misc_block_by_name = root + "/dev/block/misc";
+    p.misc_block_by_name_alt = root + "/dev/block/by-name/misc";
     p.misc_block_fallback = root + "/dev/block/misc_fb";
     p.backup_path = root + "/data/misc_backup.img";
     p.guard_state_path = root + "/data/.misc_autofix_state";
@@ -755,6 +756,80 @@ int main() {
         assert(diag.target == MiscTarget::Intel_Rev35f);
         assert(!diag.needs_repair);
         assert(diag.detail.find("TI") == std::string::npos);
+    }
+
+    // A blank BCB is normal after boot. Retain the previously loaded board, even
+    // when several subsequent attempts have changed the environment.
+    {
+        auto p = make_base_paths(root + "/restore");
+        const std::string original = "g12a_s905x2_rev35f";
+        const std::string wrong = "g12a_s905x2_rev3f";
+        make_healthy_intel(p, original);
+        write_file(p.loaded_dt_path, original);
+        std::vector<uint8_t> blank(kMiscImageSize);
+        blank[kBcbBlockSize] = 77;
+        write_bytes(p.misc_block_by_name, blank);
+        assert(diagnose_misc_status(p, false).restore_dt_id.empty());
+        auto changed = flash_verified_misc_target(MiscTarget::Ti0008, p);
+        assert(changed.wrote_flash && changed.backup_created);
+        assert(read_bytes(p.backup_path) == blank);
+        // Model the bootloader consuming the command and changing slot metadata.
+        auto live = blank;
+        live[kBcbBlockSize] = 81;
+        live.back() = 0xff;
+        write_bytes(p.misc_block_by_name, live);
+        p.override_dt_id = wrong;
+        write_file(p.loaded_dt_path, wrong);
+        auto diag = diagnose_misc_status(p, false);
+        assert(diag.misc_readable && !diag.restore_from_image && diag.restore_dt_id == original);
+        auto restore = [&]() {
+            return flash_verified_misc_target(MiscTarget::Intel_Rev35f, p, false, nullptr, original, true);
+        };
+        auto invalid = flash_verified_misc_target(MiscTarget::Ti0008, p, false, nullptr, wrong, true);
+        assert(invalid.action == MiscRepairAction::Failed && read_bytes(p.misc_block_by_name) == live);
+        auto damaged = blank;
+        damaged.back() ^= 1;
+        write_bytes(p.backup_path, damaged);
+        assert(diagnose_misc_status(p, false).restore_dt_id.empty());
+        assert(restore().action == MiscRepairAction::Failed && read_bytes(p.misc_block_by_name) == live);
+        write_bytes(p.backup_path, blank);
+        auto recovery = live;
+        recovery[0] = 'R';
+        write_bytes(p.misc_block_by_name, recovery);
+        assert(restore().action == MiscRepairAction::Failed && read_bytes(p.misc_block_by_name) == recovery);
+        write_bytes(p.misc_block_by_name, live);
+        assert(restore().wrote_flash);
+        assert(read_bytes(p.misc_block_by_name) == universal_over(live, MiscTarget::Intel_Rev35f));
+        assert(read_bytes(p.backup_path) == blank);
+        write_bytes(p.misc_block_by_name, live);
+        p.override_dt_id = original;
+        write_file(p.loaded_dt_path, original);
+        assert(!restore().wrote_flash && read_bytes(p.misc_block_by_name) == live);
+    }
+    {
+        auto p = make_base_paths(root + "/legacy_restore");
+        const std::vector<uint8_t> blank(kMiscImageSize);
+        write_bytes(p.misc_block_by_name, blank);
+        write_bytes(p.backup_path, blank);
+        assert(diagnose_misc_status(p, false).restore_dt_id.empty());
+        write_bytes(p.backup_path, intel_img);
+        auto diag = diagnose_misc_status(p, false);
+        assert(diag.restore_from_image && diag.restore_dt_id == "g12a_s905x2_rev35f");
+        write_bytes(p.backup_path, mod53_img);
+        diag = diagnose_misc_status(p, false);
+        assert(diag.restore_dt_id == "g12a_s905x2_rev375f");
+        auto restored = flash_verified_misc_target(MiscTarget::Mod00053, p, false, nullptr, diag.restore_dt_id, true);
+        assert(restored.wrote_flash);
+        auto after = read_bytes(p.misc_block_by_name);
+        const auto info = inspect_misc_block(after.data(), after.size());
+        assert(info.kind == MiscKind::Universal && info.dt_id == diag.restore_dt_id);
+        auto damaged = intel_img;
+        damaged[200] ^= 0x01;
+        write_bytes(p.backup_path, damaged);
+        assert(diagnose_misc_status(p, false).restore_dt_id.empty());
+        write_bytes(p.backup_path, std::vector<uint8_t>(2048));
+        assert(flash_verified_misc_target(MiscTarget::Intel_Rev35f, p).action == MiscRepairAction::Failed);
+        assert(read_bytes(p.misc_block_by_name) == after);
     }
 
     std::printf("ALL_MISC_REPAIR_TESTS_PASSED\n");

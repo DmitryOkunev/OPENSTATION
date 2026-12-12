@@ -83,7 +83,7 @@
 
 namespace {
 
-constexpr const char* kFirmwareVersion = "2.0.2";
+constexpr const char* kFirmwareVersion = "2.0.3";
 constexpr const char* kPostOtaWizardPath = "/data/local/openstation/post_ota_wizard.ver";
 constexpr const char* kLastBootedFwPath = "/data/local/openstation/.last_booted_fw_ver";
 constexpr const char* kVolumeTargetPath = "/data/local/openstation/volume_target";
@@ -5808,7 +5808,11 @@ fi
                 LOGI("Hardware", "misc convert request: %s", rep.detail.c_str());
                 return HttpResponse::json(out.dump(-1), rep.action == openstation::hw::MiscRepairAction::Failed ? 500 : 200);
             }
-            if (req.method == "POST" && req.path == "/api/misc/flash") {
+            if (req.method == "POST" && (req.path == "/api/misc/flash" || req.path == "/api/misc/restore")) {
+                const bool restoring = req.path == "/api/misc/restore";
+                if (ota.is_busy() || file_exists_plain("/data/local/openstation/ota_apply.sh") ||
+                    file_exists_plain("/data/local/openstation/ota_trial"))
+                    return HttpResponse::json(R"({"error":"Дождитесь завершения обновления станции."})", 409);
                 json::Value v;
                 if (!json::Parser::parse(req.body, v) || !v.is_obj()) {
                     return HttpResponse::json("{\"ok\":false,\"error\":\"invalid json\"}", 400);
@@ -5820,6 +5824,15 @@ fi
                 std::string rev = v.get("revision") && v.get("revision")->is_str()
                     ? v.get("revision")->as_str() : "";
                 auto target = openstation::hw::parse_misc_revision(rev);
+                std::string dt_override = v.get("dtId") && v.get("dtId")->is_str() ? v.get("dtId")->as_str() : "";
+                if (restoring) {
+                    // The client must confirm the same exact saved profile still on disk.
+                    if (!v.get("confirm")->is_bool() || openstation::hw::saved_misc_target(dt_override) != target)
+                        return HttpResponse::json(R"({"error":"Подтвердите сохранённый профиль станции."})", 400);
+                } else if (target != openstation::hw::MiscTarget::Ti0008 ||
+                           openstation::hw::ti_hw_rev_for_dt(dt_override) == 0) {
+                    dt_override.clear();
+                }
                 if (target == openstation::hw::MiscTarget::None) {
                     return HttpResponse::json("{\"ok\":false,\"error\":\"unknown hardware revision (use 0008_00052, 0008_ti or 00053)\"}", 400);
                 }
@@ -5832,15 +5845,10 @@ fi
                     g_misc_repair_state.flash_status = "flashing";
                     g_misc_repair_state.flash_error.clear();
                 }
-                // TI boards may pick their DTB variant (rev3f by default, or dvt/pvt/rev3).
-                std::string dt_override = v.get("dtId") && v.get("dtId")->is_str() ? v.get("dtId")->as_str() : "";
-                if (target != openstation::hw::MiscTarget::Ti0008 || openstation::hw::ti_hw_rev_for_dt(dt_override) == 0) {
-                    dt_override.clear();
-                }
                 auto rep = openstation::hw::flash_verified_misc_target(
                     target,
                     openstation::hw::MiscPaths{},
-                    /*allow_reboot=*/false, nullptr, dt_override);
+                    /*allow_reboot=*/false, nullptr, dt_override, restoring);
                 if (rep.action == openstation::hw::MiscRepairAction::Failed || !rep.wrote_flash) {
                     {
                         std::lock_guard<std::mutex> lk(g_misc_repair_state.mu);
