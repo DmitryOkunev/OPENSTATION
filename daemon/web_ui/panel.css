@@ -1,7 +1,34 @@
 /* Overview, settings levels and TV controls */
 .sidebar {overflow-y:auto}
 .sidebar .side-nav .tab {flex-shrink:0}
-.simple-panel .panel details.adv-details {display:none!important}
+.simple-panel .panel details.adv-details,.simple-panel .panel .advanced-only {display:none!important}
+#dashGrid #dashPercent {align-self:flex-start;border:0;background:none;color:inherit;padding:0 6px 0 0;cursor:pointer}
+#dashGrid #dashPercent.is-muted {color:#ffa0a9}
+#volumeDialog {position:fixed;inset:0;margin:auto;padding:0;color:var(--text);background:#101b30;
+  border:1px solid #ffffff25;border-radius:26px;width:min(310px,92vw);max-height:92vh;
+  box-shadow:0 18px 80px #0009;overflow:auto;z-index:9999}
+#volumeDialog:not([open]) {display:none}
+#volumeDialog::backdrop {background:#020812b8;backdrop-filter:blur(6px)}
+.vol-sheet {display:flex;flex-direction:column;align-items:center;gap:16px;padding:14px 20px 24px}
+.vol-title {display:flex;align-items:center;justify-content:space-between;width:100%}
+.vol-title h2 {margin:0;font-size:1.13rem}
+#volClose {width:40px;height:40px;padding:0;border:0;border-radius:50%;background:#ffffff0d;color:inherit;font-size:24px;cursor:pointer}
+#volReadout {font-size:2.55rem;font-weight:650;font-variant-numeric:tabular-nums;letter-spacing:-.05em;line-height:1}
+.vol-track {--length:clamp(128px,35vh,268px);--breadth:88px;position:relative;
+  width:var(--breadth);height:var(--length);border-radius:29px;overflow:hidden;background:#22354b}
+.vol-track::before {content:"";position:absolute;inset:0;background:linear-gradient(to top,#13a7e4,#72efe3);
+  transform:scaleY(var(--level,0));transform-origin:bottom}
+.vol-track::after {content:"";position:absolute;left:25%;width:50%;height:4px;
+  bottom:clamp(9px,calc(var(--level,0) * 100% - 2px),calc(100% - 13px));
+  border-radius:4px;background:white;box-shadow:0 1px 5px #00394b70;pointer-events:none}
+.vol-track:focus-within {outline:2px solid #acebf8;outline-offset:4px}
+#volQuick {position:absolute;left:50%;top:50%;width:var(--length);height:var(--breadth);
+  margin:0;padding:0;transform:translate(-50%,-50%) rotate(-90deg);opacity:0;touch-action:none;cursor:ns-resize}
+#volQuick::-webkit-slider-thumb {width:1px;height:var(--breadth)}
+#volQuick::-moz-range-thumb {width:1px;height:var(--breadth)}
+#volSilence {width:100%;min-height:46px}
+#volError {color:#ffa0a9;text-align:center;font-size:.88rem}
+@media (max-height:480px) {.vol-sheet {gap:8px;padding:8px 16px 12px} #volReadout {font-size:1.6rem}}
 #panelMode {flex:none}
 #panelMode .seg {min-height:34px;padding:7px 12px}
 #panelMode .active,#faceStudio .seg.active,#marketFilter .seg.active {background:#204957;color:#a6f6fe}

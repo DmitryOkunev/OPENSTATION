@@ -84,7 +84,7 @@
         <h1 class="page-title" id="pageTitle">Главная</h1>
         <div class="seg-group" id="panelMode" aria-label="Режим настроек"><button class="seg" data-level="simple">Простой</button><button class="seg" data-level="full">Расширенный</button></div>
         <div class="badges">
-          <span class="badge" id="badgeVol">Громкость: --%</span>
+          <button type="button" class="btn btn-sm" id="badgeVol" aria-haspopup="dialog" aria-controls="volumeDialog" disabled>Громкость: --%</button>
           <button class="btn btn-sm btn-danger" id="btnQuickMute">Микрофон: ВКЛ</button>
           <button class="btn btn-sm" id="btnQuickBt" title="Режим Bluetooth (A2DP колонка для телефона)"><img class="sp-ico" src="/sprites/bluetooth.svg" alt="" aria-hidden="true" /> Bluetooth: ВЫКЛ</button>
           <button class="btn btn-sm btn-accent" id="btnQuickAlice">Алиса: Спит</button>
@@ -128,7 +128,7 @@
           </article>
           <article data-widget="volume" class="dash-tile dash-volume">
             <div class="row-between"><label for="dashVol">Громкость</label><img src="/sprites/speaker.svg" alt=""></div>
-            <output id="dashPercent" for="dashVol">—</output>
+            <button type="button" id="dashPercent" aria-haspopup="dialog" aria-controls="volumeDialog" disabled>—</button>
             <div class="dash-fader"><button data-step="-5" aria-label="Тише">−</button><input id="dashVol" type="range" min="0" max="100" value="0"><button data-step="5" aria-label="Громче">+</button></div>
           </article>
           <div data-widget="quick" class="dash-four">
@@ -1511,7 +1511,7 @@
               </details>
             </div>
 
-            <div class="card">
+            <div class="card advanced-only">
               <details class="adv-details" style="margin-top:0; border:none; background:transparent;">
                 <summary style="padding:0; font-size:1.05rem; color:#fff;">Умный дом: Home Assistant (Wyoming и MQTT)</summary>
                 <div class="adv-details-body" style="padding:14px 0 0 0;">
@@ -1656,7 +1656,7 @@
             </div>
           </div>
           <div class="wizard-header-actions">
-            <span class="badge ok" id="wizFwBadge">v2.0.1</span>
+            <span class="badge ok" id="wizFwBadge">v2.0.2</span>
             <button class="btn btn-sm" id="btnWizClose" type="button" title="Свернуть мастер" aria-label="Свернуть мастер"><img class="sp-ico sp-ico-btn" src="/sprites/close.svg" alt="" aria-hidden="true" /></button>
           </div>
         </div>
@@ -2138,6 +2138,20 @@
     </div>
   </div>
 
+  <dialog id="volumeDialog" aria-labelledby="volumeHeading">
+    <div class="vol-sheet">
+      <div class="vol-title">
+        <h2 id="volumeHeading">Громкость</h2>
+        <button id="volClose" type="button" aria-label="Закрыть">×</button>
+      </div>
+      <output for="volQuick" id="volReadout">—</output>
+      <div class="vol-track">
+        <input id="volQuick" type="range" min="0" max="100" step="1" value="0" aria-label="Громкость воспроизведения" aria-orientation="vertical">
+      </div>
+      <button id="volSilence" type="button" class="btn" aria-pressed="false">Без звука</button>
+      <div role="status" id="volError" hidden></div>
+    </div>
+  </dialog>
   <div class="toast" id="toast"></div>
   <script src="/panel.js"></script>
   <script src="/house.js"></script>

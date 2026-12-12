@@ -172,3 +172,63 @@ test("Home history respects time range, gaps, energy reset and empty data", () =
   assert.equal(svg.style.display,"none");
   assert.equal(nodes.length,0);
 });
+
+function quickVolume(api) {
+  const elements = {};
+  const memory = new Map();
+  const $ = id => elements[id] ||= {
+    value: "0", classList: { toggle(name, flag) { this[name] = flag; } },
+    parentElement: { style: { setProperty() {} } },
+    setAttribute() {}, addEventListener() {}
+  };
+  const ctx = {
+    $, api, clearTimeout, setTimeout, showToast() {},
+    localStorage: {getItem: k=>memory.get(k), setItem:(k,v)=>memory.set(k,v)}
+  };
+  const source = fragment("app.js","let volTimer = null;", "let ampVolTimer") +
+    fragment("app.js","function renderVolume(pct)", 'if ($("sysVol")) $("sysVol").addEventListener');
+  vm.runInNewContext(source,ctx);
+  return {...ctx, memory};
+}
+
+test("speaker mute restores the last volume without a microphone configuration write",async()=>{
+  const requests = [];
+  const ui = quickVolume(async (url,method,data)=>{
+    requests.push([url,method,data.percent]);
+    return {volumePercent:data.percent};
+  });
+  ui.confirmVolume(29);
+  ui.$("volSilence").onclick();
+  await turn();
+  assert.equal(ui.$("badgeVol").classList["btn-danger"],true);
+  assert.equal(ui.$("dashPercent").textContent,"0%");
+  ui.$("volSilence").onclick();
+  await turn();
+  assert.equal(ui.$("sysVol").value,29);
+  assert.equal(ui.$("badgeVol").classList["btn-danger"],false);
+  assert.deepEqual(requests,[["/api/audio/volume","POST",0],["/api/audio/volume","POST",29]]);
+});
+
+test("volume keeps the latest edit, respects the night cap and rolls back a failed write",async()=>{
+  const sent = [];
+  let release;
+  const ui = quickVolume(async (url,method,data)=>{
+    sent.push(data.percent);
+    if(sent.length===1) await new Promise(resolve=>{release=resolve;});
+    if(sent.length===3) throw Error("offline");
+    return {volumePercent:Math.min(data.percent,12)};
+  });
+  ui.confirmVolume(10);
+  ui.pushSystemVolume(14,true);
+  ui.pushSystemVolume(23,true);
+  ui.pushSystemVolume(30,true);
+  assert.deepEqual(sent,[14]);
+  release();
+  await turn();
+  assert.deepEqual(sent,[14,30]);
+  assert.equal(ui.$("volReadout").textContent,"12%");
+  ui.pushSystemVolume(0,true);
+  await turn();
+  assert.equal(ui.$("dashPercent").textContent,"12%");
+  assert.equal(ui.$("volQuick").value,12);
+});

@@ -21,6 +21,14 @@
   let configPushInFlight = false;
   const dirtySections = new Set();
   let volTimer = null;
+  let volumeSending = false;
+  let desiredVolume = null;
+  let appliedVolume = null;
+  let lastAudible = 10;
+  try {
+    const saved = Number(localStorage.getItem("os_last_audible"));
+    if (Number.isInteger(saved) && saved > 0 && saved <= 100) lastAudible = saved;
+  } catch {}
   let ampVolTimer = null;
   let ampVolPendingUntil = 0;
   let toastTimer = null;
@@ -1160,12 +1168,8 @@
     if ($("sysSubtitle")) {
       $("sysSubtitle").textContent = `${d.ip || "local"} · ${d.hostname || "station-max"}.local`;
     }
-    if (typeof au.volumePercent === "number") {
-      if ($("badgeVol")) $("badgeVol").textContent = `Громкость: ${au.volumePercent}%`;
-      if (!volTimer && $("sysVol") && document.activeElement !== $("sysVol")) {
-        $("sysVol").value = au.volumePercent;
-        if ($("lblSysVol")) $("lblSysVol").textContent = `${au.volumePercent}%`;
-      }
+    if (typeof au.volumePercent === "number" && desiredVolume === null && !volumeSending) {
+      confirmVolume(au.volumePercent);
     }
 
     if ($("ringBrightnessVal")) {
@@ -1397,7 +1401,7 @@
       if (d.ota?.state === "error") {
         showToast("Откат OTA: " + (d.ota.error || d.ota.lastError || "ошибка обновления"), true);
       } else {
-        showToast("Прошивка OpenStation Max v" + (d.firmwareVersion || "2.0.1") + " активна!");
+        showToast("Прошивка OpenStation Max v" + (d.firmwareVersion || "2.0.2") + " активна!");
         if (isPostOtaValid(d) && $("wizardModal")?.style.display !== "flex") {
           openWizard(1);
         }
@@ -1603,7 +1607,7 @@
         if ($("lblHpVol")) $("lblHpVol").textContent = formatTrimLabel(hTrim);
       }
     }
-    panel.sync(d,populateInputs,!!volTimer);
+    panel.sync(d,populateInputs,desiredVolume !== null || volumeSending);
     if (d && d.zigbee) applyZigbeeState(d.zigbee);
   }
 
@@ -1683,21 +1687,92 @@
     });
   });
 
-  function pushSystemVolume(pct) {
-    const clamped = Math.max(0, Math.min(100, Math.round(pct)));
-    if ($("sysVol")) $("sysVol").value = clamped;
-    if ($("lblSysVol")) $("lblSysVol").textContent = `${clamped}%`;
-    if ($("badgeVol")) $("badgeVol").textContent = `Громкость: ${clamped}%`;
-    clearTimeout(volTimer);
-    volTimer = setTimeout(async () => {
-      volTimer = null;
-      try {
-        await api("/api/audio/volume", "POST", { percent: clamped });
-      } catch (e) {
-        showToast("Ошибка громкости: " + e.message, true);
-      }
-    }, 80);
+  function renderVolume(pct) {
+    const muted = pct === 0;
+    const label = pct + "%";
+    for (const id of ["sysVol","dashVol","volQuick"]) {
+      if (+$(id).value !== pct) $(id).value = pct;
+    }
+    for (const id of ["lblSysVol","dashPercent","volReadout"]) $(id).textContent = label;
+    $("badgeVol").textContent = "Громкость: " + label;
+    $("badgeVol").disabled = $("dashPercent").disabled = false;
+    $("badgeVol").classList.toggle("btn-danger",muted);
+    $("dashPercent").classList.toggle("is-muted",muted);
+    $("dashPercent").setAttribute("aria-label","Изменить громкость, " + label);
+    $("volQuick").setAttribute("aria-valuetext",label);
+    $("volQuick").parentElement.style.setProperty("--level",pct / 100);
+    $("volSilence").classList.toggle("btn-danger",muted);
+    $("volSilence").setAttribute("aria-pressed",String(muted));
+    $("volSilence").textContent = muted ? "Вернуть звук · " + lastAudible + "%" : "Без звука";
   }
+
+  function rememberAudible(pct) {
+    if (pct > 0 && pct !== lastAudible) {
+      lastAudible = pct;
+      try { localStorage.setItem("os_last_audible",String(pct)); } catch {}
+    }
+  }
+  function confirmVolume(pct) {
+    appliedVolume = Math.max(0,Math.min(100,Math.round(pct)));
+    rememberAudible(appliedVolume);
+    renderVolume(appliedVolume);
+  }
+
+  // Keep only the newest unsent value. Older replies must not move any slider.
+  async function sendVolume() {
+    volTimer = null;
+    if (volumeSending || desiredVolume === null) return;
+    const target = desiredVolume;
+    desiredVolume = null;
+    volumeSending = true;
+    try {
+      const result = await api("/api/audio/volume","POST",{percent:target});
+      if (desiredVolume === null) {
+        confirmVolume(Number.isFinite(result.volumePercent) ? result.volumePercent : target);
+        $("volError").hidden = true;
+      }
+    } catch (e) {
+      if (desiredVolume === null) {
+        if (appliedVolume !== null) renderVolume(appliedVolume);
+        if ($("volumeDialog").open) {
+          $("volError").textContent = "Не удалось изменить громкость. Повторите попытку.";
+          $("volError").hidden = false;
+        } else showToast("Ошибка громкости: " + e.message,true);
+      }
+    } finally {
+      volumeSending = false;
+      if (desiredVolume !== null && !volTimer) sendVolume();
+    }
+  }
+  function pushSystemVolume(pct, immediate = false) {
+    if (!Number.isFinite(pct)) return;
+    desiredVolume = Math.max(0,Math.min(100,Math.round(pct)));
+    renderVolume(desiredVolume);
+    clearTimeout(volTimer);
+    volTimer = null;
+    if (immediate) sendVolume();
+    else volTimer = setTimeout(sendVolume,80);
+  }
+  const volDialog = $("volumeDialog");
+  function openVolume() {
+    $("volError").hidden = true;
+    if (volDialog.showModal) volDialog.showModal();
+    else volDialog.setAttribute("open","");
+    $("volQuick").focus({preventScroll:true});
+  }
+  function closeVolume() {
+    if (volDialog.close) volDialog.close();
+    else volDialog.removeAttribute("open");
+  }
+  $("badgeVol").onclick = $("dashPercent").onclick = openVolume;
+  $("volClose").onclick = closeVolume;
+  volDialog.addEventListener("click",e => { if (e.target === volDialog) closeVolume(); });
+  $("volQuick").oninput = e => pushSystemVolume(+e.target.value);
+  $("volSilence").onclick = () => {
+    const current = +$("volQuick").value;
+    rememberAudible(current);
+    pushSystemVolume(current > 0 ? 0 : lastAudible,true);
+  };
   if ($("sysVol")) $("sysVol").addEventListener("input", () => pushSystemVolume(parseInt($("sysVol").value, 10) || 0));
   if ($("btnVolDown")) $("btnVolDown").addEventListener("click", () => pushSystemVolume((parseInt($("sysVol")?.value ?? "50", 10) || 0) - 5));
   if ($("btnVolUp")) $("btnVolUp").addEventListener("click", () => pushSystemVolume((parseInt($("sysVol")?.value ?? "50", 10) || 0) + 5));
@@ -2834,7 +2909,7 @@
             applyOtaState(msg.data, state?.firmwareVersion);
             if (msg.data?.state === "up_to_date" && msg.data?.progressPct === 100 && !msg.data?.updateAvailable && otaPendingRestart) {
               otaPendingRestart = false;
-              showToast("Прошивка обновлена до v" + (msg.data.installedVersion || "2.0.1"));
+              showToast("Прошивка обновлена до v" + (msg.data.installedVersion || "2.0.2"));
               if (isPostOtaValid(state) && $("wizardModal")?.style.display !== "flex") {
                 openWizard(1);
               }
@@ -3315,7 +3390,7 @@
     const ast = d.assistant || {};
     const ww = ast.wakeWord || {};
     const m = d.music || {};
-    const fw = d.firmwareVersion || "2.0.1";
+    const fw = d.firmwareVersion || "2.0.2";
 
     if ($("wizFwBadge")) {
       $("wizFwBadge").textContent = `v${fw}`;
@@ -3870,7 +3945,7 @@
     });
   }
   async function triggerOtaInstall(force) {
-    const ver = state?.ota?.latestVersion || state?.firmwareVersion || "2.0.1";
+    const ver = state?.ota?.latestVersion || state?.firmwareVersion || "2.0.2";
     const msg = force
       ? `Скачать и переустановить OpenStation Max v${ver}? Все ваши ключи и настройки сохранятся.`
       : `Установить обновление OpenStation Max v${ver}? Все ваши ключи и настройки сохранятся.`;
