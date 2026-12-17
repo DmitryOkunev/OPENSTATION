@@ -27,8 +27,8 @@ OpenStation Max превращает **Яндекс Станцию Макс** (`
 
 4. **`service_flash/` + `src_flasher/` (`OpenStationFlasher.exe`):**
    - GUI-инсталлятор на C#/.NET (`src_flasher/OpenStationFlasher.cs`) оборачивает Python PyInstaller движок (`service_flash/flash_service.py`), `pyamlboot` / `update.exe`, драйверы WorldCup USB (`1B8E:C003`) и базовые разделы `YAOSX 1.99` (`service_flash/OpenStationMax-base-1.99-partitions.zip`: `boot.img`, `dtbo.img`, `odm.img`, `product.img`).
-   - Прошивает через 7-пиновый сервисный USB-порт: `boot`, `dtbo`, `odm`, `product`, `vbmeta`, `vendor`, `system`, опционально `misc`, затем `after_ubt.bat` (`store init`, `amlmmc enc`, `setenv silent 0`, `setenv lock 10000000`, `setenv avb2 0`, `saveenv`).
-   - Режим `--revision auto` в `flash_service.py` **не трогает раздел `misc`** и **не стирает `data`** (`--wipe-data` есть только в `scripts/flash_service_port.ps1`, но не в GUI/Python потоке `run_flash`).
+   - Прошивает через 7-пиновый сервисный USB-порт: `boot`, `dtbo`, `odm`, `product`, `vbmeta`, `vendor`, `system`, затем `after_ubt.bat` (`store init`, `amlmmc enc`, `setenv silent 0`, `setenv lock 10000000`, `setenv avb2 0`, `saveenv`).
+   - С версии 2.0.4 `flash_service.py` **никогда не пишет `misc`** и **не стирает `data`** (`--wipe-data` есть только в `scripts/flash_service_port.ps1`, но не в GUI/Python потоке `run_flash`). Отдельная утилита ремонта профиля — `POST_FIX_MISC.bat` / `scripts/post_fix_misc.ps1`; встроенные данные для распознавания профиля остаются в `openstationd`.
 
 5. **`plugins/`:**
    - Каталог плагинов v2 (`plugins/index.json`, `plugins/dsp/plugin.json`).
@@ -165,8 +165,9 @@ cat /sys/devices/platform/pcba_ids/pcba_ids_drv/pcba_ids
    - `launcher/app/build.gradle.kts` (`versionCode`, `versionName`)
    - `scripts/build_firmware.ps1` (`$Version`, `$Changelog`)
    - `scripts/deploy.ps1` (2 места: `$genMf.version`, итоговый `Write-Host`)
-   - `scripts/flash_service_port.ps1` (fallback `$fileName`)
    - `src_flasher/OpenStationFlasher.cs` (`AssemblyVersion`, `AssemblyFileVersion`, fallback в `ResolveFirmwareVersion()`)
+   - `daemon/web_ui/app.js` (fallback-версия в тостах/мастере)
+   - `launcher/.../SetupWizardActivity.kt` (`CURRENT_WIZARD_VER` — поднимать, когда мастер должен открыться заново после OTA)
 2. Собрать `firmware/` (`openstationd`, `bootlogod`, `OpenStationLauncher.apk`, `firmware/manifest.json`):
    ```powershell
    powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\build_firmware.ps1
@@ -202,5 +203,5 @@ cat /sys/devices/platform/pcba_ids/pcba_ids_drv/pcba_ids
      ```
      *(На `v1.6.48`: `TOTAL=31 FAIL=0`. Примечание: в PowerShell при проверке exit code через `adb shell` обязательно экранировать `` `$? ``, иначе PowerShell подставит свой `$?` (`True`).)*
    - CI в GitHub Actions (`.github/workflows/ci.yml`) также гоняет хостовую сборку C++ с ASan+UBSan (`ctest --test-dir daemon/build-host --output-on-failure`).
-6. Закоммитить, запушить в `main` и создать релиз через `gh release create vX.Y.Z ...` со всеми 10 ассетами:
-   `firmware\bootanimation.zip`, `firmware\bootlogod`, `firmware\logo.img`, `firmware\manifest.json`, `firmware\openstationd`, `OpenStationFlasher.exe`, `firmware\OpenStationIME.apk`, `firmware\OpenStationLauncher.apk`, `dist\OpenStationMax-ROM-vX.Y.Z.zip`, `rom\rom_manifest.json`.
+6. Закоммитить, запушить в `main` и создать релиз через `gh release create vX.Y.Z ...` с OTA-ассетами:
+   `firmware\bootanimation.zip`, `firmware\bootlogod`, `firmware\logo.img`, `firmware\manifest.json`, `firmware\openstationd`, `OpenStationFlasher.exe`, `firmware\OpenStationIME.apk`, `firmware\OpenStationLauncher.apk`, `firmware\openstation-ha-installer`, `OpenStation-Connect-X.Y.Z.html`. ROM-zip (`dist\OpenStationMax-ROM-*.zip`) прикладывается только если он собран для сервисного USB-флешера.

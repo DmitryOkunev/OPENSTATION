@@ -42,7 +42,7 @@ class SetupWizardActivity : Activity() {
     companion object {
         const val PREFS_NAME = "openstation_launcher_prefs"
         const val KEY_WIZARD_DISMISSED_VER = "wizard_dismissed_ver"
-        const val CURRENT_WIZARD_VER = 2
+        const val CURRENT_WIZARD_VER = 3
         const val EXTRA_MANUAL = "manual"
         const val EXTRA_POST_OTA_VER = "post_ota_version"
         private const val TOTAL_STEPS = 7

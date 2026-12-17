@@ -83,7 +83,7 @@
 
 namespace {
 
-constexpr const char* kFirmwareVersion = "2.0.3";
+constexpr const char* kFirmwareVersion = "2.0.4";
 constexpr const char* kPostOtaWizardPath = "/data/local/openstation/post_ota_wizard.ver";
 constexpr const char* kLastBootedFwPath = "/data/local/openstation/.last_booted_fw_ver";
 constexpr const char* kVolumeTargetPath = "/data/local/openstation/volume_target";

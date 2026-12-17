@@ -432,7 +432,7 @@ class MainActivity : Activity() {
             pollDaemonStatus()
             val active = (assistantState != "idle") || (LiveOrbState.assistantState != "idle") ||
                 latestMusicSnap.playing || (currentPage == 2)
-            handler.postDelayed(this, if (active) 2000L else 5000L)
+            handler.postDelayed(this, if (active) 2000L else if (!daemonOnline) 1500L else 5000L)
         }
     }
 
@@ -491,6 +491,7 @@ class MainActivity : Activity() {
         refreshMusicSnapshotFromService()
         renderOrbAssistantUi()
         startBootRevealFlow()
+        scheduleFreshInstallWizardFallback()
 
         val pf = IntentFilter().apply {
             addAction(Intent.ACTION_PACKAGE_ADDED)
@@ -3767,6 +3768,17 @@ class MainActivity : Activity() {
                         postAsync("http://127.0.0.1:8080/api/setup/dismiss_ota_wizard", "{}")
                     }
                     val postOtaNotes = root.optString("postOtaChangelog", "").trim()
+                    val launcherPrefs = getSharedPreferences(SetupWizardActivity.PREFS_NAME, MODE_PRIVATE)
+                    val currentUpdateTime = currentPackageUpdateTime()
+                    val seenUpdateTime = launcherPrefs.getLong(WizardLaunchPolicy.KEY_SEEN_UPDATE_TIME, 0L)
+                    val forceSetupWizard = WizardLaunchPolicy.shouldForceSetupAfterInstall(
+                        seenUpdateTime,
+                        currentUpdateTime,
+                        postOtaPending
+                    )
+                    if (currentUpdateTime > 0L && seenUpdateTime != currentUpdateTime) {
+                        launcherPrefs.edit().putLong(WizardLaunchPolicy.KEY_SEEN_UPDATE_TIME, currentUpdateTime).apply()
+                    }
                     ringMode = ringCfg?.optString("mode", ringMode) ?: ringMode
                     micMuted = audioCfg?.optBoolean("micMuted", micMuted) ?: micMuted
                     outputRoute = audioCfg?.optString("outputRoute", outputRoute) ?: outputRoute
@@ -3926,7 +3938,12 @@ class MainActivity : Activity() {
                         }
                         setupCompletedState = setupDone
                         if (!wizardAutoOpenedThisRun) {
-                            if (postOtaPending) {
+                            if (forceSetupWizard) {
+                                launcherPrefs.edit().remove(SetupWizardActivity.KEY_WIZARD_DISMISSED_VER).apply()
+                                postAsync("http://127.0.0.1:8080/api/setup/reset", "{}")
+                                wizardAutoOpenedThisRun = true
+                                openSetupWizard(manual = false)
+                            } else if (postOtaPending) {
                                 wizardAutoOpenedThisRun = true
                                 startActivity(Intent(this, UpdateCompleteActivity::class.java).apply {
                                     putExtra("version", postOtaVer)
@@ -3935,10 +3952,9 @@ class MainActivity : Activity() {
                                         astCfg?.optBoolean("geminiApiKeySet", false) == true &&
                                         daemonMusic?.optBoolean("playing", false) != true)
                                 })
-                            } else if (!setupDone) {
-                                val prefs = getSharedPreferences(SetupWizardActivity.PREFS_NAME, MODE_PRIVATE)
-                                val dismissedVer = prefs.getInt(SetupWizardActivity.KEY_WIZARD_DISMISSED_VER, 0)
-                                if (dismissedVer < SetupWizardActivity.CURRENT_WIZARD_VER) {
+                            } else {
+                                val dismissedVer = launcherPrefs.getInt(SetupWizardActivity.KEY_WIZARD_DISMISSED_VER, 0)
+                                if (WizardLaunchPolicy.shouldOpenWizard(dismissedVer, SetupWizardActivity.CURRENT_WIZARD_VER, postOtaPending)) {
                                     wizardAutoOpenedThisRun = true
                                     openSetupWizard(manual = false)
                                 }
@@ -3954,6 +3970,25 @@ class MainActivity : Activity() {
                 try { conn?.disconnect() } catch (_: Throwable) {}
             }
         }
+    }
+
+    private fun currentPackageUpdateTime(): Long = try {
+        @Suppress("DEPRECATION")
+        packageManager.getPackageInfo(packageName, 0).lastUpdateTime
+    } catch (_: Throwable) {
+        0L
+    }
+
+    private fun scheduleFreshInstallWizardFallback() {
+        handler.postDelayed({
+            if (isFinishing || isDestroyed || wizardAutoOpenedThisRun || setupCompletedState != null) return@postDelayed
+            val prefs = getSharedPreferences(SetupWizardActivity.PREFS_NAME, MODE_PRIVATE)
+            if (prefs.contains(SetupWizardActivity.KEY_WIZARD_DISMISSED_VER)) return@postDelayed
+            val stamp = currentPackageUpdateTime()
+            if (stamp > 0L) prefs.edit().putLong(WizardLaunchPolicy.KEY_SEEN_UPDATE_TIME, stamp).apply()
+            wizardAutoOpenedThisRun = true
+            openSetupWizard(manual = false)
+        }, 700L)
     }
 
     private fun markDaemonOffline() {

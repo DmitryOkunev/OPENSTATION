@@ -19,8 +19,8 @@ using System.Windows.Media;
 [assembly: AssemblyTitle("OpenStation Max Installer")]
 [assembly: AssemblyDescription("One-Click Installer powered by yasta_flasher engine")]
 [assembly: AssemblyProduct("OpenStation Max")]
-[assembly: AssemblyVersion("1.6.52.0")]
-[assembly: AssemblyFileVersion("1.6.52.0")]
+[assembly: AssemblyVersion("2.0.4.0")]
+[assembly: AssemblyFileVersion("2.0.4.0")]
 
 namespace OpenStationFlasher
 {
@@ -94,14 +94,13 @@ namespace OpenStationFlasher
                 }
             }
             catch { }
-            return "v1.6.52";
+            return "v2.0.4";
         }
         private const string GITHUB_LATEST_API = "https://api.github.com/repos/Olegu621/OPENSTATION/releases/latest";
 
         private bool _isBusy = false;
         private bool _logVisible = false;
         private bool _closing = false;
-        private string _selectedRevision = "auto";
 
         // Paths resolved dynamically (supports both cloned repo & standalone .exe)
         private string _repoRoot = "";
@@ -117,10 +116,6 @@ namespace OpenStationFlasher
         private Border _pillConnBorder;
         private TextBlock _pillRomVal;
         private Border _pillRomBorder;
-        private Border _revCard0008;
-        private Border _revCard00053;
-        private Border _revCardTi;
-        private Border _revCardAuto;
         private TextBlock _txtProgressStage;
         private TextBlock _txtProgressPct;
         private ProgressBar _progressBar;
@@ -418,56 +413,6 @@ namespace OpenStationFlasher
             card.Child = cardStack;
             centerStack.Children.Add(card);
 
-            // Board Revision Selector Card
-            var revBox = new Border
-            {
-                Margin = new Thickness(0, 12, 0, 0),
-                Padding = new Thickness(16, 11, 16, 12),
-                CornerRadius = new CornerRadius(14),
-                Background = new SolidColorBrush(Color.FromArgb(170, 20, 18, 42)),
-                BorderBrush = new SolidColorBrush(Color.FromArgb(30, 255, 255, 255)),
-                BorderThickness = new Thickness(1)
-            };
-            var revStack = new StackPanel();
-            revStack.Children.Add(new TextBlock
-            {
-                Text = "Ревизия платы (см. модель на наклейке снизу станции)",
-                FontSize = 11.5,
-                FontWeight = FontWeights.SemiBold,
-                Foreground = new SolidColorBrush(Color.FromRgb(203, 213, 225)),
-                Margin = new Thickness(0, 0, 0, 8)
-            });
-            var revGrid = new Grid();
-            revGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-            revGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-            revGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-            revGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-
-            _revCard0008 = CreateRevisionOption("YNDX-00052 / 0008*", "SY6045 Intel · плата rev35f · НЕ для ранних 0008 TI", "0008");
-            _revCard0008.Margin = new Thickness(0, 0, 5, 0);
-            Grid.SetColumn(_revCard0008, 0);
-            revGrid.Children.Add(_revCard0008);
-
-            _revCard00053 = CreateRevisionOption("YNDX-00053", "Realtek/Unisoc · плата rev376f", "00053");
-            _revCard00053.Margin = new Thickness(3, 0, 3, 0);
-            Grid.SetColumn(_revCard00053, 1);
-            revGrid.Children.Add(_revCard00053);
-
-            _revCardAuto = CreateRevisionOption("Авто (рекомендуется)", "Заводской профиль платы · если не будет Wi-Fi — выберите модель", "auto");
-            _revCardTi = CreateRevisionOption("YNDX-0008 ранняя (TI)", "Усилители TI · плата rev3f · если на rev35f нет звука", "0008ti");
-            _revCardTi.Margin = new Thickness(3, 0, 3, 0);
-            Grid.SetColumn(_revCardTi, 2);
-            revGrid.Children.Add(_revCardTi);
-
-            _revCardAuto.Margin = new Thickness(5, 0, 0, 0);
-            Grid.SetColumn(_revCardAuto, 3);
-            revGrid.Children.Add(_revCardAuto);
-
-            revStack.Children.Add(revGrid);
-            revBox.Child = revStack;
-            centerStack.Children.Add(revBox);
-            SelectRevision("auto");
-
             // Progress Area
             _progressCard = new Border
             {
@@ -590,59 +535,6 @@ namespace OpenStationFlasher
             root.Children.Add(_logDrawer);
 
             Content = root;
-        }
-
-        private Border CreateRevisionOption(string title, string sub, string revKey)
-        {
-            var box = new Border
-            {
-                CornerRadius = new CornerRadius(10),
-                Padding = new Thickness(10, 7, 10, 8),
-                Background = new SolidColorBrush(Color.FromArgb(90, 15, 23, 42)),
-                BorderBrush = new SolidColorBrush(Color.FromArgb(30, 255, 255, 255)),
-                BorderThickness = new Thickness(1),
-                Cursor = Cursors.Hand
-            };
-            var sp = new StackPanel();
-            sp.Children.Add(new TextBlock
-            {
-                Text = title,
-                FontSize = 12,
-                FontWeight = FontWeights.SemiBold,
-                Foreground = Brushes.White
-            });
-            sp.Children.Add(new TextBlock
-            {
-                Text = sub,
-                FontSize = 10.5,
-                Foreground = new SolidColorBrush(Color.FromRgb(148, 163, 184)),
-                Margin = new Thickness(0, 2, 0, 0),
-                TextTrimming = TextTrimming.CharacterEllipsis
-            });
-            box.Child = sp;
-            box.MouseLeftButtonUp += (s, e) => { if (!_isBusy) SelectRevision(revKey); };
-            return box;
-        }
-
-        private void SelectRevision(string revKey)
-        {
-            _selectedRevision = revKey;
-            ApplyRevStyle(_revCard0008, revKey == "0008");
-            ApplyRevStyle(_revCard00053, revKey == "00053");
-            ApplyRevStyle(_revCardTi, revKey == "0008ti");
-            ApplyRevStyle(_revCardAuto, revKey == "auto");
-        }
-
-        private static void ApplyRevStyle(Border card, bool selected)
-        {
-            if (card == null) return;
-            card.Background = new SolidColorBrush(selected
-                ? Color.FromArgb(165, 49, 46, 129)
-                : Color.FromArgb(90, 15, 23, 42));
-            card.BorderBrush = new SolidColorBrush(selected
-                ? Color.FromRgb(129, 140, 248)
-                : Color.FromArgb(30, 255, 255, 255));
-            card.BorderThickness = new Thickness(selected ? 1.5 : 1);
         }
 
         private Border CreateDiagPill(string label, string initVal, out TextBlock valueOut)
@@ -1216,22 +1108,13 @@ namespace OpenStationFlasher
         {
             if (!snap.UsbConnected)
                 throw new Exception("Подключите Станцию Макс по сервисному USB и повторите попытку.");
-            string selectedRev = "auto";
-            Dispatcher.Invoke(() => selectedRev = _selectedRevision);
-            string revSummary = selectedRev == "0008"
-                ? "YNDX-00052 / 0008 (SY6045S Intel -> универсальный misc с платой rev35f; НЕ выбирайте для ранних YNDX-0008 TI!)"
-                : (selectedRev == "0008ti"
-                    ? "YNDX-0008 ранняя (усилители TI TAS5825M -> универсальный misc с платой rev3f; для станций, где на rev35f нет звука)"
-                : (selectedRev == "00053"
-                    ? "YNDX-00053 (Realtek/Unisoc -> универсальный misc с платой rev376f)"
-                    : "Авто (универсальный misc: серийник, MAC и профиль платы берутся из самой станции. Если после загрузки не заработают Wi-Fi или Bluetooth, переустановите, выбрав модель с наклейки, или подтвердите ремонт в веб-пульте)"));
             bool proceed = false;
             Dispatcher.Invoke(() =>
             {
                 proceed = MessageBox.Show(
                     "Установка OpenStation Max\n\n" +
-                    "Ревизия: " + revSummary + "\n" +
-                    "Будут перезаписаны системные разделы. Подключайте только Станцию Макс; " +
+                    "Будут перезаписаны системные разделы (boot, dtbo, odm, product, vbmeta, vendor, system). " +
+                    "Раздел misc не изменяется. Подключайте только Станцию Макс; " +
                     "убедитесь, что доступен проверенный способ восстановления. Продолжить?",
                     "Установка OpenStation", MessageBoxButton.YesNo,
                     MessageBoxImage.Warning) == MessageBoxResult.Yes;
@@ -1247,15 +1130,15 @@ namespace OpenStationFlasher
                 using (var dest = new FileStream(engine, FileMode.Create, FileAccess.Write, FileShare.None))
                     source.CopyTo(dest);
             }
-            AppendLog("Запуск встроенного модуля прошивки (" + revSummary + "). Не отключайте питание и кабель.");
-            string engineArgs = "--flash --revision " + selectedRev;
+            AppendLog("Запуск встроенного модуля прошивки. Не отключайте питание и кабель.");
+            string engineArgs = "--flash";
             if (!string.IsNullOrEmpty(snap.LocalRomDir) && Directory.Exists(snap.LocalRomDir))
             {
                 string mfVer = ReadRomManifestVersion(snap.LocalRomDir);
                 if (string.IsNullOrEmpty(mfVer) || IsVersionAtLeast(mfVer, FW_VERSION))
                 {
                     AppendLog("Используется локальный образ ROM: " + snap.LocalRomDir);
-                    engineArgs = "--flash --revision " + selectedRev + " --rom-dir \"" + snap.LocalRomDir.Replace("\"", "\\\"") + "\"";
+                    engineArgs = "--flash --rom-dir \"" + snap.LocalRomDir.Replace("\"", "\\\"") + "\"";
                 }
                 else
                 {

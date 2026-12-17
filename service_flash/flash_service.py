@@ -1470,44 +1470,6 @@ def ensure_burn_mode() -> bool:
     return False
 
 
-# Universal misc (env-only one-shot U-Boot command, see daemon/src/hw/misc_universal.hpp):
-# U-Boot keeps the station's own serial/MAC (keyman) and boot modes; the board-specific images
-# only pin aml_dt/hw_rev. Legacy images with hard-coded bootargs live in service_flash/legacy/.
-MISC_SHA256 = {
-    "misc_universal.img": "379d259497e39ab59434258d724bf6923b38f4eee787e514aa0425f4c38ad539",
-    "misc.img": "510e16bca20b1f56804cee1c82b9877ac4f5edd51a40ecee4e64494b5e7b1e02",
-    "misc_00053.img": "d82e7513ade6ed04882b2a9357d21bffe23f6060054a468edfae49535314c4c7",
-    "misc_0008_ti.img": "2fbf801bf42107d4e6d90d9fa5f680e0c8e92ba0eebda0ccdcd8344227e87749",
-}
-
-
-def resolve_misc_image(revision="auto"):
-    """Выбирает и проверяет образ misc: универсальный (auto) или с привязкой к ревизии платы."""
-    rev = (revision or "auto").strip().lower()
-    if rev in ("skip", "none"):
-        return None
-    if rev in ("auto", ""):
-        name = "misc_universal.img"
-    elif rev in ("0008", "00052"):
-        name = "misc.img"
-    elif rev == "00053":
-        name = "misc_00053.img"
-    elif rev in ("0008ti", "0008_ti"):
-        # Early YNDX-0008 with TI TAS5825M amplifiers: the Silergy profile (rev35f) leaves them silent.
-        name = "misc_0008_ti.img"
-    else:
-        raise RuntimeError(f"Неизвестная ревизия платы '{revision}'; допустимы 0008, 0008ti, 00052, 00053, auto или skip")
-
-    path = os.path.join(SCRIPT_DIR, name)
-    if os.path.isfile(path):
-        expected = MISC_SHA256[name]
-        with open(path, "rb") as misc_file:
-            if hashlib.sha256(misc_file.read()).hexdigest() != expected:
-                raise RuntimeError(f"Контрольная сумма {name} не совпала; запись не начата")
-        return path
-    raise RuntimeError(f"Отсутствует образ {name}; запись не начата")
-
-
 def run_flash(args):
     emit_progress(2, "Проверка подключения и драйвера...")
     if not check_worldcup_driver():
@@ -1538,7 +1500,6 @@ def run_flash(args):
     emit_progress(24, "Проверка контрольных сумм прошивки...")
     verify_rom(rom_dir)
     verify_base_compatibility(rom_dir)
-    misc_path = resolve_misc_image(getattr(args, "revision", "auto"))
     base_dir = os.path.join(os.environ.get("LOCALAPPDATA", SCRIPT_DIR), "OpenStation", "base_199")
     base = prepare_base_partitions(base_dir)
 
@@ -1554,16 +1515,9 @@ def run_flash(args):
     flash_partition("vendor", os.path.join(rom_dir, "vendor.img"), 43, 55)
     flash_partition("system", os.path.join(rom_dir, "system.img"), 55, 92)
 
-    misc_error = None
-    if misc_path:
-        try:
-            flash_partition("misc", misc_path, 92, 95)
-        except Exception as ex:
-            misc_error = ex
-            emit("[ERROR] Не удалось записать misc: %s; выполняю оставшиеся команды after_ubt." % ex)
-    else:
-        emit("[MISC] Запись misc пропущена по запросу (skip): раздел misc оставлен без изменений.")
-        emit_progress(95, "Подготовка к завершению...")
+    # Раздел misc больше не прошивается: заводской загрузочный профиль остаётся нетронутым.
+    emit("[MISC] Раздел misc не изменяется (прошивка не пишет misc).")
+    emit_progress(95, "Подготовка к завершению...")
 
     emit_progress(95, "Обязательный завершающий этап after_ubt...")
     after_error = None
@@ -1572,11 +1526,8 @@ def run_flash(args):
         after_warning = run_after_ubt()
     except Exception as ex:
         after_error = ex
-    if misc_error or after_error:
-        failures = []
-        if misc_error: failures.append("misc: " + str(misc_error))
-        if after_error: failures.append("after_ubt: " + str(after_error))
-        raise RuntimeError("; ".join(failures))
+    if after_error:
+        raise RuntimeError("after_ubt: " + str(after_error))
 
     if after_warning:
         emit_progress(100, "Запись разделов завершена")
@@ -1597,7 +1548,6 @@ def main():
     parser.add_argument("--rom-dir", default="", help="Путь к локальной папке с vbmeta.img/vendor.img/system.img")
     parser.add_argument("--download-latest", action="store_true", help="Принудительно скачать свежий ROM с GitHub")
     parser.add_argument("--keep-data", action="store_true", help="Не стирать пользовательские данные (включено по умолчанию)")
-    parser.add_argument("--revision", default="auto", choices=["auto", "skip", "0008", "0008ti", "00052", "00053"])
     parser.add_argument("--usb-boot-step", default="", help=argparse.SUPPRESS)
     parser.add_argument("--usb-service", default="", help=argparse.SUPPRESS)
     args = parser.parse_args()

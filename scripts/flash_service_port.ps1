@@ -565,22 +565,8 @@ $vbmetaPath = Join-Path $ResolvedRomDir "vbmeta.img"
 $vendorPath = Join-Path $ResolvedRomDir "vendor.img"
 $systemPath = Join-Path $ResolvedRomDir "system.img"
 
-# Universal misc (env-only one-shot U-Boot command): only from service_flash, never legacy
-# images that may still sit in older ROM folders. auto -> no board pin (factory env decides).
-$miscName = switch ($Revision) {
-    "00053" { "misc_00053.img" }
-    { $_ -in @("0008", "00052") } { "misc.img" }
-    { $_ -in @("skip", "none") } { $null }
-    default { "misc_universal.img" }
-}
-$miscPath = $null
-if ($miscName) {
-    $miscPath = Join-Path $ServiceFlashDir $miscName
-    if (-not (Test-Path $miscPath)) { throw "Не найден образ $miscName в service_flash" }
-    Write-Host "  -> misc: $miscName (универсальная команда загрузчика; серийник и MAC станции сохраняются)" -ForegroundColor Cyan
-} else {
-    Write-Host "  -> Запись misc пропущена ($Revision)." -ForegroundColor Cyan
-}
+# Раздел misc не прошивается: заводской загрузочный профиль остаётся без изменений.
+Write-Host "  -> misc: не прошивается (раздел оставлен без изменений)" -ForegroundColor Cyan
 
 function Expand-BasePartitionsWithPython {
     param([string]$ZipPath, [string]$TargetDir, [string]$PythonExe)
@@ -644,9 +630,6 @@ if (Test-Path $baseZipPath) {
 Invoke-UpdateExe @("mwrite", $vbmetaPath, "store", "vbmeta", "normal") "Запись vbmeta (2 МБ)"
 Invoke-UpdateExe @("mwrite", $vendorPath, "store", "vendor", "normal") "Запись vendor (512 МБ)"
 Invoke-UpdateExe @("mwrite", $systemPath, "store", "system", "normal") "Запись system (~1.44 ГБ, подождите 1-2 минуты)"
-if ($miscPath -and (Test-Path $miscPath)) {
-    Invoke-UpdateExe @("mwrite", $miscPath, "store", "misc", "normal") "Запись misc (ревизия $Revision)"
-}
 
 if ($DoWipeData) {
     Write-Host "[4/4] Очистка пользовательских разделов (/data и /cache)..." -ForegroundColor Yellow
