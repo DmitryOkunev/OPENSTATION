@@ -5,6 +5,7 @@
 #include "assistant/timer_manager.hpp"
 #include "assistant/tls_ws_client.hpp"
 #include "assistant/proxy_selector.hpp"
+#include "assistant/smart_dns.hpp"
 #include "config.hpp"
 #include "hw/alsa_card_discovery.hpp"
 #include "hw/alsa_mixer.hpp"
@@ -490,7 +491,15 @@ int main(int argc, char** argv) {
     std::mutex dns_mu;
     std::string private_dns_mode_cache;
     std::string private_dns_host_cache;
+    std::string dns_auto_best_host;
+    std::string dns_auto_working_ip;
+    int dns_auto_ping_ms = -1;
+    bool dns_auto_gemini_ok = false;
     bool dns_late_probed = false;
+    std::mutex dns_auto_op_mu;
+    std::atomic<bool> dns_auto_busy{false};
+    std::atomic<bool> dns_auto_needed{false};
+    std::atomic<int64_t> dns_auto_last_ms{0};
     auto refresh_private_dns_cache = [&]() {
         std::string m = trim_ws_copy(run_cmd_capture("/system/bin/settings get global private_dns_mode 2>/dev/null"));
         std::string h = trim_ws_copy(run_cmd_capture("/system/bin/settings get global private_dns_specifier 2>/dev/null"));
@@ -500,7 +509,25 @@ int main(int argc, char** argv) {
         private_dns_mode_cache = std::move(m);
         private_dns_host_cache = std::move(h);
     };
+    auto apply_private_dns_setting = [&](const std::string& mode, const std::string& host) -> json::Value {
+        std::string cmd;
+        if (mode == "hostname" && !host.empty()) {
+            cmd = "/system/bin/settings put global private_dns_specifier " + host + " && ";
+        }
+        cmd += "/system/bin/settings put global private_dns_mode " + mode;
+        ShellResult sr = run_shell_with_timeout(cmd, 4, 256);
+        refresh_private_dns_cache();
+        json::Value out = json::Value::make_obj();
+        std::lock_guard<std::mutex> lk(dns_mu);
+        out["ok"] = json::Value::make_bool(!sr.timed_out && sr.exit_code == 0 &&
+            private_dns_mode_cache == mode && (mode != "hostname" || private_dns_host_cache == host));
+        out["mode"] = json::Value::make_str(private_dns_mode_cache);
+        out["host"] = json::Value::make_str(private_dns_host_cache);
+        if (!sr.output.empty()) out["output"] = json::Value::make_str(sr.output);
+        return out;
+    };
     std::thread dns_init_thread;
+    std::thread dns_auto_thread;
     std::thread power_sync_thread;
 
     AlsaMixer mixer;
@@ -4775,12 +4802,115 @@ int main(int argc, char** argv) {
         reapply_current_volume_and_route(/*force_vol=*/true, /*apply_route_now=*/false);
     }
 
+    acb.on_geo_blocked = [&]() {
+        dns_auto_needed.store(true);
+    };
+
     DaemonConfig start_cfg;
     {
         std::lock_guard<std::mutex> lk(cfg_mu);
         start_cfg = cfg;
     }
     assistant.start(start_cfg.assistant, std::move(acb));
+
+    auto run_dns_auto_selection = [&](const std::string& reason, bool force_switch) -> json::Value {
+        std::lock_guard<std::mutex> op_lk(dns_auto_op_mu);
+        DaemonConfig c;
+        {
+            std::lock_guard<std::mutex> lk(cfg_mu);
+            c = cfg;
+        }
+        json::Value out = json::Value::make_obj();
+        if (!force_switch && !c.network.auto_dns) {
+            out["ok"] = json::Value::make_bool(false);
+            out["skipped"] = json::Value::make_bool(true);
+            return out;
+        }
+        bool direct_ok = false;
+        auto results = openstation::probe_all_dns_for_gemini(
+            c.assistant.gemini_api_key,
+            c.assistant.gemini_model,
+            "/data/local/openstation/cacert.pem",
+            true,
+            &direct_ok);
+        const bool require_gemini = !c.assistant.gemini_api_key.empty();
+        size_t best_idx = openstation::pick_best_dns_index(results, require_gemini);
+        if (best_idx == results.size() && require_gemini) {
+            // Fall back to TLS-reachable lowest-ping Smart DNS if all failed (e.g. invalid API key).
+            best_idx = openstation::pick_best_dns_index(results, false);
+        }
+        const bool has_best = best_idx < results.size();
+        const bool any_proxy_worked = has_best && !results[best_idx].working_ip.empty();
+        openstation::set_proxy_route_preferred(!direct_ok && any_proxy_worked);
+
+        json::Value arr = json::Value::make_arr();
+        for (const auto& r : results) {
+            json::Value item = json::Value::make_obj();
+            item["host"] = json::Value::make_str(r.host);
+            item["label"] = json::Value::make_str(r.label);
+            item["isSmartDns"] = json::Value::make_bool(r.is_smart_dns);
+            item["pingMs"] = json::Value::make_int(r.ping_ms);
+            item["tlsMs"] = json::Value::make_int(r.tls_ms);
+            item["geminiOk"] = json::Value::make_bool(r.gemini_ok);
+            item["workingIp"] = json::Value::make_str(r.working_ip);
+            if (!r.error.empty()) item["error"] = json::Value::make_str(r.error);
+            arr.push(std::move(item));
+        }
+
+        if (has_best) {
+            const auto& best = results[best_idx];
+            if (!best.working_ip.empty() && c.assistant.gemini_proxy_host == "smart-auto") {
+                openstation::set_smart_auto_preferred_ip(best.working_ip);
+            }
+            std::string cur_mode, cur_host;
+            {
+                std::lock_guard<std::mutex> lk(dns_mu);
+                cur_mode = private_dns_mode_cache;
+                cur_host = private_dns_host_cache;
+            }
+            bool switched = false;
+            if ((force_switch || c.network.auto_dns) &&
+                (cur_mode != "hostname" || cur_host != best.host)) {
+                json::Value applied = apply_private_dns_setting("hostname", best.host);
+                switched = applied.get("ok") && applied.get("ok")->as_bool(false);
+            }
+            {
+                std::lock_guard<std::mutex> lk(dns_mu);
+                dns_auto_best_host = best.host;
+                dns_auto_working_ip = best.working_ip;
+                dns_auto_ping_ms = best.ping_ms;
+                dns_auto_gemini_ok = best.gemini_ok;
+            }
+            LOGI("DNS", "Auto-selected '%s' (reason=%s, switched=%d, ping=%d ms, tls=%d ms, proxy=%s, gemini=%d, direct=%d)",
+                 best.host.c_str(), reason.c_str(), switched ? 1 : 0, best.ping_ms, best.tls_ms,
+                 best.working_ip.c_str(), best.gemini_ok ? 1 : 0, direct_ok ? 1 : 0);
+
+            out["ok"] = json::Value::make_bool(best.gemini_ok || !require_gemini);
+            out["selectedHost"] = json::Value::make_str(best.host);
+            out["pingMs"] = json::Value::make_int(best.ping_ms);
+            out["tlsMs"] = json::Value::make_int(best.tls_ms);
+            out["workingIp"] = json::Value::make_str(best.working_ip);
+            out["geminiOk"] = json::Value::make_bool(best.gemini_ok);
+            out["switched"] = json::Value::make_bool(switched);
+        } else {
+            LOGW("DNS", "Auto-select found no working Gemini DNS (reason=%s, direct=%d)",
+                 reason.c_str(), direct_ok ? 1 : 0);
+            out["ok"] = json::Value::make_bool(false);
+            out["selectedHost"] = json::Value::make_str("");
+            out["pingMs"] = json::Value::make_int(-1);
+            out["geminiOk"] = json::Value::make_bool(false);
+            out["error"] = json::Value::make_str("Нет ни одного рабочего DNS для Gemini");
+        }
+        {
+            std::lock_guard<std::mutex> lk(dns_mu);
+            out["mode"] = json::Value::make_str(private_dns_mode_cache);
+            out["host"] = json::Value::make_str(private_dns_host_cache);
+        }
+        out["directOk"] = json::Value::make_bool(direct_ok);
+        out["candidates"] = std::move(arr);
+        dns_auto_last_ms.store(steady_ms_now());
+        return out;
+    };
 
     DictationCallbacks dcb;
     dcb.send_event = [&](const json::Value& evt) {
@@ -5083,6 +5213,10 @@ fi
             std::lock_guard<std::mutex> lk(dns_mu);
             root["privateDnsMode"] = Value::make_str(private_dns_mode_cache);
             root["privateDnsHost"] = Value::make_str(private_dns_host_cache);
+            root["privateDnsAutoBest"] = Value::make_str(dns_auto_best_host);
+            root["privateDnsWorkingIp"] = Value::make_str(dns_auto_working_ip);
+            root["privateDnsPingMs"] = Value::make_int(dns_auto_ping_ms);
+            root["privateDnsGeminiOk"] = Value::make_bool(dns_auto_gemini_ok);
         }
         root["hardware"] = leds.get_status_json();
 
@@ -6472,34 +6606,64 @@ fi
                 return HttpResponse::json(out);
             }
             if (req.method == "GET" && req.path == "/api/system/dns/latency") {
-                // Probe a fixed allowlist: hostnames supplied by clients must never reach a shell.
-                struct Probe { const char* host; const char* target; double ms = -1; };
-                Probe probes[] = {{"dns.comss.one", "dns.comss.one"},
-                                  {"one.one.one.one", "1.1.1.1"},
-                                  {"dns.google", "8.8.8.8"},
-                                  {"dns.quad9.net", "9.9.9.9"}};
-                std::vector<std::thread> workers;
-                for (auto& probe : probes) {
-                    workers.emplace_back([&probe]() {
-                        auto result = run_argv_with_timeout(
-                            {"/system/bin/ping", "-c", "2", "-W", "2", probe.target}, 5, 2048);
-                        if (result.timed_out || result.exit_code != 0) return;
-                        const auto pos = result.output.find(" = ");
-                        if (pos == std::string::npos) return;
-                        const char* p = result.output.c_str() + pos + 3;
-                        char* end = nullptr;
-                        (void)strtod(p, &end); // min/avg/max/mdev
-                        if (!end || *end != '/') return;
-                        probe.ms = strtod(end + 1, &end);
-                        if (probe.ms < 0 || probe.ms > 60000) probe.ms = -1;
-                    });
+                DaemonConfig c;
+                {
+                    std::lock_guard<std::mutex> lk(cfg_mu);
+                    c = cfg;
                 }
-                for (auto& worker : workers) worker.join();
+                auto results = openstation::probe_all_dns_for_gemini(
+                    c.assistant.gemini_api_key,
+                    c.assistant.gemini_model,
+                    "/data/local/openstation/cacert.pem",
+                    false,
+                    nullptr);
+                const bool require_gemini = !c.assistant.gemini_api_key.empty();
+                size_t best_idx = openstation::pick_best_dns_index(results, require_gemini);
                 json::Value out = json::Value::make_obj();
-                for (const auto& probe : probes) {
-                    out[probe.host] = json::Value::make_int(probe.ms >= 0 ? static_cast<int>(std::round(probe.ms)) : -1);
+                json::Value details = json::Value::make_obj();
+                for (const auto& r : results) {
+                    out[r.host] = json::Value::make_int(r.ping_ms);
+                    json::Value d = json::Value::make_obj();
+                    d["label"] = json::Value::make_str(r.label);
+                    d["isSmartDns"] = json::Value::make_bool(r.is_smart_dns);
+                    d["pingMs"] = json::Value::make_int(r.ping_ms);
+                    d["tlsMs"] = json::Value::make_int(r.tls_ms);
+                    d["geminiOk"] = json::Value::make_bool(r.gemini_ok);
+                    d["workingIp"] = json::Value::make_str(r.working_ip);
+                    if (!r.error.empty()) d["error"] = json::Value::make_str(r.error);
+                    details[r.host] = std::move(d);
+                }
+                out["details"] = std::move(details);
+                if (best_idx < results.size()) {
+                    out["bestHost"] = json::Value::make_str(results[best_idx].host);
+                    out["bestPingMs"] = json::Value::make_int(results[best_idx].ping_ms);
+                    if (!results[best_idx].working_ip.empty() && c.assistant.gemini_proxy_host == "smart-auto") {
+                        openstation::set_smart_auto_preferred_ip(results[best_idx].working_ip);
+                    }
+                } else {
+                    out["bestHost"] = json::Value::make_str("");
+                    out["bestPingMs"] = json::Value::make_int(-1);
                 }
                 return HttpResponse::json(out.dump(-1));
+            }
+            if (req.method == "POST" && req.path == "/api/system/dns/auto") {
+                if (!req.body.empty()) {
+                    json::Value v;
+                    if (json::Parser::parse(req.body, v) && v.is_obj()) {
+                        if (const auto* ad = v.get("autoDns"); ad && ad->is_bool()) {
+                            std::lock_guard<std::mutex> apply_lk(config_apply_mu);
+                            DaemonConfig c;
+                            {
+                                std::lock_guard<std::mutex> lk(cfg_mu);
+                                cfg.network.auto_dns = ad->as_bool(true);
+                                c = cfg;
+                            }
+                            save_cfg(c);
+                        }
+                    }
+                }
+                json::Value res = run_dns_auto_selection("manual", true);
+                return HttpResponse::json(res.dump(-1));
             }
             if (req.method == "POST" && req.path == "/api/system/dns") {
                 json::Value v;
@@ -6516,22 +6680,26 @@ fi
                 if (mode == "hostname" && !is_valid_dns_host(host)) {
                     return HttpResponse::json("{\"error\":\"invalid dns host\"}", 400);
                 }
-                std::string cmd;
-                if (mode == "hostname" && !host.empty()) {
-                    cmd = "/system/bin/settings put global private_dns_specifier " + host + " && ";
+                if (const auto* ad = v.get("autoDns"); ad && ad->is_bool()) {
+                    std::lock_guard<std::mutex> apply_lk(config_apply_mu);
+                    DaemonConfig c;
+                    {
+                        std::lock_guard<std::mutex> lk(cfg_mu);
+                        cfg.network.auto_dns = ad->as_bool(cfg.network.auto_dns);
+                        c = cfg;
+                    }
+                    save_cfg(c);
+                } else if (mode == "off") {
+                    std::lock_guard<std::mutex> apply_lk(config_apply_mu);
+                    DaemonConfig c;
+                    {
+                        std::lock_guard<std::mutex> lk(cfg_mu);
+                        cfg.network.auto_dns = false;
+                        c = cfg;
+                    }
+                    save_cfg(c);
                 }
-                cmd += "/system/bin/settings put global private_dns_mode " + mode;
-                ShellResult sr = run_shell_with_timeout(cmd, 4, 256);
-                refresh_private_dns_cache();
-                json::Value out = json::Value::make_obj();
-                {
-                    std::lock_guard<std::mutex> lk(dns_mu);
-                    out["ok"] = json::Value::make_bool(!sr.timed_out && sr.exit_code == 0 &&
-                        private_dns_mode_cache == mode && (mode != "hostname" || private_dns_host_cache == host));
-                    out["mode"] = json::Value::make_str(private_dns_mode_cache);
-                    out["host"] = json::Value::make_str(private_dns_host_cache);
-                }
-                if (!sr.output.empty()) out["output"] = json::Value::make_str(sr.output);
+                json::Value out = apply_private_dns_setting(mode, host);
                 return HttpResponse::json(out.dump(-1));
             }
             if (req.method == "GET" && req.path == "/api/system/wifi_adb") {
@@ -7541,7 +7709,17 @@ fi
         write_text_file_atomic("/data/local/openstation/openstationd.ready", ready_marker);
         // From here on a crash no longer leaves the station without OpenStation until a reboot.
         openstation::ensure_daemon_watchdog();
-        dns_init_thread = std::thread([&]() { refresh_private_dns_cache(); });
+        dns_init_thread = std::thread([&]() {
+            refresh_private_dns_cache();
+            for (int w = 0; w < 40 && !g_stop.load(); ++w) {
+                std::string ip = MdnsResponder::detect_local_ipv4();
+                if (!ip.empty() && ip != "127.0.0.1") break;
+                std::this_thread::sleep_for(std::chrono::milliseconds(500));
+            }
+            if (!g_stop.load()) {
+                run_dns_auto_selection("boot", false);
+            }
+        });
         // Joined at shutdown: it touches leds/power_tracker, which a detached thread could outlive.
         power_sync_thread = std::thread([&] {
             ShellResult pw = run_argv_with_timeout({"/system/bin/dumpsys", "power"}, 4, 4096);
@@ -7870,6 +8048,26 @@ fi
                 if (misc_late_thread.joinable()) misc_late_thread.join();
                 misc_late_thread = std::thread([]() { refresh_misc_repair_status(/*allow_power_up=*/true); });
             }
+            if (monitor && dns_late_probed && !g_stop.load()) {
+                bool auto_dns_on = true;
+                {
+                    std::lock_guard<std::mutex> lk(cfg_mu);
+                    auto_dns_on = cfg.network.auto_dns;
+                }
+                const int64_t now_ms_val = steady_ms_now();
+                const int64_t last_dns_ms = dns_auto_last_ms.load();
+                const bool need_err_recheck = dns_auto_needed.load() && (now_ms_val - last_dns_ms) >= 60000;
+                const bool periodic_due = last_dns_ms > 0 && (now_ms_val - last_dns_ms) >= 900000;
+                if (auto_dns_on && (need_err_recheck || periodic_due) && !dns_auto_busy.exchange(true)) {
+                    dns_auto_needed.store(false);
+                    if (dns_auto_thread.joinable()) dns_auto_thread.join();
+                    const std::string why = need_err_recheck ? "assistant_error" : "periodic";
+                    dns_auto_thread = std::thread([&, why]() {
+                        run_dns_auto_selection(why, false);
+                        dns_auto_busy.store(false);
+                    });
+                }
+            }
             if (mqtt.is_connected()) {
                 DaemonConfig c;
                 {
@@ -7945,6 +8143,7 @@ fi
     if (boot_volume_sync_thread.joinable()) boot_volume_sync_thread.join();
     if (power_sync_thread.joinable()) power_sync_thread.join();
     if (dns_init_thread.joinable()) dns_init_thread.join();
+    if (dns_auto_thread.joinable()) dns_auto_thread.join();
     if (plugin_sched_thread.joinable()) plugin_sched_thread.join();
     if (misc_late_thread.joinable()) misc_late_thread.join();
     if (misc_startup_thread.joinable()) misc_startup_thread.join();

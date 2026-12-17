@@ -53,6 +53,8 @@ struct AssistantCallbacks {
     std::function<std::string()> get_plugin_instructions;
     // Final (non-partial) user transcript, used for plugin voiceCommands.
     std::function<void(const std::string& text)> on_final_user_text;
+    // Triggered when Gemini closes due to location/region or proxy failure.
+    std::function<void()> on_geo_blocked;
 };
 
 struct DialogEntry {

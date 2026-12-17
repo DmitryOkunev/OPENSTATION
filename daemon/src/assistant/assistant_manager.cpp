@@ -2330,7 +2330,7 @@ void AssistantManager::run_turn(uint64_t sid, TriggerSource src, std::string ini
 
     const bool ext_thinking = false;
     const bool has_proxy_cfg = !cfg_snap.gemini_proxy_host.empty();
-    bool cur_use_proxy = use_proxy_host_.load() && has_proxy_cfg;
+    bool cur_use_proxy = (use_proxy_host_.load() || is_proxy_route_preferred()) && has_proxy_cfg;
     bool cur_google_search = cfg_snap.google_search && !search_quota_unsupported_.load();
     bool retried_route = false;
     bool retried_search = false;
@@ -2549,6 +2549,8 @@ void AssistantManager::run_turn(uint64_t sid, TriggerSource src, std::string ini
                 if (!setup_complete && !retried_route && has_proxy_cfg &&
                     (contains_ci(em, "location") || contains_ci(em, "region") ||
                      contains_ci(em, "country") || contains_ci(em, "unavailable"))) {
+                    if (cur_use_proxy) invalidate_proxy_selection(cfg_snap.gemini_proxy_host);
+                    if (cb_.on_geo_blocked) cb_.on_geo_blocked();
                     LOGW("Assistant", "Pre-setup JSON error (%s); retrying via '%s'",
                          em.c_str(), !cur_use_proxy ? cfg_snap.gemini_proxy_host.c_str() : kGeminiHost);
                     retry_alternate = true;
@@ -2886,6 +2888,8 @@ void AssistantManager::run_turn(uint64_t sid, TriggerSource src, std::string ini
                         break;
                     }
                     if (can_fallback) {
+                        if (cur_use_proxy) invalidate_proxy_selection(cfg_snap.gemini_proxy_host);
+                        if (cb_.on_geo_blocked) cb_.on_geo_blocked();
                         LOGW("Assistant", "Pre-setup close (code=%u) via '%s'; retrying via '%s'",
                              frame.close_code,
                              cur_use_proxy ? cfg_snap.gemini_proxy_host.c_str() : kGeminiHost,

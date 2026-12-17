@@ -589,6 +589,7 @@ json::Value DaemonConfig::to_json() const {
     nw["wifiAdbEnabled"] = Value::make_bool(network.wifi_adb_enabled);
     nw["wifiAdbPort"] = Value::make_int(network.wifi_adb_port);
     nw["wifiPowerSaveOff"] = Value::make_bool(network.wifi_power_save_off);
+    nw["autoDns"] = Value::make_bool(network.auto_dns);
     root["network"] = std::move(nw);
 
     Value al = Value::make_arr();
@@ -831,10 +832,12 @@ void DaemonConfig::from_json(const json::Value& v) {
     if (auto* x = v.get("wifiAdbEnabled"); x && x->is_bool()) network.wifi_adb_enabled = x->as_bool();
     if (auto* x = v.get("wifiAdbPort"); x && x->is_num()) network.wifi_adb_port = x->as_int();
     if (auto* x = v.get("wifiPowerSaveOff"); x && x->is_bool()) network.wifi_power_save_off = x->as_bool();
+    if (auto* x = v.get("autoDns"); x && x->is_bool()) network.auto_dns = x->as_bool();
     if (auto* nw = v.get("network"); nw && nw->is_obj()) {
         if (auto* x = nw->get("wifiAdbEnabled"); x && x->is_bool()) network.wifi_adb_enabled = x->as_bool();
         if (auto* x = nw->get("wifiAdbPort"); x && x->is_num()) network.wifi_adb_port = x->as_int();
         if (auto* x = nw->get("wifiPowerSaveOff"); x && x->is_bool()) network.wifi_power_save_off = x->as_bool();
+        if (auto* x = nw->get("autoDns"); x && x->is_bool()) network.auto_dns = x->as_bool();
     }
 
     if(auto* n=v.get("night");n&&n->is_obj()){

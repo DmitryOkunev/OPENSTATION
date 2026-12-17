@@ -195,6 +195,7 @@ struct NetworkConfig {
     bool wifi_adb_enabled = true;
     int wifi_adb_port = 5555;
     bool wifi_power_save_off = true;
+    bool auto_dns = true;
 };
 
 struct AlarmEntry {

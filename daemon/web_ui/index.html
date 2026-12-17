@@ -1401,6 +1401,10 @@
               <div class="form-row">
                 <label for="sysDnsChoice">Защищённый DNS</label>
                 <select id="sysDnsChoice">
+                  <option value="free.pereval.top">Перевал Smart DNS</option>
+                  <option value="dns.malw.link">Malw DNS</option>
+                  <option value="xbox-dns.ru">Xbox DNS</option>
+                  <option value="dns.geohide.ru">GeoHide DNS</option>
                   <option value="dns.comss.one">Comss DNS</option>
                   <option value="one.one.one.one">Cloudflare</option>
                   <option value="dns.google">Google</option>
@@ -1410,12 +1414,16 @@
                   <option value="off">Выключить защищённый DNS</option>
                 </select>
                 <p class="hint" id="dnsCurrent">Текущая настройка: загрузка…</p>
-                <p class="hint">Пинг измеряется от станции. Автовыбор проверяет серверы и выбирает самый быстрый; доступность сервисов может отличаться. Без защищённого DNS используется DNS сети.</p>
+                <p class="hint">Проверяет пинг и реальную доступность Gemini от станции; при автовыборе переключается на рабочий DNS с минимальным пингом.</p>
+                <div class="form-row toggle-row" style="margin:6px 0;">
+                  <label for="sysAutoDns">Автосмена на рабочий DNS с мин. пингом (Gemini)</label>
+                  <input type="checkbox" id="sysAutoDns" checked />
+                </div>
                 <input type="text" id="sysDnsHost" placeholder="Адрес другого DNS-сервера" hidden />
                 <div class="btn-row">
                   <button class="btn btn-sm" id="btnApplyDns" type="button">Применить</button>
-                  <button class="btn btn-sm" id="btnTestDns" type="button">Проверить пинг</button>
-                  <button class="btn btn-sm" id="btnFastestDns" type="button">Выбрать самый быстрый</button>
+                  <button class="btn btn-sm" id="btnTestDns" type="button">Проверить</button>
+                  <button class="btn btn-sm btn-accent" id="btnFastestDns" type="button">Автоподбор (Gemini)</button>
                 </div>
                 <p class="hint" id="dnsProbeInfo" aria-live="polite"></p>
               </div>
@@ -1720,7 +1728,7 @@
             <div class="form-row" style="margin-top:12px;">
               <label for="wizDnsHost"><span>Private DNS (для стабильной работы <span class="js-ast-name">Алисы</span>)</span></label>
               <div class="input-send-row">
-                <input type="text" id="wizDnsHost" placeholder="dns.comss.one (пусто = авто)" value="dns.comss.one" />
+                <input type="text" id="wizDnsHost" placeholder="free.pereval.top (пусто = авто)" value="free.pereval.top" />
                 <button class="btn btn-sm" id="btnWizApplyDns" type="button">Сохранить DNS</button>
               </div>
             </div>

@@ -595,8 +595,11 @@
       payload.ota = ota;
     }
 
-    if (want("network") && $("wifiAdbEnabled")) {
-      payload.network = { wifiAdbEnabled: $("wifiAdbEnabled").checked };
+    if (want("network") && ($("wifiAdbEnabled") || $("sysAutoDns"))) {
+      const nw = {};
+      if ($("wifiAdbEnabled")) nw.wifiAdbEnabled = $("wifiAdbEnabled").checked;
+      if ($("sysAutoDns")) nw.autoDns = $("sysAutoDns").checked;
+      payload.network = nw;
     }
 
     if (!Object.keys(payload).length) return;
@@ -3458,17 +3461,33 @@
 
     const dnsHost = d.privateDnsHost || "";
     const dnsMode = d.privateDnsMode || "";
-    if ($("dnsCurrent")) $("dnsCurrent").textContent = dnsMode === "hostname" && dnsHost
-      ? `Текущая настройка: ${dnsHost}` : dnsMode === "off"
-        ? "Текущая настройка: защищённый DNS выключен" : "Текущая настройка: DNS системы (авто)";
-    if ($("sysDnsChoice") && !$('sysDnsChoice').dataset.initialized) {
+    if ($("dnsCurrent")) {
+      let curTxt = dnsMode === "hostname" && dnsHost
+        ? `Текущая настройка: ${dnsHost}` : dnsMode === "off"
+          ? "Текущая настройка: защищённый DNS выключен" : "Текущая настройка: DNS системы (авто)";
+      if (d.privateDnsAutoBest && d.privateDnsAutoBest === dnsHost && d.privateDnsGeminiOk) {
+        const msPart = (d.privateDnsPingMs >= 0) ? ` · ${d.privateDnsPingMs} мс` : "";
+        curTxt += ` (Gemini OK${msPart})`;
+      }
+      $("dnsCurrent").textContent = curTxt;
+    }
+    if ($("sysAutoDns") && document.activeElement !== $("sysAutoDns")) {
+      $("sysAutoDns").checked = d.config?.network?.autoDns !== false;
+    }
+    if ($("sysDnsChoice")) {
       const choice = $("sysDnsChoice");
       const known = Array.from(choice.options).some(o => o.value === dnsHost);
-      choice.value = dnsMode === "hostname" ? (known ? dnsHost : "custom") : (dnsMode === "off" ? "off" : "opportunistic");
-      if (dnsMode === "hostname" && !known && $("sysDnsHost")) $("sysDnsHost").value = dnsHost;
-      if ($("sysDnsHost")) $("sysDnsHost").hidden = choice.value !== "custom";
-      choice.dataset.initialized = "1";
-      setTimeout(() => checkDnsLatency(false), 0);
+      const targetVal = dnsMode === "hostname" ? (known ? dnsHost : "custom") : (dnsMode === "off" ? "off" : "opportunistic");
+      if (!choice.dataset.initialized) {
+        choice.value = targetVal;
+        if (dnsMode === "hostname" && !known && $("sysDnsHost")) $("sysDnsHost").value = dnsHost;
+        if ($("sysDnsHost")) $("sysDnsHost").hidden = choice.value !== "custom";
+        choice.dataset.initialized = "1";
+        setTimeout(() => checkDnsLatency(false), 0);
+      } else if (document.activeElement !== choice && document.activeElement !== $("sysDnsHost")) {
+        choice.value = targetVal;
+        if ($("sysDnsHost")) $("sysDnsHost").hidden = choice.value !== "custom";
+      }
     }
     if ($("wizDnsHost") && document.activeElement !== $("wizDnsHost") && dnsHost) {
       $("wizDnsHost").value = dnsHost;
@@ -3645,9 +3664,23 @@
       $("btnWizToggleKey").textContent = show ? "Скрыть" : "Показать";
     });
   }
-  const dnsChoices = {"dns.comss.one": "Comss DNS", "one.one.one.one": "Cloudflare", "dns.google": "Google", "dns.quad9.net": "Quad9"};
+  const dnsChoices = {
+    "free.pereval.top": "Перевал Smart DNS",
+    "dns.malw.link": "Malw DNS",
+    "xbox-dns.ru": "Xbox DNS",
+    "dns.geohide.ru": "GeoHide DNS",
+    "dns.comss.one": "Comss DNS",
+    "one.one.one.one": "Cloudflare",
+    "dns.google": "Google",
+    "dns.quad9.net": "Quad9"
+  };
   if ($("sysDnsChoice")) $("sysDnsChoice").addEventListener("change", () => {
     $("sysDnsHost").hidden = $("sysDnsChoice").value !== "custom";
+  });
+  if ($("sysAutoDns")) $("sysAutoDns").addEventListener("change", async () => {
+    markDirty("network");
+    await pushConfig(["network"]);
+    if ($("sysAutoDns").checked) await checkDnsLatency(true);
   });
   if ($("btnApplyDns")) $("btnApplyDns").addEventListener("click", async () => {
     const choice = $("sysDnsChoice").value;
@@ -3663,28 +3696,58 @@
       } catch (e) { showToast("Ошибка DNS: " + e.message, true); }
     } else await applyDnsHost(choice);
   });
+  function renderDnsProbeDetails(details) {
+    const choice = $("sysDnsChoice");
+    if (!choice) return;
+    for (const option of choice.options) {
+      if (!Object.prototype.hasOwnProperty.call(dnsChoices, option.value)) continue;
+      const d = details && details[option.value];
+      if (!d) continue;
+      const pingTxt = Number.isFinite(d.pingMs) && d.pingMs >= 0 ? `${d.pingMs} мс` : "без ping";
+      const gemTxt = d.geminiOk ? "Gemini OK" : "Gemini X";
+      option.textContent = `${dnsChoices[option.value]} — ${pingTxt}, ${gemTxt}`;
+    }
+  }
   async function checkDnsLatency(chooseFastest) {
     const info = $("dnsProbeInfo");
     $("btnTestDns").disabled = $("btnFastestDns").disabled = true;
-    info.textContent = "Проверяем пинг от станции…";
+    info.textContent = chooseFastest
+      ? "Ищем рабочий DNS для Gemini с минимальным пингом…"
+      : "Проверяем пинг и доступность Gemini от станции…";
     try {
-      const times = await api("/api/system/dns/latency");
-      const choice = $("sysDnsChoice");
-      for (const option of choice.options) {
-        if (Object.prototype.hasOwnProperty.call(dnsChoices, option.value)) {
-          const ms = times[option.value];
-          option.textContent = `${dnsChoices[option.value]} — ${Number.isFinite(ms) && ms >= 0 ? `${ms} мс` : "нет ответа на пинг"}`;
-        }
-      }
-      const available = Object.keys(dnsChoices).filter(host => Number.isFinite(times[host]) && times[host] >= 0).sort((a, b) => times[a] - times[b]);
-      if (!available.length) { info.textContent = "Нет ответа на пинг. Выберите DNS вручную или проверьте сеть."; return; }
-      info.textContent = "Пинг проверен. Некоторые DNS могут не отвечать на пинг, даже если работают.";
       if (chooseFastest) {
-        choice.value = available[0];
-        $("sysDnsHost").hidden = true;
-        await applyDnsHost(available[0]);
+        const res = await api("/api/system/dns/auto", "POST", { autoDns: $("sysAutoDns") ? $("sysAutoDns").checked : true });
+        const byHost = {};
+        for (const c of (res.candidates || [])) byHost[c.host] = c;
+        renderDnsProbeDetails(byHost);
+        if (res.selectedHost) {
+          const choice = $("sysDnsChoice");
+          if (choice && Object.prototype.hasOwnProperty.call(dnsChoices, res.selectedHost)) {
+            choice.value = res.selectedHost;
+            if ($("sysDnsHost")) $("sysDnsHost").hidden = true;
+          }
+          const pingStr = Number.isFinite(res.pingMs) && res.pingMs >= 0 ? `${res.pingMs} мс` : `TLS ${res.tlsMs} мс`;
+          info.textContent = res.geminiOk
+            ? `Выбран ${res.selectedHost} (${pingStr}, Gemini работает)`
+            : `Выбран ${res.selectedHost} (${pingStr}, без подтверждения Gemini)`;
+          showToast(res.geminiOk ? `DNS: ${res.selectedHost} (${pingStr})` : `Переключено на ${res.selectedHost}`, !res.geminiOk);
+        } else {
+          info.textContent = res.error || "Нет ни одного рабочего DNS для Gemini.";
+          showToast("Рабочий DNS для Gemini не найден", true);
+        }
+        applyTelemetry(await api("/api/status"), false);
+        return;
       }
-    } catch (e) { info.textContent = "Не удалось проверить пинг: " + e.message; }
+      const data = await api("/api/system/dns/latency");
+      const details = data.details || {};
+      renderDnsProbeDetails(details);
+      if (data.bestHost) {
+        const pingStr = Number.isFinite(data.bestPingMs) && data.bestPingMs >= 0 ? `${data.bestPingMs} мс` : "TLS OK";
+        info.textContent = `Быстрейший рабочий DNS для Gemini: ${data.bestHost} (${pingStr}).`;
+      } else {
+        info.textContent = "Пинг проверен; ни один DNS из списка не подтвердил Gemini.";
+      }
+    } catch (e) { info.textContent = "Не удалось проверить DNS: " + e.message; }
     finally { $("btnTestDns").disabled = $("btnFastestDns").disabled = false; }
   }
   if ($("btnTestDns")) $("btnTestDns").addEventListener("click", () => checkDnsLatency(false));
