@@ -90,6 +90,7 @@ int main() {
     // Power / sleep button state tracker (handles normal toggle, Android race on wake, bounce, and CEC echo)
     assert(openstation::is_remote_power_key(KEY_POWER));
     assert(openstation::is_remote_power_key(KEY_SLEEP));
+    assert(openstation::is_remote_power_key(152));
     assert(!openstation::is_remote_power_key(KEY_HOMEPAGE));
 
     using PowerTracker = openstation::RemotePowerStateTracker;

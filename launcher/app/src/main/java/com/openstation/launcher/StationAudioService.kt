@@ -774,7 +774,8 @@ class StationAudioService : Service() {
                     LiveOrbState.updateStyles(clk, vis, autoVis)
                     val aName = obj.optString("assistantName", "")
                     val aVoice = obj.optString("voiceName", "")
-                    LiveOrbState.updateAssistantPersona(aName, aVoice)
+                    val aGender = if (obj.has("voiceGender")) obj.optString("voiceGender", "") else null
+                    LiveOrbState.updateAssistantPersona(aName, aVoice, aGender)
                     Log.i(TAG, "Synced styles: clock=$clk, vis=$vis, autoVis=$autoVis, name=$aName")
                 }
                 "weather_event" -> {
@@ -993,20 +994,23 @@ class StationAudioService : Service() {
                 }
                 "music_action" -> {
                     val act = obj.optString("action", "")
+                    val svc = obj.optString("service", "")
+                    val seekSc = svc.equals("soundcloud", ignoreCase = true) ||
+                        (!svc.equals("yandex", ignoreCase = true) && soundCloudPlayer.isActiveOwner())
                     if (act == "SEEK_BY") {
                         val seconds = obj.optInt("seconds", 0)
                         if (seconds in -600..600 && seconds != 0) {
-                            if (soundCloudPlayer.isActiveOwner()) soundCloudPlayer.seekBy(seconds * 1000L)
+                            if (seekSc) soundCloudPlayer.seekBy(seconds * 1000L)
                             else musicPlayer.seekBy(seconds * 1000L)
                         }
                     } else if (act == "SEEK_TO") {
                         val seconds = obj.optInt("seconds", -1)
                         if (seconds in 0..36000) {
-                            if (soundCloudPlayer.isActiveOwner()) soundCloudPlayer.seekTo(seconds * 1000L)
+                            if (seekSc) soundCloudPlayer.seekTo(seconds * 1000L)
                             else musicPlayer.seekTo(seconds * 1000L)
                         }
                     } else if (act.isNotEmpty()) {
-                        handleMusicAction(act)
+                        handleMusicAction(act, svc)
                     }
                 }
                 "assistant_event" -> {
@@ -1340,7 +1344,7 @@ class StationAudioService : Service() {
 
     fun dispatchMusicAction(rawAction: String) = handleMusicAction(rawAction)
 
-    private fun handleMusicAction(rawAction: String) {
+    private fun handleMusicAction(rawAction: String, service: String = "") {
         val act = rawAction.trim().uppercase()
         if (act == "PAUSE_ALL") {
             musicPlayer.pause()
@@ -1348,19 +1352,11 @@ class StationAudioService : Service() {
             soundCloudPlayer.pause()
             return
         }
-        if (radioPlayer.isActiveOwner() && act in setOf(
-                "PLAY", "PLAY_PAUSE", "TOGGLE", "RESUME", "PLAY_ONLY", "PAUSE", "STOP",
-                "MOVE_FORWARD", "NEXT", "MOVE_BACKWARD", "PREV", "PREVIOUS", "LIKE"
-            )
-        ) {
+        if (MusicActionRouting.shouldForwardToRadio(act, service, radioPlayer.isActiveOwner())) {
             handleRadioTransport(act)
             return
         }
-        if (soundCloudPlayer.isActiveOwner() && act in setOf(
-                "PLAY", "PLAY_PAUSE", "TOGGLE", "RESUME", "PLAY_ONLY", "PAUSE", "STOP",
-                "MOVE_FORWARD", "NEXT", "MOVE_BACKWARD", "PREV", "PREVIOUS", "LIKE", "DISLIKE"
-            )
-        ) {
+        if (MusicActionRouting.shouldForwardToSoundCloud(act, service, soundCloudPlayer.isActiveOwner())) {
             soundCloudPlayer.handleAction(if (act == "LIKE") "TOGGLE_LIKE" else act)
             return
         }

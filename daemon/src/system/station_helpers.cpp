@@ -376,8 +376,22 @@ void exec_hdmi_cec_action(const std::string& raw_act) {
         snprintf(cmd, sizeof(cmd), "%XF 82 %02X %02X", la, p0, p1);
         write_cec_hex(cmd);
     } else if (act == "standby") {
+        // Send Standby both to TV (0x0) and Broadcast (0xF), plus discrete
+        // User Control "Power Off Function" (0x6C, never power-toggle 0x40),
+        // because many Samsung Anynet+ TVs ignore unicast Standby alone when
+        // the Playback logical address is not Active Source.
         snprintf(cmd, sizeof(cmd), "%X0 36", la);
         write_cec_hex(cmd);
+        usleep(50000);
+        snprintf(cmd, sizeof(cmd), "%XF 36", la);
+        write_cec_hex(cmd);
+        usleep(50000);
+        snprintf(cmd, sizeof(cmd), "%X0 44 6C", la);
+        write_cec_hex(cmd);
+        usleep(40000);
+        snprintf(cmd, sizeof(cmd), "%X0 45", la);
+        write_cec_hex(cmd);
+        usleep(20000);
     } else if (act == "vol_up" || act == "vol_down" || act == "mute") {
         unsigned int key = (act == "vol_up") ? 0x41 : ((act == "vol_down") ? 0x42 : 0x43);
         snprintf(cmd, sizeof(cmd), "%X0 44 %02X", la, key);

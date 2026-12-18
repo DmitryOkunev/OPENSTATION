@@ -384,7 +384,9 @@ HttpClientResponse perform_single(const HttpClientRequest& req) {
     }
 
     std::string conn_err;
-    const std::string& tcp_host = req.connect_host.empty() ? u.host : req.connect_host;
+    const std::string& tcp_host = !req.connect_host_override.empty()
+                                      ? req.connect_host_override
+                                      : (req.connect_host.empty() ? u.host : req.connect_host);
     int fd = connect_tcp(tcp_host, u.port, std::max(1000, rem_ms()), req.abort_req, conn_err);
     if (fd < 0) {
         resp.error = conn_err;
@@ -825,6 +827,7 @@ HttpClientResponse http_perform(const HttpClientRequest& req) {
                         target.port == base.port;
                     if (!same_origin) {
                         cur.connect_host.clear();
+                        cur.connect_host_override.clear();
                         for (auto it = cur.headers.begin(); it != cur.headers.end();) {
                             std::string name = to_lower_ascii(it->first);
                             if (name == "authorization" || name == "proxy-authorization" ||

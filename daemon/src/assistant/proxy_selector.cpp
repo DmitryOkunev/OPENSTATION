@@ -546,6 +546,16 @@ std::vector<std::pair<std::string, int>> probe_ranked_tls_candidates(const std::
 
 } // namespace
 
+std::string cached_proxy_address(const std::string& host) {
+    unsigned char numeric[sizeof(in6_addr)];
+    if (inet_pton(AF_INET, host.c_str(), numeric) == 1 ||
+        inet_pton(AF_INET6, host.c_str(), numeric) == 1) return host;
+    std::lock_guard<std::mutex> lock(cache_mu);
+    if (cache_host == host || (host == "smart-auto" && cache_host == "ai-pool.comss.one"))
+        return cache_address;
+    return {};
+}
+
 void invalidate_proxy_selection(const std::string& host) {
     std::string cached;
     {

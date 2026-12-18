@@ -742,6 +742,53 @@ HttpResponse SoundCloudMusic::voice_command(const Value& args) {
     return post_command(cmd_in);
 }
 
+Value SoundCloudMusic::music_command(const std::string& action, const Value& args, const std::atomic<bool>* abort) {
+    if (shutdown_.load() || (abort && abort->load())) {
+        Value err = Value::make_obj();
+        err["ok"] = Value::make_bool(false);
+        err["code"] = Value::make_str("cancelled");
+        err["error"] = Value::make_str("Команда отменена");
+        err["silent"] = Value::make_bool(false);
+        err["stopSession"] = Value::make_bool(true);
+        return err;
+    }
+    Value input = args;
+    input["action"] = Value::make_str(action);
+    const HttpResponse response = voice_command(input);
+    Value result;
+    if (!json::Parser::parse(std::string(response.body.begin(), response.body.end()), result) || !result.is_obj()) {
+        Value err = Value::make_obj();
+        err["ok"] = Value::make_bool(false);
+        err["code"] = Value::make_str("soundcloud_response_invalid");
+        err["error"] = Value::make_str("Не удалось прочитать ответ SoundCloud");
+        err["silent"] = Value::make_bool(false);
+        err["stopSession"] = Value::make_bool(true);
+        return err;
+    }
+    if (shutdown_.load() || (abort && abort->load())) {
+        Value err = Value::make_obj();
+        err["ok"] = Value::make_bool(false);
+        err["code"] = Value::make_str("cancelled");
+        err["error"] = Value::make_str("Команда отменена");
+        err["silent"] = Value::make_bool(false);
+        err["stopSession"] = Value::make_bool(true);
+        return err;
+    }
+    if (response.status != 200) {
+        Value err = Value::make_obj();
+        err["ok"] = Value::make_bool(false);
+        err["code"] = Value::make_str("soundcloud_error");
+        const auto* msg = result.get("error");
+        err["error"] = Value::make_str((msg && msg->is_str() && !msg->as_str().empty()) ? msg->as_str() : "Ошибка SoundCloud");
+        err["silent"] = Value::make_bool(false);
+        err["stopSession"] = Value::make_bool(true);
+        return err;
+    }
+    result["ok"] = Value::make_bool(true);
+    result["confirmed"] = Value::make_bool(action == "like" || action == "dislike" || action == "seek");
+    return result;
+}
+
 HttpResponse SoundCloudMusic::handle(const HttpRequest& request) {
     if (request.method == "GET" && request.path == "/api/music/soundcloud/status") {
         return get_status();

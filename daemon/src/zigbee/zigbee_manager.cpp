@@ -569,6 +569,16 @@ void ZigbeeManager::worker_loop() {
             }
             emit_zigbee_event("ready");
 
+            {
+                std::lock_guard<std::mutex> lk(state_mu_);
+                for (auto& kv : devices_) {
+                    auto& dev = kv.second;
+                    if (!dev.has_cluster(0x0201)) continue;
+                    const uint8_t ep = dev.endpoints.empty() ? 1 : dev.endpoints.front();
+                    send_zcl_frame(dev, ep, 0x0201, 0x00, 0x00, {0x00, 0x00, 0x12, 0x00, 0x1C, 0x00});
+                }
+            }
+
             // Periodic maintenance loop (DB flush, permit join expiry, offline detection)
             while (running_.load() && session_alive.load() && !cfg_dirty_.load()) {
                 usleep(500000);

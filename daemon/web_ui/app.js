@@ -18,7 +18,7 @@
   let wsWatchdogTimer = null;
   let lastWsMsgAt = 0;
   let saveTimer = null;
-  let configPushInFlight = false;
+  let configPushInFlight = 0;
   const dirtySections = new Set();
   let volTimer = null;
   let volumeSending = false;
@@ -174,7 +174,7 @@
       if (pick.value !== current || !pick.dataset.signature) {
         $("newMemoryNote").value = "";
         $("aliceTextPrompt").value = "";
-        $("astVoice").value = cfg.voiceName || "Aoede";
+        if (cfg.mode !== "openai") $("astVoice").value = cfg.voiceName || "Aoede";
       }
       pick.dataset.signature = signature;
       pick.replaceChildren(...names.map(name => new Option(name,name)));
@@ -499,6 +499,8 @@
     const sentSections = Array.from(activeDirty || []);
     dirtySections.clear();
     const payload = {};
+    let sentAssistantKey = "";
+    let sentAssistantProvider = "";
     if (want("device") && $("devHost")) payload.deviceHostname = $("devHost").value.trim() || "station-max";
 
     if (want("ledRing") && $("ringColor")) {
@@ -573,31 +575,46 @@
     }
 
     if (want("assistant") && $("astEnabled")) {
+      // Backend-dependent keys: the voice/model/key/proxy fields belong to the
+      // active provider only (voiceName for Gemini, openaiVoice for OpenAI, ...).
+      const mode = $("astMode")?.value || "gemini";
+      const pid = providerOf({ mode });
+      const isOpenAi = pid === "openai";
+      const prov = providerEntry(pid);
       const ast = {
         enabled: $("astEnabled").checked,
         name: ($("astName")?.value.trim()) || "Алиса",
         wakePhrase: getWakePhrase(),
-        voiceName: $("astVoice")?.value || "Aoede",
         systemPrompt: $("astPrompt")?.value || "",
         wakeWordEnabled: $("astWakeEn") ? $("astWakeEn").checked : true,
         chimeEnabled: $("astChime") ? $("astChime").checked : true
       };
-      const newGeminiKey = $("astApiKey")?.value.trim() || "";
-      if (newGeminiKey) ast.geminiApiKey = newGeminiKey;
-      if ($("astMode")) ast.mode = $("astMode").value;
+      if ($("astMode")) ast.mode = mode;
       ast.routing = $("astRouting").value;
       ast.pcAddress = $("astPcAddress").value.trim();
       ast.pcModel = $("astPcModel").value.trim();
       ast.listener = $("listenerPick").value || "Общий";
-      ast.geminiModel = ($("astModel")?.value.trim()) || state?.config?.assistant?.geminiModel || "gemini-3.8-live";
-      if ($("astProxyHost")) ast.geminiProxyHost = $("astProxyHost").value.trim();
+      const newKey = $("astApiKey")?.value.trim() || "";
+      if (newKey) { sentAssistantKey = newKey; sentAssistantProvider = pid; }
+      if (isOpenAi) {
+        if (newKey) ast.openaiApiKey = newKey;
+        ast.openaiModel = ($("astModel")?.value.trim()) || $("astOpenAiModel")?.value || prov.defaultModel || "gpt-realtime-2.1-mini";
+        ast.openaiVoice = $("astVoice")?.value || prov.defaultVoice || "marin";
+        if ($("astOpenAiProxyHost") && prov.routeSupported === true) ast.openaiProxyHost = $("astOpenAiProxyHost").value.trim();
+        if ($("astOpenAiTranscription")) ast.openaiTranscription = $("astOpenAiTranscription").checked;
+      } else {
+        ast.voiceName = $("astVoice")?.value || "Aoede";
+        if (newKey) ast.geminiApiKey = newKey;
+        ast.geminiModel = ($("astModel")?.value.trim()) || state?.config?.assistant?.geminiModel || GEMINI_MODEL;
+        if ($("astProxyHost")) ast.geminiProxyHost = $("astProxyHost").value.trim();
+        if ($("astSearch")) ast.googleSearch = $("astSearch").checked;
+      }
       if ($("astFollowUp")) ast.followUpSec = Number.isFinite(parseInt($("astFollowUp").value, 10)) ? parseInt($("astFollowUp").value, 10) : 4;
       if ($("astMaxSess")) ast.maxSessionSec = parseInt($("astMaxSess").value, 10) || 120;
       if ($("astEchoGuard")) ast.echoGuard = $("astEchoGuard").checked;
-      if ($("astFreeBargeIn")) ast.freeBargeIn = $("astFreeBargeIn").checked;
+      if ($("astVoiceBargeIn")) ast.voiceBargeInMode = $("astVoiceBargeIn").value;
       if ($("astQuietWhisper")) ast.quietWhisperReply = $("astQuietWhisper").checked;
       if ($("astSpeakerRecognition")) ast.speakerRecognition = $("astSpeakerRecognition").checked;
-      if ($("astSearch")) ast.googleSearch = $("astSearch").checked;
       if ($("astAgentMode")) ast.agentMode = $("astAgentMode").checked;
       ast.memoryNotes = currentMemoryNotes;
       payload.assistant = ast;
@@ -644,16 +661,21 @@
 
     if (!Object.keys(payload).length) return;
 
-    configPushInFlight = true;
     try {
+      configPushInFlight++;
       const next = await api("/api/config", "POST", payload);
       applyTelemetry(next, false);
+      if (sentAssistantKey && $("astApiKey")?.value.trim() === sentAssistantKey &&
+          providerOf({ mode: uiProviderMode() }) === sentAssistantProvider) {
+        $("astApiKey").value = "";
+        $("astApiKey").placeholder = KEY_SAVED_PLACEHOLDER;
+      }
       if (notify) showToast("Настройки сохранены");
     } catch (e) {
       sentSections.forEach((s) => dirtySections.add(s));
       showToast("Ошибка сохранения: " + e.message, true);
     } finally {
-      configPushInFlight = false;
+      configPushInFlight--;
     }
   }
 
@@ -1114,6 +1136,236 @@
     return "Запасной вход " + (backend.startsWith("alsa") ? "ALSA" : "AAudio") + rate;
   }
 
+  // ===================== Бэкенд ассистента: Gemini Live / ChatGPT (OpenAI) =====================
+  const FALLBACK_PROVIDERS = {
+    gemini: {
+      id: "gemini", label: "Gemini Live",
+      models: ["gemini-3.8-live"], defaultModel: "gemini-3.8-live", defaultVoice: "Aoede",
+      keyLabel: "Gemini API Key", keyPlaceholder: "AIza... или AQ.Ab8...", keySet: false,
+      routeLabel: "Соединение с Gemini", routeSupported: true, routeHint: "", warning: "",
+      voices: [
+        { id: "Aoede", label: "Aoede (женский, мягкий)", gender: "female", default: true },
+        { id: "Kore", label: "Kore (женский, яркий)", gender: "female" },
+        { id: "Leda", label: "Leda (женский, живой)", gender: "female" },
+        { id: "Zephyr", label: "Zephyr (лёгкий)", gender: "female" },
+        { id: "Puck", label: "Puck (мужской, бодрый)", gender: "male" },
+        { id: "Charon", label: "Charon (мужской, глубокий)", gender: "male" },
+        { id: "Fenrir", label: "Fenrir (мужской, энергичный)", gender: "male" },
+        { id: "Orus", label: "Orus (мужской, ровный)", gender: "male" }
+      ]
+    },
+    openai: {
+      id: "openai", label: "ChatGPT (OpenAI Realtime)",
+      models: ["gpt-realtime-2.1-mini", "gpt-realtime-2.1"], defaultModel: "gpt-realtime-2.1-mini", defaultVoice: "marin",
+      keyLabel: "OpenAI API Key", keyPlaceholder: "sk-proj-...", keySet: false,
+      routeLabel: "Соединение с OpenAI (свой SNI-прокси)", routeSupported: false, routeHint: "",
+      warning: "Доступ к OpenAI через VPN формально нарушает его условия — в августе 2026 массово блокировали аккаунты. Продолжайте на свой риск.",
+      voices: [
+        { id: "alloy", label: "Alloy (мужской, нейтральный)", gender: "male" },
+        { id: "ash", label: "Ash (мужской, сбалансированный)", gender: "male" },
+        { id: "ballad", label: "Ballad (мужской, эмоциональный)", gender: "male" },
+        { id: "coral", label: "Coral (женский, яркий)", gender: "female" },
+        { id: "echo", label: "Echo (мужской, спокойный)", gender: "male" },
+        { id: "sage", label: "Sage (женский, мудрый)", gender: "female" },
+        { id: "shimmer", label: "Shimmer (женский, мягкий)", gender: "female" },
+        { id: "verse", label: "Verse (мужской, харизматичный)", gender: "male" },
+        { id: "marin", label: "Marin (женский, плавный)", gender: "female", default: true },
+        { id: "cedar", label: "Cedar (мужской, тёплый)", gender: "male" }
+      ]
+    }
+  };
+  const VOICE_GENDER_PREFERENCE = {
+    gemini: ["Charon", "Fenrir", "Puck", "Orus", "Aoede", "Kore", "Leda", "Zephyr"],
+    openai: ["marin", "cedar", "coral", "sage", "shimmer", "ash", "echo", "verse", "ballad", "alloy"]
+  };
+  const KEY_SAVED_PLACEHOLDER = "Ключ уже сохранён; пустое поле оставляет его без изменений";
+  const GEMINI_MODEL = "gemini-3.8-live";
+  let appliedProvider = "";
+  let voiceListSig = "";
+  let providersSig = "";
+  let wizBannerSig = "";
+  let wizProviderTouched = false;
+
+  function providerOf(cfgAst) {
+    return cfgAst?.mode === "openai" ? "openai" : "gemini";
+  }
+  function providersFromStatus() {
+    const list = state?.assistant?.providers;
+    if (Array.isArray(list)) {
+      const clean = list.filter((p) => p && typeof p.id === "string");
+      if (clean.length) return clean;
+    }
+    return [FALLBACK_PROVIDERS.gemini];
+  }
+  function providerEntry(pid) {
+    const id = pid === "openai" ? "openai" : "gemini";
+    return providersFromStatus().find((p) => p.id === id) || FALLBACK_PROVIDERS[id];
+  }
+  function activeProvider() {
+    return providerEntry(providerOf(state?.config?.assistant));
+  }
+  function uiProviderMode() {
+    const sel = $("astMode");
+    if (sel && sel.value) return sel.value;
+    return state?.config?.assistant?.mode || "gemini";
+  }
+  function voicesForProvider(pid) {
+    const id = pid === "openai" ? "openai" : "gemini";
+    const a = state?.assistant || {};
+    const clean = (list) => (Array.isArray(list) ? list.filter((v) => v && typeof v.id === "string") : []);
+    if (a.provider === id && clean(a.voices).length) return clean(a.voices);
+    const own = clean(providerEntry(id).voices);
+    return own.length ? own : FALLBACK_PROVIDERS[id].voices;
+  }
+  function requiresVoiceKey(pid, cfgAst) {
+    return pid === "openai" || (cfgAst?.routing || "live") === "live";
+  }
+  function providerKeySet(pid, cfgAst) {
+    const c = cfgAst || {};
+    const fromCfg = pid === "openai" ? !!c.openaiApiKeySet : !!(c.geminiApiKeySet || c.geminiApiKey);
+    return providerEntry(pid).keySet === true || fromCfg;
+  }
+  function voiceGender(pid, voiceId) {
+    const v = voicesForProvider(pid).find((x) => x.id === voiceId);
+    if (v && (v.gender === "male" || v.gender === "female")) return v.gender;
+    if (MALE_VOICES.has(voiceId)) return "male";
+    if (FEMALE_VOICES.has(voiceId)) return "female";
+    return "";
+  }
+  function isMaleVoice(voiceId, pid) {
+    return voiceGender(pid || activeProvider().id, voiceId) === "male";
+  }
+  function isFemaleVoice(voiceId, pid) {
+    return voiceGender(pid || activeProvider().id, voiceId) === "female";
+  }
+  function defaultVoiceFor(pid, gender) {
+    const id = pid === "openai" ? "openai" : "gemini";
+    const ofGender = voicesForProvider(id).filter((v) => v.gender === gender);
+    if (!ofGender.length) return gender === "male" ? "Charon" : "Aoede";
+    for (const want of (VOICE_GENDER_PREFERENCE[id] || [])) {
+      if (ofGender.some((v) => v.id === want)) return want;
+    }
+    return (ofGender.find((v) => v.default) || ofGender[0]).id;
+  }
+  function setBlockVisible(el, show) {
+    if (el) el.style.display = show ? "" : "none";
+  }
+  function fillModelSelect(sel, models, current) {
+    if (!sel) return;
+    const list = Array.isArray(models) ? models.filter((m) => typeof m === "string" && m) : [];
+    const cur = (current || "").trim();
+    const opts = list.slice();
+    if (cur && !opts.includes(cur)) opts.unshift(cur);
+    const sig = opts.join("\n");
+    if (sel.dataset.sig !== sig) {
+      sel.innerHTML = "";
+      opts.forEach((m) => {
+        const o = document.createElement("option");
+        o.value = m;
+        o.textContent = list.includes(m) ? m : `${m} (своя)`;
+        sel.appendChild(o);
+      });
+      sel.dataset.sig = sig;
+    }
+    if (cur && sel.value !== cur) sel.value = cur;
+  }
+  function rebuildVoiceSelect(sel, voices, preferred) {
+    if (!sel) return;
+    const prev = sel.value;
+    sel.innerHTML = "";
+    voices.forEach((v) => {
+      const o = document.createElement("option");
+      o.value = v.id;
+      o.textContent = v.label || v.id;
+      sel.appendChild(o);
+    });
+    const ids = voices.map((v) => v.id);
+    const def = (voices.find((v) => v.default) || voices[0] || {}).id || "";
+    sel.value = (preferred && ids.includes(preferred)) ? preferred
+      : (prev && ids.includes(prev)) ? prev : def;
+  }
+  function syncProviderOptions() {
+    const list = providersFromStatus();
+    const sig = list.map((p) => p.id).join(",");
+    if (sig === providersSig) return;
+    providersSig = sig;
+    const allow = list.some((p) => p.id === "openai");
+    ["astMode", "wizProvider"].forEach((id) => {
+      const sel = $(id);
+      const opt = sel ? Array.from(sel.options).find((x) => x.value === "openai") : null;
+      if (!opt) return;
+      const hide = !allow && sel.value !== "openai";
+      opt.hidden = hide;
+      opt.disabled = hide;
+    });
+  }
+  function applyProviderFields(rawMode, opts) {
+    const o = opts || {};
+    const pid = providerOf({ mode: rawMode === undefined ? uiProviderMode() : rawMode });
+    const prov = providerEntry(pid);
+    const isOpenAi = pid === "openai";
+    const cfgAst = state?.config?.assistant || {};
+    const changed = appliedProvider !== pid;
+    if (changed && appliedProvider) {
+      if ($("astApiKey")) $("astApiKey").value = "";
+      if ($("wizApiKey")) $("wizApiKey").value = "";
+    }
+    appliedProvider = pid;
+
+    document.querySelectorAll("#tab-alice [data-provider], #wizStep4 [data-provider]").forEach((el) => {
+      setBlockVisible(el, el.dataset.provider === pid);
+    });
+
+    const keyLabel = prov.keyLabel || (isOpenAi ? "OpenAI API Key" : "Gemini API Key");
+    const keyPlaceholder = providerKeySet(pid, cfgAst) ? KEY_SAVED_PLACEHOLDER
+      : (isOpenAi ? (prov.keyPlaceholder || "sk-proj-...") : "Вставьте Gemini API key");
+    if ($("astApiKeyLabel")) $("astApiKeyLabel").textContent = keyLabel;
+    if ($("astApiKey")) $("astApiKey").placeholder = keyPlaceholder;
+    if ($("wizApiKeyLabel")) $("wizApiKeyLabel").textContent = keyLabel;
+    if ($("wizApiKey")) $("wizApiKey").placeholder = keyPlaceholder;
+
+    const routeOn = isOpenAi && prov.routeSupported === true;
+    setBlockVisible($("astOpenAiProxyRow"), routeOn);
+    if ($("astOpenAiProxyLabel") && prov.routeLabel) $("astOpenAiProxyLabel").textContent = prov.routeLabel;
+    if ($("astOpenAiProxyHint")) $("astOpenAiProxyHint").textContent = prov.routeHint || "";
+
+    const warning = isOpenAi ? (prov.warning || "") : "";
+    ["astOpenAiWarning", "wizOpenAiWarning"].forEach((id) => {
+      const el = $(id);
+      if (!el) return;
+      el.textContent = warning;
+      el.hidden = !warning;
+    });
+    if ($("astModeHint")) $("astModeHint").hidden = !isOpenAi;
+    if ($("wizProviderHint")) $("wizProviderHint").hidden = !isOpenAi;
+
+    if ($("astModelLabel")) {
+      $("astModelLabel").textContent = isOpenAi ? "Модель OpenAI Realtime" : "Модель Gemini Live";
+    }
+    if ($("astModelHint")) {
+      $("astModelHint").textContent = isOpenAi
+        ? "Подставляется из списка ниже; свою модель можно ввести вручную."
+        : "Идентификатор модели Gemini Live; доступность зависит от выбранного API.";
+    }
+    const modelNow = isOpenAi ? (cfgAst.openaiModel || prov.defaultModel || "") : (cfgAst.geminiModel || GEMINI_MODEL);
+    if ($("astModel") && (changed || (o.populate && !saveTimer)) && document.activeElement !== $("astModel")) {
+      $("astModel").value = modelNow;
+    }
+    if (isOpenAi) fillModelSelect($("astOpenAiModel"), prov.models, $("astModel")?.value.trim() || modelNow);
+    if ($("astModel")) $("astModel").readOnly = false;
+
+    const voices = voicesForProvider(pid);
+    const sig = pid + ":" + voices.map((v) => v.id).join(",");
+    if (sig !== voiceListSig) {
+      voiceListSig = sig;
+      const preferred = isOpenAi ? (cfgAst.openaiVoice || prov.defaultVoice) : (cfgAst.voiceName || prov.defaultVoice);
+      rebuildVoiceSelect($("astVoice"), voices, preferred);
+      rebuildVoiceSelect($("wizVoice"), voices, preferred);
+    }
+
+    syncProviderOptions();
+  }
+
   function applyAliceBanner(astState, ast, cfgAst) {
     const cleanName = (cfgAst?.name || "").trim() || "Алиса";
     const ww = ast?.wakeWord || {};
@@ -1172,11 +1424,14 @@
     }
     const ban = $("aliceStatusBanner");
     if (ban) {
+      const pid = providerOf(cfgAst);
+      const prov = providerEntry(pid);
+      const isVoiceMode = !!cfgAst && (cfgAst.mode === "gemini" || cfgAst.mode === "openai");
       if (ast?.lastError) {
         ban.textContent = `Ошибка: ${ast.lastError}`;
         ban.className = "status-banner err";
-      } else if (cfgAst && !cfgAst.geminiApiKeySet && !cfgAst.geminiApiKey && cfgAst.mode === "gemini" && cfgAst.routing === "live") {
-        ban.textContent = "Укажите Gemini API Key справа и нажмите «Применить и сохранить»";
+      } else if (isVoiceMode && requiresVoiceKey(pid, cfgAst) && !providerKeySet(pid, cfgAst)) {
+        ban.textContent = `Укажите ${prov.keyLabel || "API-ключ ассистента"} справа и нажмите «Применить и сохранить»`;
         ban.className = "status-banner warn";
       } else if (ast?.active) {
         ban.textContent = `${cleanName}: ${stRu}`;
@@ -1445,7 +1700,7 @@
       if (d.ota?.state === "error") {
         showToast("Откат OTA: " + (d.ota.error || d.ota.lastError || "ошибка обновления"), true);
       } else {
-        showToast("Прошивка OpenStation Max v" + (d.firmwareVersion || "2.0.5") + " активна!");
+        showToast("Прошивка OpenStation Max v" + (d.firmwareVersion || "2.0.6") + " активна!");
         if (isPostOtaValid(d) && $("wizardModal")?.style.display !== "flex") {
           openWizard(1);
         }
@@ -1556,36 +1811,46 @@
       if ($("devHost")) $("devHost").value = cfg.deviceHostname || "station-max";
 
       if (cfg.assistant) {
-        if ($("astEnabled")) $("astEnabled").checked = !!cfg.assistant.enabled;
+        const cfgAst = cfg.assistant;
+        const pid = providerOf({ mode: uiProviderMode() });
+        const isOpenAi = pid === "openai";
+        const prov = providerEntry(pid);
+        applyProviderFields(undefined, { populate: true });
+        if ($("astEnabled")) $("astEnabled").checked = !!cfgAst.enabled;
         if ($("astName") && document.activeElement !== $("astName")) {
-          $("astName").value = cfg.assistant.name || "Алиса";
+          $("astName").value = cfgAst.name || "Алиса";
         }
-        if ($("astMode")) $("astMode").value = cfg.assistant.mode || "gemini";
-        if ($("astApiKey")) {
-          $("astApiKey").value = "";
-          $("astApiKey").placeholder = cfg.assistant.geminiApiKeySet ? "Ключ уже сохранён; пустое поле оставляет его без изменений" : "Вставьте Gemini API key";
-        }
-        if ($("astModel")) $("astModel").value = cfg.assistant.geminiModel || "gemini-3.8-live";
+        if ($("astMode") && !saveTimer && !configPushInFlight) $("astMode").value = cfgAst.mode || "gemini";
+        if ($("astApiKey")) $("astApiKey").value = "";
         if ($("astProxyHost")) {
           $("astProxyHost").value =
-            cfg.assistant.geminiProxyHost !== undefined ? cfg.assistant.geminiProxyHost : "smart-auto";
+            cfgAst.geminiProxyHost !== undefined ? cfgAst.geminiProxyHost : "smart-auto";
         }
-        if ($("astVoice")) $("astVoice").value = cfg.assistant.voiceName || "Aoede";
-        if ($("astPrompt")) $("astPrompt").value = cfg.assistant.systemPrompt || "";
-        syncPromptPresetButtons(cfg.assistant.systemPrompt || "");
-        if ($("astWakeEn")) $("astWakeEn").checked = cfg.assistant.wakeWordEnabled !== false;
-        syncWakePhraseUI(cfg.assistant.wakePhrase || "alisa");
-        if ($("astChime")) $("astChime").checked = cfg.assistant.chimeEnabled !== false;
-        if ($("astSearch")) $("astSearch").checked = cfg.assistant.googleSearch === true;
-        if ($("astEchoGuard")) $("astEchoGuard").checked = cfg.assistant.echoGuard !== false;
-        if ($("astFreeBargeIn")) $("astFreeBargeIn").checked = cfg.assistant.freeBargeIn === true;
-        if ($("astQuietWhisper")) $("astQuietWhisper").checked = cfg.assistant.quietWhisperReply === true;
-        if ($("astSpeakerRecognition")) $("astSpeakerRecognition").checked = cfg.assistant.speakerRecognition !== false;
-        if ($("astAgentMode")) $("astAgentMode").checked = cfg.assistant.agentMode !== false;
-        if ($("astFollowUp")) $("astFollowUp").value = cfg.assistant.followUpSec ?? 4;
-        if ($("astMaxSess")) $("astMaxSess").value = cfg.assistant.maxSessionSec ?? 120;
-        if (Array.isArray(cfg.assistant.memoryNotes)) {
-          currentMemoryNotes = cfg.assistant.memoryNotes.slice();
+        if ($("astOpenAiProxyHost")) $("astOpenAiProxyHost").value = cfgAst.openaiProxyHost || "";
+        if ($("astOpenAiTranscription")) $("astOpenAiTranscription").checked = cfgAst.openaiTranscription !== false;
+        if ($("astVoice")) {
+          $("astVoice").value = isOpenAi ? (cfgAst.openaiVoice || prov.defaultVoice || "marin") : (cfgAst.voiceName || "Aoede");
+        }
+        if ($("astPrompt")) $("astPrompt").value = cfgAst.systemPrompt || "";
+        syncPromptPresetButtons(cfgAst.systemPrompt || "");
+        if ($("astWakeEn")) $("astWakeEn").checked = cfgAst.wakeWordEnabled !== false;
+        syncWakePhraseUI(cfgAst.wakePhrase || "alisa");
+        if ($("astChime")) $("astChime").checked = cfgAst.chimeEnabled !== false;
+        if ($("astSearch")) $("astSearch").checked = cfgAst.googleSearch === true;
+        if ($("astEchoGuard")) $("astEchoGuard").checked = cfgAst.echoGuard !== false;
+        if ($("astVoiceBargeIn")) {
+          const mode = cfgAst.voiceBargeInMode;
+          $("astVoiceBargeIn").value = ["full", "commands", "off"].includes(mode)
+            ? mode : (cfgAst.voiceBargeIn === false ? "off" : "commands");
+          updateVoiceBargeInHint();
+        }
+        if ($("astQuietWhisper")) $("astQuietWhisper").checked = cfgAst.quietWhisperReply === true;
+        if ($("astSpeakerRecognition")) $("astSpeakerRecognition").checked = cfgAst.speakerRecognition !== false;
+        if ($("astAgentMode")) $("astAgentMode").checked = cfgAst.agentMode !== false;
+        if ($("astFollowUp")) $("astFollowUp").value = cfgAst.followUpSec ?? 4;
+        if ($("astMaxSess")) $("astMaxSess").value = cfgAst.maxSessionSec ?? 120;
+        if (Array.isArray(cfgAst.memoryNotes)) {
+          currentMemoryNotes = cfgAst.memoryNotes.slice();
           renderMemoryNotes();
         }
       }
@@ -2103,11 +2368,52 @@
     "remoteLeftLong", "remoteRightLong", "remoteBackLong", "remotePlayDouble",
     "rotaryInvert", "rotaryStep", "locCity",
     "wyoEn", "wyoAlways", "astEnabled", "astMode", "astRouting", "astPcAddress", "astPcModel", "astVoice", "astModel",
-    "astPrompt", "astWakeEn", "astChime", "astSearch", "astEchoGuard", "astFreeBargeIn", "astQuietWhisper", "astSpeakerRecognition",
+    "astOpenAiModel", "astOpenAiTranscription", "astOpenAiProxyHost",
+    "astPrompt", "astWakeEn", "astChime", "astSearch", "astEchoGuard", "astQuietWhisper", "astSpeakerRecognition",
     "astFollowUp", "astMaxSess", "otaAutoCheck", "otaSyncBootanim", "otaRepo", "otaBranch"
   ].forEach((id) => {
     if ($(id)) $(id).addEventListener("change", () => scheduleConfigPush(sectionForControlId(id)));
   });
+
+  function updateVoiceBargeInHint() {
+    const hints = {
+      full: "Прерывание при обнаружении речи. Риск остановки из-за эха. Команды: «стоп», «замолчи», «хватит».",
+      commands: "Команды остановки: «стоп», «замолчи», «хватит». Перебивание словом «Алиса» пока ненадёжно.",
+      off: "Голосовые прерывания отключены, включая команды остановки и обращение по имени во время ответа."
+    };
+    if ($("astVoiceBargeInHint")) {
+      $("astVoiceBargeInHint").textContent = hints[$("astVoiceBargeIn")?.value] || hints.commands;
+    }
+  }
+  if ($("astVoiceBargeIn")) {
+    $("astVoiceBargeIn").addEventListener("change", () => {
+      updateVoiceBargeInHint();
+      scheduleConfigPush("assistant");
+    });
+    updateVoiceBargeInHint();
+  }
+
+  if ($("astMode")) {
+    $("astMode").addEventListener("change", () => {
+      const mode = uiProviderMode();
+      const pid = providerOf({ mode });
+      if ($("wizProvider") && $("wizProvider").value !== pid) $("wizProvider").value = pid;
+      wizBannerSig = "";
+      applyProviderFields(mode);
+      if (state) syncWizardTelemetry(state, false);
+    });
+  }
+  if ($("astOpenAiModel")) {
+    $("astOpenAiModel").addEventListener("change", () => {
+      if ($("astModel") && $("astOpenAiModel").value) $("astModel").value = $("astOpenAiModel").value;
+    });
+  }
+  if ($("astModel")) {
+    $("astModel").addEventListener("change", () => {
+      if (providerOf({ mode: uiProviderMode() }) !== "openai") return;
+      fillModelSelect($("astOpenAiModel"), providerEntry("openai").models, $("astModel").value.trim());
+    });
+  }
 
   init10BandEq();
   initAliceMemoryAndLocation();
@@ -2953,6 +3259,54 @@
     }, 3500);
   }
 
+  function renderSearchSources(result) {
+    const box = $("searchSources");
+    if (!box || !result?.ok) return;
+    box.replaceChildren();
+    box.hidden = false;
+    const title = document.createElement("strong");
+    title.textContent = "Источники поиска · " + (result.engine === "google_search" ? "Google" : "OpenAI");
+    box.appendChild(title);
+    const answer = document.createElement("p");
+    const text = result.answer || "";
+    const links = /\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g;
+    let start = 0;
+    for (const match of text.matchAll(links)) {
+      answer.appendChild(document.createTextNode(text.slice(start, match.index)));
+      const link = document.createElement("a");
+      link.textContent = match[1];
+      link.href = match[2];
+      link.target = "_blank";
+      link.rel = "noopener noreferrer";
+      answer.appendChild(link);
+      start = match.index + match[0].length;
+    }
+    answer.appendChild(document.createTextNode(text.slice(start)));
+    box.appendChild(answer);
+    for (const source of result.results || []) {
+      try {
+        const url = new URL(source.url);
+        if (!["https:", "http:"].includes(url.protocol)) continue;
+        const row = document.createElement("div");
+        const link = document.createElement("a");
+        link.href = url.href;
+        link.textContent = source.title || url.hostname;
+        link.target = "_blank";
+        link.rel = "noopener noreferrer";
+        row.appendChild(link);
+        box.appendChild(row);
+      } catch {}
+    }
+    if (result.engine === "google_search" && result.searchSuggestionsHtml) {
+      const suggestions = document.createElement("iframe");
+      suggestions.title = "Предложения Google Search";
+      suggestions.setAttribute("sandbox", "allow-popups allow-popups-to-escape-sandbox");
+      suggestions.srcdoc = result.searchSuggestionsHtml;
+      suggestions.style.cssText = "width:100%;height:160px;border:0";
+      box.appendChild(suggestions);
+    }
+  }
+
   function connectWs() {
     clearTimeout(wsReconnectTimer);
     wsReconnectTimer = null;
@@ -2974,6 +3328,7 @@
     ws.onopen = () => {
       lastWsMsgAt = Date.now();
       stopHttpFallbackPoll();
+      api("/api/assistant/search_sources").then(renderSearchSources).catch(() => {});
     };
     ws.onerror = () => {
       try { ws?.close(); } catch {}
@@ -3010,11 +3365,13 @@
             applyOtaState(msg.data, state?.firmwareVersion);
             if (msg.data?.state === "up_to_date" && msg.data?.progressPct === 100 && !msg.data?.updateAvailable && otaPendingRestart) {
               otaPendingRestart = false;
-              showToast("Прошивка обновлена до v" + (msg.data.installedVersion || "2.0.5"));
+              showToast("Прошивка обновлена до v" + (msg.data.installedVersion || "2.0.6"));
               if (isPostOtaValid(state) && $("wizardModal")?.style.display !== "flex") {
                 openWizard(1);
               }
             }
+          } else if (msg.type === "search_sources") {
+            renderSearchSources(msg);
           } else if (msg.type === "assistant_event") {
             const fakeAst = Object.assign({}, state?.assistant || {}, {
               state: msg.state || "idle",
@@ -3040,40 +3397,55 @@
     };
   }
 
-  async function runGeminiLiveTest(keyVal, modelVal, proxyVal, targetEl) {
-    if (targetEl) {
-      setSpriteText(targetEl, "hourglass", "Проверка связи с Gemini Live...");
-      if (targetEl.classList.contains("status-banner")) targetEl.className = "status-banner warn";
-    }
-    try {
-      const r = await api("/api/assistant/test", "POST", {
-        geminiApiKey: keyVal || "",
-        geminiModel: modelVal || "gemini-3.8-live",
-        geminiProxyHost: proxyVal ?? "smart-auto"
-      });
-      if (r.ok) {
-        const msg = `Связь работает (${r.latencyMs} мс)`;
-        if (targetEl) {
-          setSpriteText(targetEl, "check", msg);
-          if (targetEl.classList.contains("status-banner")) targetEl.className = "status-banner ok";
-        }
-        showToast(msg, false, "check");
+  function buildAssistantTestBody(pid, source) {
+    const isOpenAi = pid === "openai";
+    const key = $(source === "wiz" ? "wizApiKey" : "astApiKey")?.value.trim() || "";
+    const body = {};
+    if (isOpenAi) {
+      if (key) body.openaiApiKey = key;
+      if (source === "wiz") {
+        if (state?.config?.assistant?.openaiModel) body.openaiModel = state.config.assistant.openaiModel;
       } else {
-        const err = `Ошибка связи${r.code ? " (" + r.code + ")" : ""}: ${r.error || "нет ответа"}`;
-        if (targetEl) {
-          setSpriteText(targetEl, "cross", err);
-          if (targetEl.classList.contains("status-banner")) targetEl.className = "status-banner err";
-        }
-        showToast(err, true, "cross");
+        body.openaiModel = $("astModel")?.value.trim() || $("astOpenAiModel")?.value || "";
+      }
+      if (providerEntry(pid).routeSupported === true && source !== "wiz") {
+        const proxy = $("astOpenAiProxyHost")?.value.trim() || "";
+        if (proxy) body.openaiProxyHost = proxy;
+      }
+    } else {
+      if (key) body.geminiApiKey = key;
+      body.geminiModel = (source === "wiz" ? state?.config?.assistant?.geminiModel : $("astModel")?.value.trim()) || state?.config?.assistant?.geminiModel || GEMINI_MODEL;
+      const proxyEl = source === "wiz" ? $("wizProxyHost") : $("astProxyHost");
+      body.geminiProxyHost = proxyEl ? proxyEl.value.trim() : "smart-auto";
+    }
+    return body;
+  }
+
+  async function runAssistantTest(provider, body, targetEl) {
+    const pid = provider === "openai" ? "openai" : "gemini";
+    const label = providerEntry(pid).label || (pid === "openai" ? "OpenAI Realtime" : "Gemini Live");
+    const isBanner = !!(targetEl && targetEl.classList.contains("status-banner"));
+    if (targetEl) {
+      setSpriteText(targetEl, "hourglass", `Проверка связи (${label})...`);
+      if (isBanner) targetEl.className = "status-banner warn";
+    }
+    const show = (text, cls, failed) => {
+      if (targetEl) {
+        setSpriteText(targetEl, failed ? "cross" : "check", text);
+        if (isBanner) targetEl.className = "status-banner " + cls;
+      }
+      if (isBanner) showToast(text, failed, failed ? "cross" : "check");
+    };
+    try {
+      const r = await api("/api/assistant/test", "POST", Object.assign({ provider: pid }, body || {}));
+      if (r.ok) {
+        show(`Связь работает (${r.latencyMs} мс)`, "ok", false);
+      } else {
+        show(`Ошибка${r.code ? " (" + r.code + ")" : ""}: ${r.error || "нет ответа"}`, "err", true);
       }
       return r;
     } catch (e) {
-      const msg = "Ошибка проверки: " + e.message;
-      if (targetEl) {
-        targetEl.textContent = msg;
-        if (targetEl.classList.contains("status-banner")) targetEl.className = "status-banner err";
-      }
-      showToast(msg, true);
+      show("Ошибка проверки: " + e.message, "err", true);
       return null;
     }
   }
@@ -3491,7 +3863,7 @@
     const ast = d.assistant || {};
     const ww = ast.wakeWord || {};
     const m = d.music || {};
-    const fw = d.firmwareVersion || "2.0.5";
+    const fw = d.firmwareVersion || "2.0.6";
 
     if ($("wizFwBadge")) {
       $("wizFwBadge").textContent = `v${fw}`;
@@ -3514,6 +3886,14 @@
     if ($("wizDiagHw")) {
       $("wizDiagHw").textContent = hw.fb5Present ? "Активен" : "Отключён";
     }
+    if (cfg.assistant && !saveTimer && !configPushInFlight) {
+      const storedPid = providerOf(cfg.assistant);
+      if ($("astMode") && $("astMode").value !== (cfg.assistant.mode || "gemini")) {
+        $("astMode").value = cfg.assistant.mode || "gemini";
+      }
+      if ($("wizProvider") && $("wizProvider").value !== storedPid) $("wizProvider").value = storedPid;
+    }
+    applyProviderFields(uiProviderMode(), {});
     const cleanAstName = (cfg.assistant?.name || "").trim() || "Алиса";
     const isAlisaWizard = cleanAstName.toLowerCase() === "алиса" || cleanAstName.toLowerCase() === "alisa";
     const wizAvail = Array.isArray(ww.availablePhrases) ? ww.availablePhrases : null;
@@ -3646,12 +4026,31 @@
       $("wizLedStudioTitle").textContent = bri !== undefined ? `24 RGB LED Кольцо · Яркость ${Math.round((bri / 255) * 100)}%` : "24 RGB LED Кольцо";
     }
 
+    if ($("wizGeminiBanner")) {
+      const wPid = providerOf({ mode: $("wizProvider")?.value || cfg.assistant?.mode });
+      const wProv = providerEntry(wPid);
+      const wKeySet = providerKeySet(wPid, cfg.assistant);
+      const keyRequired = requiresVoiceKey(wPid, cfg.assistant);
+      const wSig = [wPid, wKeySet, keyRequired, wProv.keyLabel || ""].join(":");
+      if (wSig !== wizBannerSig) {
+        wizBannerSig = wSig;
+        $("wizGeminiBanner").className = "status-banner" + (wKeySet ? " ok" : "");
+        $("wizGeminiBanner").textContent = wKeySet
+          ? `✓ ${wProv.keyLabel || "Ключ"} сохранён. Нажмите «Сохранить и проверить связь», чтобы проверить подключение.`
+          : !keyRequired ? "Для местных команд ключ Gemini не нужен. Режим обработки запросов выбирается в настройках ассистента."
+          : `Укажите ${wProv.keyLabel || "API-ключ ассистента"}${wPid === "gemini" ? " (бесплатно на aistudio.google.com/apikey)" : ""} и нажмите «Сохранить и проверить связь».`;
+      }
+    }
+
     if ($("wizChecklist")) {
-      const hasKey = !!(cfg.assistant?.geminiApiKeySet || cfg.assistant?.geminiApiKey);
+      const cPid = providerOf(cfg.assistant);
+      const cProv = providerEntry(cPid);
+      const cKeySet = providerKeySet(cPid, cfg.assistant);
       const checks = [
         { ok: true, txt: "Станция в сети и готова" },
-        cfg.assistant?.routing !== "live" && !hasKey ?
-          {ok: true, txt:"Ключ Gemini необязателен для местных команд"} : { ok: hasKey, txt: hasKey ? `Ключ (${cleanAstName} / Gemini) задан` : `Ключ ассистента не задан (Шаг 2)` },
+        !cKeySet && !requiresVoiceKey(cPid, cfg.assistant)
+          ? { ok: true, txt: "Для местных команд ключ Gemini не нужен" }
+          : { ok: cKeySet, txt: cKeySet ? `Ключ (${cleanAstName} / ${cProv.label || "Gemini"}) задан` : `${cProv.keyLabel || "Ключ ассистента"} не задан (Шаг 4)` },
         { ok: !!ww.ready, txt: ww.ready ? `Отклик на фразу «${cleanAstName}» активен` : "Отклик на фразу выключен" },
         { ok: agentOn, txt: agentOn ? "Агент ADB активен по стоку" : "Агент ADB выключен (опц.)" },
         { ok: !!m.hasAuth, txt: m.hasAuth ? `Яндекс Музыка: @${m.userLogin || "OK"}` : "Яндекс Музыка: без входа (опц.)" }
@@ -3667,18 +4066,19 @@
 
     if ((populateFields || !wizPopulatedOnce) && cfg.assistant) {
       wizPopulatedOnce = true;
-      if ($("wizName") && document.activeElement !== $("wizName")) $("wizName").value = cfg.assistant.name || "Алиса";
-      if ($("wizApiKey")) {
-        $("wizApiKey").value = "";
-        $("wizApiKey").placeholder = cfg.assistant.geminiApiKeySet
-          ? "Ключ уже сохранён; пустое поле оставляет его без изменений"
-          : "AIza... или AQ.Ab8...";
-      }
+      const wCfg = cfg.assistant;
+      const wPid = providerOf(wCfg);
+      const wProv = providerEntry(wPid);
+      if ($("wizName") && document.activeElement !== $("wizName")) $("wizName").value = wCfg.name || "Алиса";
+      if ($("wizProvider") && !saveTimer && !configPushInFlight) $("wizProvider").value = wPid;
+      if ($("wizApiKey")) $("wizApiKey").value = "";
       if ($("wizProxyHost") && document.activeElement !== $("wizProxyHost")) {
-      $("wizProxyHost").value = cfg.assistant.geminiProxyHost !== undefined ? cfg.assistant.geminiProxyHost : "smart-auto";
+        $("wizProxyHost").value = wCfg.geminiProxyHost !== undefined ? wCfg.geminiProxyHost : "smart-auto";
       }
-      if ($("wizVoice") && document.activeElement !== $("wizVoice")) $("wizVoice").value = cfg.assistant.voiceName || "Aoede";
-      if ($("wizWakeEn")) $("wizWakeEn").checked = cfg.assistant.wakeWordEnabled !== false;
+      if ($("wizVoice") && document.activeElement !== $("wizVoice")) {
+        $("wizVoice").value = wPid === "openai" ? (wCfg.openaiVoice || wProv.defaultVoice || "marin") : (wCfg.voiceName || "Aoede");
+      }
+      if ($("wizWakeEn")) $("wizWakeEn").checked = wCfg.wakeWordEnabled !== false;
       if ($("wizAudioRoute") && document.activeElement !== $("wizAudioRoute")) {
         $("wizAudioRoute").value = cfg.audio?.outputRoute || "auto";
         if (!$("wizAudioRoute").value) $("wizAudioRoute").value = "auto";
@@ -3715,6 +4115,7 @@
 
   async function pushPartialConfig(patch, toastMsg = "") {
     try {
+      configPushInFlight++;
       const next = await api("/api/config", "POST", patch);
       applyTelemetry(next, true);
       if (toastMsg) showToast(toastMsg);
@@ -3722,6 +4123,8 @@
     } catch (e) {
       showToast("Ошибка применения настроек: " + e.message, true);
       return null;
+    } finally {
+      configPushInFlight--;
     }
   }
 
@@ -3740,7 +4143,8 @@
 
   if ($("btnTestAlice")) {
     $("btnTestAlice").addEventListener("click", () => {
-      runGeminiLiveTest($("astApiKey")?.value.trim(), "gemini-3.8-live", $("astProxyHost")?.value.trim(), $("aliceTestResult"));
+      const pid = providerOf({ mode: uiProviderMode() });
+      runAssistantTest(pid, buildAssistantTestBody(pid, "ast"), $("aliceTestResult"));
     });
   }
   if ($("btnOpenWizard")) $("btnOpenWizard").addEventListener("click", () => openWizard(1));
@@ -3859,17 +4263,26 @@
 
   function buildWizAssistantPatch() {
     const key = $("wizApiKey")?.value.trim() || "";
+    const stored = state?.config?.assistant || null;
+    const storedMode = stored?.mode;
+    const voiceModeStored = storedMode === "openai" || storedMode === "gemini";
+    const mode = $("wizProvider")?.value || ((storedMode === "openai") ? "openai" : "gemini");
     const astPatch = {
-      enabled: true,
-      mode: "gemini",
       name: ($("wizName")?.value.trim()) || "Алиса",
       wakePhrase: getWakePhrase(),
-      geminiProxyHost: $("wizProxyHost")?.value.trim() ?? "smart-auto",
-      voiceName: $("wizVoice")?.value || "Aoede",
       wakeWordEnabled: $("wizWakeEn") ? $("wizWakeEn").checked : true,
       agentMode: $("wizAgentStep2") ? $("wizAgentStep2").checked : ($("wizAgentStep1") ? $("wizAgentStep1").checked : true)
     };
-    if (key) astPatch.geminiApiKey = key;
+    if (!stored || voiceModeStored || wizProviderTouched) astPatch.mode = mode;
+    if (!stored || wizProviderTouched) astPatch.enabled = true;
+    if (mode === "openai") {
+      astPatch.openaiVoice = $("wizVoice")?.value || "marin";
+      if (key) astPatch.openaiApiKey = key;
+    } else {
+      astPatch.geminiProxyHost = $("wizProxyHost")?.value.trim() ?? "smart-auto";
+      astPatch.voiceName = $("wizVoice")?.value || "Aoede";
+      if (key) astPatch.geminiApiKey = key;
+    }
     return astPatch;
   }
 
@@ -3886,11 +4299,26 @@
     $("astPrompt").addEventListener("input", () => syncPromptPresetButtons($("astPrompt").value));
   }
 
+  if ($("wizProvider")) {
+    $("wizProvider").addEventListener("change", () => {
+      const pid = providerOf({ mode: $("wizProvider").value });
+      if ($("astMode") && $("astMode").value !== pid && Array.from($("astMode").options).some((o) => o.value === pid)) {
+        $("astMode").value = pid;
+      }
+      wizBannerSig = "";
+      wizProviderTouched = true;
+      applyProviderFields(pid);
+      pushPartialConfig({ assistant: { mode: pid, enabled: true } },
+        pid === "openai" ? "Бэкенд ассистента: ChatGPT (OpenAI Realtime)" : "Встроенный ассистент");
+      if (state) syncWizardTelemetry(state, false);
+    });
+  }
   if ($("btnWizTestGemini")) {
     $("btnWizTestGemini").addEventListener("click", async () => {
       const astPatch = buildWizAssistantPatch();
+      const pid = providerOf({ mode: astPatch.mode });
       await pushPartialConfig({ assistant: astPatch });
-      await runGeminiLiveTest(astPatch.geminiApiKey || "", "gemini-3.8-live", astPatch.geminiProxyHost, $("wizGeminiBanner"));
+      await runAssistantTest(pid, buildAssistantTestBody(pid, "wiz"), $("wizGeminiBanner"));
     });
   }
   if ($("btnWizTestSay")) $("btnWizTestSay").addEventListener("click", triggerAlice);
@@ -4106,7 +4534,7 @@
     });
   }
   async function triggerOtaInstall(force) {
-    const ver = state?.ota?.latestVersion || state?.firmwareVersion || "2.0.5";
+    const ver = state?.ota?.latestVersion || state?.firmwareVersion || "2.0.6";
     const msg = force
       ? `Скачать и переустановить OpenStation Max v${ver}? Все ваши ключи и настройки сохранятся.`
       : `Установить обновление OpenStation Max v${ver}? Все ваши ключи и настройки сохранятся.`;
@@ -4184,20 +4612,18 @@
     if ($("astName")) $("astName").value = clean;
     if ($("wizName")) $("wizName").value = clean;
 
+    const pid = providerOf({ mode: uiProviderMode() });
     const voiceEl = $("astVoice") || $("wizVoice");
-    let voice = voiceEl ? voiceEl.value : "Aoede";
-    if (wantGender === "male" && !MALE_VOICES.has(voice)) voice = "Charon";
-    if (wantGender === "female" && !FEMALE_VOICES.has(voice)) voice = "Aoede";
+    let voice = voiceEl ? voiceEl.value : "";
+    const genderOk = wantGender === "male" ? isMaleVoice(voice, pid) : isFemaleVoice(voice, pid);
+    if (!genderOk) voice = defaultVoiceFor(pid, wantGender);
     if ($("astVoice")) $("astVoice").value = voice;
     if ($("wizVoice")) $("wizVoice").value = voice;
 
     syncAssistantNameLabels(clean);
-    await pushPartialConfig({
-      assistant: {
-        name: clean,
-        voiceName: voice
-      }
-    }, `Ассистент переименован: «${clean}»`);
+    const patch = { name: clean };
+    if (pid === "openai") patch.openaiVoice = voice; else patch.voiceName = voice;
+    await pushPartialConfig({ assistant: patch }, `Ассистент переименован: «${clean}»`);
   }
   if ($("btnApplyAstName")) {
     $("btnApplyAstName").addEventListener("click", () => applyAssistantNameChoice($("astName")?.value, ""));
@@ -5205,6 +5631,7 @@
 
   let currentMusicProvider = "yandex";
   let providerChoice = 0;
+  let musicServices = [];
   let providerWrites = Promise.resolve();
   const musicDeepLink = new URLSearchParams(location.search).get("music");
   const spotifyDeepLink = musicDeepLink === "spotify";
@@ -5587,16 +6014,15 @@
   }
 
   function renderMusicProvider(provider) {
-    currentMusicProvider = provider === "spotify"
-      ? "spotify"
-      : (provider === "soundcloud" ? "soundcloud" : (provider === "radio" ? "radio" : "yandex"));
+    currentMusicProvider = provider || "yandex";
     const spotify = currentMusicProvider === "spotify";
     const soundcloud = currentMusicProvider === "soundcloud";
     const radio = currentMusicProvider === "radio";
-    $("tab-music").classList.toggle("spotify-selected", spotify);
+    $("tab-music").classList.toggle("spotify-selected", spotify || (currentMusicProvider !== "yandex" && !soundcloud && !radio));
     $("tab-music").classList.toggle("soundcloud-selected", soundcloud);
     $("tab-music").classList.toggle("radio-selected", radio);
-    $("musicYandexLogin").hidden = spotify || soundcloud || radio;
+    $("musicYandexLogin").hidden = currentMusicProvider !== "yandex";
+    renderPluginMusic();
     const frame = $("musicSpotify");
     frame.hidden = !spotify;
     if (spotify && !frame.hasAttribute("src")) frame.src = "/spotify.html";
@@ -5630,7 +6056,15 @@
     try {
       await providerWrites;
       const data = await api("/api/music/provider");
-      if (choice === providerChoice) renderMusicProvider(data.provider);
+      if (choice === providerChoice) {
+        musicServices = data.services || [];
+        const group = $("musicProvider"); group.replaceChildren();
+        for (const service of musicServices) {
+          const btn = document.createElement("button"); btn.type = "button"; btn.className = "seg";
+          btn.dataset.provider = service.id; btn.textContent = service.name; group.append(btn);
+        }
+        renderMusicProvider(data.provider);
+      }
     } catch (_) {}
   }
 
@@ -5643,10 +6077,49 @@
     providerWrites = providerWrites.then(async () => {
       try { await api("/api/music/provider", "POST", { provider }); }
       catch (error) {
-        if (choice === providerChoice) showToast(error.message, true);
+        if (choice === providerChoice) {
+          showToast(error.message, true);
+          try { const saved = await api("/api/music/provider"); renderMusicProvider(saved.provider); } catch (_) {}
+        }
       }
     });
   });
+  function renderPluginMusic() {
+    const panel = $("musicPlugin"); if (!panel) return;
+    panel.hidden = ["yandex", "spotify", "soundcloud", "radio"].includes(currentMusicProvider);
+    if (panel.hidden) return;
+    panel.replaceChildren();
+    const service = musicServices.find(s => s.id === currentMusicProvider);
+    const title = document.createElement("h3"); title.textContent = service?.name || "Выбранный сервис недоступен"; panel.append(title);
+    const hint = document.createElement("p"); hint.className = "hint";
+    hint.textContent = "Выбран для новых запусков. Голосовые команды «пауза» и «дальше» управляют текущим проигрывателем."; panel.append(hint);
+    if (!service) return;
+    const status = document.createElement("p"); status.setAttribute("aria-live", "polite"); panel.append(status);
+    const buttons = document.createElement("div"); buttons.className = "btn-row"; panel.append(buttons);
+    async function command(action, extra = {}) {
+      buttons.querySelectorAll("button").forEach(b => b.disabled = true);
+      try { await api("/api/music/control", "POST", {service: service.id, action, ...extra}); await refresh(); }
+      catch(e) { showToast(e.message, true); }
+      finally { buttons.querySelectorAll("button").forEach(b => b.disabled = false); }
+    }
+    for (const [action,label] of [["play_my_wave","Включить музыку"],["prev","Назад"],["play","Продолжить"],["pause","Пауза"],["next","Дальше"],["stop","Стоп"]]) {
+      if (!service.actions.includes(action)) continue;
+      const b = document.createElement("button"); b.type="button"; b.className="btn btn-sm"; b.textContent=label;
+      b.addEventListener("click", () => command(action)); buttons.append(b);
+    }
+    if(service.actions.includes("play_query")) {
+      const form=document.createElement("form"), input=document.createElement("input"), b=document.createElement("button");
+      form.className="input-send-row"; input.placeholder="Название песни"; input.setAttribute("aria-label","Найти песню"); b.textContent="Включить"; b.className="btn btn-sm";
+      form.append(input,b); panel.append(form); form.addEventListener("submit", async e=>{e.preventDefault();if(input.value.trim()){b.disabled=true;await command("play_query",{query:input.value.trim()});b.disabled=false;}});
+    }
+    async function refresh() {
+      try { const data=await api("/api/music/services"), state=data.services.find(s=>s.id===service.id)?.status;
+        if (!panel.contains(status)) return;
+        status.textContent=state?.ok ? ({playing:"Играет",paused:"На паузе",idle:"Остановлено"}[state.state] || "") + (state.title ? ": " + state.title : "") : "Не удалось получить состояние сервиса";
+      } catch (_) { status.textContent="Сервис недоступен"; }
+    }
+    refresh();
+  }
   $("musicSpotify").addEventListener("load", setSpotifyFrameVisibility);
   if ($("musicSoundCloud")) $("musicSoundCloud").addEventListener("load", setSpotifyFrameVisibility);
   window.addEventListener("message", (event) => {

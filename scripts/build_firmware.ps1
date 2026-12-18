@@ -6,8 +6,8 @@
 #>
 [CmdletBinding()]
 param(
-    [string]$Version = "2.0.5",
-    [string]$Changelog = "OpenStation Max v2.0.5 — зрение экрана для Алисы (Gemini Live), отказ от оффлайн-ASR, усиленные микрофоны PDM/VQE, орбитальная анимация загрузки на экранчике и ТВ, автопоиск Zigbee, синхронизация времени SNTP+HTTP, вход в Яндекс Музыку по QR (Device Code), полноценный SoundCloud (плеер/ТВ/веб/голос), Happ TV и новые приложения в Маркете, умный DNS/DoT/DoH с автовыбором для Gemini.",
+    [string]$Version = "2.0.6",
+    [string]$Changelog = "OpenStation Max v2.0.6 — исправление дублирования look_at_screen в Gemini Live (close 1007), выключение ТВ Samsung по кнопке питания (HDMI-CEC Standby/PowerOff до KEY_SLEEP + код клавиши 152), OpenAI Realtime (ChatGPT) и настройка перебивания, единый MusicRouter с плагинами (Music Assistant) и SoundCloud, HDMI-звук +10 дБ / CEC-громкость / «Авто» и «Вместе» (PR #28), опрос состояния термостатов Zigbee при старте (PR #25).",
     [switch]$Clean,
     [switch]$RebuildIme
 )

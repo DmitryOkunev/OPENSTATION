@@ -24,7 +24,7 @@ inline bool is_remote_assistant_key(const std::string& name, int code) {
 }
 
 inline bool is_remote_power_key(int code) {
-    return code == KEY_POWER || code == KEY_POWER2 || code == KEY_SLEEP || code == KEY_SUSPEND;
+    return code == KEY_POWER || code == KEY_POWER2 || code == KEY_SLEEP || code == KEY_SUSPEND || code == 152;
 }
 
 enum class RemoteAssistantGesture { None, Short, Long };

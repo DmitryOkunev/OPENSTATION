@@ -10,6 +10,9 @@ class TlsWsClient;
 // cached briefly; an empty result means no candidate passed the TLS probe.
 std::string select_fast_proxy(const std::string& proxy_host, const std::string& ca_path,
                               bool force_refresh = false, const std::string& exclude = "");
+// Reuse the route already selected for the active Gemini session, without a new
+// DNS/TLS probe that could delay cancellation. Empty if no route is known.
+std::string cached_proxy_address(const std::string& proxy_host);
 void invalidate_proxy_selection(const std::string& proxy_host);
 void set_smart_auto_preferred_ip(const std::string& ip);
 bool is_proxy_route_preferred();
