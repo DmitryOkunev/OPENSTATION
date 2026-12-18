@@ -18,6 +18,7 @@ namespace openstation {
 struct WakeWordSettings {
     bool enabled = true;
     bool kws_enabled = true;
+    bool idle_guard = true;
     std::string keywords = "\xE2\x96\x81\xD0\xB0 \xD0\xBB\xD0\xB8 \xD1\x81\xD0\xB0 @\xD0\xB0\xD0\xBB\xD0\xB8\xD1\x81\xD0\xB0";
     float threshold = 0.20f;
     // Separate graph for the brief stop continuation after a name interruption.
@@ -31,7 +32,7 @@ struct WakeWordSettings {
 
 class WakeWordEngine {
 public:
-    using WakeCallback = std::function<void(const std::string& keyword)>;
+    using WakeCallback = std::function<void(const std::string& keyword, uint64_t end_sample)>;
     using QuickCallback = std::function<void(const std::vector<int16_t>&, uint64_t end_sample)>;
 
     WakeWordEngine() = default;
@@ -82,6 +83,7 @@ private:
     std::atomic<bool> during_reply_{false};
     std::atomic<bool> vad_speech_active_{false};
     std::atomic<uint64_t> detections_{0};
+    std::atomic<uint64_t> ignored_noise_{0}, ignored_mentions_{0}, ignored_playback_{0};
     std::string status_str_ = "uninitialized";
     std::mutex stat_mu_;
 
@@ -90,6 +92,8 @@ private:
     std::condition_variable q_cv_;
     std::vector<float> pcm_q_;
     std::vector<float> playback_q_;
+    int64_t playback_received_ms_ = 0;
+    bool playback_gap_ = false;
     bool reset_req_ = false;
     uint64_t queued_end_sample_ = 0;
     int64_t queued_received_ms_ = 0;

@@ -306,6 +306,15 @@ void remove_enum_id(json::Value& property, const char* id) {
 // By-value projection removes only reviewed changes. Every other legacy byte
 // remains protected by the frozen snapshot, including provider-independent tools.
 json::Value project_known_additions(json::Value fresh) {
+    // The local client owns the 900 ms pause. The server allows an
+    // additional 350 ms for delivery of the end marker.
+    auto& vad = fresh["setup"]["realtimeInputConfig"]["automaticActivityDetection"];
+    if (!vad.get("disabled")) {
+        assert(vad.get("silenceDurationMs")->as_int() == 1250);
+        assert(vad.get("prefixPaddingMs")->as_int() == 300);
+        vad["silenceDurationMs"] = json::Value::make_int(900);
+        vad["prefixPaddingMs"] = json::Value::make_int(120);
+    }
     auto& text = fresh["setup"]["systemInstruction"]["parts"].arr_val[0]["text"];
     std::string prompt = text.as_str();
     const auto at = prompt.find(kIntentionalCapabilitiesAddition);
@@ -516,7 +525,7 @@ int main(int argc, char** argv) {
         assert(s->get("model")->as_str() == "models/gemini-3.8-live");
         assert(s->get("tools")->is_arr() && s->get("tools")->arr_val.size() == 2); // googleSearch + functionDeclarations
         assert(s->get("tools")->arr_val[0].get("googleSearch"));
-        assert(s->get("realtimeInputConfig")->get("automaticActivityDetection")->get("silenceDurationMs")->as_int() == 900);
+        assert(s->get("realtimeInputConfig")->get("automaticActivityDetection")->get("silenceDurationMs")->as_int() == 1250);
         const std::vector<std::string> names = decl_names(*s);
         assert(names.size() == 44); // Legacy 35 + radio/HA/Zigbee/look_at_screen/new_year_mood/set_alarm
         assert(names.front() == "web_search" && names.back() == "zigbee_permit_join");
@@ -546,7 +555,7 @@ int main(int argc, char** argv) {
         assert(s2->get("tools")->arr_val.size() == 1 && s2->get("tools")->arr_val[0].get("functionDeclarations"));
         const std::vector<std::string> names2 = decl_names(*s2);
         assert(names2.size() == 42 && !has(names2, "shell_exec") && !has(names2, "adb_exec"));
-        assert(s2->get("realtimeInputConfig")->get("automaticActivityDetection")->get("silenceDurationMs")->as_int() == 900);
+        assert(s2->get("realtimeInputConfig")->get("automaticActivityDetection")->get("silenceDurationMs")->as_int() == 1250);
 
         // Plugin tools are appended after the full built-in union, verbatim
         const json::Value f3 = new_setup(fixed, false, false, [&] { json::Value a = json::Value::make_arr(); a.push(stub_plugin_tool()); return a; }());

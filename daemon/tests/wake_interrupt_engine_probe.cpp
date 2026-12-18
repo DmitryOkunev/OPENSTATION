@@ -49,7 +49,7 @@ int main(int argc, char** argv) {
         settings.stop_keywords=with_voice_stop_keywords("",100);
         if(current_name != test.name) {
           engine.stop();
-          assert(engine.start(settings,[&](const std::string& kw){
+          assert(engine.start(settings,[&](const std::string& kw, uint64_t){
             {std::lock_guard<std::mutex> lock(mutex);hits.push_back(kw);}
             std::printf("HIT %s at input=%zu ms\n",kw.c_str(),fed_samples.load()/16);std::fflush(stdout);
             const auto action=wake_keyword_action(is_voice_stop_keyword(kw),true,true,false,true);

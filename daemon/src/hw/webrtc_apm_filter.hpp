@@ -1,9 +1,8 @@
 #pragma once
 
 #include <cstddef>
-#include <deque>
+#include <array>
 #include <memory>
-#include <vector>
 
 namespace openstation {
 
@@ -28,7 +27,7 @@ public:
     WebRtcApmFilter(const WebRtcApmFilter&) = delete;
     WebRtcApmFilter& operator=(const WebRtcApmFilter&) = delete;
 
-    // ns_level: 0 = kLow, 1 = kModerate, 2 = kHigh, 3 = kVeryHigh.
+    // ns_level: 0 = kLow, 1 = kModerate, 2 = kHigh, 3 = OpenStation adaptive mono profile (kVeryHigh slot).
     void configure(bool enable_aec3, bool enable_ns, int ns_level = 1, bool hpf = true);
     void reset();
 
@@ -38,9 +37,16 @@ public:
 
     bool aec3_enabled() const { return aec3_enabled_; }
     bool ns_enabled() const { return ns_enabled_; }
+    bool voice_detected() const { return voice_detected_; }
+    int delay_ms() const { return delay_ms_; }
+    bool reference_active() const { return render_tail_ != 0; }
+    bool healthy() const { return !dirty_ && errors_ == 0; }
+    unsigned errors() const { return errors_; }
     float last_erle_db() const { return last_erle_db_; }
 
 private:
+    void initialize();
+    void clear_stream_state();
     void rebuild_locked();
     void process_one_10ms(float* mic_160, const float* ref_160, int stream_delay_ms);
 
@@ -54,10 +60,20 @@ private:
     bool dirty_ = true;
     float last_erle_db_ = 0.0f;
 
-    std::vector<float> pending_mic_;
-    std::vector<float> pending_ref_;
-    std::deque<float> out_fifo_;
-    std::vector<float> zero_ref_;
+    bool voice_detected_ = false;
+    unsigned render_tail_ = 0;
+    unsigned silent_frames_ = 4;
+    int delay_ms_ = 0;
+    unsigned errors_ = 0;
+
+    // Aligned writes stay zero-copy. At the first partial frame switch to
+    // a fixed one-frame delay until reset, so packet boundaries never insert
+    // silence into the middle of continuous speech.
+    std::array<float, kFrameSamples> pending_mic_{};
+    std::array<float, kFrameSamples> pending_ref_{};
+    std::array<float, kFrameSamples> output_{};
+    size_t pending_ = 0;
+    bool buffered_ = false;
 };
 
 } // namespace openstation

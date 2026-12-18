@@ -626,6 +626,7 @@ json::Value DaemonConfig::to_json() const {
     ast["voiceName"] = Value::make_str(assistant.voice_name);
     ast["systemPrompt"] = Value::make_str(assistant.system_prompt);
     ast["wakeWordEnabled"] = Value::make_bool(assistant.wake_word_enabled);
+    ast["kwsIdleGuard"] = Value::make_bool(assistant.kws_idle_guard);
     ast["kwsKeywords"] = Value::make_str(assistant.kws_keywords);
     ast["kwsThreshold"] = Value::make_num(assistant.kws_threshold);
     ast["kwsScore"] = Value::make_num(assistant.kws_score);
@@ -878,6 +879,7 @@ void DaemonConfig::from_json(const json::Value& v) {
         if (auto* x = ast->get("voiceName"); x && x->is_str()) assistant.voice_name = x->as_str();
         if (auto* x = ast->get("systemPrompt"); x && x->is_str()) assistant.system_prompt = x->as_str();
         if (auto* x = ast->get("wakeWordEnabled"); x && x->is_bool()) assistant.wake_word_enabled = x->as_bool();
+        if (auto* x = ast->get("kwsIdleGuard"); x && x->is_bool()) assistant.kws_idle_guard = x->as_bool();
         if (auto* x = ast->get("kwsKeywords"); x && x->is_str()) assistant.kws_keywords = x->as_str();
         if (auto* x = ast->get("kwsThreshold"); x && x->is_num()) assistant.kws_threshold = static_cast<float>(x->as_double());
         if (auto* x = ast->get("kwsScore"); x && x->is_num()) assistant.kws_score = static_cast<float>(x->as_double());

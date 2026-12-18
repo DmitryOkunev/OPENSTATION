@@ -257,7 +257,13 @@ NoiseSuppressor::NoiseSuppressor(const NsConfig& config,
                                  size_t num_channels)
     : num_bands_(NumBandsForRate(sample_rate_hz)),
       num_channels_(num_channels),
-      suppression_params_(config.target_level),
+      // OpenStation's mono speech profile uses the High estimator and
+      // varies only the output mask. Feedback into the Wiener history can
+      // otherwise keep the first consonant attenuated after a long pause.
+      station_profile_(sample_rate_hz == 16000 && num_channels == 1 &&
+                       config.target_level == NsConfig::SuppressionLevel::k21dB),
+      suppression_params_(station_profile_ ? NsConfig::SuppressionLevel::k18dB
+                                           : config.target_level),
       filter_bank_states_heap_(NumChannelsOnHeap(num_channels_)),
       upper_band_gains_heap_(NumChannelsOnHeap(num_channels_)),
       energies_before_filtering_heap_(NumChannelsOnHeap(num_channels_)),
@@ -455,6 +461,25 @@ void NoiseSuppressor::Process(AudioBuffer* audio) {
     filter = channels_[0]->wiener_filter.get_filter();
   } else {
     AggregateWienerFilters(filter_data);
+  }
+
+  if (station_profile_) {
+    const auto probability =
+        channels_[0]->speech_probability_estimator.get_probability();
+    for (size_t i = 0; i < kFftSizeBy2Plus1; ++i) {
+      // Smooth the posterior across adjacent bins to avoid isolated tones.
+      const float p = 0.5f * probability[i] +
+                      0.25f * (probability[i ? i - 1 : 0] +
+                               probability[std::min(i + 1, probability.size() - 1)]);
+      const float g = filter[i];
+      // Never boost a residual just because it resembles speech. Keep
+      // speech-dominated bins close to the estimated gain, reduce the
+      // stationary floor by up to 8 dB and avoid a hard spectral gate.
+      const float residual = std::clamp((0.55f - g) / (0.55f - 0.125f), 0.f, 1.f);
+      const float reduction = 0.60f * residual * residual * (1.f - 0.55f * p);
+      filter_data[i] = g * (1.f - reduction);
+    }
+    filter = filter_data;
   }
 
   for (size_t ch = 0; ch < num_channels_; ++ch) {

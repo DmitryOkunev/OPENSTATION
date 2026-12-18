@@ -3,6 +3,7 @@
 #include "hw/voice_gain_policy.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstddef>
 
@@ -113,6 +114,66 @@ inline size_t wake_vad_reset_windows(bool quick_commands, size_t window_samples)
     const double samples = wake_vad_buffer_seconds(quick_commands) * 16000.0 * 0.7;
     const size_t win = window_samples == 0 ? 1 : window_samples;
     return static_cast<size_t>(samples) / win;
+}
+
+// A rolling history of 32 ms energy/VAD decisions. No additional PCM.
+struct WakeAddressHistory {
+    enum class Decision { Accept, NoSpeech, Mention };
+    struct Frame { float level; bool audible, voiced; };
+    static constexpr int capacity = 96;
+    std::array<Frame,capacity> frames{};
+    int head = 0, count = 0;
+
+    void reset() { head = count = 0; }
+    void push(float rms, float floor, bool voiced) {
+        frames[head] = {rms, rms >= std::max(32.f, floor * 1.65f), voiced};
+        head = (head + 1) % capacity;
+        count = std::min(capacity, count + 1);
+    }
+    const Frame& ago(int index) const {
+        return frames[(head + capacity - 1 - index) % capacity];
+    }
+    Decision check(int start_ago_ms, bool playback) const {
+        int audible = 0, voiced = 0;
+        const int span = std::clamp(start_ago_ms / 32 + 3, 38, capacity);
+        float peak = 0;
+        for (int i=0; i<std::min(span,count); ++i) {
+            const auto& f = ago(i);
+            audible += f.audible;
+            voiced += f.voiced && f.audible;
+            peak = std::max(peak, f.level);
+        }
+        // Never accept a click or pure energy fallback as an idle name.
+        // Over music the hardware VQE can confuse VAD, so use energy only.
+        if (audible < 3 || (!playback && voiced < 2)) return Decision::NoSpeech;
+        if (playback || start_ago_ms < 0 || start_ago_ms > 2000) return Decision::Accept;
+        // Look immediately BEFORE the first keyword token, allowing 96 ms
+        // of alignment uncertainty. A pause or clear foreground onset
+        // separates an address from background conversation.
+        int speech = 0, gap = 0;
+        float preceding = 0;
+        const int begin = start_ago_ms / 32 + 3;
+        for (int i=begin; i<std::min(count,begin+21); ++i) {
+            const auto& f = ago(i);
+            if (!f.audible) {
+                if (++gap >= 7) break;
+            } else {
+                gap = 0;
+                speech += f.voiced;
+                preceding = std::max(preceding, f.level);
+            }
+        }
+        if (speech >= 6 && peak < 2.5f * preceding) return Decision::Mention;
+        return Decision::Accept;
+    }
+};
+
+inline float wake_threshold(float configured, int sensitivity) {
+    const float sens = std::clamp(sensitivity, 10, 100) / 100.f;
+    return std::clamp(configured * (.95f - sens * .35f), .09f, .35f);
+}
+inline bool use_idle_calibration(bool guard, float threshold, float score) {
+    return guard && std::abs(threshold - .20f) < 1e-4f && std::abs(score - 1.5f) < 1e-4f;
 }
 
 } // namespace openstation

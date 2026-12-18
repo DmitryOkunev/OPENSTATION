@@ -28,6 +28,10 @@ set(ABSL_ENABLE_INSTALL OFF CACHE BOOL "" FORCE)
 add_subdirectory("${CMAKE_CURRENT_SOURCE_DIR}/third_party/abseil-cpp" "${CMAKE_CURRENT_BINARY_DIR}/abseil-cpp" EXCLUDE_FROM_ALL)
 add_subdirectory("${CMAKE_CURRENT_SOURCE_DIR}/third_party/webrtc_apm" "${CMAKE_CURRENT_BINARY_DIR}/webrtc_apm" EXCLUDE_FROM_ALL)
 
+# Allocate AEC3 with the exact compile flags of the bundled library, even
+# for regression tests that explicitly enable assertions in their callers.
+target_sources(webrtc_apm PRIVATE src/hw/station_echo_control.cpp)
+
 if(ANDROID)
     # Generate embedded Web UI C++ header from daemon/web_ui/
     set(WEB_UI_DIR "${CMAKE_CURRENT_SOURCE_DIR}/web_ui")
@@ -89,6 +93,15 @@ if(ANDROID)
         src/web/http_ws_server.cpp
         "${WEB_ASSETS_HDR}"
     )
+
+    # The 2.x OTA client only updates the daemon, not lib/*.so. Bind
+    # the KWS runtime to the daemon so rollback restores the pair too.
+    if(ANDROID_ABI STREQUAL "arm64-v8a")
+        set(KWS_RUNTIME "${CMAKE_CURRENT_SOURCE_DIR}/../assets/alice/lib/arm64-v8a/libsherpa-onnx-c-api.so")
+        set_source_files_properties(src/assistant/wake_word.cpp PROPERTIES
+            OBJECT_DEPENDS "${KWS_RUNTIME}"
+            COMPILE_DEFINITIONS "OPENSTATION_KWS_RUNTIME=\"${KWS_RUNTIME}\"")
+    endif()
 
     target_include_directories(openstationd PRIVATE
         "${CMAKE_CURRENT_SOURCE_DIR}/src"
@@ -301,6 +314,24 @@ if(OPENSTATION_BUILD_TESTS)
             src/hw/webrtc_apm_filter.cpp
         )
         target_link_libraries(webrtc_apm_filter_test PRIVATE webrtc_apm m)
+
+        if(ANDROID)
+            openstation_add_test(audio_capture_test
+                tests/audio_capture_test.cpp
+                src/hw/audio_engine.cpp
+                src/hw/webrtc_apm_filter.cpp
+            )
+            target_link_libraries(audio_capture_test PRIVATE webrtc_apm dl m)
+
+            # Manual, audible test. Never run as part of ctest.
+            add_executable(audio_acoustic_probe EXCLUDE_FROM_ALL
+                tests/audio_acoustic_probe.cpp
+                src/hw/audio_engine.cpp
+                src/hw/webrtc_apm_filter.cpp
+            )
+            target_include_directories(audio_acoustic_probe PRIVATE src third_party)
+            target_link_libraries(audio_acoustic_probe PRIVATE webrtc_apm dl m)
+        endif()
 
         openstation_add_test(timer_manager_test
             tests/timer_manager_test.cpp

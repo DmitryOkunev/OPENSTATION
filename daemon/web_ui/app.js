@@ -588,6 +588,7 @@
         name: ($("astName")?.value.trim()) || "Алиса",
         wakePhrase: getWakePhrase(),
         systemPrompt: $("astPrompt")?.value || "",
+        kwsIdleGuard: $("astWakeGuard") ? $("astWakeGuard").checked : true,
         wakeWordEnabled: $("astWakeEn") ? $("astWakeEn").checked : true,
         chimeEnabled: $("astChime") ? $("astChime").checked : true
       };
@@ -1136,12 +1137,20 @@
     if (backend === "alsa_unavailable" || backend === "unavailable") return "Микрофон недоступен";
     if (!(engine?.channels > 0)) return "Ожидание аудиовхода";
     const rate = engine.sampleRate ? " · " + (engine.sampleRate / 1000) + " кГц" : "";
-    const nsTag = (engine.nsEngine === "WebRTC NS2") ? " + WebRTC NS" : "";
-    const erleTag = (typeof engine.erleDb === "number" && engine.erleDb >= 1.0)
-      ? ` · ERLE ${engine.erleDb.toFixed(0)} дБ` : "";
-    if (backend.endsWith("_vqe")) return "Yandex VQE" + nsTag + rate;
-    if (engine.aecEngine === "WebRTC AEC3") return "WebRTC AEC3" + nsTag + erleTag + rate;
-    return "Запасной вход " + (backend.startsWith("alsa") ? "ALSA" : "AAudio") + nsTag + rate;
+    const parts = [];
+    if (backend.endsWith("_vqe")) parts.push("Yandex VQE");
+    if (engine.aecEngine === "WebRTC AEC3") {
+      const ref = engine.aecReference === "playback"
+        ? (engine.aecAligned ? "звук станции, синхронизирован" : "звук станции")
+        : "loopback";
+      parts.push("AEC3 (" + (engine.aecActive === false ? "ожидание" : ref) + ")");
+    }
+    if (!parts.length) parts.push(backend.startsWith("alsa") ? "ALSA" : "AAudio");
+    if (engine.nsEngine === "WebRTC NS2") parts.push(engine.nsLevel === "adaptive" ? "WebRTC NS2 (адаптивный)" : "WebRTC NS2");
+    const erle = engine.aecActive && engine.erleDb >= 1 ? " · ERLE " + engine.erleDb.toFixed(1) + " дБ" : "";
+    const delay = engine.aecActive && engine.aecDelayMs > 0 ? " · " + engine.aecDelayMs + " мс" : "";
+    const errors = engine.apmErrors > 0 ? " · Ошибок обработки " + engine.apmErrors : "";
+    return parts.join(" + ") + erle + delay + rate + errors;
   }
 
   // ===================== Бэкенд ассистента: Gemini Live / ChatGPT (OpenAI) =====================
@@ -1397,6 +1406,12 @@
       b.style.opacity = ok ? "" : "0.45";
       b.title = ok ? "" : "Модель этого слова не установлена";
     });
+    const wakeStats = $("astWakeStats");
+    if (wakeStats) {
+      wakeStats.textContent = ww.ready && ww.idleGuard
+        ? `С запуска отфильтровано упоминаний — ${ww.ignoredMentions || 0}, шумов — ${ww.ignoredNoise || 0}, повторов из динамика — ${ww.ignoredPlayback || 0}.`
+        : "";
+    }
     const bww = $("badgeWakeWord");
     if (bww) {
       bww.textContent = ww.ready
@@ -1721,7 +1736,7 @@
       if (d.ota?.state === "error") {
         showToast("Откат OTA: " + (d.ota.error || d.ota.lastError || "ошибка обновления"), true);
       } else {
-        showToast("Прошивка OpenStation Max v" + (d.firmwareVersion || "2.0.8") + " активна!");
+        showToast("Прошивка OpenStation Max v" + (d.firmwareVersion || "2.0.9") + " активна!");
         if (isPostOtaValid(d) && $("wizardModal")?.style.display !== "flex") {
           openWizard(1);
         }
@@ -1856,6 +1871,7 @@
         }
         if ($("astPrompt")) $("astPrompt").value = cfgAst.systemPrompt || "";
         syncPromptPresetButtons(cfgAst.systemPrompt || "");
+        if ($("astWakeGuard")) $("astWakeGuard").checked = cfgAst.kwsIdleGuard !== false;
         if ($("astWakeEn")) $("astWakeEn").checked = cfgAst.wakeWordEnabled !== false;
         syncWakePhraseUI(cfgAst.wakePhrase || "alisa");
         if ($("astChime")) $("astChime").checked = cfgAst.chimeEnabled !== false;
@@ -2410,7 +2426,7 @@
     "rotaryInvert", "rotaryStep", "locCity",
     "wyoEn", "wyoAlways", "astEnabled", "astMode", "astRouting", "astPcAddress", "astPcModel", "astVoice", "astModel",
     "astOpenAiModel", "astOpenAiTranscription", "astOpenAiProxyHost",
-    "astPrompt", "astWakeEn", "astChime", "astSearch", "astEchoGuard", "astQuietWhisper", "astSpeakerRecognition",
+    "astPrompt", "astWakeEn", "astWakeGuard", "astChime", "astSearch", "astEchoGuard", "astQuietWhisper", "astSpeakerRecognition",
     "astFollowUp", "astMaxSess", "otaAutoCheck", "otaSyncBootanim", "otaRepo", "otaBranch"
   ].forEach((id) => {
     if ($(id)) $(id).addEventListener("change", () => scheduleConfigPush(sectionForControlId(id)));
@@ -3445,7 +3461,7 @@
             applyOtaState(msg.data, state?.firmwareVersion);
             if (msg.data?.state === "up_to_date" && msg.data?.progressPct === 100 && !msg.data?.updateAvailable && otaPendingRestart) {
               otaPendingRestart = false;
-              showToast("Прошивка обновлена до v" + (msg.data.installedVersion || "2.0.8"));
+              showToast("Прошивка обновлена до v" + (msg.data.installedVersion || "2.0.9"));
               if (isPostOtaValid(state) && $("wizardModal")?.style.display !== "flex") {
                 openWizard(1);
               }
@@ -3943,7 +3959,7 @@
     const ast = d.assistant || {};
     const ww = ast.wakeWord || {};
     const m = d.music || {};
-    const fw = d.firmwareVersion || "2.0.8";
+    const fw = d.firmwareVersion || "2.0.9";
 
     if ($("wizFwBadge")) {
       $("wizFwBadge").textContent = `v${fw}`;
@@ -4634,7 +4650,7 @@
     });
   }
   async function triggerOtaInstall(force) {
-    const ver = state?.ota?.latestVersion || state?.firmwareVersion || "2.0.8";
+    const ver = state?.ota?.latestVersion || state?.firmwareVersion || "2.0.9";
     const msg = force
       ? `Скачать и переустановить OpenStation Max v${ver}? Все ваши ключи и настройки сохранятся.`
       : `Установить обновление OpenStation Max v${ver}? Все ваши ключи и настройки сохранятся.`;

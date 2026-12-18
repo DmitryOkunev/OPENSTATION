@@ -287,33 +287,18 @@ std::array<float, 24> compute_spectrum_16k(const int16_t* samples, size_t count)
 
 void decimate_to_16k(const float* in, size_t frames, int sample_rate,
                      double& resamp_phase,
-                     std::vector<float>& rem48, std::vector<float>& comb_scratch,
+                     SpeechDecimator& decimator,
                      std::vector<float>& out16) {
     out16.clear();
     if (!in || frames == 0 || sample_rate <= 0) return;
 
     if (sample_rate == 16000) {
-        rem48.clear();
         out16.assign(in, in + frames);
     } else if (sample_rate == 48000) {
-        // 3-sample FIR box decimation (anti-aliasing lowpass before /3), preserving trailing remainder
-        comb_scratch.clear();
-        comb_scratch.insert(comb_scratch.end(), rem48.begin(), rem48.end());
-        comb_scratch.insert(comb_scratch.end(), in, in + frames);
-        rem48.clear();
-
-        const size_t total = comb_scratch.size();
-        const size_t usable = (total / 3) * 3;
-        out16.resize(usable / 3);
-        const float* comb = comb_scratch.data();
-        for (size_t i = 0, o = 0; i < usable; i += 3, ++o) {
-            out16[o] = (comb[i] + comb[i + 1] + comb[i + 2]) * (1.0f / 3.0f);
-        }
-        if (usable < total) {
-            rem48.assign(comb + usable, comb + total);
-        }
+        float y = 0.0f;
+        for (size_t i = 0; i < frames; ++i)
+            if (decimator.push(in[i], y)) out16.push_back(y);
     } else {
-        rem48.clear();
         const double ratio = static_cast<double>(sample_rate) / 16000.0;
         while (resamp_phase < static_cast<double>(frames)) {
             const size_t idx = static_cast<size_t>(resamp_phase);
@@ -370,22 +355,15 @@ bool AudioEngine::start(const AudioConfig& cfg, Pcm16kCallback pcm_cb, SpectrumC
         pcm_card_present_ = hw::hw_pcm_capture_or_playback_node_exists(init_probe);
     }
     wav_ring_.assign(kWavRingMax, 0);
-    webrtc_apm_.reset();
-    last_erle_db_.store(0.0f);
-    aec_x_clean_ = true;
-    aec_hangover_ = 0;
-    hp_mic_.reset();
-    hp_ref_.reset();
+    reset_capture_dsp();
     agc_gain_ = 1.0f;
     agc_noise_floor_ = 55.0f;
     agc_hold_frames_ = 0;
     cap_warmup_frames_ = 24;
     clean_buf_.reserve(1024 * 16);
     f48_buf_.reserve(1024);
-    f48_comb_buf_.reserve(1040);
     f16_batch_buf_.reserve(400);
     ref48_buf_.reserve(1024);
-    ref48_comb_buf_.reserve(1040);
     ref16_batch_buf_.reserve(400);
     mono_buf_.reserve(1024);
     combined_buf_.reserve(1040);
@@ -485,6 +463,23 @@ void AudioEngine::push_external_spectrum(const std::array<float, 24>& bands) {
     if (need) spec_cb_(bands);
 }
 
+void AudioEngine::reset_capture_dsp() {
+    render_reference_.discard();
+    render_alignment_.reset();
+    mic_decimator_.reset();
+    loopback_decimator_.reset();
+    webrtc_apm_.reset();
+    vqe_floor_guard_ = {};
+    last_erle_db_.store(0.0f);
+    aec_source_.store(0);
+    aec_active_.store(false);
+    aec_aligned_.store(false);
+    aec_delay_ms_.store(0);
+    apm_errors_.store(0);
+    ns_level_.store(-1);
+    aec_hangover_ = 0;
+}
+
 void AudioEngine::process_frame(const int16_t* interleaved, size_t frames, int ch_count, int sample_rate,
                                 bool vqe_input) {
     if (frames > 0) last_capture_ms_.store(steady_now_ms());
@@ -523,27 +518,23 @@ void AudioEngine::process_frame(const int16_t* interleaved, size_t frames, int c
         }
     }
 
-    // Check if speaker loopback channels have active signal before running 16 kHz NLMS AEC
-    bool use_aec = cfg_copy.aec_enable && tracked_ch >= 10 &&
-                   cfg_copy.loopback_channel >= 0 && cfg_copy.loopback_channel < tracked_ch;
-    const int lb_ch = cfg_copy.loopback_channel;
+    // 0..6 are microphones. Never let a user-selected mic cancel itself.
+    int lb_ch = cfg_copy.loopback_channel;
+    // Max revisions differ: the usual 8/9 pair may be silent while only
+    // the speaker mix on 10/11 is live. Respect explicit other selections.
+    if (tracked_ch >= 12 && lb_ch == 8 && ch_sq[8] + ch_sq[9] < frames * 2.0 &&
+        ch_sq[10] + ch_sq[11] > frames * 50.0) lb_ch = 10;
     const bool has_stereo_lb = is_stereo_loopback(lb_ch, tracked_ch);
-    if (use_aec && frames > 0) {
-        const double lb_sq = has_stereo_lb
-                                 ? 0.5 * (ch_sq[lb_ch] + ch_sq[lb_ch + 1])
-                                 : ch_sq[lb_ch];
-        if (lb_sq > static_cast<double>(frames) * 25.0) {
-            aec_hangover_ = 30; // ~600 ms hangover after playback stops
-            aec_x_clean_ = false;
-        } else if (aec_hangover_ > 0) {
-            --aec_hangover_;
-        } else {
-            if (!aec_x_clean_) {
-                hp_ref_.reset();
-                aec_x_clean_ = true;
-            }
-            use_aec = false;
-        }
+    const bool hardware_ref = tracked_ch >= 10 && cfg_copy.loopback_enable &&
+        lb_ch >= 7 && lb_ch < tracked_ch && cfg_copy.primary_mic_channel != lb_ch &&
+        !(has_stereo_lb && cfg_copy.primary_mic_channel == lb_ch + 1);
+    const bool use_aec = cfg_copy.aec_enable && hardware_ref;
+    if (use_aec && frames) {
+        const double lb_sq = has_stereo_lb ? (ch_sq[lb_ch] + ch_sq[lb_ch + 1]) * 0.5 : ch_sq[lb_ch];
+        if (lb_sq > frames * 25.0) aec_hangover_ = 30;
+        else if (aec_hangover_ > 0) --aec_hangover_;
+    } else {
+        aec_hangover_ = 0;
     }
 
     const bool measuring = room_.active();
@@ -551,15 +542,16 @@ void AudioEngine::process_frame(const int16_t* interleaved, size_t frames, int c
     f48_buf_.resize(frames);
     float* f48 = f48_buf_.data();
     float* ref48 = nullptr;
-    if (use_aec) {
+    if (tracked_ch >= 10) {
         ref48_buf_.resize(frames);
         ref48 = ref48_buf_.data();
     }
 
     if (cfg_copy.mic_muted) {
         std::fill(f48_buf_.begin(), f48_buf_.end(), 0.0f);
-        if (use_aec) std::fill(ref48_buf_.begin(), ref48_buf_.end(), 0.0f);
+        if (ref48) std::fill(ref48_buf_.begin(), ref48_buf_.end(), 0.0f);
     } else {
+        const bool fixed_mix = aec_hangover_ || measuring || (cfg_copy.aec_enable && playing_active_.load());
         int best_c = 0;
         if (tracked_ch >= 7) {
             float max_nrms = ch_rms_[0];
@@ -578,17 +570,17 @@ void AudioEngine::process_frame(const int16_t* interleaved, size_t frames, int c
             } else if (tracked_ch < 7) {
                 mic_f = samp[0]; // beamformer below reads channels 0..6
             } else {
-                // During active speaker playback with NLMS AEC, use stationary omni sum across
+                // During active speaker playback with AEC3, use stationary omni sum across
                 // the 7 symmetric mics: 20 ms best_c hopping shifts phase/delay every frame and
                 // prevents the adaptive FIR from converging. When quiet, favor nearest mic + omni.
                 float omni_s = (samp[0] + samp[1] + samp[2] + samp[3] +
                                 samp[4] + samp[5] + samp[6]) * (1.0f / 7.0f);
-                mic_f = (use_aec || measuring) ? omni_s : (0.70f * samp[best_c] + 0.30f * omni_s);
+                mic_f = fixed_mix ? omni_s : (0.70f * samp[best_c] + 0.30f * omni_s);
             }
             f48[f] = mic_f;
 
-            if (use_aec) {
-                ref48[f] = has_stereo_lb
+            if (ref48) {
+                ref48[f] = !use_aec ? 0.0f : has_stereo_lb
                                ? 0.5f * (samp[lb_ch] + samp[lb_ch + 1])
                                : samp[lb_ch];
             }
@@ -597,13 +589,29 @@ void AudioEngine::process_frame(const int16_t* interleaved, size_t frames, int c
 
     // 3. Downsample mic (and synchronized loopback ref when active) to 16 kHz
     decimate_to_16k(f48_buf_.data(), frames, sample_rate,
-                    resamp_phase_, f48_rem_, f48_comb_buf_, f16_batch_buf_);
-    if (use_aec && !cfg_copy.mic_muted) {
+                    resamp_phase_, mic_decimator_, f16_batch_buf_);
+    if (ref48) {
+        // Clock even silent periods so the two FIR histories never drift.
         decimate_to_16k(ref48_buf_.data(), frames, sample_rate,
-                        ref_resamp_phase_, ref48_rem_, ref48_comb_buf_, ref16_batch_buf_);
+                        ref_resamp_phase_, loopback_decimator_, ref16_batch_buf_);
+    }
+    const size_t n16 = f16_batch_buf_.size();
+    const bool sync_ref = use_aec && ref16_batch_buf_.size() == n16 &&
+        (aec_hangover_ > 0 || !is_playback_or_tail_active(350));
+    if (cfg_copy.aec_enable && !sync_ref && !cfg_copy.mic_muted) {
+        ref16_batch_buf_.resize(n16);
+        const uint64_t epoch = playback_epoch_.load();
+        if (epoch != render_epoch_) {
+            render_alignment_.reset();
+            render_epoch_ = epoch;
+        }
+        if (n16) {
+            render_reference_.read(ref16_batch_buf_.data(), n16, epoch, steady_now_ms());
+            render_alignment_.process(f16_batch_buf_.data(), ref16_batch_buf_.data(), n16);
+        }
     } else {
-        ref48_rem_.assign(f48_rem_.size(), 0.0f);
-        ref_resamp_phase_ = resamp_phase_;
+        render_reference_.discard();
+        render_alignment_.reset();
     }
 
     // Reject a manually selected digital loopback channel for acoustic calibration.
@@ -612,42 +620,32 @@ void AudioEngine::process_frame(const int16_t* interleaved, size_t frames, int c
     if (measuring && !cfg_copy.mic_muted && !mic_muted_.load() && capture_enabled_.load() &&
         room_.feed(f16_batch_buf_.data(), f16_batch_buf_.size(), steady_now_ms())) return;
 
-    // 4. 2-stage 95 Hz High-Pass Filter on mic & ref -> 16 kHz Delay-Aligned NLMS AEC -> Far-Field AGC
+    // 4. Matched high-pass filters -> AEC3 -> NS2 -> far-field gain control.
     out_batch_buf_.resize(f16_batch_buf_.size());
     if (cfg_copy.mic_muted || f16_batch_buf_.empty()) {
         std::fill(out_batch_buf_.begin(), out_batch_buf_.end(), 0);
         raw_batch_buf_.assign(f16_batch_buf_.size(), 0.0f);
     } else {
-        const size_t n16 = f16_batch_buf_.size();
-        for (size_t i = 0; i < n16; ++i) {
-            f16_batch_buf_[i] = hp_mic_.process(f16_batch_buf_[i]);
-        }
-        if (use_aec) {
-            const size_t nref = std::min(n16, ref16_batch_buf_.size());
-            for (size_t i = 0; i < nref; ++i) {
-                ref16_batch_buf_[i] = hp_ref_.process(ref16_batch_buf_[i]);
-            }
-        }
-        const bool is_raw_array = (tracked_ch >= 10);
-        if (is_raw_array) {
-            if (cfg_copy.aec_enable || cfg_copy.ns_enable) {
-                webrtc_apm_.configure(cfg_copy.aec_enable, cfg_copy.ns_enable, 1 /*kModerate*/, false);
-                const float* ref_ptr = (use_aec && ref16_batch_buf_.size() >= n16)
-                    ? ref16_batch_buf_.data()
-                    : nullptr;
-                webrtc_apm_.process(f16_batch_buf_.data(), ref_ptr, n16, 6);
-                last_erle_db_.store(webrtc_apm_.last_erle_db());
-            } else {
-                last_erle_db_.store(0.0f);
-            }
-        } else if (cfg_copy.ns_enable) {
-            // AAudio VQE (hardware AEC/beamformer) or multi-ch without loopback: apply gentle WebRTC NS2.
-            webrtc_apm_.configure(false, true, vqe_input ? 0 /*kLow*/ : 1 /*kModerate*/, false);
-            webrtc_apm_.process(f16_batch_buf_.data(), nullptr, n16, 0);
-            last_erle_db_.store(0.0f);
-        } else {
-            last_erle_db_.store(0.0f);
-        }
+        const int source = !cfg_copy.aec_enable ? 0 : (sync_ref ? 2 : 1);
+        const int previous_source = aec_source_.load();
+        if (source && previous_source && source != previous_source) webrtc_apm_.reset();
+        // APM applies a 100 Hz Butterworth HPF whenever NS is on, and AEC3
+        // does the same on render. Use that single matched pair, including
+        // when noise suppression is toggled, rather than cascading more HPFs.
+        const int ns = 3;
+        webrtc_apm_.configure(source != 0, cfg_copy.ns_enable, ns, true);
+        webrtc_apm_.process(f16_batch_buf_.data(), source ? ref16_batch_buf_.data() : nullptr,
+                            n16, sync_ref ? 6 : (render_alignment_.shift_ms() ?
+                                RenderAlignment::headroom_ms : 60));
+        aec_source_.store(source);
+        aec_active_.store(webrtc_apm_.reference_active());
+        aec_aligned_.store(source == 1 && render_alignment_.settled() &&
+                           webrtc_apm_.reference_active() && webrtc_apm_.healthy());
+        aec_delay_ms_.store(render_alignment_.delay_ms() ? render_alignment_.delay_ms() :
+                            webrtc_apm_.delay_ms());
+        apm_errors_.store(webrtc_apm_.errors());
+        ns_level_.store(cfg_copy.ns_enable ? ns : -1);
+        last_erle_db_.store(webrtc_apm_.last_erle_db());
 
         // Pre-AGC copy of the block (after HPF/AEC): what the microphone really picked up.
         raw_batch_buf_.assign(f16_batch_buf_.begin(), f16_batch_buf_.end());
@@ -673,7 +671,7 @@ void AudioEngine::process_frame(const int16_t* interleaved, size_t frames, int c
             const float sens_norm = std::clamp(cfg_copy.mic_sensitivity, 10, 100) / 100.0f;
             const bool is_raw_multi = (tracked_ch >= 8);
             const bool is_vqe = (tracked_ch <= 2);
-            const bool pb_tail = is_playback_or_tail_active(500);
+            const bool pb_tail = is_playback_or_tail_active(500) || webrtc_apm_.reference_active();
             const float min_gain = 0.50f;
             float max_gain = is_raw_multi ? (10.0f + sens_norm * 26.0f) :
                              is_vqe       ? vqe_max_speech_gain(sens_norm) :
@@ -689,12 +687,18 @@ void AudioEngine::process_frame(const int16_t* interleaved, size_t frames, int c
             const float idle_noise_cap = is_vqe ? (75.0f + sens_norm * 55.0f) :
                                                   (140.0f + sens_norm * 120.0f);
 
-            // Track idle ambient room floor slowly (never chase active speech or playback residual upward)
-            if (raw_rms < agc_noise_floor_ * 2.2f + 15.0f &&
-                ((!use_aec && !pb_tail) || raw_rms < agc_noise_floor_)) {
-                float nf_rate = (raw_rms < agc_noise_floor_) ? 0.08f : 0.015f;
+            // A persistent new noise source (e.g. a fan) can exceed the old
+            // floor several times over. Learn it when VAD reports no speech,
+            // but never learn playback, or a distant voice, as the room floor.
+            const bool vad = cfg_copy.ns_enable && webrtc_apm_.healthy();
+            const bool voiced = vad && webrtc_apm_.voice_detected();
+            const float floor_sample = vqe_floor_guard_.observe(
+                raw_rms, agc_noise_floor_, sens_norm, n16, vqe_input && vad && !pb_tail && !voiced);
+            if (raw_rms < agc_noise_floor_ ||
+                (!pb_tail && !voiced && (vad || raw_rms < agc_noise_floor_ * 2.2f + 15.0f))) {
+                const float nf_rate = raw_rms < agc_noise_floor_ ? 0.08f : (vad ? 0.035f : 0.015f);
                 agc_noise_floor_ = std::clamp(
-                    agc_noise_floor_ * (1.0f - nf_rate) + raw_rms * nf_rate,
+                    agc_noise_floor_ * (1.0f - nf_rate) + floor_sample * nf_rate,
                     15.0f, 1200.0f);
             }
 
@@ -706,7 +710,15 @@ void AudioEngine::process_frame(const int16_t* interleaved, size_t frames, int c
             float speech_trig = is_vqe ? vqe_speech_trigger(agc_noise_floor_, sens_norm)
                                        : agc_noise_floor_ * (1.16f - sens_norm * 0.12f) + 5.0f;
             float peak_trig = std::max(speech_trig * 2.8f, 320.0f);
-            bool speech_present = (raw_rms > speech_trig) || (raw_peak > peak_trig);
+            // VAD only steers gain. Never gate mic samples on a VAD decision:
+            // a quiet first consonant must reach the wake detector and ASR.
+            const bool onset = raw_rms > speech_trig * 1.6f && raw_peak > peak_trig;
+            const bool speech_present = (!vad || voiced || onset) &&
+                                        (raw_rms > speech_trig || raw_peak > peak_trig);
+            if (vad && !voiced && !onset) {
+                ready_gain = std::min(ready_gain, std::max(min_gain,
+                    idle_noise_cap / std::max(agc_noise_floor_, 18.0f)));
+            }
 
             float prev_gain = agc_gain_;
             if (is_vqe && pb_tail) {
@@ -731,10 +743,15 @@ void AudioEngine::process_frame(const int16_t* interleaved, size_t frames, int c
                 agc_hold_frames_ = 30; // ~600 ms hold across natural pauses
             } else if (agc_hold_frames_ > 0) {
                 --agc_hold_frames_;
-                agc_gain_ = agc_gain_ * 0.985f + ready_gain * 0.015f;
+                const float release = vad && !voiced ? 0.12f : 0.015f;
+                agc_gain_ += release * (ready_gain - agc_gain_);
             } else {
                 agc_gain_ = agc_gain_ * 0.92f + ready_gain * 0.08f;
             }
+            // Avoid re-amplifying residual noise or saturating on a close
+            // speaker. Keep the existing soft limiter for the leading edge.
+            if (vad && raw_peak > 1.0f)
+                max_gain = std::clamp(28000.0f / raw_peak, min_gain, max_gain);
             agc_gain_ = std::clamp(agc_gain_, min_gain, max_gain);
 
             // Gentle sub-floor expander ONLY well below the ambient noise floor (never clips soft speech onsets)
@@ -1185,8 +1202,6 @@ bool AudioEngine::run_alsa_capture_session(int retry_after_seconds, int* out_err
     }
     if (out_errno) *out_errno = 0;
 
-    f48_rem_.clear();
-    ref48_rem_.clear();
     mono48k_rem_.clear();
     out16k_acc_.clear();
     raw16_acc_.clear();
@@ -1195,16 +1210,12 @@ bool AudioEngine::run_alsa_capture_session(int retry_after_seconds, int* out_err
     ref_resamp_phase_ = 0.0;
     dc_prev_x_.fill(0.0f);
     dc_prev_y_.fill(0.0f);
-    hp_mic_.reset();
-    hp_ref_.reset();
     pre_emph_x_ = 0.0f;
     agc_gain_ = 1.4f;
     agc_noise_floor_ = 55.0f;
     agc_hold_frames_ = 0;
     cap_warmup_frames_ = 18; // ~380 ms for PDM DC offset transient to settle
-    webrtc_apm_.reset();
-    aec_hangover_ = 0;
-    aec_x_clean_ = true;
+    reset_capture_dsp();
     mic_spec_zero_sent_ = false;
 
     const std::string backend_tag =
@@ -1490,8 +1501,6 @@ void AudioEngine::capture_loop() {
             continue;
         }
 
-        f48_rem_.clear();
-        ref48_rem_.clear();
         mono48k_rem_.clear();
         out16k_acc_.clear();
         raw16_acc_.clear();
@@ -1500,16 +1509,12 @@ void AudioEngine::capture_loop() {
         ref_resamp_phase_ = 0.0;
         dc_prev_x_.fill(0.0f);
         dc_prev_y_.fill(0.0f);
-        hp_mic_.reset();
-        hp_ref_.reset();
         pre_emph_x_ = 0.0f;
         agc_gain_ = 1.4f;
         agc_noise_floor_ = 120.0f;
         agc_hold_frames_ = 0;
         cap_warmup_frames_ = 8; // ~160 ms skip HAL initial transient spike
-        webrtc_apm_.reset();
-        aec_hangover_ = 0;
-        aec_x_clean_ = true;
+        reset_capture_dsp();
         mic_spec_zero_sent_ = false;
 
         int32_t rate = g_aa.stream_getSampleRate(stream);
@@ -2071,6 +2076,7 @@ bool AudioEngine::play_alsa_fallback(PlayChunk& chunk, bool& has_chunk, size_t& 
     LOGI("AudioEngine", "Playback switched to direct ALSA %s (48000 Hz, 2 ch, fmt=%s, period=%u)",
          opened_dev.c_str(), pcm_fmt == SNDRV_PCM_FORMAT_S32_LE ? "S32" : "S16", period);
     last_frames_read_.store(-1);
+    render_reference_.begin(active_epoch);
     playing_active_.store(true);
 
     std::vector<int16_t> mono16k;
@@ -2099,6 +2105,7 @@ bool AudioEngine::play_alsa_fallback(PlayChunk& chunk, bool& has_chunk, size_t& 
             xfer.frames = period - written;
             const int rc = ioctl(fd, SNDRV_PCM_IOCTL_WRITEI_FRAMES, &xfer);
             if (rc == 0 && xfer.result > 0 && static_cast<size_t>(xfer.result) <= period - written) {
+                render_reference_.write(ptr + written * 2, static_cast<size_t>(xfer.result), steady_now_ms());
                 written += static_cast<size_t>(xfer.result);
                 recoveries = 0;
                 continue;
@@ -2318,6 +2325,7 @@ void AudioEngine::playback_loop() {
             playback_error_detail_.clear();
             aaudio_playback_error_.clear();
         }
+        render_reference_.begin(active_epoch);
         playing_active_.store(true);
         std::vector<int16_t> mono16k;
         mono16k.reserve(512);
@@ -2340,6 +2348,7 @@ void AudioEngine::playback_loop() {
                     disconnected = true;
                     return false;
                 }
+                render_reference_.write(nullptr, static_cast<size_t>(wr), steady_now_ms());
                 off += static_cast<size_t>(wr);
             }
             return running_.load() && playback_epoch_.load() == ep;
@@ -2360,6 +2369,7 @@ void AudioEngine::playback_loop() {
                     disconnected = true;
                     return false;
                 }
+                render_reference_.write(buf.data() + off * 2, static_cast<size_t>(wr), steady_now_ms());
                 emit_playback_metrics_and_ref(buf.data() + off * 2, static_cast<size_t>(wr), need_spec,
                                               reference_sum, reference_samples, mono16k, playback_reference);
                 off += static_cast<size_t>(wr);
@@ -2509,15 +2519,19 @@ json::Value AudioEngine::get_status_json() {
     obj["playingTts"] = Value::make_bool(playing_active_.load());
     obj["agcGain"] = Value::make_num(std::round(last_agc_gain_.load() * 100.0) / 100.0);
     obj["noiseFloor"] = Value::make_num(std::round(last_noise_floor_.load()));
-    obj["erleDb"] = Value::make_num(std::round(last_erle_db_.load() * 10.0) / 10.0);
-    {
-        AudioConfig cc;
-        { std::lock_guard<std::mutex> lk(cfg_mu_); cc = cfg_; }
-        const int ch_now = active_channels_.load();
-        const bool is_raw = (ch_now >= 10);
-        obj["aecEngine"] = Value::make_str(is_raw ? (cc.aec_enable ? "WebRTC AEC3" : "OFF") : (ch_now > 0 ? "Yandex VQE" : "OFF"));
-        obj["nsEngine"] = Value::make_str(cc.ns_enable ? "WebRTC NS2" : "OFF");
-    }
+    const bool live = active_channels_.load() > 0 && capture_enabled_.load() && !mic_muted_.load();
+    const int source = live ? aec_source_.load() : 0;
+    const bool active = source && aec_active_.load();
+    const int ns = live ? ns_level_.load() : -1;
+    obj["erleDb"] = Value::make_num(active ? std::round(last_erle_db_.load() * 10.0) / 10.0 : 0.0);
+    obj["aecEngine"] = Value::make_str(source ? "WebRTC AEC3" : "OFF");
+    obj["aecReference"] = Value::make_str(source == 2 ? "loopback" : source == 1 ? "playback" : "none");
+    obj["aecActive"] = Value::make_bool(active);
+    obj["aecAligned"] = Value::make_bool(active && echo_reference_aligned());
+    obj["aecDelayMs"] = Value::make_int(active ? aec_delay_ms_.load() : 0);
+    obj["apmErrors"] = Value::make_int(static_cast<int>(apm_errors_.load()));
+    obj["nsEngine"] = Value::make_str(ns >= 0 ? "WebRTC NS2" : "OFF");
+    obj["nsLevel"] = Value::make_str(ns < 0 ? "off" : ns == 3 ? "adaptive" : ns == 1 ? "moderate" : "high");
 
     Value meters = Value::make_arr();
     {

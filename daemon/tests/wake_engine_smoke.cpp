@@ -16,7 +16,7 @@ int main() {
     settings.keywords = "Марвин";
     settings.mic_sensitivity = 100;
     std::atomic<int> hits{0};
-    assert(engine.start(settings, [&](const std::string&) { ++hits; }));
+    assert(engine.start(settings, [&](const std::string&, uint64_t) { ++hits; }));
     for (int i=0; i<300 && !engine.is_ready(); ++i) std::this_thread::sleep_for(100ms);
     if (!engine.is_ready()) {
         std::puts(engine.get_status_json().dump().c_str());

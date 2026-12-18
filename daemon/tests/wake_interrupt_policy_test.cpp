@@ -51,6 +51,10 @@ int main() {
     assert(reference.contains("стоп", 25000));
     reference.clear();
     assert(!reference.contains("стоп", 25000));
+    reference.record("алиса", 30000);
+    assert(reference.contains("алиса", 29950));
+    assert(!reference.contains("алиса", 27000));
+    assert(!reference.contains("алиса", 32000));
 
     auto keywords = with_voice_stop_keywords("Джарвис", 100);
     assert(keywords.find("Джарвис\nстоп :1.5 #0.1200") == 0);

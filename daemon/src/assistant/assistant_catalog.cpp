@@ -1,4 +1,5 @@
 #include "assistant/assistant_catalog.hpp"
+#include "assistant/conversation_input.hpp"
 #include "assistant/assistant_personalization.hpp"
 #include "assistant/assistant_voices.hpp"
 #include "assistant/information_policy.hpp"
@@ -870,8 +871,8 @@ json::Value build_gemini_setup(const AssistantConfig& c,
     if (manual_activity) {
         aad["disabled"] = Value::make_bool(true);
     } else {
-        aad["silenceDurationMs"] = Value::make_int(std::clamp(c.vad_silence_ms, 300, 3000));
-        aad["prefixPaddingMs"] = Value::make_int(120);
+        aad["silenceDurationMs"] = Value::make_int(gemini_server_pause_ms(c.vad_silence_ms));
+        aad["prefixPaddingMs"] = Value::make_int(300);
     }
     Value ric = Value::make_obj();
     ric["automaticActivityDetection"] = std::move(aad);

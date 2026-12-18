@@ -40,6 +40,62 @@ int main() {
     assert(should_send_audio_stream_end(true, true, false, 2000, 1000, 0, 3499, 5000) == false);
     assert(should_send_audio_stream_end(true, true, false, 2000, 1000, 0, 3500, 5000) == true);
 
+    // Natural pauses shorter than the configured duration stay in one
+    // Gemini turn, with a separate transport margin on the server.
+    assert(!should_send_audio_stream_end(true,true,false,2000,1000,1500,2750,900,true));
+    assert(!should_send_audio_stream_end(true,true,false,2000,1000,1500,2899,900,true));
+    assert(should_send_audio_stream_end(true,true,false,2000,1000,1500,2900,900,true));
+    assert(!should_send_audio_stream_end(true,true,true,2000,1000,1500,4000,900,true));
+    assert(gemini_server_pause_ms(900) == 1250);
+    assert(gemini_server_pause_ms(3000) == 3000);
+    assert(awaiting_live_answer(1000,0,6000));
+    assert(!awaiting_live_answer(1000,1000,6000));
+    assert(!awaiting_live_answer(1000,0,9001));
+    std::vector<int16_t> continuation(6000, 0);
+    continuation.back() = 92;
+    keep_continuation_prefix(continuation,true);
+    assert(continuation.size() == 3520 && continuation.back() == 92);
+    keep_continuation_prefix(continuation,false);
+    assert(continuation.empty());
+
+    FollowUpOnset early;
+    int16_t block[320]{};
+    std::vector<int16_t> spoken;
+    auto feed = [&](int start, int count, float rms, bool eligible, bool echo) {
+        for (int i = 0; i < count; ++i) {
+            block[0] = static_cast<int16_t>(start + i * 20);
+            early.observe(block,320,rms,25,start + i * 20,eligible,echo);
+        }
+    };
+    feed(1000,35,180,true,true);
+    assert(!early.take(spoken,1700)); // echo only
+    feed(2000,35,290,false,false);
+    assert(!early.take(spoken,2700)); // active FIFO
+    feed(3000,30,30,true,false);
+    feed(3600,1,1600,true,false);
+    assert(!early.take(spoken,3620)); // tap
+    feed(4000,4,125,true,false);
+    feed(4080,31,20,true,false);
+    assert(early.take(spoken,4700));
+    assert(spoken.size() == 11200 && spoken.front() == 4000 && spoken[10880] == 4680);
+    assert(!early.take(spoken,4701)); // consume once
+    feed(4700,15,28,true,false);
+    feed(5000,3,155,true,false);
+    spoken.clear();
+    assert(early.take(spoken,5060));
+    assert(spoken.size() == 18 * 320 && spoken[0] == 4700);
+    feed(5100,8,145,true,false);
+    feed(5260,1,150,false,false);
+    assert(!early.take(spoken,5280)); // inter-chunk gap
+    feed(6000,6,150,true,false);
+    assert(!early.take(spoken,6400)); // no replay after a stall
+    feed(7000,6,150,true,false);
+    early.clear();
+    assert(!early.take(spoken,7120)); // mute
+    feed(8000,6,150,true,false);
+    feed(8400,5,20,true,false);
+    assert(!early.take(spoken,8500)); // discontinuity
+
     // Upstream logical reply guard also protects gaps with no physical audio.
     assert(!is_playback_or_reply_guard_active(false, false));
     assert(is_playback_or_reply_guard_active(true, false));
@@ -168,6 +224,50 @@ int main() {
     echo.feed_reference(silence.data(), silence.size());
     assert(!echo.observe(900.0f));
     assert(echo.gain == 0.0f);
+    // A perfectly cancelled loud reference must not turn the first real
+    // word into 500 ms of echo calibration. Never infer a clean path from
+    // digital zero, a quiet speaker, or an unverified alignment.
+    EchoTracker clean_path;
+    for (int i = 0; i < 50; ++i) {
+        clean_path.feed_reference(loud_ref.data(), loud_ref.size());
+        assert(clean_path.observe(8, 15, false));
+    }
+    assert(clean_path.learned == 0);
+    for (int i = 0; i < 50; ++i) {
+        clean_path.feed_reference(loud_ref.data(), loud_ref.size());
+        assert(clean_path.observe(0, 15, true));
+    }
+    assert(clean_path.learned == 0);
+    for (int i = 0; i < EchoTracker::kLearnFrames; ++i) {
+        clean_path.feed_reference(loud_ref.data(), loud_ref.size());
+        assert(clean_path.observe(8, 15, true));
+    }
+    assert(clean_path.learned == EchoTracker::kLearnFrames);
+    clean_path.feed_reference(loud_ref.data(), loud_ref.size());
+    assert(!clean_path.observe(150, 15, true));
+    clean_path.reset();
+    assert(clean_path.quiet_observations == 0 && clean_path.learned == 0);
+    // VQE can leave no linearly correlated echo for the delay tracker.
+    // Wait a full second and do not count digital zero or a stale reference.
+    EchoTracker vqe;
+    auto vqe_frame = [&](float level) {
+        vqe.feed_reference(loud_ref.data(), loud_ref.size());
+        return vqe.observe(level,15,false,true);
+    };
+    for (int i=0; i<80; ++i) assert(vqe_frame(0));
+    assert(!vqe.learned && !vqe.quiet_observations);
+    for (int i=0; i<30; ++i) assert(vqe_frame(7));
+    for (int i=0; i<12; ++i) vqe.observe(7,15,false,true);
+    assert(!vqe.quiet_observations);
+    for (int i=0; i<EchoTracker::kVqeQuietFrames-1; ++i) assert(vqe_frame(7));
+    assert(!vqe.learned);
+    assert(vqe_frame(7) && vqe.learned==EchoTracker::kLearnFrames);
+    assert(!vqe_frame(145));
+    vqe.reset();
+    assert(vqe_frame(140));
+    for (int i=0; i<80; ++i) assert(vqe_frame(7));
+    assert(vqe.learned==1 && vqe_frame(145));
+
     // The gate ignores frames the predictor explains as echo, even when they are loud.
     BargeInGate barge2;
     for (int i = 0; i < BargeInGate::kTriggerFrames + 5; ++i) {
@@ -219,6 +319,11 @@ int main() {
     // A complete command recorded before TLS finished remains newer than the
     // pre-connect boundary; a post-connect reset would reject it as stale.
     const int64_t connect_started = 10000;
+    assert(wake_preroll_samples(450, 64000, 64000) == 24000);
+    assert(wake_preroll_samples(450, 64000, 56000) == 32000);
+    assert(wake_preroll_samples(450, 64000, 1) == 48000);
+    assert(wake_preroll_samples(1800, 64000, 0) == 28800);
+    assert(wake_preroll_samples(450, 64000, 64001) == 24000);
     const int64_t input_boundary = connect_started - wake_capture_preroll_ms(450);
     assert(should_send_audio_stream_end(true, true, false, 10500, input_boundary, 0, 13000, 1500));
     assert(!should_send_audio_stream_end(true, true, false, 10500, 13000 - 450, 0, 13000, 1500));

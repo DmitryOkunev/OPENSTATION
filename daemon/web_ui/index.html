@@ -709,16 +709,16 @@
                 <option value="alsa_16ch">ALSA 16ch + WebRTC AEC3 + NS (прямой захват)</option>
                 <option value="alsa_pcm1">ALSA 16ch + WebRTC AEC3 (принудительно pcmC0D1c)</option>
               </select>
-              <div class="hint">AAudio использует аппаратный VQE + программный шумодав WebRTC NS2; ALSA 16ch запускает полный WebRTC AEC3 (ERLE) по петле динамика.</div>
+              <div class="hint">В AAudio аппаратный VQE и WebRTC AEC3 подавляют эхо голоса станции. В ALSA 16ch AEC3 получает звук динамиков через обратный канал.</div>
             </div>
 
             <div class="grid-2-tight">
               <div class="toggle-row">
-                <label for="nsEnable">Шумоподавление WebRTC NS2<div class="hint">Подавляет фоновый гул вентиляторов и комнаты перед распознаванием</div></label>
+                <label for="nsEnable">Шумоподавление WebRTC NS2<div class="hint">Снижает гул и шипение. На частотах, где слышна речь, фильтр работает мягче.</div></label>
                 <input type="checkbox" id="nsEnable" checked />
               </div>
               <div class="toggle-row">
-                <label for="aecEnable">Эхоподавление WebRTC AEC3<div class="hint">Убирает эхо музыки/ответа по loopback-каналу (в режиме ALSA 16ch)</div></label>
+                <label for="aecEnable">Эхоподавление WebRTC AEC3<div class="hint">В AAudio подстраивается под задержку звука OpenStation. В ALSA использует обратный канал динамиков, если он доступен.</div></label>
                 <input type="checkbox" id="aecEnable" checked />
               </div>
             </div>
@@ -826,6 +826,15 @@
                     <label for="astChime">Звуковой отклик</label>
                     <input type="checkbox" id="astChime" checked />
                   </div>
+                </div>
+
+                <div class="form-row toggle-row">
+                  <div>
+                    <label for="astWakeGuard">Защита от ложных пробуждений</label>
+                    <div class="hint">В режиме KWS реже реагирует на похожие слова и упоминания имени в разговоре. Чувствительность команды «стоп» сохраняется.</div>
+                    <div class="hint" id="astWakeStats"></div>
+                  </div>
+                  <input type="checkbox" id="astWakeGuard" checked />
                 </div>
 
                 <div class="form-row toggle-row">
@@ -1744,7 +1753,7 @@
             </div>
           </div>
           <div class="wizard-header-actions">
-            <span class="badge ok" id="wizFwBadge">v2.0.8</span>
+            <span class="badge ok" id="wizFwBadge">v2.0.9</span>
             <button class="btn btn-sm" id="btnWizClose" type="button" title="Свернуть мастер" aria-label="Свернуть мастер"><img class="sp-ico sp-ico-btn" src="/sprites/close.svg" alt="" aria-hidden="true" /></button>
           </div>
         </div>

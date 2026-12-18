@@ -1,4 +1,5 @@
 #include "assistant/wake_word.hpp"
+#include "assistant/kws_runtime.hpp"
 #include "assistant/wake_word_policy.hpp"
 #include "assistant/wake_audio_buffer.hpp"
 #include "assistant/wake_interrupt_policy.hpp"
@@ -22,6 +23,7 @@ namespace openstation {
 
 namespace {
 
+constexpr size_t kReplyBacklog = 2000 * 16;
 constexpr const char* kLibOrTPath = "/data/local/openstation/lib/libonnxruntime.so";
 constexpr const char* kLibSherpaPath = "/data/local/openstation/lib/libsherpa-onnx-c-api.so";
 constexpr const char* kVadModelPath = "/data/local/openstation/models/silero_vad.int8.onnx";
@@ -64,7 +66,7 @@ struct SherpaApi {
         }
 
         const char* sherpa_cand = access(kLibSherpaPath, R_OK) == 0 ? kLibSherpaPath : "libsherpa-onnx-c-api.so";
-        sherpa_handle = dlopen(sherpa_cand, RTLD_NOW | RTLD_LOCAL);
+        sherpa_handle = load_kws_runtime(sherpa_cand);
         if (!sherpa_handle) {
             const char* de = dlerror();
             err = std::string("dlopen sherpa-onnx: ") + (de ? de : "missing .so");
@@ -230,6 +232,7 @@ void WakeWordEngine::update_settings(const WakeWordSettings& settings) {
     std::lock_guard<std::mutex> lk(cfg_mu_);
     if (settings.enabled != settings_.enabled ||
         settings.kws_enabled != settings_.kws_enabled ||
+        settings.idle_guard != settings_.idle_guard ||
         settings.quick_commands != settings_.quick_commands ||
         settings.keywords != settings_.keywords ||
         settings.stop_keywords != settings_.stop_keywords ||
@@ -270,7 +273,10 @@ void WakeWordEngine::feed_audio_16k(const int16_t* samples, size_t count, float 
         if (!settings_.enabled) return;
     }
     std::lock_guard<std::mutex> lk(q_mu_);
-    const size_t dropped = append_bounded_wake_audio(pcm_q_, samples, count);
+    // Reply processing decodes both the render and microphone streams.
+    // Allow brief CPU stalls here without flushing an in-flight command.
+    const size_t dropped = append_bounded_wake_audio(pcm_q_, samples, count,
+                                                      during_reply ? kReplyBacklog : 24000);
     if (dropped) {
         dropped_samples_.fetch_add(dropped);
         queue_overflows_.fetch_add(1);
@@ -286,9 +292,16 @@ void WakeWordEngine::feed_audio_16k(const int16_t* samples, size_t count, float 
 void WakeWordEngine::feed_playback_16k(const int16_t* samples, size_t count) {
     if (!samples || count == 0 || !running_ || !ready_) return;
     std::lock_guard<std::mutex> lock(q_mu_);
-    constexpr size_t kMaxPlaybackBacklog = 8000;
-    if (playback_q_.size() + count > kMaxPlaybackBacklog) playback_q_.clear();
-    for (size_t i = 0; i < count; ++i) playback_q_.push_back(samples[i] / 32768.0f);
+    // Detect actual gaps at the producer. A slow encoder pass is not
+    // silence. Keep as much reference as the microphone queue can hold.
+    const auto now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count();
+    if (now_ms - playback_received_ms_ > 350) {
+        playback_q_.clear();
+        playback_gap_ = true;
+    }
+    playback_received_ms_ = now_ms;
+    if (append_bounded_wake_audio(playback_q_, samples, count, kReplyBacklog)) playback_gap_ = true;
     q_cv_.notify_one();
 }
 
@@ -299,6 +312,9 @@ json::Value WakeWordEngine::get_status_json() {
     obj["paused"] = Value::make_bool(paused_.load());
     obj["vadSpeech"] = Value::make_bool(vad_speech_active_.load());
     obj["detections"] = Value::make_int(static_cast<int64_t>(detections_.load()));
+    obj["ignoredNoise"] = Value::make_int(ignored_noise_.load());
+    obj["ignoredMentions"] = Value::make_int(ignored_mentions_.load());
+    obj["ignoredPlayback"] = Value::make_int(ignored_playback_.load());
     obj["lastAudioLagMs"] = Value::make_int(audio_lag_ms_.load());
     obj["maxAudioLagMs"] = Value::make_int(max_audio_lag_ms_.load());
     obj["maxWindowWorkMs"] = Value::make_int(max_window_work_ms_.load());
@@ -310,9 +326,11 @@ json::Value WakeWordEngine::get_status_json() {
     }
     {
         std::lock_guard<std::mutex> lk(cfg_mu_);
-        const float sens = std::clamp(settings_.mic_sensitivity, 10, 100) / 100.0f;
-        obj["effectiveThreshold"] = Value::make_num(
-            std::clamp(settings_.threshold * (0.95f - sens * 0.35f), 0.09f, 0.35f));
+        const bool calibrated = use_idle_calibration(settings_.idle_guard, settings_.threshold, settings_.score);
+        obj["idleGuard"] = Value::make_bool(settings_.idle_guard);
+        obj["effectiveThreshold"] = Value::make_num(wake_threshold(
+            calibrated ? .3065f : settings_.threshold, settings_.mic_sensitivity));
+        obj["idleScore"] = Value::make_num(calibrated ? .5f : settings_.score);
     }
     {
         std::lock_guard<std::mutex> lk(stat_mu_);
@@ -364,12 +382,25 @@ void WakeWordEngine::worker_loop() {
     size_t stop_samples_left = 0;
     uint64_t processed_samples = 0, stop_last_sample = 0;
     std::string normal_keywords, continuation_keywords;
+    std::string idle_keywords;
+    bool mic_reply_graph = false;
+    size_t submitted = 0;
     auto make_normal_stream = [&]() {
         return has_stop_graph && !normal_keywords.empty()
             ? g_sherpa.createKwsStreamWithKeywords(kws, normal_keywords.c_str())
             : g_sherpa.createKwsStream(kws);
     };
 
+    auto fresh_mic_stream = [&](bool reply) {
+        const auto* stream = !reply && !idle_keywords.empty()
+            ? g_sherpa.createKwsStreamWithKeywords(kws, idle_keywords.c_str()) : make_normal_stream();
+        if (!stream) return false;
+        if (kws_stream) g_sherpa.destroyOnlineStream(kws_stream);
+        kws_stream = stream;
+        mic_reply_graph = reply;
+        submitted = 0;
+        return true;
+    };
     std::shared_ptr<RecoveryCheck> recovery;
     const SherpaOnnxOnlineStream* recovery_stream = nullptr;
     size_t recovery_offset = 0;
@@ -408,7 +439,8 @@ void WakeWordEngine::worker_loop() {
 
         const float sens_norm = std::clamp(cur.mic_sensitivity, 10, 100) / 100.0f;
         const float vad_thr = std::clamp(0.32f - sens_norm * 0.20f, 0.10f, 0.35f);
-        const float eff_kws_thr = std::clamp(cur.threshold * (0.95f - sens_norm * 0.35f), 0.09f, 0.35f);
+        const bool calibrated = use_idle_calibration(cur.idle_guard, cur.threshold, cur.score);
+        const float eff_kws_thr = wake_threshold(calibrated ? .3065f : cur.threshold, cur.mic_sensitivity);
 
         SherpaOnnxVadModelConfig vad_cfg {};
         memset(&vad_cfg, 0, sizeof(vad_cfg));
@@ -438,6 +470,24 @@ void WakeWordEngine::worker_loop() {
             std::string kw_buf = normalize_keywords_buf(has_stop_graph ? cur.stop_keywords : cur.keywords, &tokenizer);
             continuation_keywords = has_stop_graph ? named_stop_continuations(normal_keywords, kw_buf) : "";
 
+            // The stop-only base already has explicit per-keyword scores.
+            // Keep the original reply and digital-reference graphs. Only the
+            // idle graph receives the less biased name score.
+            idle_keywords.clear();
+            if (has_stop_graph && calibrated) {
+                std::istringstream input(normal_keywords);
+                std::string line;
+                char modifiers[64];
+                std::snprintf(modifiers,sizeof(modifiers)," :0.5 #%.4f",eff_kws_thr);
+                while (std::getline(input,line)) {
+                    if (line.empty()) continue;
+                    if (line.find_first_of(":#") == std::string::npos) {
+                        auto label = line.find(" @");
+                        line.insert(label == std::string::npos ? line.size() : label,modifiers);
+                    }
+                    idle_keywords += line + "\n";
+                }
+            }
             SherpaOnnxKeywordSpotterConfig kws_cfg {};
             memset(&kws_cfg, 0, sizeof(kws_cfg));
             kws_cfg.feat_config.sample_rate = 16000;
@@ -451,8 +501,9 @@ void WakeWordEngine::worker_loop() {
             kws_cfg.model_config.debug = 0;
             kws_cfg.max_active_paths = 4;
             kws_cfg.num_trailing_blanks = 1;
-            kws_cfg.keywords_score = cur.score;
-            kws_cfg.keywords_threshold = eff_kws_thr;
+            kws_cfg.keywords_score = calibrated && !has_stop_graph ? .5f : cur.score;
+            kws_cfg.keywords_threshold = has_stop_graph ?
+                wake_threshold(cur.threshold, cur.mic_sensitivity) : eff_kws_thr;
             kws_cfg.keywords_file = nullptr;
             kws_cfg.keywords_buf = kw_buf.c_str();
             kws_cfg.keywords_buf_size = static_cast<int32_t>(kw_buf.size());
@@ -464,8 +515,7 @@ void WakeWordEngine::worker_loop() {
                 LOGE("WakeWord", "Failed to create KeywordSpotter (check tokens/keywords)");
                 return false;
             }
-            kws_stream = make_normal_stream();
-            if (!kws_stream) {
+            if (!fresh_mic_stream(during_reply_.load())) {
                 destroy_engines();
                 set_status("error: createKwsStream failed");
                 return false;
@@ -514,6 +564,7 @@ void WakeWordEngine::worker_loop() {
     };
     auto feed_lead_to_kws = [&]() {
         if (lead_count == 0) return;
+        submitted += lead_count;
         size_t start = (lead_head + kLeadInMax - lead_count) % kLeadInMax;
         size_t first = std::min(lead_count, kLeadInMax - start);
         if (first > 0) {
@@ -566,6 +617,7 @@ void WakeWordEngine::worker_loop() {
     uint32_t vad_clr_cnt = 0;
     uint32_t pb_poll_cnt = 0;
     WakeIdleGate idle_gate;
+    WakeAddressHistory address;
     WakeKeywordCooldown keyword_cooldown;
     std::array<float, 40000> recent_audio{};
     size_t recent_head = 0, recent_count = 0;
@@ -610,23 +662,28 @@ void WakeWordEngine::worker_loop() {
     };
 
     using Clock = std::chrono::steady_clock;
-    Clock::time_point last_playback_audio{}, pending_deadline{};
+    Clock::time_point pending_deadline{};
+    int64_t last_playback_ms = 0, pending_audio_ms = 0;
     WakePlaybackKeywords playback_wakes;
     std::string pending_wake;
+    uint64_t pending_end_sample = 0;
     bool pending_was_during_reply = false;
     auto reset_playback_state = [&] {
         if (playback_stream) g_sherpa.destroyOnlineStream(playback_stream);
         playback_stream = nullptr;
-        last_playback_audio = {};
+        last_playback_ms = 0;
         playback_wakes.clear();
         pending_wake.clear();
+        pending_end_sample = 0;
         pending_was_during_reply = false;
     };
     uint64_t worker_generation = queue_generation_.load();
-    auto emit_wake = [&](const std::string& hit, Clock::time_point now, bool was_during_reply = false) {
+    auto emit_wake = [&](const std::string& hit, Clock::time_point now, uint64_t end_sample,
+                         int64_t audio_ms, bool was_during_reply = false) {
         if (worker_generation != queue_generation_.load() || paused_ || !running_) return;
         const int64_t now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(now.time_since_epoch()).count();
-        if ((during_reply_ || was_during_reply) && playback_wakes.contains(hit, now_ms)) {
+        if ((during_reply_ || was_during_reply) && playback_wakes.contains(hit, audio_ms)) {
+            ++ignored_playback_;
             LOGI("WakeWord", "Ignored wake word from speaker playback");
             return;
         }
@@ -642,7 +699,7 @@ void WakeWordEngine::worker_loop() {
         }
         detections_.fetch_add(1);
         LOGI("WakeWord", "Triggered wake word: '%s'", hit.c_str());
-        if (cb_) cb_(hit);
+        if (cb_) cb_(hit, end_sample);
     };
 
     auto step_recovery = [&]() {
@@ -690,7 +747,8 @@ void WakeWordEngine::worker_loop() {
         bool need_recreate = false;
         bool do_reset = false;
         uint64_t batch_end_sample = 0;
-        int64_t batch_received_ms = 0;
+        int64_t batch_received_ms = 0, reference_received_ms = 0;
+        bool reference_gap = false;
         {
             std::unique_lock<std::mutex> lk(q_mu_);
             q_cv_.wait_for(lk, std::chrono::milliseconds(pending_wake.empty() ? 150 : 40), [&] {
@@ -707,6 +765,8 @@ void WakeWordEngine::worker_loop() {
             do_reset = worker_generation != queue_generation_.load();
             worker_generation = queue_generation_.load();
             playback_batch.swap(playback_q_);
+            reference_received_ms = playback_received_ms_;
+            reference_gap = std::exchange(playback_gap_, false);
             if (reset_req_) {
                 do_reset = true;
                 reset_req_ = false;
@@ -738,6 +798,7 @@ void WakeWordEngine::worker_loop() {
             active_energy_wins = 0;
             music_cont_wins = 0;
             idle_gate.reset();
+            address.reset();
             recent_head = recent_count = 0;
             create_engines(cur_cfg);
             reset_playback_state();
@@ -760,10 +821,8 @@ void WakeWordEngine::worker_loop() {
             clear_stop_stream();
             // ResetKeywordStream keeps features and frame position. A gap needs
             // a fresh stream too, or earlier audio changes the next hit.
-            if (kws) {
-                if (kws_stream) g_sherpa.destroyOnlineStream(kws_stream);
-                kws_stream = make_normal_stream();
-            }
+            if (kws) fresh_mic_stream(during_reply_.load());
+            address.reset();
             recent_head = recent_count = 0;
             reset_playback_state();
             vad_speech_active_.store(false);
@@ -772,16 +831,12 @@ void WakeWordEngine::worker_loop() {
         if (!ready_ || paused_) { step_recovery(); continue; }
 
         if (!playback_batch.empty() && kws) {
-            const auto now = Clock::now();
+            if (reference_gap && playback_stream) {
+                g_sherpa.destroyOnlineStream(playback_stream);
+                playback_stream = nullptr;
+            }
             if (!playback_stream) playback_stream = make_normal_stream();
             if (playback_stream) {
-                if (now - last_playback_audio > std::chrono::milliseconds(350)) {
-                    g_sherpa.destroyOnlineStream(playback_stream);
-                    playback_stream = make_normal_stream();
-                    // Artificial silence shifts the encoder alignment and can
-                    // make the reference result arrive after the microphone hit.
-                }
-                if (!playback_stream) continue;
                 g_sherpa.streamAccept(playback_stream, 16000, playback_batch.data(),
                                       static_cast<int32_t>(playback_batch.size()));
                 while (g_sherpa.isKwsReady(kws, playback_stream)) {
@@ -791,20 +846,19 @@ void WakeWordEngine::worker_loop() {
                         std::string keyword = result->keyword;
                         g_sherpa.destroyKwsResult(result);
                         g_sherpa.resetKwsStream(kws, playback_stream);
-                        playback_wakes.record(keyword, std::chrono::duration_cast<std::chrono::milliseconds>(
-                            Clock::now().time_since_epoch()).count());
+                        playback_wakes.record(keyword, reference_received_ms);
                         LOGI("WakeWord", "Detected wake word in speaker reference");
                         break;
                     }
                     if (result) g_sherpa.destroyKwsResult(result);
                 }
             }
-            last_playback_audio = now;
+            last_playback_ms = reference_received_ms;
         }
 
         if (!pending_wake.empty() && Clock::now() >= pending_deadline) {
             const bool was_reply = std::exchange(pending_was_during_reply, false);
-            emit_wake(std::exchange(pending_wake, {}), Clock::now(), was_reply);
+            emit_wake(std::exchange(pending_wake, {}), Clock::now(), pending_end_sample, pending_audio_ms, was_reply);
             if (paused_) continue;
         }
         if (batch.empty()) { step_recovery(); continue; }
@@ -814,7 +868,10 @@ void WakeWordEngine::worker_loop() {
             const auto window_started = Clock::now();
             const int64_t now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
                 window_started.time_since_epoch()).count();
-            const uint64_t window_end_sample = batch_end_sample - (acc.size() - acc_head - kVadWin);
+            const auto remaining = acc.size() - acc_head - kVadWin;
+            const uint64_t window_end_sample = batch_end_sample - remaining;
+            const int64_t audio_ms = batch_received_ms - static_cast<int64_t>(remaining / 16);
+            const bool near_reference = last_playback_ms && audio_ms - last_playback_ms <= 300;
             const int64_t lag = std::max<int64_t>(0, now_ms - batch_received_ms) +
                 static_cast<int64_t>((acc.size() - acc_head - kVadWin) / 16);
             audio_lag_ms_.store(lag);
@@ -838,11 +895,13 @@ void WakeWordEngine::worker_loop() {
                     if (is_voice_stop_keyword(hit)) {
                         clear_stop_stream();
                         const auto now = Clock::now();
-                        if (during_reply_ && now-last_playback_audio <= std::chrono::milliseconds(300)) {
+                        if (during_reply_ && near_reference) {
                             if (pending_wake.empty()) pending_deadline = now+std::chrono::milliseconds(110);
+                            pending_end_sample = window_end_sample;
+                            pending_audio_ms = audio_ms;
                             pending_wake = std::move(hit);
                             pending_was_during_reply = true;
-                        } else emit_wake(hit, now);
+                        } else emit_wake(hit, now, window_end_sample, audio_ms);
                         break;
                     }
                 }
@@ -885,6 +944,7 @@ void WakeWordEngine::worker_loop() {
                 active_energy_wins = 0;
                 music_cont_wins = 0;
                 vad_speech_active_.store(false);
+                address.push(rms_i16, cur_noise_rms, false);
                 push_lead_win(win);
                 if (collect_commands && !paused_) {
                     for (size_t i = 0; i < kVadWin; ++i) {
@@ -949,17 +1009,21 @@ void WakeWordEngine::worker_loop() {
                 music_cont_wins = 0;
             }
 
+            address.push(rms_i16, cur_noise_rms, voiced);
             bool fed_current = false;
             bool expire_after_decode = false;
             if (kws && kws_stream) {
                 if (speech) {
                     if (!kws_active) {
+                        const bool reply = during_reply_.load();
+                        if (submitted || reply != mic_reply_graph) fresh_mic_stream(reply);
                         feed_lead_to_kws();
                         kws_active = true;
                         music_cont_wins = 0;
                     }
                     hangover_wins = 30; // ~960 ms KWS tail across syllables ("а-ли-са") and playback stop
                     g_sherpa.streamAccept(kws_stream, 16000, win, static_cast<int32_t>(kVadWin));
+                    submitted += kVadWin;
                     fed_current = true;
                     if (continuous_audio) {
                         // Maintain rolling 512 ms context and refresh long continuous music streams ~every 30s
@@ -967,13 +1031,14 @@ void WakeWordEngine::worker_loop() {
                         push_lead_win(win);
                         if (++music_cont_wins >= 937 &&
                             (mean_sq <= avg_music_sq * 0.85f || music_cont_wins >= 1250)) {
-                            g_sherpa.resetKwsStream(kws, kws_stream);
+                            fresh_mic_stream(during_reply_.load());
                             feed_lead_to_kws();
                             music_cont_wins = 0;
                         }
                     }
                 } else if (kws_active && hangover_wins > 0) {
                     g_sherpa.streamAccept(kws_stream, 16000, win, static_cast<int32_t>(kVadWin));
+                    submitted += kVadWin;
                     fed_current = true;
                     --hangover_wins;
                     // Decode the final context BEFORE clearing the stream. Some
@@ -993,6 +1058,22 @@ void WakeWordEngine::worker_loop() {
                         std::string hit;
                         if (res && res->keyword && res->keyword[0] != '\0') {
                             hit = res->keyword;
+                            if (cur_cfg.idle_guard && !during_reply_ && !mic_reply_graph &&
+                                !is_voice_stop_keyword(hit)) {
+                                int ago = -1;
+                                if (res->timestamps && res->count > 0) {
+                                    const float start = res->start_time + res->timestamps[0];
+                                    if (std::isfinite(start) && start >= 0 && start <= submitted/16000.f)
+                                        ago = static_cast<int>(submitted/16) - int(start*1000.f);
+                                }
+                                const auto decision = address.check(ago,speaker_playing);
+                                if (decision != WakeAddressHistory::Decision::Accept) {
+                                    if (decision == WakeAddressHistory::Decision::Mention) ++ignored_mentions_;
+                                    else ++ignored_noise_;
+                                    hit.clear();
+                                    g_sherpa.resetKwsStream(kws, kws_stream);
+                                }
+                            }
                         }
                         if (res) {
                             g_sherpa.destroyKwsResult(res);
@@ -1006,19 +1087,23 @@ void WakeWordEngine::worker_loop() {
                             lead_count = 0;
 
                             const auto now = Clock::now();
-                            if (during_reply_ && now - last_playback_audio <= std::chrono::milliseconds(300)) {
+                            if (during_reply_ && near_reference) {
                                 // Let the digital reference catch up before accepting the mic result.
                                 if (pending_wake.empty()) {
+                                    pending_end_sample = window_end_sample;
+                                    pending_audio_ms = audio_ms;
                                     pending_wake = std::move(hit);
                                     pending_was_during_reply = true; // this branch was entered during reply playback
                                     pending_deadline = now + std::chrono::milliseconds(110);
                                 } else if (is_voice_stop_keyword(hit)) {
                                     // Keep the original deadline; a stop wins over a pending name.
+                                    pending_end_sample = window_end_sample;
+                                    pending_audio_ms = audio_ms;
                                     pending_wake = std::move(hit);
                                     pending_was_during_reply = true;
                                 }
                             } else {
-                                emit_wake(hit, now);
+                                emit_wake(hit, now, window_end_sample, audio_ms);
                             }
                             break;
                         }

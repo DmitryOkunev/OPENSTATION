@@ -12,6 +12,18 @@ function fragment(file, start, end) {
   return src.slice(a, b);
 }
 
+test("wake protection displays separate counters only when running", () => {
+  const block = fragment("app.js", "const wakeStats =", "const bww =");
+  const hint = {};
+  const render = ww => vm.runInNewContext(block, { ww, $: id => id === "astWakeStats" && hint });
+  render({ready:true, idleGuard:true, ignoredMentions:5, ignoredPlayback:2});
+  assert.match(hint.textContent, /упоминаний — 5, шумов — 0, повторов из динамика — 2/);
+  render({ready:true, idleGuard:false});
+  assert.equal(hint.textContent, "");
+  render({ready:false, idleGuard:true});
+  assert.equal(hint.textContent, "");
+});
+
 const queue = fragment("plugins.js", "let dspPushTimer", "const DSP_PRESETS");
 function makeQueue() {
   const errors = [];
@@ -249,4 +261,19 @@ test("misc restore requires readable state and a matching active profile to skip
   assert.equal(savedProfileActive({...mr,restoreDtId:dt,loadedDtId:"g12a_s905x2_rev3f"}),false);
   scope.state.ota.awaitingBoot=true;
   assert.ok(miscBlockReason(mr));
+});
+
+test("microphone status distinguishes playback, loopback and an idle echo estimator", () => {
+  const label = vm.runInNewContext(fragment("app.js", "function micInputLabel", "// ===================== Бэкенд ассистента") + "\nmicInputLabel");
+  const e = { backend: "aaudio_1ch_16k_vqe", channels: 1, sampleRate: 16000, aecEngine: "WebRTC AEC3",
+              aecReference: "playback", nsEngine: "WebRTC NS2", aecActive: true, erleDb: 5.2, aecDelayMs: 42 };
+  assert.match(label(e), /Yandex VQE.*AEC3.*звук станции.*NS2.*5.2 дБ.*42 мс/);
+  assert.match(label({...e, aecActive:false}), /ожидание/);
+  assert.match(label({...e, nsLevel:"adaptive"}), /NS2 .*адаптивный/);
+  assert.match(label({...e, aecAligned:true}), /синхронизирован/);
+  assert.doesNotMatch(label({...e, aecAligned:true, aecActive:false}), /синхронизирован/);
+  assert.doesNotMatch(label({...e, aecActive:false}), /ERLE|мс/);
+  assert.match(label({...e, backend:"alsa_16ch", aecReference:"loopback"}), /AEC3.*loopback/);
+  assert.doesNotMatch(label({...e, aecEngine:"OFF", aecActive:false}), /AEC3/);
+  assert.match(label({...e, backend:"paused_muted"}), /выключен/);
 });

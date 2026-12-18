@@ -30,7 +30,7 @@ int main(int argc,char** argv) {
         if(name!=c.name) {
             WakeWordSettings s;s.keywords=c.name;s.score=.5f;s.threshold=1.f/3;s.mic_sensitivity=100;
             s.stop_keywords=with_voice_stop_keywords("",100);
-            e.start(s,[&](const std::string&){++callbacks;});name=c.name;
+            e.start(s,[&](const std::string&, uint64_t){++callbacks;});name=c.name;
             for(int i=0;i<300&&!e.is_ready();++i)std::this_thread::sleep_for(100ms);
             assert(e.is_ready());
         }

@@ -96,7 +96,10 @@ struct WakePlaybackKeywords {
     }
     bool contains(const std::string& keyword, int64_t now_ms) {
         prune(now_ms);
-        return std::any_of(recent.begin(), recent.end(), [&](const auto& entry) { return entry.first == keyword; });
+        return std::any_of(recent.begin(), recent.end(), [&](const auto& entry) {
+            // The reference batch may have arrived just after this mic frame.
+            return entry.first == keyword && entry.second - now_ms <= kEchoWindowMs;
+        });
     }
 };
 

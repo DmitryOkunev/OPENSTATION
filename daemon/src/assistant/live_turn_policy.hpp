@@ -1,6 +1,7 @@
 #pragma once
 
 #include "hw/voice_gain_policy.hpp"
+#include "assistant/conversation_input.hpp"
 #include "utils/text.hpp"
 
 #include <algorithm>
@@ -20,8 +21,8 @@ inline bool should_update_live_voice_ms(float rms, float noise_rms, bool playbac
     return rms >= dialogue_activity_threshold(noise_rms);
 }
 
-// Client-side end of speech. The server runs its own VAD with
-// silenceDurationMs == vad_silence_ms, so this end must lead it comfortably
+// Client-side end of speech. Gemini Live reserves a server margin so
+// the configured user pause is honored and the client end still leads
 // across proxy RTT (~180-300 ms): an audioStreamEnd arriving after the server
 // already started the reply is taken as a new turn and cuts generation short.
 // model_audio_ms: when the model last produced audio; no end is sent unless the
@@ -33,10 +34,11 @@ inline bool should_send_audio_stream_end(bool audio_sent_since_end,
                                          int64_t last_audio_end_ms,
                                          int64_t model_audio_ms,
                                          int64_t now_ms,
-                                         int vad_silence_ms) {
+                                         int vad_silence_ms, bool gemini_live = false) {
     if (!audio_sent_since_end || !listening_state || playback_active) return false;
     if (activity_ms <= last_audio_end_ms) return false;
     if (activity_ms <= model_audio_ms) return false;
+    if (gemini_live) return now_ms - activity_ms >= gemini_pause_ms(vad_silence_ms);
     const int silence_ms = std::clamp(vad_silence_ms, 600, 2000);
     return (now_ms - activity_ms) >= std::max(600, silence_ms - 500);
 }
@@ -116,6 +118,11 @@ struct EchoTracker {
     int frames_since_active = 1000; // mic frames since the last non-silent reference frame
     float gain = 0.0f; // mic rms per reference rms (lower envelope); 0 before the first echo
     int learned = 0;
+    // With VQE the hardware often removes the coherent echo before
+    // software can estimate a delay. Require twice the evidence there.
+    static constexpr int kVqeQuietFrames = 2 * kLearnFrames;
+    int quiet_observations = 0;
+    float residual_bound = 0.0f;
 
     void reset() {
         ref_rms.fill(0.0f);
@@ -125,6 +132,8 @@ struct EchoTracker {
         frames_since_active = 1000;
         gain = 0.0f;
         learned = 0;
+        quiet_observations = 0;
+        residual_bound = 0.0f;
     }
 
     // Reference: 16 kHz mono PCM as written to the output, any chunk size.
@@ -143,11 +152,34 @@ struct EchoTracker {
     // One 20 ms microphone frame (level before the AGC, with the noise floor of that signal).
     // True: the level is explained by the echo alone (or the echo is not characterised yet) and
     // is no evidence of near-end speech.
-    bool observe(float mic_rms, float noise_floor = 0.0f) {
+    bool observe(float mic_rms, float noise_floor = 0.0f, bool echo_aligned = false,
+                 bool vqe_input = false) {
+        if ((!echo_aligned && !vqe_input) || mic_rms <= 0.0f ||
+            frames_since_active >= kTailFrames) {
+            quiet_observations = 0;
+            residual_bound = 0.0f;
+        }
         if (++frames_since_active > kTailFrames) return false; // nothing played for 200 ms
         const float peak = reference_peak();
         if (peak < kRefActiveRms) return false;
-        if (mic_rms < kMicActive * std::max(noise_floor, 10.0f)) return true; // a pause: nothing to hear
+        const float floor_limit = kMicActive * std::max(noise_floor, 10.0f);
+        if (mic_rms < floor_limit) {
+            // A loud reference and consistently low, nonzero residual give
+            // an upper bound without learning the user's first word as echo.
+            // Count only fresh render frames. On a VQE path without a delay
+            // lock, do not mix these observations with an established echo.
+            const bool quiet_vqe = vqe_input && learned == 0;
+            if ((echo_aligned || quiet_vqe) && learned < kLearnFrames && frames_since_active == 1 &&
+                peak >= 400.0f && mic_rms > 0.0f && noise_floor > 0.0f) {
+                const float bound = floor_limit / peak;
+                residual_bound += (bound - residual_bound) / float(++quiet_observations);
+                if (quiet_observations >= (echo_aligned ? kLearnFrames : kVqeQuietFrames)) {
+                    gain = gain > 0 ? std::min(gain, residual_bound) : residual_bound;
+                    learned = kLearnFrames;
+                }
+            }
+            return true;
+        }
         // Playback writes are batched: microphone callbacks commonly see age=2..4
         // even DURING continuous playback. A missing write is not proof of echo!
         // Keep classifying against the held reference throughout the acoustic tail;
@@ -249,6 +281,16 @@ struct BargeInGate {
 
 inline int wake_capture_preroll_ms(int configured_ms) {
     return std::max(1500, configured_ms);
+}
+
+// Keep the same amount of speech before the detected frame even when
+// the decoder lags behind capture. The reserve is never sent on a fast
+// path or for a wake source without a sample position.
+inline constexpr int kWakeLagReserveMs = 1500;
+inline size_t wake_preroll_samples(int configured_ms, uint64_t captured, uint64_t detected) {
+    const uint64_t lag = detected && captured > detected ? captured - detected : 0;
+    return static_cast<size_t>(wake_capture_preroll_ms(configured_ms)) * 16U +
+           static_cast<size_t>(std::min<uint64_t>(lag, kWakeLagReserveMs * 16U));
 }
 
 inline bool is_voice_stop_keyword(const std::string& keyword) {

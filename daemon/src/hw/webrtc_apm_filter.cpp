@@ -8,6 +8,8 @@
 
 namespace openstation {
 
+std::unique_ptr<webrtc::EchoControlFactory> make_station_echo_control(bool export_linear);
+
 struct WebRtcApmFilter::Impl {
     rtc::scoped_refptr<webrtc::AudioProcessing> apm;
 };
@@ -34,10 +36,13 @@ void WebRtcApmFilter::configure(bool enable_aec3, bool enable_ns, int ns_level, 
 }
 
 void WebRtcApmFilter::rebuild_locked() {
-    if (!impl_->apm) {
-        impl_->apm = webrtc::AudioProcessingBuilder().Create();
-    }
-    if (!impl_->apm) return;
+    // APM always creates a controller if a factory is registered. Rebuild
+    // on actual configuration changes so switching AEC off really bypasses it.
+    webrtc::AudioProcessingBuilder builder;
+    if (aec3_enabled_) builder.SetEchoControlFactory(make_station_echo_control(ns_enabled_));
+    impl_->apm = builder.Create();
+    clear_stream_state();
+    if (!impl_->apm) { ++errors_; return; }
 
     webrtc::AudioProcessing::Config cfg;
     cfg.pipeline.maximum_internal_processing_rate = 32000;
@@ -46,7 +51,10 @@ void WebRtcApmFilter::rebuild_locked() {
 
     cfg.echo_canceller.enabled = aec3_enabled_;
     cfg.echo_canceller.mobile_mode = false; // Full EchoCanceller3 (AEC3)
-    cfg.echo_canceller.enforce_high_pass_filtering = true;
+    cfg.echo_canceller.enforce_high_pass_filtering = hpf_enabled_;
+    // Otherwise the bundled APM silently falls back to estimating noise
+    // from the uncorrected microphone (including the station's own speech).
+    cfg.echo_canceller.export_linear_aec_output = aec3_enabled_ && ns_enabled_;
 
     cfg.noise_suppression.enabled = ns_enabled_;
     using NsLevel = webrtc::AudioProcessing::Config::NoiseSuppression::Level;
@@ -58,38 +66,43 @@ void WebRtcApmFilter::rebuild_locked() {
     }
     cfg.noise_suppression.analyze_linear_aec_output_when_available = aec3_enabled_;
 
-    cfg.residual_echo_detector.enabled = aec3_enabled_;
+    // AEC3 computes its own residual estimate. The separate legacy
+    // likelihood detector is a diagnostic only; no consumer reads it.
+    cfg.residual_echo_detector.enabled = false;
     cfg.gain_controller1.enabled = false;
     cfg.gain_controller2.enabled = false;
-    cfg.voice_detection.enabled = false;
+    cfg.voice_detection.enabled = ns_enabled_;
 
     impl_->apm->ApplyConfig(cfg);
+    initialize();
+}
 
+void WebRtcApmFilter::initialize() {
     webrtc::ProcessingConfig pcfg;
     const webrtc::StreamConfig sc(static_cast<int>(kSampleRateHz), 1);
     pcfg.streams[webrtc::ProcessingConfig::kInputStream] = sc;
     pcfg.streams[webrtc::ProcessingConfig::kOutputStream] = sc;
     pcfg.streams[webrtc::ProcessingConfig::kReverseInputStream] = sc;
     pcfg.streams[webrtc::ProcessingConfig::kReverseOutputStream] = sc;
-    impl_->apm->Initialize(pcfg);
+    dirty_ = impl_->apm->Initialize(pcfg) != webrtc::AudioProcessing::kNoError;
+    if (dirty_) ++errors_;
+}
 
-    dirty_ = false;
+void WebRtcApmFilter::clear_stream_state() {
+    pending_ = 0;
+    buffered_ = false;
+    output_.fill(0.0f);
+    last_erle_db_ = 0.0f;
+    render_tail_ = 0;
+    silent_frames_ = 4;
+    delay_ms_ = 0;
+    voice_detected_ = false;
+    errors_ = 0;
 }
 
 void WebRtcApmFilter::reset() {
-    pending_mic_.clear();
-    pending_ref_.clear();
-    out_fifo_.clear();
-    last_erle_db_ = 0.0f;
-    if (impl_->apm) {
-        webrtc::ProcessingConfig pcfg;
-        const webrtc::StreamConfig sc(static_cast<int>(kSampleRateHz), 1);
-        pcfg.streams[webrtc::ProcessingConfig::kInputStream] = sc;
-        pcfg.streams[webrtc::ProcessingConfig::kOutputStream] = sc;
-        pcfg.streams[webrtc::ProcessingConfig::kReverseInputStream] = sc;
-        pcfg.streams[webrtc::ProcessingConfig::kReverseOutputStream] = sc;
-        impl_->apm->Initialize(pcfg);
-    }
+    clear_stream_state();
+    if (impl_->apm) initialize();
 }
 
 void WebRtcApmFilter::process_one_10ms(float* mic_160, const float* ref_160, int stream_delay_ms) {
@@ -99,13 +112,12 @@ void WebRtcApmFilter::process_one_10ms(float* mic_160, const float* ref_160, int
     constexpr float kToPcm = 32768.0f;
 
     float mic_norm[kFrameSamples];
-    double raw_sq = 0.0;
+    bool digital_silence = true;
     for (size_t i = 0; i < kFrameSamples; ++i) {
         const float v = mic_160[i];
-        raw_sq += static_cast<double>(v) * v;
+        digital_silence &= (v == 0.0f);
         mic_norm[i] = std::clamp(v * kToNorm, -1.0f, 1.0f);
     }
-    const float raw_rms = static_cast<float>(std::sqrt(raw_sq / static_cast<double>(kFrameSamples)));
 
     const webrtc::StreamConfig sc(static_cast<int>(kSampleRateHz), 1);
     double ref_sq = 0.0;
@@ -123,75 +135,62 @@ void WebRtcApmFilter::process_one_10ms(float* mic_160, const float* ref_160, int
         float ref_out[kFrameSamples];
         float* ref_in_ptr = ref_norm;
         float* ref_out_ptr = ref_out;
-        impl_->apm->ProcessReverseStream(&ref_in_ptr, sc, sc, &ref_out_ptr);
-        impl_->apm->set_stream_delay_ms(std::clamp(stream_delay_ms, 0, 500));
+        if (impl_->apm->ProcessReverseStream(&ref_in_ptr, sc, sc, &ref_out_ptr) != 0 ||
+            impl_->apm->set_stream_delay_ms(std::clamp(stream_delay_ms, 0, 500)) != 0) {
+            ++errors_;
+            return;
+        }
     }
-    const float ref_rms = static_cast<float>(std::sqrt(ref_sq / static_cast<double>(kFrameSamples)));
 
     float* mic_ptr = mic_norm;
-    impl_->apm->ProcessStream(&mic_ptr, sc, sc, &mic_ptr);
-
-    double clean_sq = 0.0;
-    for (size_t i = 0; i < kFrameSamples; ++i) {
-        const float out = std::clamp(mic_norm[i] * kToPcm, -32767.0f, 32767.0f);
-        mic_160[i] = out;
-        clean_sq += static_cast<double>(out) * out;
+    if (impl_->apm->ProcessStream(&mic_ptr, sc, sc, &mic_ptr) != 0) {
+        ++errors_;
+        return; // Preserve the unmodified mic on processing failure.
     }
-    const float clean_rms = static_cast<float>(std::sqrt(clean_sq / static_cast<double>(kFrameSamples)));
+    // Allow delayed speech to drain before suppressing synthesized comfort
+    // noise on an exactly zero digital input. No amplitude gate on quiet speech.
+    silent_frames_ = digital_silence ? std::min(silent_frames_ + 1, 4u) : 0;
+    for (size_t i = 0; i < kFrameSamples; ++i)
+        mic_160[i] = silent_frames_ == 4 ? 0.0f
+            : std::clamp(mic_norm[i] * kToPcm, -32768.0f, 32767.0f);
 
-    if (aec3_enabled_ && ref_rms > 150.0f && raw_rms > 10.0f) {
-        const float inst_erle = 20.0f * std::log10(std::max(raw_rms, 1.0f) / std::max(clean_rms, 1.0f));
-        last_erle_db_ = std::clamp(last_erle_db_ * 0.75f + inst_erle * 0.25f, 0.0f, 60.0f);
-    }
+    const auto stats = impl_->apm->GetStatistics();
+    voice_detected_ |= stats.voice_detected.value_or(false);
+    if (ref_sq > kFrameSamples * 25.0) render_tail_ = 35; // Room decay and device buffering.
+    else if (render_tail_) --render_tail_;
+    // The full-band input/output ratio also includes NS attenuation and
+    // double-talk. Only report the echo estimator's own measurement.
+    const double erle = stats.echo_return_loss_enhancement.value_or(0.0);
+    last_erle_db_ = render_tail_ && std::isfinite(erle)
+        ? static_cast<float>(std::clamp(erle, 0.0, 80.0)) : 0.0f;
+    delay_ms_ = render_tail_ ? std::max(0, stats.delay_ms.value_or(0)) : 0;
 }
 
 void WebRtcApmFilter::process(float* mic, const float* ref, size_t count, int stream_delay_ms) {
-    if (!mic || count == 0) return;
+    voice_detected_ = false;
+    if (!mic || !count || (!aec3_enabled_ && !ns_enabled_ && !hpf_enabled_)) return;
     if (dirty_ || !impl_->apm) rebuild_locked();
-    if (!impl_->apm || (!aec3_enabled_ && !ns_enabled_ && !hpf_enabled_)) return;
+    if (dirty_ || !impl_->apm) return;
 
-    // Fast path: aligned multiple of 160 samples and empty carryover queues (all 48k->16k 20ms frames).
-    if (pending_mic_.empty() && out_fifo_.empty() && (count % kFrameSamples == 0)) {
-        for (size_t off = 0; off < count; off += kFrameSamples) {
-            process_one_10ms(mic + off, ref ? (ref + off) : nullptr, stream_delay_ms);
-        }
+    if (!buffered_ && count % kFrameSamples == 0) {
+        for (size_t off = 0; off < count; off += kFrameSamples)
+            process_one_10ms(mic + off, ref ? ref + off : nullptr, stream_delay_ms);
         return;
     }
-
-    pending_mic_.insert(pending_mic_.end(), mic, mic + count);
-    if (aec3_enabled_) {
-        if (ref) {
-            pending_ref_.insert(pending_ref_.end(), ref, ref + count);
-        } else {
-            pending_ref_.insert(pending_ref_.end(), count, 0.0f);
+    buffered_ = true;
+    for (size_t pos = 0; pos < count;) {
+        const size_t n = std::min(count - pos, kFrameSamples - pending_);
+        std::copy_n(mic + pos, n, pending_mic_.data() + pending_);
+        if (ref) std::copy_n(ref + pos, n, pending_ref_.data() + pending_);
+        else std::fill_n(pending_ref_.data() + pending_, n, 0.0f);
+        std::copy_n(output_.data() + pending_, n, mic + pos);
+        pending_ += n;
+        pos += n;
+        if (pending_ == kFrameSamples) {
+            process_one_10ms(pending_mic_.data(), pending_ref_.data(), stream_delay_ms);
+            output_.swap(pending_mic_);
+            pending_ = 0;
         }
-    } else {
-        pending_ref_.clear();
-    }
-
-    while (pending_mic_.size() >= kFrameSamples) {
-        float frame_mic[kFrameSamples];
-        std::memcpy(frame_mic, pending_mic_.data(), kFrameSamples * sizeof(float));
-        pending_mic_.erase(pending_mic_.begin(), pending_mic_.begin() + kFrameSamples);
-
-        float frame_ref[kFrameSamples];
-        const float* ref_ptr = nullptr;
-        if (aec3_enabled_ && pending_ref_.size() >= kFrameSamples) {
-            std::memcpy(frame_ref, pending_ref_.data(), kFrameSamples * sizeof(float));
-            pending_ref_.erase(pending_ref_.begin(), pending_ref_.begin() + kFrameSamples);
-            ref_ptr = frame_ref;
-        }
-
-        process_one_10ms(frame_mic, ref_ptr, stream_delay_ms);
-        out_fifo_.insert(out_fifo_.end(), frame_mic, frame_mic + kFrameSamples);
-    }
-
-    const size_t avail = std::min(count, out_fifo_.size());
-    const size_t pad = count - avail;
-    for (size_t i = 0; i < pad; ++i) mic[i] = 0.0f;
-    for (size_t i = 0; i < avail; ++i) {
-        mic[pad + i] = out_fifo_.front();
-        out_fifo_.pop_front();
     }
 }
 

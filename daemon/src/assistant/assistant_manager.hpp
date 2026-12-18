@@ -1,6 +1,7 @@
 #pragma once
 
 #include "assistant/wake_word.hpp"
+#include "assistant/conversation_input.hpp"
 #include "assistant/local_commands.hpp"
 #include "assistant/quick_commands.hpp"
 #include "assistant/conversation_context.hpp"
@@ -42,6 +43,7 @@ struct AssistantCallbacks {
     std::function<bool(uint64_t, const std::string&, bool)> speak_local;
     std::function<void()> stop_remote_capture;
     std::function<bool()> is_playback_or_tail_active;
+    std::function<bool()> speaker_fifo_active;
     // Frames of a response (play_pcm hold_id) already handed to the audio driver.
     std::function<uint64_t(uint32_t hold_id)> played_hold_frames_48k;
     std::function<uint64_t()> total_hold_written_48k;
@@ -87,7 +89,7 @@ public:
     void set_mic_sensitivity(int sensitivity);
 
     void feed_audio_16k(const int16_t* samples, size_t count, float rms, float noise_rms, bool vqe_input = false,
-                        float raw_rms = -1.0f, float raw_noise = 0.0f);
+                        float raw_rms = -1.0f, float raw_noise = 0.0f, bool echo_aligned = false);
 
     void feed_playback_16k(const int16_t* samples, size_t count);
     bool trigger_session(const std::string& reason = "manual");
@@ -153,7 +155,8 @@ private:
                                 const std::string& wake_kw,
                                 uint64_t interrupted_session = 0,
                                 const RecoveredWake* recovered = nullptr,
-                                SessionStyle style = SessionStyle::Normal);
+                                SessionStyle style = SessionStyle::Normal,
+                                uint64_t detected_end = 0);
     void session_worker(uint64_t sid,
                         TriggerSource src,
                         std::string initial_text,
@@ -220,6 +223,9 @@ private:
     std::mutex tx_mu_;
     std::condition_variable tx_cv_;
     std::vector<int16_t> tx_pcm_;
+    std::atomic<uint64_t> preserved_followups_{0};
+    std::atomic<int> last_followup_prefix_ms_{0};
+    FollowUpOnset followup_onset_;  // protected by tx_mu_
     std::atomic<uint64_t> tx_pcm_epoch_{0};
     std::deque<std::string> tx_texts_;
     std::atomic<bool> uncommitted_speech_{false};

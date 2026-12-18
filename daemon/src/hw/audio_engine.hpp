@@ -1,9 +1,11 @@
 #pragma once
 
 #include "config.hpp"
-#include "hw/aec_filter.hpp"
 #include "hw/webrtc_apm_filter.hpp"
 #include "hw/room_measurement.hpp"
+#include "hw/render_reference.hpp"
+#include "hw/render_alignment.hpp"
+#include "hw/voice_gain_policy.hpp"
 #include "hw/audio_recovery_policy.hpp"
 #include "hw/playback_gap_policy.hpp"
 #include "utils/json_min.hpp"
@@ -135,6 +137,7 @@ public:
     void play_bt_chime(const std::string& kind);
     bool is_playing() const { return playing_active_.load(); }
     bool is_playback_or_tail_active(int tail_ms = 700) const;
+    bool echo_reference_aligned() const { return aec_aligned_.load(); }
     float playback_level() const { return playback_rms_.load(); }
     float processed_noise_level() const { return last_noise_floor_.load() * last_agc_gain_.load(); }
 
@@ -153,6 +156,7 @@ public:
     json::Value get_status_json();
 
 private:
+    friend struct AudioCaptureFixture;
     struct PlayChunk {
         bool clocked = false;
         uint64_t epoch = 0;
@@ -243,14 +247,23 @@ private:
     std::mutex wav_mu_;
 
     WebRtcApmFilter webrtc_apm_;
+    RenderReference render_reference_;
+    RenderAlignment render_alignment_;
+    uint64_t render_epoch_ = 0;
+    SpeechDecimator mic_decimator_, loopback_decimator_;
+    std::atomic<int> aec_source_{0}; // 0 off, 1 output PCM, 2 synchronous loopback
+    std::atomic<bool> aec_active_{false};
+    std::atomic<bool> aec_aligned_{false};
+    std::atomic<int> aec_delay_ms_{0};
+    std::atomic<unsigned> apm_errors_{0};
+    std::atomic<int> ns_level_{-1};
     int aec_hangover_ = 0;
-    bool aec_x_clean_ = true;
+    void reset_capture_dsp();
     std::atomic<float> last_erle_db_{0.0f};
-    Hpf95State hp_mic_;
-    Hpf95State hp_ref_;
     float pre_emph_x_ = 0.0f;
     float agc_gain_ = 1.0f;
     float agc_noise_floor_ = 55.0f;
+    VqeFloorGuard vqe_floor_guard_;
     int agc_hold_frames_ = 0;
     int cap_warmup_frames_ = 48;
     std::atomic<float> last_agc_gain_{1.0f};
@@ -261,12 +274,8 @@ private:
     double ref_resamp_phase_ = 0.0;
     std::vector<float> clean_buf_;
     std::vector<float> f48_buf_;
-    std::vector<float> f48_comb_buf_;
-    std::vector<float> f48_rem_;
     std::vector<float> f16_batch_buf_;
     std::vector<float> ref48_buf_;
-    std::vector<float> ref48_comb_buf_;
-    std::vector<float> ref48_rem_;
     std::vector<float> ref16_batch_buf_;
     std::vector<int16_t> mono_buf_;
     std::vector<int16_t> combined_buf_;

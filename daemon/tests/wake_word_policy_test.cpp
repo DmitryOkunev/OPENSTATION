@@ -7,6 +7,40 @@
 int main() {
     using namespace openstation;
 
+    using Decision = WakeAddressHistory::Decision;
+    WakeAddressHistory h;
+    auto frames = [&](int n, float rms, bool voice) {
+        while (n-- > 0) h.push(rms, 40.f, voice);
+    };
+    frames(120, 45, false);
+    frames(1, 2000, true);
+    assert(h.check(320, false) == Decision::NoSpeech);
+    frames(12, 1000, false);
+    assert(h.check(320, false) == Decision::NoSpeech);
+    assert(h.check(320, true) == Decision::Accept);
+    h.reset();
+    frames(15, 500, true);
+    assert(h.check(480, false) == Decision::Accept);
+    frames(18, 600, true);
+    assert(h.check(480, false) == Decision::Mention);
+    assert(h.check(480, true) == Decision::Accept);
+    assert(h.check(-1, false) == Decision::Accept);
+    frames(18, 1700, true);
+    assert(h.check(480, false) == Decision::Accept);
+    frames(10, 40, false);
+    frames(15, 500, true);
+    assert(h.check(480, false) == Decision::Accept);
+    h.reset();
+    assert(h.check(480, false) == Decision::NoSpeech);
+
+    assert(use_idle_calibration(true, .2f, 1.5f));
+    assert(!use_idle_calibration(false, .2f, 1.5f));
+    assert(!use_idle_calibration(true, .3f, 1.5f));
+    assert(!use_idle_calibration(true, .2f, .5f));
+    assert(std::abs(wake_threshold(.2f, 85) - .1305f) < .0001f);
+    assert(wake_threshold(.2f, 100) < wake_threshold(.2f, 40));
+
+
     // 1. RMS/peak helper scales [-1, 1] floats to int16 magnitude.
     std::vector<float> win(512, 0.01f); // ~327.68 RMS
     float rms = 0.0f;

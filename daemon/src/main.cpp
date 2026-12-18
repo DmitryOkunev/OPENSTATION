@@ -93,7 +93,7 @@
 
 namespace {
 
-constexpr const char* kFirmwareVersion = "2.0.8";
+constexpr const char* kFirmwareVersion = "2.0.9";
 constexpr const char* kPostOtaWizardPath = "/data/local/openstation/post_ota_wizard.ver";
 constexpr const char* kLastBootedFwPath = "/data/local/openstation/.last_booted_fw_ver";
 constexpr const char* kVolumeTargetPath = "/data/local/openstation/volume_target";
@@ -3100,6 +3100,7 @@ int main(int argc, char** argv) {
         send_udp_json(8086,R"({"cmd":"local_silence"})");
         audio.clear_playback_queue();
     };
+    acb.speaker_fifo_active = [&]() { return audio.is_playing(); };
     acb.is_playback_or_tail_active = [&]() -> bool {
         return audio.is_playback_or_tail_active();
     };
@@ -6122,7 +6123,8 @@ fi
                 to_wyoming = cfg.wyoming.enabled && (cfg.assistant.mode == "wyoming" || !cfg.assistant.enabled);
             }
             if (to_assistant) {
-                assistant.feed_audio_16k(pcm, count, rms, audio.processed_noise_level(), vqe_input, raw_rms, raw_noise);
+                assistant.feed_audio_16k(pcm, count, rms, audio.processed_noise_level(), vqe_input,
+                                         raw_rms, raw_noise, audio.echo_reference_aligned());
             }
             if (to_wyoming) {
                 wyoming.feed_audio_16k(pcm, count, rms);
