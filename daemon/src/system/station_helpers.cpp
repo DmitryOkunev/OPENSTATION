@@ -5,7 +5,9 @@
 #include "net/http_client.hpp"
 #include "ota/apk_path.hpp"
 #include "system/app_permission_policy.hpp"
+#include "utils/base64.hpp"
 #include "utils/logger.hpp"
+#include "utils/tiny_jpeg.hpp"
 
 #include <algorithm>
 #include <arpa/inet.h>
@@ -1113,6 +1115,369 @@ void grant_post_install_app_permissions(const std::string& pkg_name, bool launch
             LOGI("Apps", "Granted FreezeYou permissions + admin/device-owner: %s", trim_ws_copy(dpm_res.output).c_str());
         }
     }
+}
+
+namespace {
+
+bool run_binary_capture(const std::vector<std::string>& args, int timeout_sec, size_t max_bytes,
+                        std::vector<uint8_t>& out_bytes, std::string& out_err) {
+    out_bytes.clear();
+    out_err.clear();
+    if (args.empty()) {
+        out_err = "empty argv";
+        return false;
+    }
+    int pipefd[2] = {-1, -1};
+    if (pipe2(pipefd, O_CLOEXEC) != 0) {
+        out_err = std::string("pipe2 failed: ") + strerror(errno);
+        return false;
+    }
+    pid_t pid = fork();
+    if (pid < 0) {
+        out_err = std::string("fork failed: ") + strerror(errno);
+        ::close(pipefd[0]);
+        ::close(pipefd[1]);
+        return false;
+    }
+    if (pid == 0) {
+        setpgid(0, 0);
+        int devnull = open("/dev/null", O_RDWR);
+        if (devnull >= 0) {
+            dup2(devnull, STDIN_FILENO);
+            dup2(devnull, STDERR_FILENO);
+            if (devnull > 2) ::close(devnull);
+        }
+        dup2(pipefd[1], STDOUT_FILENO);
+        ::close(pipefd[0]);
+        ::close(pipefd[1]);
+        for (int fd = 3; fd < 1024; ++fd) ::close(fd);
+        std::vector<char*> c_args;
+        c_args.reserve(args.size() + 1);
+        for (const auto& s : args) c_args.push_back(const_cast<char*>(s.c_str()));
+        c_args.push_back(nullptr);
+        execvp(c_args[0], c_args.data());
+        _exit(127);
+    }
+    ::close(pipefd[1]);
+    int fl = fcntl(pipefd[0], F_GETFL, 0);
+    if (fl >= 0) fcntl(pipefd[0], F_SETFL, fl | O_NONBLOCK);
+
+    auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(std::clamp(timeout_sec, 1, 15));
+    uint8_t buf[16384];
+    bool timed_out = false;
+    while (!g_stop.load()) {
+        auto left = std::chrono::duration_cast<std::chrono::milliseconds>(
+            deadline - std::chrono::steady_clock::now()).count();
+        if (left <= 0) {
+            timed_out = true;
+            break;
+        }
+        struct pollfd pfd { pipefd[0], POLLIN, 0 };
+        int pr = poll(&pfd, 1, static_cast<int>(std::min<int64_t>(left, 150)));
+        if (pr > 0) {
+            ssize_t n = read(pipefd[0], buf, sizeof(buf));
+            if (n > 0) {
+                size_t room = max_bytes > out_bytes.size() ? max_bytes - out_bytes.size() : 0;
+                size_t take = std::min(static_cast<size_t>(n), room);
+                if (take > 0) out_bytes.insert(out_bytes.end(), buf, buf + take);
+                if (out_bytes.size() >= max_bytes) break;
+                continue;
+            }
+            if (n == 0) break;
+            if (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) break;
+        } else if (pr < 0 && errno != EINTR) {
+            break;
+        }
+    }
+    ::close(pipefd[0]);
+    int st = 0;
+    pid_t wp = waitpid(pid, &st, timed_out || g_stop.load() ? WNOHANG : 0);
+    if (wp == 0) {
+        kill(-pid, SIGKILL);
+        kill(pid, SIGKILL);
+        while (waitpid(pid, &st, 0) < 0 && errno == EINTR) {}
+        timed_out = true;
+    }
+    if (timed_out) {
+        out_err = "screencap timed out";
+        return false;
+    }
+    if (wp > 0 && WIFEXITED(st) && WEXITSTATUS(st) != 0) {
+        out_err = "screencap failed (exit " + std::to_string(WEXITSTATUS(st)) + ")";
+        return false;
+    }
+    return !out_bytes.empty();
+}
+
+std::string extract_focused_window_token(const std::string& win_dump) {
+    size_t pos = win_dump.find("mCurrentFocus=");
+    if (pos == std::string::npos) pos = win_dump.find("mFocusedApp=");
+    if (pos == std::string::npos) return "";
+    size_t lb = win_dump.find('{', pos);
+    size_t rb = (lb != std::string::npos) ? win_dump.find('}', lb) : std::string::npos;
+    if (lb == std::string::npos || rb == std::string::npos) return "";
+    std::string inside = trim_ws_copy(win_dump.substr(lb + 1, rb - lb - 1));
+    size_t sp = inside.rfind(' ');
+    if (sp != std::string::npos) inside = trim_ws_copy(inside.substr(sp + 1));
+    return inside;
+}
+
+std::string extract_media_session_summary(const std::string& ms_dump) {
+    std::string active_line;
+    std::istringstream iss(ms_dump);
+    std::string line;
+    std::string cur_pkg;
+    std::string cur_state;
+    std::string cur_desc;
+    bool in_active = false;
+    while (std::getline(iss, line)) {
+        std::string tr = trim_ws_copy(line);
+        if (tr.find("Sessions Stack") != std::string::npos) continue;
+        if (tr.find("package=") != std::string::npos && tr.find("state=") == std::string::npos) {
+            if (in_active && !cur_pkg.empty()) break;
+            cur_pkg.clear(); cur_state.clear(); cur_desc.clear();
+            in_active = false;
+            size_t p = tr.find("package=");
+            size_t e = tr.find(' ', p);
+            cur_pkg = (e == std::string::npos) ? tr.substr(p + 8) : tr.substr(p + 8, e - p - 8);
+        } else if (tr.find("active=true") != std::string::npos) {
+            in_active = true;
+        } else if (in_active && tr.find("state=PlaybackState") != std::string::npos) {
+            size_t sp = tr.find("state=");
+            size_t lb = tr.find("state=", sp + 6);
+            if (lb != std::string::npos) {
+                size_t comma = tr.find(',', lb);
+                cur_state = tr.substr(lb + 6, comma == std::string::npos ? std::string::npos : comma - lb - 6);
+            }
+        } else if (in_active && tr.find("description=") != std::string::npos) {
+            size_t dp = tr.find("description=");
+            cur_desc = trim_ws_copy(tr.substr(dp + 12));
+        }
+    }
+    if (in_active && !cur_pkg.empty()) {
+        active_line = cur_pkg;
+        if (!cur_state.empty()) active_line += " [" + cur_state + "]";
+        if (!cur_desc.empty() && cur_desc != "null, null, null") active_line += ": " + cur_desc;
+    }
+    return active_line;
+}
+
+} // namespace
+
+std::string get_tv_foreground_summary() {
+    ShellResult sr = run_shell_with_timeout(
+        "dumpsys window windows 2>/dev/null | grep -E 'mCurrentFocus|mFocusedApp' | head -n 2", 2, 2048);
+    std::string tok = extract_focused_window_token(sr.output);
+    return tok;
+}
+
+TvScreenCapture capture_tv_screen_for_assistant(int max_width) {
+    TvScreenCapture cap;
+    max_width = std::clamp(max_width, 320, 960);
+
+    ShellResult pwr = run_shell_with_timeout(
+        "dumpsys power 2>/dev/null | grep -E 'mWakefulness=|Display Power:' | head -n 2; "
+        "echo '---WIN---'; "
+        "dumpsys window windows 2>/dev/null | grep -E 'mCurrentFocus|mFocusedApp' | head -n 2",
+        3, 4096);
+    cap.awake = (pwr.output.find("Asleep") == std::string::npos &&
+                 pwr.output.find("state=OFF") == std::string::npos);
+    cap.focused_window = extract_focused_window_token(pwr.output);
+    if (!cap.focused_window.empty()) {
+        size_t slash = cap.focused_window.find('/');
+        cap.foreground_app = (slash == std::string::npos)
+                                 ? cap.focused_window
+                                 : cap.focused_window.substr(0, slash);
+    }
+
+    ShellResult ms = run_argv_with_timeout({"/system/bin/dumpsys", "media_session"}, 2, 16384);
+    if (ms.exit_code == 0) {
+        cap.media_summary = extract_media_session_summary(ms.output);
+    }
+
+    std::vector<uint8_t> raw;
+    std::string bin_err;
+    if (!run_binary_capture({"/system/bin/screencap"}, 4, 16u * 1024u * 1024u, raw, bin_err)) {
+        cap.error = bin_err.empty() ? "Не удалось снять скриншот экрана" : bin_err;
+        return cap;
+    }
+    if (raw.size() < 16) {
+        cap.error = "Скриншот вернул пустой буфер";
+        return cap;
+    }
+    auto rd32 = [&](size_t off) -> uint32_t {
+        return static_cast<uint32_t>(raw[off]) |
+               (static_cast<uint32_t>(raw[off + 1]) << 8) |
+               (static_cast<uint32_t>(raw[off + 2]) << 16) |
+               (static_cast<uint32_t>(raw[off + 3]) << 24);
+    };
+    const uint32_t sw = rd32(0);
+    const uint32_t sh = rd32(4);
+    const uint32_t fmt = rd32(8);
+    if (sw == 0 || sw > 4096 || sh == 0 || sh > 4096 || fmt != 1) {
+        cap.error = "Неподдерживаемый формат screencap (" + std::to_string(sw) + "x" + std::to_string(sh) +
+                    ", fmt=" + std::to_string(fmt) + ")";
+        return cap;
+    }
+    const size_t px_bytes = static_cast<size_t>(sw) * static_cast<size_t>(sh) * 4u;
+    size_t px_off = 0;
+    if (raw.size() >= 16u + px_bytes) px_off = 16u;
+    else if (raw.size() >= 12u + px_bytes) px_off = 12u;
+    else {
+        cap.error = "Неполный буфер пикселей screencap";
+        return cap;
+    }
+
+    int dw = static_cast<int>(sw);
+    int dh = static_cast<int>(sh);
+    if (dw > max_width) {
+        dh = std::max(16, (dh * max_width) / dw);
+        dw = max_width;
+    }
+    dw = std::max(16, (dw / 8) * 8);
+    dh = std::max(16, (dh / 8) * 8);
+
+    std::vector<uint8_t> rgb;
+    if (!downsample_rgba_to_rgb(raw.data() + px_off, static_cast<int>(sw), static_cast<int>(sh), dw, dh, rgb)) {
+        cap.error = "Ошибка масштабирования скриншота";
+        return cap;
+    }
+    std::vector<uint8_t> jpeg;
+    if (!encode_rgb_jpeg(rgb.data(), dw, dh, 76, jpeg)) {
+        cap.error = "Ошибка кодирования JPEG";
+        return cap;
+    }
+    cap.width = dw;
+    cap.height = dh;
+    cap.jpeg_bytes = jpeg.size();
+    cap.jpeg_base64 = b64::encode(jpeg.data(), jpeg.size());
+    cap.ok = !cap.jpeg_base64.empty();
+    return cap;
+}
+
+bool gemini_transcribe_16k_pcm(const std::vector<int16_t>& pcm,
+                               const std::string& api_key,
+                               const std::string& proxy_host,
+                               std::string& out_text,
+                               std::string& out_err) {
+    out_text.clear();
+    out_err.clear();
+    std::string key = trim_ws_copy(api_key);
+    if (key.empty()) {
+        out_err = "Укажите Gemini API Key для голосовой диктовки";
+        return false;
+    }
+    if (pcm.empty()) {
+        return true;
+    }
+
+    // Limit to 20s and encode 16kHz mono PCM as standard 44-byte WAV container.
+    const size_t n = std::min(pcm.size(), static_cast<size_t>(16000u * 20u));
+    const uint32_t data_bytes = static_cast<uint32_t>(n * 2u);
+    const uint32_t riff_size = 36u + data_bytes;
+    std::vector<uint8_t> wav(44u + data_bytes);
+    auto wr32 = [&](size_t off, uint32_t v) {
+        wav[off] = static_cast<uint8_t>(v & 0xFF);
+        wav[off + 1] = static_cast<uint8_t>((v >> 8) & 0xFF);
+        wav[off + 2] = static_cast<uint8_t>((v >> 16) & 0xFF);
+        wav[off + 3] = static_cast<uint8_t>((v >> 24) & 0xFF);
+    };
+    auto wr16 = [&](size_t off, uint16_t v) {
+        wav[off] = static_cast<uint8_t>(v & 0xFF);
+        wav[off + 1] = static_cast<uint8_t>((v >> 8) & 0xFF);
+    };
+    std::memcpy(wav.data(), "RIFF", 4);
+    wr32(4, riff_size);
+    std::memcpy(wav.data() + 8, "WAVEfmt ", 8);
+    wr32(16, 16);
+    wr16(20, 1);      // PCM
+    wr16(22, 1);      // Mono
+    wr32(24, 16000);  // SampleRate
+    wr32(28, 32000);  // ByteRate
+    wr16(32, 2);      // BlockAlign
+    wr16(34, 16);     // BitsPerSample
+    std::memcpy(wav.data() + 36, "data", 4);
+    wr32(40, data_bytes);
+    std::memcpy(wav.data() + 44, pcm.data(), data_bytes);
+
+    using json::Value;
+    Value body = Value::make_obj();
+    Value contents = Value::make_arr();
+    Value content = Value::make_obj();
+    Value parts = Value::make_arr();
+    {
+        Value p1 = Value::make_obj();
+        p1["text"] = Value::make_str(
+            "Расшифруй аудио максимально точно дословно (на русском или английском, как произнесено). "
+            "Верни ТОЛЬКО распознанный текст без кавычек, предисловий и пояснений. Если речи нет — пустую строку.");
+        parts.push(std::move(p1));
+
+        Value inl = Value::make_obj();
+        inl["mimeType"] = Value::make_str("audio/wav");
+        inl["data"] = Value::make_str(b64::encode(wav.data(), wav.size()));
+        Value p2 = Value::make_obj();
+        p2["inlineData"] = std::move(inl);
+        parts.push(std::move(p2));
+    }
+    content["parts"] = std::move(parts);
+    contents.push(std::move(content));
+    body["contents"] = std::move(contents);
+    Value gc = Value::make_obj();
+    gc["temperature"] = Value::make_num(0.0);
+    gc["maxOutputTokens"] = Value::make_int(256);
+    body["generationConfig"] = std::move(gc);
+
+    const std::string body_str = body.dump(-1);
+    const std::string url = "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=" + key;
+
+    auto try_post = [&](const std::string& conn_ip) -> HttpClientResponse {
+        HttpClientRequest req;
+        req.method = "POST";
+        req.url = url;
+        req.connect_host = conn_ip;
+        req.headers["Content-Type"] = "application/json";
+        req.body = body_str;
+        req.timeout_ms = 9000;
+        req.max_redirects = 0;
+        req.max_body_bytes = 64 * 1024;
+        return http_perform(req);
+    };
+
+    std::string chosen_ip;
+    if (!proxy_host.empty() && is_proxy_route_preferred()) {
+        chosen_ip = select_fast_proxy(proxy_host, "/data/local/openstation/cacert.pem", false);
+    }
+    HttpClientResponse resp = try_post(chosen_ip);
+    if ((!resp.ok || resp.status_code == 400 || resp.status_code == 403) && !proxy_host.empty() && chosen_ip.empty()) {
+        chosen_ip = select_fast_proxy(proxy_host, "/data/local/openstation/cacert.pem", true);
+        if (!chosen_ip.empty()) resp = try_post(chosen_ip);
+    }
+
+    if (!resp.ok || resp.status_code != 200) {
+        out_err = resp.error.empty()
+                      ? ("Ошибка Gemini STT (HTTP " + std::to_string(resp.status_code) + ")")
+                      : resp.error;
+        return false;
+    }
+
+    Value j;
+    if (!json::Parser::parse(resp.body, j)) {
+        out_err = "Некорректный ответ Gemini STT";
+        return false;
+    }
+    if (const auto* cands = j.get("candidates"); cands && cands->is_arr() && !cands->arr_val.empty()) {
+        const auto* content_v = cands->arr_val[0].get("content");
+        const auto* parts_v = content_v ? content_v->get("parts") : nullptr;
+        if (parts_v && parts_v->is_arr()) {
+            for (const auto& pt : parts_v->arr_val) {
+                if (const auto* t = pt.get("text"); t && t->is_str()) {
+                    out_text += t->as_str();
+                }
+            }
+        }
+    }
+    out_text = trim_ws_copy(out_text);
+    return true;
 }
 
 } // namespace openstation

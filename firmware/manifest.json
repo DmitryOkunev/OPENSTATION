@@ -1,46 +1,46 @@
 {
-    "name":  "OpenStation Max",
-    "device":  "yandexstation_2",
-    "version":  "2.0.4",
-    "autonomous":  true,
-    "changelog":  "OpenStation Max v2.0.4 — после установки или перепрошивки лаунчер сам открывает мастер настройки, а после OTA мастер открывается после кнопки «Продолжить». Сервисный USB-флешер больше не записывает раздел misc: заводской загрузочный профиль остаётся без изменений, отдельная утилита ремонта misc сохранена.",
-    "buildTimeUtc":  "2026-12-17T21:10:14Z",
-    "files":  {
-                  "daemon":  {
-                                 "fileName":  "openstationd",
-                                 "size":  6085432,
-                                 "sha256":  "a04ba9311f9d7481d857ee5a2555f008d9795ec34a1251e401100b1480700f1a",
-                                 "url":  "https://github.com/Olegu621/OPENSTATION/releases/download/v2.0.4/openstationd"
-                             },
-                  "bootlogod":  {
-                                    "fileName":  "bootlogod",
-                                    "size":  658240,
-                                    "sha256":  "3b3834eccba9524b141f7a6b2b3182fc1ebb00d657b9f767e9b891945eb70014",
-                                    "url":  "https://github.com/Olegu621/OPENSTATION/releases/download/v2.0.4/bootlogod"
-                                },
-                  "launcher":  {
-                                   "fileName":  "OpenStationLauncher.apk",
-                                   "size":  31647152,
-                                   "sha256":  "5982b68018f1161a624f842815e7b8eafe1644bb92816a62bad2d158013d9c88",
-                                   "url":  "https://github.com/Olegu621/OPENSTATION/releases/download/v2.0.4/OpenStationLauncher.apk"
-                               },
-                  "ime":  {
-                              "fileName":  "OpenStationIME.apk",
-                              "size":  818703,
-                              "sha256":  "e52df66d84f776b0b7cfe453549bf3c7aab94caa4cd845c4a3d0087f3a9346c1",
-                              "url":  "https://github.com/Olegu621/OPENSTATION/releases/download/v2.0.4/OpenStationIME.apk"
-                          },
-                  "bootanimation":  {
-                                        "fileName":  "bootanimation.zip",
-                                        "size":  6708019,
-                                        "sha256":  "3e9035ffae9cfa21aaab9cd413562bfa6980479e304dd0f511f7b8e248e07bdf",
-                                        "url":  "https://github.com/Olegu621/OPENSTATION/releases/download/v2.0.4/bootanimation.zip"
-                                    },
-                  "bootlogo":  {
-                                   "fileName":  "logo.img",
-                                   "size":  2252608,
-                                   "sha256":  "349bfd8074c83e7ddc8ef51bc88b9d3d93a3118871e1442866f1e82f17ffc444",
-                                   "url":  "https://github.com/Olegu621/OPENSTATION/releases/download/v2.0.4/logo.img"
-                               }
-              }
+  "name": "OpenStation Max",
+  "device": "yandexstation_2",
+  "version": "2.0.5",
+  "autonomous": true,
+  "changelog": "OpenStation Max v2.0.5 — зрение экрана для Алисы (Gemini Live), отказ от оффлайн-ASR, усиленные микрофоны PDM/VQE, орбитальная анимация загрузки на экранчике и ТВ, автопоиск Zigbee, синхронизация времени SNTP+HTTP, вход в Яндекс Музыку по QR (Device Code), полноценный SoundCloud (плеер/ТВ/веб/голос), Happ TV и новые приложения в Маркете, умный DNS/DoT/DoH с автовыбором для Gemini.",
+  "buildTimeUtc": "2026-12-18T00:43:16Z",
+  "files": {
+    "daemon": {
+      "fileName": "openstationd",
+      "size": 6378592,
+      "sha256": "c4bb931f8f7423ed733f99a5cc6de48ea8f8570f4e2a159c84fe930500d57964",
+      "url": "https://github.com/Olegu621/OPENSTATION/releases/download/v2.0.5/openstationd"
+    },
+    "bootlogod": {
+      "fileName": "bootlogod",
+      "size": 672000,
+      "sha256": "ac61dab9a6ca28a0bcb3e7a11f4bc817a866f2fb39bb693018d093ae423db9c2",
+      "url": "https://github.com/Olegu621/OPENSTATION/releases/download/v2.0.5/bootlogod"
+    },
+    "launcher": {
+      "fileName": "OpenStationLauncher.apk",
+      "size": 31693572,
+      "sha256": "0fbb8b865de403a1b2c5adfe400b17af1847554a40cf4f10c4e73bcb54765f85",
+      "url": "https://github.com/Olegu621/OPENSTATION/releases/download/v2.0.5/OpenStationLauncher.apk"
+    },
+    "ime": {
+      "fileName": "OpenStationIME.apk",
+      "size": 818703,
+      "sha256": "e52df66d84f776b0b7cfe453549bf3c7aab94caa4cd845c4a3d0087f3a9346c1",
+      "url": "https://github.com/Olegu621/OPENSTATION/releases/download/v2.0.5/OpenStationIME.apk"
+    },
+    "bootanimation": {
+      "fileName": "bootanimation.zip",
+      "size": 6709382,
+      "sha256": "8fa9b41c8cefc5597c87f4bec33eb7dfa6889fea0b9a327ae6c8a3b4aa8c0b86",
+      "url": "https://github.com/Olegu621/OPENSTATION/releases/download/v2.0.5/bootanimation.zip"
+    },
+    "bootlogo": {
+      "fileName": "logo.img",
+      "size": 2252608,
+      "sha256": "349bfd8074c83e7ddc8ef51bc88b9d3d93a3118871e1442866f1e82f17ffc444",
+      "url": "https://github.com/Olegu621/OPENSTATION/releases/download/v2.0.5/logo.img"
+    }
+  }
 }

@@ -183,6 +183,7 @@
         </div>
         <div class="seg-group music-provider-switch" id="musicProvider" aria-label="Музыкальный сервис">
           <button class="seg active" type="button" data-provider="yandex" aria-pressed="true">Яндекс Музыка</button>
+          <button class="seg" type="button" data-provider="soundcloud" aria-pressed="false">SoundCloud</button>
           <button class="seg" type="button" data-provider="spotify" aria-pressed="false">Spotify</button>
           <button class="seg" type="button" data-provider="radio" aria-pressed="false">Радио</button>
         </div>
@@ -210,6 +211,7 @@
           </div>
         </div>
         <iframe id="musicSpotify" title="Плеер и каталог Spotify" hidden></iframe>
+        <iframe id="musicSoundCloud" title="Плеер и каталог SoundCloud" hidden></iframe>
         <div id="musicRadio" hidden>
           <div class="card radio-card">
             <div class="radio-hero-head">
@@ -550,9 +552,9 @@
                   <div class="vu-meter-peak" id="vuMeterPeak" style="left: 12%;"></div>
                 </div>
                 <div class="vu-labels">
-                  <span>Тишина (~50)</span>
-                  <span>Разговорная речь (300-800)</span>
-                  <span>Пик (&gt;2k)</span>
+                  <span>Тишина (~150)</span>
+                  <span>Разговорная речь (800-3k)</span>
+                  <span>Пик (&gt;8k)</span>
                 </div>
               </div>
               <div class="grid-3-tight" style="margin-top:8px;">
@@ -591,11 +593,9 @@
             <div class="form-row">
               <label for="astRouting">Режим встроенного ассистента</label>
               <select id="astRouting">
-                <option value="hybrid">Станция + Gemini</option>
-                <option value="offline">Только станция</option>
-                <option value="pc">Станция + домашний ПК</option>
-                <option value="cloud">Станция + облачная модель</option>
-                <option value="live">Разговор с Gemini Live</option>
+                <option value="live">Gemini Live (прямой голосовой ИИ)</option>
+                <option value="pc">Локальный ИИ на домашнем ПК (облачное распознавание речи)</option>
+                <option value="cloud">Сторонняя облачная модель (DeepSeek / GLM / Qwen / OpenAI)</option>
               </select>
             </div>
             <p class="hint" id="astRouteHint"></p>
@@ -640,11 +640,6 @@
               <button type="button" class="btn" id="astCloudClear">Удалить ключ</button>
             </div>
             <p class="hint" id="astRouteStatus" role="status"></p>
-            <details>
-              <summary>Что работает без интернета</summary>
-              <p class="hint">«Громкость 25 процентов», «таймер на пять минут», «сколько осталось», «включи музыку с колонки», «запомни, я люблю чай». Для Zigbee скажите «включи» и точное имя устройства.</p>
-              <p class="hint">Музыку положите в папку /sdcard/Music. Без русского синтеза речи станция произносит короткие подтверждения. Полные ответы остаются в диалоге.</p>
-            </details>
             <h2>Семейные профили</h2>
             <p class="hint">Выбирайте профиль вручную. У каждого свой голос Gemini и заметки. Профили доступны всем, у кого есть доступ к панели.</p>
             <div class="form-row">
@@ -709,6 +704,30 @@
                 <option value="alsa_pcm1">ALSA 16ch (принудительно pcmC0D1c)</option>
               </select>
               <div class="hint">При тишине или зависании VQE «Авто» сам переключится на живой ALSA PDM (`D1c`).</div>
+            </div>
+
+            <div class="grid-2-tight">
+              <div class="form-row">
+                <label for="pdmGain">Усиление PDM микрофонов (аппаратное)</label>
+                <select id="pdmGain">
+                  <option value="1">1 (+6 дБ · очень тихо)</option>
+                  <option value="2">2 (+12 дБ · заводское)</option>
+                  <option value="3">3 (+18 дБ · оптимально без перегруза)</option>
+                  <option value="4">4 (+24 дБ · высокое, риск перегруза)</option>
+                  <option value="5">5 (+30 дБ · максимум)</option>
+                </select>
+                <div class="hint">Значение 3 удваивает полезный сигнал по всем 7 микрофонам без клиппинга.</div>
+              </div>
+              <div class="form-row">
+                <label for="pdmFilter">PDM-фильтр НЧ</label>
+                <select id="pdmFilter">
+                  <option value="0">0 — Стандарт (широкий)</option>
+                  <option value="1">1 — Лёгкий срез гула</option>
+                  <option value="2">2 — Речевой диапазон</option>
+                  <option value="3">3 — Сильный срез НЧ</option>
+                  <option value="4">4 — Узкий (шумная комната)</option>
+                </select>
+              </div>
             </div>
 
             <div class="form-row">
@@ -785,14 +804,6 @@
                     <label>Звуковой отклик</label>
                     <input type="checkbox" id="astChime" checked />
                   </div>
-                </div>
-
-                <div class="form-row toggle-row">
-                  <div>
-                    <label for="astQuickCommands">Команды без обращения</label>
-                    <div class="hint">Громче, тише, на паузу, продолжи, следующий трек, открой YouTube.</div>
-                  </div>
-                  <input type="checkbox" id="astQuickCommands" checked />
                 </div>
 
                 <div class="form-row toggle-row">
@@ -1330,6 +1341,17 @@
                   <button type="button" class="btn btn-sm" id="settingsUndoBtn">Отменить восстановление</button>
                 </div>
               </div>
+              <div class="settings-copy" id="stationTimeCard" style="margin-top:12px;">
+                <div class="row-between">
+                  <h3>Время и часовой пояс</h3>
+                  <span class="badge" id="stationTimeBadge">--:--</span>
+                </div>
+                <div class="status-banner" id="stationTimeBanner">Синхронизация часов станции...</div>
+                <div class="btn-row">
+                  <button type="button" class="btn btn-sm btn-accent" id="btnSyncTimeNtp">Синхронизировать (NTP)</button>
+                  <button type="button" class="btn btn-sm" id="btnSyncTimeBrowser">Взять с этого устройства</button>
+                </div>
+              </div>
             </div>
             <div class="card" id="otaCard">
               <div class="row-between">
@@ -1665,7 +1687,7 @@
             </div>
           </div>
           <div class="wizard-header-actions">
-            <span class="badge ok" id="wizFwBadge">v2.0.4</span>
+            <span class="badge ok" id="wizFwBadge">v2.0.5</span>
             <button class="btn btn-sm" id="btnWizClose" type="button" title="Свернуть мастер" aria-label="Свернуть мастер"><img class="sp-ico sp-ico-btn" src="/sprites/close.svg" alt="" aria-hidden="true" /></button>
           </div>
         </div>

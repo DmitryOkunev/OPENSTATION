@@ -457,11 +457,13 @@ body {
 #haLocalCard[hidden], #haLocalCard [hidden] { display: none; }
 .ha-warn { margin: 8px 0; padding: 10px 12px; border-radius: 10px; background: rgba(245, 158, 11, 0.14); border: 1px solid rgba(245, 158, 11, 0.45); color: #fcd34d; font-size: 13px; line-height: 1.4; }
 .music-provider-switch { width: fit-content; max-width: 100%; margin-bottom: 14px; }
-#musicYandexLogin[hidden], #musicSpotify[hidden], #musicRadio[hidden], #musicYandexGrid #musicMain[hidden] { display: none; }
-#musicSpotify { display: block; width: 100%; height: 540px; border: 0; margin: 14px 0; }
+#musicYandexLogin[hidden], #musicSpotify[hidden], #musicSoundCloud[hidden], #musicRadio[hidden], #musicYandexGrid #musicMain[hidden] { display: none; }
+#musicSpotify, #musicSoundCloud { display: block; width: 100%; height: 540px; border: 0; margin: 14px 0; }
 #tab-music.spotify-selected #musicMain,
+#tab-music.soundcloud-selected #musicMain,
 #tab-music.radio-selected #musicMain { display: none; }
 #tab-music.spotify-selected #musicYandexGrid,
+#tab-music.soundcloud-selected #musicYandexGrid,
 #tab-music.radio-selected #musicYandexGrid { grid-template-columns: minmax(0, 1fr); }
 .radio-card { margin: 14px 0; }
 .radio-hero-head { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 12px; margin-bottom: 12px; }

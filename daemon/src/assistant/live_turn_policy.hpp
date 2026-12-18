@@ -92,7 +92,7 @@ struct StockSpotterHealth {
 //   reply tail unless opt-in free_barge_in is enabled with sustained VQE speech well above
 //   residual speaker echo. Interruption by wake word ("Алиса") or button always remains active.
 struct BargeInGate {
-    static constexpr int kTriggerFrames = 8; // ~160 ms of sustained speech at 20 ms chunks
+    static constexpr int kTriggerFrames = 5; // ~100 ms of responsive speech at 20 ms chunks
     enum class Result { Drop, Pass, TriggerBargeIn };
 
     int speech_frames = 0;
@@ -124,8 +124,8 @@ struct BargeInGate {
         if (latched) {
             return Result::Pass;
         }
-        const float thresh = std::max(dialogue_activity_threshold(noise_rms) * 2.2f,
-                                      noise_rms + 650.0f);
+        const float thresh = std::max(dialogue_activity_threshold(noise_rms) * 2.0f,
+                                      noise_rms + 460.0f);
         if (rms >= thresh) {
             if (++speech_frames >= kTriggerFrames) {
                 latched = true;

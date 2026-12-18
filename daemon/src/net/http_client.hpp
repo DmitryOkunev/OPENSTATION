@@ -11,6 +11,7 @@ namespace openstation {
 struct HttpClientRequest {
     std::string method = "GET";
     std::string url;
+    std::string connect_host; // Optional TCP connect host/IP override while keeping URL Host & TLS SNI
     std::map<std::string, std::string> headers;
     std::string body;
     int timeout_ms = 8000;

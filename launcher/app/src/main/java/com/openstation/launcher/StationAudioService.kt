@@ -108,6 +108,8 @@ class StationAudioService : Service() {
         private set
     lateinit var radioPlayer: RadioPlayer
         private set
+    lateinit var soundCloudPlayer: SoundCloudPlayer
+        private set
     private var udpSocket: DatagramSocket? = null
     private var specUdpSocket: DatagramSocket? = null
     private var dynProc: Any? = null
@@ -354,6 +356,7 @@ class StationAudioService : Service() {
     private fun pauseMediaForSleep() {
         radioPlayer.pause()
         musicPlayer.pause()
+        soundCloudPlayer.pause()
         try {
             if (audioManager.isMusicActive) {
                 val now = SystemClock.uptimeMillis()
@@ -412,8 +415,19 @@ class StationAudioService : Service() {
         audioManager = getSystemService(AudioManager::class.java)
         musicPlayer = YandexMusicPlayer(this)
         radioPlayer = RadioPlayer(this) { act -> handleRadioTransport(act) }
-        musicPlayer.onActivationRequested = { radioPlayer.stopSilently() }
-        radioPlayer.onActivationRequested = { musicPlayer.yieldToOtherPlayer() }
+        soundCloudPlayer = SoundCloudPlayer(this)
+        musicPlayer.onActivationRequested = {
+            radioPlayer.stopSilently()
+            soundCloudPlayer.stopSilently()
+        }
+        radioPlayer.onActivationRequested = {
+            musicPlayer.yieldToOtherPlayer()
+            soundCloudPlayer.stopSilently()
+        }
+        soundCloudPlayer.onActivationRequested = {
+            musicPlayer.yieldToOtherPlayer()
+            radioPlayer.stopSilently()
+        }
         AliceOrbFrames.preloadAsync(this)
         overlayManager = AliceOverlayManager(this).apply {
             setLauncherForeground(isLauncherForeground)
@@ -536,6 +550,7 @@ class StationAudioService : Service() {
         specUdpSocket = null
         try { musicPlayer.release() } catch (_: Throwable) {}
         try { radioPlayer.release() } catch (_: Throwable) {}
+        try { soundCloudPlayer.release() } catch (_: Throwable) {}
         synchronized(dspGuard) { releaseEffects() }
         synchronized(visualizerLock) {
             try { visualizer?.release() } catch (_: Throwable) {}
@@ -901,7 +916,28 @@ class StationAudioService : Service() {
                     handler.post { openYouTube(query, play) }
                 }
                 "launch_music" -> {
-                    openYandexMusicActivity(obj.optString("tab", ""), obj.optBoolean("openLogin", false))
+                    openYandexMusicActivity(
+                        tab = obj.optString("tab", ""),
+                        openLogin = obj.optBoolean("openLogin", false),
+                        provider = obj.optString("provider", "")
+                    )
+                }
+                "launch_sc_login" -> {
+                    openYandexMusicActivity(provider = "soundcloud", openScLogin = true)
+                }
+                "sc_play" -> {
+                    val trackObj = obj.optJSONObject("track")
+                    if (trackObj != null) {
+                        soundCloudPlayer.playTracks(
+                            trackObj,
+                            obj.optJSONArray("queue"),
+                            obj.optString("sourceLabel", "SoundCloud")
+                        )
+                    }
+                }
+                "sc_action" -> {
+                    val act = obj.optString("action", "")
+                    if (act.isNotEmpty()) soundCloudPlayer.handleAction(act, obj)
                 }
                 "launch_radio" -> {
                     openRadioActivity()
@@ -953,15 +989,22 @@ class StationAudioService : Service() {
                     val duck = obj.optBoolean("duck", false)
                     musicPlayer.setDuck(duck)
                     radioPlayer.setDuck(duck)
+                    soundCloudPlayer.setDuck(duck)
                 }
                 "music_action" -> {
                     val act = obj.optString("action", "")
                     if (act == "SEEK_BY") {
                         val seconds = obj.optInt("seconds", 0)
-                        if (seconds in -600..600 && seconds != 0) musicPlayer.seekBy(seconds * 1000L)
+                        if (seconds in -600..600 && seconds != 0) {
+                            if (soundCloudPlayer.isActiveOwner()) soundCloudPlayer.seekBy(seconds * 1000L)
+                            else musicPlayer.seekBy(seconds * 1000L)
+                        }
                     } else if (act == "SEEK_TO") {
                         val seconds = obj.optInt("seconds", -1)
-                        if (seconds in 0..36000) musicPlayer.seekTo(seconds * 1000L)
+                        if (seconds in 0..36000) {
+                            if (soundCloudPlayer.isActiveOwner()) soundCloudPlayer.seekTo(seconds * 1000L)
+                            else musicPlayer.seekTo(seconds * 1000L)
+                        }
                     } else if (act.isNotEmpty()) {
                         handleMusicAction(act)
                     }
@@ -1196,12 +1239,19 @@ class StationAudioService : Service() {
         }
     }
 
-    private fun openYandexMusicActivity(tab: String = "", openLogin: Boolean = false) {
+    private fun openYandexMusicActivity(
+        tab: String = "",
+        openLogin: Boolean = false,
+        provider: String = "",
+        openScLogin: Boolean = false
+    ) {
         try {
             val i = Intent(this, YandexMusicActivity::class.java).apply {
                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
                 if (tab.isNotBlank()) putExtra("tab", tab)
                 if (openLogin) putExtra("open_login", true)
+                if (provider.isNotBlank()) putExtra("provider", provider)
+                if (openScLogin) putExtra("open_sc_login", true)
             }
             startActivity(i)
         } catch (t: Throwable) {
@@ -1282,8 +1332,11 @@ class StationAudioService : Service() {
         }
     }
 
-    fun activeMusicSnapshot(): YmPlayerSnapshot =
-        if (radioPlayer.isActiveOwner()) radioPlayer.getSnapshot() else musicPlayer.getSnapshot()
+    fun activeMusicSnapshot(): YmPlayerSnapshot = when {
+        radioPlayer.isActiveOwner() -> radioPlayer.getSnapshot()
+        soundCloudPlayer.isActiveOwner() -> soundCloudPlayer.getSnapshot()
+        else -> musicPlayer.getSnapshot()
+    }
 
     fun dispatchMusicAction(rawAction: String) = handleMusicAction(rawAction)
 
@@ -1292,6 +1345,7 @@ class StationAudioService : Service() {
         if (act == "PAUSE_ALL") {
             musicPlayer.pause()
             radioPlayer.pause()
+            soundCloudPlayer.pause()
             return
         }
         if (radioPlayer.isActiveOwner() && act in setOf(
@@ -1300,6 +1354,14 @@ class StationAudioService : Service() {
             )
         ) {
             handleRadioTransport(act)
+            return
+        }
+        if (soundCloudPlayer.isActiveOwner() && act in setOf(
+                "PLAY", "PLAY_PAUSE", "TOGGLE", "RESUME", "PLAY_ONLY", "PAUSE", "STOP",
+                "MOVE_FORWARD", "NEXT", "MOVE_BACKWARD", "PREV", "PREVIOUS", "LIKE", "DISLIKE"
+            )
+        ) {
+            soundCloudPlayer.handleAction(if (act == "LIKE") "TOGGLE_LIKE" else act)
             return
         }
         when (act) {
@@ -1702,7 +1764,7 @@ class StationAudioService : Service() {
                             v.scalingMode = Visualizer.SCALING_MODE_NORMALIZED
                             // Optional on vendor ROMs. A missing meter must not disable the LED spectrum.
                             try { v.measurementMode = Visualizer.MEASUREMENT_MODE_PEAK_RMS } catch (_: Throwable) {}
-                            val startActive = musicPlayer.getSnapshot().playing ||
+                            val startActive = activeMusicSnapshot().playing ||
                                 audioManager.isMusicActive ||
                                 LiveOrbState.assistantState != "idle"
                             v.enabled = startActive
@@ -1744,7 +1806,7 @@ class StationAudioService : Service() {
                     val v = curVis
                     val fft = fftBuf
                     if (v != null && fft != null && running) {
-                        val audioLikelyActive = musicPlayer.getSnapshot().playing ||
+                        val audioLikelyActive = activeMusicSnapshot().playing ||
                             audioManager.isMusicActive ||
                             LiveOrbState.assistantState != "idle"
 
@@ -1797,7 +1859,7 @@ class StationAudioService : Service() {
                                     if (sm > peak) peak = sm
                                 }
 
-                                val isPlaying = musicPlayer.getSnapshot().playing
+                                val isPlaying = activeMusicSnapshot().playing
                                 sendUdpMusicState(isPlaying)
                                 if (peak > 0.025f) {
                                     silentTicks = 0

@@ -80,7 +80,7 @@ struct AudioConfig {
     std::string eq_preset = "balanced"; // flat, balanced, bass_boost, vocal, night, rock, electronic, custom
     std::array<float, 10> eq_bands = {2.0f, 1.5f, 0.5f, 0.0f, 0.0f, 0.5f, 1.0f, 1.5f, 1.5f, 1.0f}; // dB -12..+12
     int bass_boost = 30;               // 0..100%
-    int pdm_gain = 2;                  // 0..8 (2 = stock default from /vendor/etc/mixer_paths_tv.xml)
+    int pdm_gain = 3;                  // 0..6 (3 = clean +6 dB across all 7 mics without HCIC clipping)
     int pdm_filter = 1;                // 0..4
     bool loopback_enable = true;
     bool aec_enable = true;
@@ -126,7 +126,7 @@ struct AssistantConfig {
     std::string gemini_api_key;
     std::string gemini_model = "gemini-3.8-live";
     // Transport remains independent from the Wyoming/off selector.
-    std::string routing = "hybrid"; // hybrid, live, offline, pc, cloud
+    std::string routing = "live"; // live, pc, cloud (offline/hybrid Vosk modes removed)
     std::string pc_address;
     std::string pc_model;
     std::string cloud_provider = "deepseek";
@@ -134,7 +134,7 @@ struct AssistantConfig {
     std::string cloud_model;
     std::string cloud_api_key;
     std::string listener = "Общий";
-    bool quick_commands = true;
+    bool quick_commands = false;
     std::string gemini_proxy_host = "smart-auto"; // Automatic SNI route fallback on geo-block (1007)
     std::string voice_name = "Aoede";
     std::string system_prompt =
@@ -156,7 +156,7 @@ struct AssistantConfig {
     bool free_barge_in = false;
     bool quiet_whisper_reply = false;
     bool speaker_recognition = true;
-    int pre_roll_ms = 450;
+    int pre_roll_ms = 750;
     int follow_up_sec = 4;
     int max_session_sec = 120;
     int vad_silence_ms = 900;
@@ -168,7 +168,7 @@ struct WyomingConfig {
     int port = 10700;
     std::string device_name = "Station Max";
     bool always_stream = false;       // true for HA openWakeWord continuous stream, false for VAD/Button
-    int vad_threshold = 450;          // RMS threshold for VAD
+    int vad_threshold = 260;          // RMS threshold for VAD
     int mic_sample_rate = 16000;
 };
 

@@ -18,6 +18,7 @@ public:
     HttpResponse handle(const HttpRequest& request);
     void pause_if_playing();
     bool selected();
+    std::string active_provider() const;
     HttpResponse voice_command(const json::Value& args);
     void set_provider(const std::string& provider);
 

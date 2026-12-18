@@ -104,4 +104,31 @@ json::Value probe_gemini_live_json(const std::string& api_key_in,
                                    const std::string& model_in,
                                    const std::string& proxy_host_in);
 
+struct TvScreenCapture {
+    bool ok = false;
+    bool awake = true;
+    int width = 0;
+    int height = 0;
+    std::string foreground_app;
+    std::string focused_window;
+    std::string media_summary;
+    std::string jpeg_base64;
+    size_t jpeg_bytes = 0;
+    std::string error;
+};
+
+// Lightweight current foreground window / app description for assistant context.
+std::string get_tv_foreground_summary();
+
+// Captures the TV HDMI screen via `/system/bin/screencap`, downscales to <= max_width,
+// encodes baseline JPEG (~40 KB) + base64, and collects active window & media metadata.
+TvScreenCapture capture_tv_screen_for_assistant(int max_width = 640);
+
+// Cloud speech-to-text via Gemini generateContent (WAV inlineData), replacing local Vosk ASR.
+bool gemini_transcribe_16k_pcm(const std::vector<int16_t>& pcm,
+                               const std::string& api_key,
+                               const std::string& proxy_host,
+                               std::string& out_text,
+                               std::string& out_err);
+
 } // namespace openstation

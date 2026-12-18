@@ -163,6 +163,7 @@ private:
     bool aec_x_clean_ = true;
     Hpf95State hp_mic_;
     Hpf95State hp_ref_;
+    float pre_emph_x_ = 0.0f;
     float agc_gain_ = 1.0f;
     float agc_noise_floor_ = 55.0f;
     int agc_hold_frames_ = 0;

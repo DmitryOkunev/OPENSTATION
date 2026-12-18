@@ -1,7 +1,6 @@
 #pragma once
 
 #include "assistant/dictation_policy.hpp"
-#include "assistant/offline_asr.hpp"
 #include "utils/json_min.hpp"
 
 #include <atomic>
@@ -22,14 +21,14 @@ struct DictationCallbacks {
     std::function<void()> play_error_chime;
     std::function<bool()> mic_muted;
     std::function<void()> before_start;  // stop the assistant so the microphone is ours
+    std::function<bool()> is_stt_ready;
+    std::function<bool(const std::vector<int16_t>& pcm, std::string& out_text, std::string& out_err)> transcribe_audio;
 };
 
-// Keyboard dictation: the OpenStation IME microphone key records from the station microphones,
-// recognises speech locally (shared Sherpa recogniser) and streams the running text back to the
-// keyboard. Nothing leaves the station.
+// Keyboard dictation: captures 16 kHz mono microphone audio and transcribes via Gemini cloud STT.
 class DictationManager {
 public:
-    explicit DictationManager(OfflineAsr& asr) : asr_(asr) {}
+    DictationManager() = default;
     ~DictationManager();
     DictationManager(const DictationManager&) = delete;
     DictationManager& operator=(const DictationManager&) = delete;
@@ -39,7 +38,7 @@ public:
 
     bool begin(const std::string& session, std::string& error);
     // Ends the session now and waits for its final text. False when the session is unknown.
-    bool finish(const std::string& session, std::string& final_text, int timeout_ms = 3000);
+    bool finish(const std::string& session, std::string& final_text, int timeout_ms = 6000);
     void cancel(const std::string& session);
 
     // 16 kHz mono microphone frames; only consumed while a session is recording.
@@ -53,13 +52,11 @@ public:
 
 private:
     void worker();
-    bool ensure_model(std::string& error);
     void run_session(const std::string& session);
     void publish_done(const std::string& session, const std::string& text);
     void emit(const std::string& session, const char* state, const std::string& text = "",
               const char* reason = nullptr, float level = -1.0f, const std::string& error = "");
 
-    OfflineAsr& asr_;
     DictationCallbacks cb_;
 
     std::mutex mu_;
@@ -67,7 +64,6 @@ private:
     std::condition_variable done_cv_;  // finish() waiting for the final text
     std::thread thread_;
     bool running_ = false;
-    bool prewarm_requested_ = false;
     std::string pending_session_;
     std::string active_session_;
     bool finish_requested_ = false;
@@ -85,7 +81,6 @@ private:
 
     std::atomic<bool> capturing_{false};
     std::atomic<bool> keyboard_shown_{false};
-    std::atomic<bool> model_loading_{false};
     std::atomic<int64_t> last_voice_ms_{0};
     std::atomic<float> level_{0.0f};
     std::atomic<uint64_t> sessions_{0};

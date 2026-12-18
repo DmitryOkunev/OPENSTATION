@@ -16,11 +16,11 @@ int64_t mono_ms() {
         .count();
 }
 
-// The start chime (~180 ms) plus output latency must not reach the recogniser.
-constexpr size_t kChimeSkipSamples = 16000 * 320 / 1000;
-// Never buffer more than a few seconds if the worker stalls.
+// The start chime (~180 ms) plus output latency must not reach the transcript.
+constexpr size_t kChimeSkipSamples = 16000 * 280 / 1000;
 constexpr size_t kMaxBufferedSamples = 16000 * 4;
-constexpr size_t kDecodeChunkSamples = 1600;  // 100 ms
+constexpr size_t kMaxRecordedSamples = 16000 * 20;
+constexpr size_t kMinSpeechSamples = 16000 / 4;
 
 }  // namespace
 
@@ -59,9 +59,12 @@ bool DictationManager::begin(const std::string& session, std::string& error) {
             return false;
         }
     }
-    // cb_ is only written by start() before running_ is set, so it is safe to read from here on.
     if (cb_.mic_muted && cb_.mic_muted()) {
         error = "Микрофон выключен";
+        return false;
+    }
+    if (cb_.is_stt_ready && !cb_.is_stt_ready()) {
+        error = "Укажите Gemini API Key для голосовой диктовки";
         return false;
     }
     {
@@ -71,19 +74,16 @@ bool DictationManager::begin(const std::string& session, std::string& error) {
             return false;
         }
         if (active_session_ == session || pending_session_ == session) return true;
-        // A new keyboard session supersedes a forgotten one (e.g. the keyboard was restarted).
         if (!active_session_.empty()) cancel_requested_ = true;
         pending_session_ = session;
         live_session_ = session;
-        live_state_ = asr_.is_ready() ? "starting" : "loading";
+        live_state_ = "starting";
         live_text_.clear();
         live_reason_.clear();
         live_error_.clear();
         live_level_ = 0.0f;
     }
     cv_.notify_all();
-    // The worker may be busy loading the model (~20 s after boot): tell the keyboard right away.
-    if (!asr_.is_ready()) emit(session, "loading");
     return true;
 }
 
@@ -103,7 +103,7 @@ bool DictationManager::finish(const std::string& session, std::string& final_tex
     }
     finish_requested_ = true;
     cv_.notify_all();
-    done_cv_.wait_for(lk, std::chrono::milliseconds(std::max(100, timeout_ms)),
+    done_cv_.wait_for(lk, std::chrono::milliseconds(std::max(500, timeout_ms)),
                       [&] { return !running_ || done_session_ == session; });
     if (done_session_ != session) return false;
     final_text = done_text_;
@@ -129,12 +129,10 @@ void DictationManager::cancel(const std::string& session) {
 void DictationManager::feed(const int16_t* pcm, size_t count, float rms, float noise_rms) {
     if (!pcm || count == 0 || !capturing_.load(std::memory_order_relaxed)) return;
     if (dictation_voice_frame(rms, noise_rms)) last_voice_ms_.store(mono_ms(), std::memory_order_relaxed);
-    // Fast attack, slower release: the keyboard's level bar follows syllables without flicker.
     const float target = dictation_level(rms, noise_rms);
     const float cur = level_.load(std::memory_order_relaxed);
     level_.store(target > cur ? target : cur * 0.82f + target * 0.18f, std::memory_order_relaxed);
 
-    bool wake = false;
     {
         std::lock_guard<std::mutex> lk(mu_);
         if (!capturing_.load(std::memory_order_relaxed)) return;
@@ -143,21 +141,13 @@ void DictationManager::feed(const int16_t* pcm, size_t count, float rms, float n
             pcm_.erase(pcm_.begin(), pcm_.begin() + static_cast<std::ptrdiff_t>(overflow));
         }
         pcm_.insert(pcm_.end(), pcm, pcm + count);
-        wake = pcm_.size() >= kDecodeChunkSamples;
+        if (pcm_.size() < 1600) return;
     }
-    if (wake) cv_.notify_all();
+    cv_.notify_all();
 }
 
 void DictationManager::set_keyboard_shown(bool shown) {
     keyboard_shown_.store(shown);
-    if (!shown || asr_.is_ready() || model_loading_.load()) return;
-    // Load the model while the keyboard is on screen so the first dictation starts instantly.
-    {
-        std::lock_guard<std::mutex> lk(mu_);
-        if (!running_) return;
-        prewarm_requested_ = true;
-    }
-    cv_.notify_all();
 }
 
 json::Value DictationManager::status_json(const std::string& filter_session) {
@@ -192,50 +182,25 @@ json::Value DictationManager::status_json(const std::string& filter_session) {
     }
     o["recording"] = json::Value::make_bool(capturing_.load());
     o["keyboardShown"] = json::Value::make_bool(keyboard_shown_.load());
-    o["modelLoading"] = json::Value::make_bool(model_loading_.load());
-    o["modelReady"] = json::Value::make_bool(asr_.is_ready());
+    o["modelLoading"] = json::Value::make_bool(false);
+    o["modelReady"] = json::Value::make_bool(!cb_.is_stt_ready || cb_.is_stt_ready());
     o["sessions"] = json::Value::make_int(static_cast<int64_t>(sessions_.load()));
     return o;
-}
-
-bool DictationManager::ensure_model(std::string& error) {
-    if (asr_.is_ready()) return true;
-    model_loading_.store(true);
-    const int64_t t0 = mono_ms();
-    const bool ok = asr_.initialize(error);
-    model_loading_.store(false);
-    if (ok) {
-        LOGI("Dictation", "Speech model ready in %lld ms", static_cast<long long>(mono_ms() - t0));
-    } else {
-        LOGW("Dictation", "Speech model unavailable: %s", error.c_str());
-    }
-    return ok;
 }
 
 void DictationManager::worker() {
     for (;;) {
         std::string session;
-        bool warm_only = false;
         {
             std::unique_lock<std::mutex> lk(mu_);
-            cv_.wait(lk, [&] { return !running_ || !pending_session_.empty() || prewarm_requested_; });
+            cv_.wait(lk, [&] { return !running_ || !pending_session_.empty(); });
             if (!running_) return;
-            prewarm_requested_ = false;
-            if (!pending_session_.empty()) {
-                session = pending_session_;
-                pending_session_.clear();
-                active_session_ = session;
-                finish_requested_ = false;
-                cancel_requested_ = false;
-                pcm_.clear();
-            } else {
-                warm_only = true;
-            }
-        }
-        if (warm_only) {
-            std::string err;
-            ensure_model(err);
-            continue;
+            session = pending_session_;
+            pending_session_.clear();
+            active_session_ = session;
+            finish_requested_ = false;
+            cancel_requested_ = false;
+            pcm_.clear();
         }
         run_session(session);
         {
@@ -284,22 +249,13 @@ void DictationManager::emit(const std::string& session, const char* state, const
 
 void DictationManager::run_session(const std::string& session) {
     sessions_.fetch_add(1);
-    std::string error;
-    if (!asr_.is_ready()) emit(session, "loading");
-    std::unique_ptr<OfflineAsrStream> stream;
-    if (ensure_model(error)) stream = asr_.open_stream(error);
-    if (!stream) {
-        {
-            std::lock_guard<std::mutex> lk(mu_);
-            last_error_ = error;
-        }
-        emit(session, "error", "", nullptr, -1.0f, error.empty() ? "Распознавание речи недоступно" : error);
+    if (!cb_.transcribe_audio) {
+        emit(session, "error", "", nullptr, -1.0f, "Голосовая диктовка не настроена");
         if (cb_.play_error_chime) cb_.play_error_chime();
         publish_done(session, "");
         return;
     }
-    // The keyboard may have given up while the model was loading. Decide under the lock, act
-    // after releasing it: publish_done() takes mu_ itself.
+
     bool gave_up = false;
     bool finished_early = false;
     {
@@ -326,12 +282,11 @@ void DictationManager::run_session(const std::string& session) {
     level_.store(0.0f);
     capturing_.store(true);
     emit(session, "listening", "", nullptr, 0.0f);
-    LOGI("Dictation", "Session %s recording", session.c_str());
+    LOGI("Dictation", "Session %s recording (cloud Gemini STT)", session.c_str());
 
-    std::string text;
-    std::string sent_text;
+    std::vector<int16_t> recorded;
+    recorded.reserve(16000 * 6);
     float sent_level = 0.0f;
-    int64_t text_change_ms = t0;
     int64_t last_emit_ms = t0;
     size_t skip = kChimeSkipSamples;
     std::vector<int16_t> chunk;
@@ -342,7 +297,7 @@ void DictationManager::run_session(const std::string& session) {
         {
             std::unique_lock<std::mutex> lk(mu_);
             cv_.wait_for(lk, std::chrono::milliseconds(100), [&] {
-                return !running_ || cancel_requested_ || finish_requested_ || pcm_.size() >= kDecodeChunkSamples;
+                return !running_ || cancel_requested_ || finish_requested_ || pcm_.size() >= 1600;
             });
             if (!running_ || cancel_requested_) cancelled = true;
             else if (finish_requested_) finished = true;
@@ -355,29 +310,31 @@ void DictationManager::run_session(const std::string& session) {
             chunk.erase(chunk.begin(), chunk.begin() + static_cast<std::ptrdiff_t>(d));
             skip -= d;
         }
-        if (!chunk.empty()) stream->accept(chunk.data(), chunk.size());
+        if (!chunk.empty() && recorded.size() < kMaxRecordedSamples) {
+            const size_t room = kMaxRecordedSamples - recorded.size();
+            const size_t take = std::min(chunk.size(), room);
+            recorded.insert(recorded.end(), chunk.begin(), chunk.begin() + static_cast<std::ptrdiff_t>(take));
+        }
         chunk.clear();
-        if (finished) break;
+        if (finished || recorded.size() >= kMaxRecordedSamples) {
+            if (recorded.size() >= kMaxRecordedSamples) end = DictationEnd::MaxLength;
+            break;
+        }
 
         const int64_t now = mono_ms();
-        std::string cur = dictation_clean_text(stream->text());
-        if (cur != text) {
-            text = std::move(cur);
-            text_change_ms = now;
-        }
+        const int64_t lv = last_voice_ms_.load(std::memory_order_relaxed);
+        const bool had_voice = (lv > t0);
         DictationProgress p;
         p.elapsed_sec = static_cast<double>(now - t0) / 1000.0;
-        p.since_text_change_sec = static_cast<double>(now - text_change_ms) / 1000.0;
-        const int64_t lv = last_voice_ms_.load(std::memory_order_relaxed);
         p.since_voice_sec = lv > 0 ? static_cast<double>(now - lv) / 1000.0 : p.elapsed_sec;
-        p.has_text = !text.empty();
+        p.since_text_change_sec = p.since_voice_sec;
+        p.has_text = had_voice;
         end = dictation_should_end(p);
         if (end != DictationEnd::None) break;
 
         const float lvl = level_.load(std::memory_order_relaxed);
-        if (text != sent_text || std::fabs(lvl - sent_level) >= 0.04f || now - last_emit_ms >= 500) {
-            emit(session, "listening", text, nullptr, lvl);
-            sent_text = text;
+        if (std::fabs(lvl - sent_level) >= 0.04f || now - last_emit_ms >= 350) {
+            emit(session, "listening", "", nullptr, lvl);
             sent_level = lvl;
             last_emit_ms = now;
         }
@@ -394,12 +351,25 @@ void DictationManager::run_session(const std::string& session) {
         publish_done(session, "");
         return;
     }
-    std::string final_text = dictation_clean_text(stream->finish());
-    if (final_text.empty()) final_text = text;
+
+    std::string final_text;
+    std::string err;
+    if (recorded.size() >= kMinSpeechSamples && (last_voice_ms_.load(std::memory_order_relaxed) > 0 || finished)) {
+        std::string raw_text;
+        if (!cb_.transcribe_audio(recorded, raw_text, err)) {
+            std::lock_guard<std::mutex> lk(mu_);
+            last_error_ = err;
+            emit(session, "error", "", nullptr, -1.0f, err);
+            if (cb_.play_error_chime) cb_.play_error_chime();
+            publish_done(session, "");
+            return;
+        }
+        final_text = dictation_clean_text(raw_text);
+    }
+
     const char* reason = finished ? "user" : dictation_end_reason(end);
     emit(session, "final", final_text, reason);
     publish_done(session, final_text);
-    // Only the length is logged: dictated text can be private.
     LOGI("Dictation", "Session %s done (%s, %zu bytes, %.1f s)", session.c_str(), reason, final_text.size(),
          static_cast<double>(mono_ms() - t0) / 1000.0);
 }

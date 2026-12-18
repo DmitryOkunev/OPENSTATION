@@ -68,7 +68,7 @@ int main() {
         a.cloud_api_key="test-key";
         a.routing="pc"; a.pc_model="local"; a.pc_address="192.168.1.12:8000";
         assert(make_chat_request(a,"hi",req) && !req.headers.count("Authorization"));
-        a.routing="offline";
+        a.routing="live";
         assert(!make_chat_request(a,"hi",req));
         assert(json::Parser::parse(R"({"assistant":{"clearCloudKey":true}})",update));
         test.from_json(update);
@@ -84,14 +84,14 @@ int main() {
     assert(!c.change_listener("create","Маша"));
     c.assistant.voice_name="Kore";
     c.assistant.memory_notes={"вторая заметка"};
-    c.assistant.routing="offline";
+    c.assistant.routing="hybrid";
     c.path="listener_test_"+std::to_string(getpid())+".json";
     assert(c.save());
     DaemonConfig d;
     d.path=c.path;
     bool ok=d.load();
     std::remove(c.path.c_str());
-    assert(ok && d.assistant.listener=="Маша" && d.assistant.routing=="offline");
+    assert(ok && d.assistant.listener=="Маша" && d.assistant.routing=="live");
     assert(d.change_listener("select","Общий") && d.assistant.memory_notes.at(0)=="note_only");
     assert(d.change_listener("select","Маша") && d.assistant.memory_notes.at(0)=="вторая заметка");
     assert(d.assistant.voice_name=="Kore");

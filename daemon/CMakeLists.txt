@@ -52,7 +52,6 @@ if(ANDROID)
         src/assistant/tls_ws_client.cpp
         src/assistant/proxy_selector.cpp
         src/assistant/wake_word.cpp
-        src/assistant/offline_asr.cpp
         src/assistant/dictation_manager.cpp
         src/assistant/timer_manager.cpp
         src/assistant/assistant_manager.cpp
@@ -65,6 +64,7 @@ if(ANDROID)
         src/net/http_client.cpp
         src/net/internet_radio.cpp
         src/net/spotify_music.cpp
+        src/net/soundcloud_music.cpp
         src/net/web_tools.cpp
         src/zigbee/zigbee_manager.cpp
         src/ota/ota_manager.cpp
@@ -190,15 +190,18 @@ if(OPENSTATION_BUILD_TESTS)
         safe_mode_keys_test
         screen_animation_policy_test
         smart_dns_test
+        soundcloud_music_test
         speaker_classifier_test
         spotify_runtime_patch_test
         spotify_track_match_test
         startup_volume_policy_test
         sntp_packet_test
         timezone_db_test
+        tiny_jpeg_test
         voice_gain_policy_test
         wake_word_policy_test
         wake_word_tokens_test
+        zigbee_probe_policy_test
     )
     foreach(t IN LISTS OPENSTATION_HEADER_ONLY_TESTS)
         openstation_add_test(${t} tests/${t}.cpp)

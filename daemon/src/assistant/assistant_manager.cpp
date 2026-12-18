@@ -331,19 +331,8 @@ bool AssistantManager::start(const AssistantConfig& cfg, AssistantCallbacks cb) 
         } else if (st == AssistantState::Idle || st == AssistantState::Error) {
             start_session_internal(TriggerSource::WakeWord, "", kw);
         }
-    }, [this](const std::vector<int16_t>& pcm) {
-        const bool blocked_playback = (cb_.is_playback_or_tail_active && cb_.is_playback_or_tail_active()) &&
-                                      !(cb_.is_alarm_ringing && cb_.is_alarm_ringing());
-        if (!cb_.quick_command || !local_asr_ready_ || !running_ || mic_muted_ || is_active() ||
-            steady_now_ms() < wake_suppress_until_ms_ || blocked_playback) return;
-        {
-            std::lock_guard<std::mutex> lock(quick_pcm_mu_);
-            quick_pending_pcm_ = pcm;
-        }
-        quick_pcm_cv_.notify_one();
-    });
+    }, {});
 
-    if (cfg.enabled && cfg.mode == "gemini" && (cfg.quick_commands || cfg.routing != "live" || cfg.gemini_api_key.empty())) start_quick_command_worker();
     announce_stop_.store(false);
     start_announcement_worker();
     LOGI("Assistant", "Manager started (mode=%s, model=%s, wake=%s, hasKey=%s)",
@@ -357,11 +346,7 @@ bool AssistantManager::start(const AssistantConfig& cfg, AssistantCallbacks cb) 
 void AssistantManager::stop() {
     announce_stop_.store(true);
     announce_cv_.notify_all();
-    {
-        std::lock_guard<std::mutex> lock(quick_pcm_mu_);
-        running_.store(false);
-    }
-    quick_pcm_cv_.notify_one();
+    running_.store(false);
     stop_session("daemon_stop");
     {
         std::lock_guard<std::mutex> lk(session_ctrl_mu_);
@@ -377,64 +362,12 @@ void AssistantManager::stop() {
         stock_ready_.store(false);
         stock_fallback_to_kws_.store(false);
     }
-    std::lock_guard<std::mutex> lock(quick_worker_mu_);
-    if (quick_worker_.joinable()) quick_worker_.join();
-    quick_pending_pcm_.clear();
 
     if (announce_thread_.joinable()) announce_thread_.join();
     {
         std::lock_guard<std::mutex> lk(announce_mu_);
         announce_queue_.clear();
     }
-}
-
-void AssistantManager::start_quick_command_worker() {
-    std::lock_guard<std::mutex> lock(quick_worker_mu_);
-    if (!running_ || quick_worker_.joinable()) return;
-    quick_worker_ = std::thread([this] {
-        // Avoid loading the recognition and wake word models at the same time.
-        for (int i = 0; running_ && !wake_word_.is_ready() && i < 30; ++i) {
-            std::this_thread::sleep_for(std::chrono::milliseconds(100));
-        }
-        if (!running_) return;
-        std::string error;
-        for (int attempt = 0; attempt < 3 && running_; ++attempt) {
-            local_asr_ready_ = local_asr_.initialize(error);
-            if (local_asr_ready_) break;
-            std::this_thread::sleep_for(std::chrono::seconds(2));
-        }
-        if (!local_asr_ready_) {
-            LOGW("Assistant", "Quick command recognizer unavailable: %s", error.c_str());
-            return;
-        }
-
-        std::vector<int16_t> pcm;
-        while (running_) {
-            {
-                std::unique_lock<std::mutex> lock(quick_pcm_mu_);
-                quick_pcm_cv_.wait(lock, [this] { return !running_ || !quick_pending_pcm_.empty(); });
-                if (!running_) break;
-                quick_pending_pcm_.swap(pcm);
-                quick_pending_pcm_.clear();
-            }
-            const bool blocked_playback = (cb_.is_playback_or_tail_active && cb_.is_playback_or_tail_active()) &&
-                                          !(cb_.is_alarm_ringing && cb_.is_alarm_ringing());
-            if (mic_muted_ || is_active() || steady_now_ms() < wake_suppress_until_ms_ ||
-                blocked_playback) continue;
-            std::string text, error;
-            if (!local_asr_.recognize(pcm, text, error)) continue;
-            const auto command = quick_command_from_transcript(utf8_to_lower_ru(text));
-            if (command.command == QuickCommand::None) continue;
-            {
-                std::lock_guard<std::mutex> lock(cfg_mu_);
-                if (!cfg_.enabled || !cfg_.quick_commands || cfg_.mode != "gemini") continue;
-                if ((cfg_.routing == "offline" || cfg_.routing == "pc") &&
-                    local_voice::uses_internet(command.command)) continue;
-            }
-            if (!running_ || mic_muted_ || is_active()) continue;
-            cb_.quick_command(command);
-        }
-    });
 }
 
 void AssistantManager::update_config(const AssistantConfig& cfg) {
@@ -475,7 +408,6 @@ void AssistantManager::update_config(const AssistantConfig& cfg) {
     } else {
         wake_word_.update_settings(ww);
     }
-    if (cfg.enabled && cfg.mode == "gemini" && (cfg.quick_commands || cfg.routing != "live" || cfg.gemini_api_key.empty())) start_quick_command_worker();
     if (stop_cur) {
         stop_session("mode_changed");
     }
@@ -669,7 +601,6 @@ void AssistantManager::feed_audio_16k(const int16_t* samples, size_t count, floa
             std::lock_guard<std::mutex> lk(tx_mu_);
             tx_pcm_.clear();
         }
-        if (hybrid_reply_.load()) reroute_speech_.store(true);
         set_state(AssistantState::Listening);
         tx_cv_.notify_all();
     }
@@ -1042,7 +973,7 @@ bool AssistantManager::start_session_internal(TriggerSource src,
         return false;
     }
     if (style == SessionStyle::Preview && (c.gemini_api_key.empty() ||
-        c.routing == "offline" || c.routing == "pc" || c.routing == "cloud")) return false;
+        c.routing == "pc" || c.routing == "cloud")) return false;
     if (src != TriggerSource::Text && mic_muted_.load()) {
         set_error("Микрофон выключен (MUTE)", true);
         return false;
@@ -1338,7 +1269,8 @@ json::Value AssistantManager::build_setup_json(const AssistantConfig& c, bool an
               "set_audio_route, play_sound, set_mic_mute), LED-кольцо и экран-матрица (set_led_ring, set_led_screen, show_screen_banner), "
               "таймеры/будильники (manage_timer), HDMI-CEC и пульт ТВ (tv_hdmi_cec, remote_control, type_text), встроенный нативный плеер "
               "Яндекс Музыка и Spotify (music_control), интернет-радио (radio_control), приложения и ссылки (manage_apps), умный дом Home Assistant / MQTT / HTTP (ha_get_states, ha_call_service, mqtt_publish, http_request), "
-              "диагностика и ограниченное управление питанием (system_info, device_power).\n"
+              "снимок экрана ТВ (look_at_screen), диагностика и ограниченное управление питанием (system_info, device_power).\n"
+              "- Экран телевизора (look_at_screen): ты МОЖЕШЬ ВИДЕТЬ происходящее на экране ТВ! Если пользователь спрашивает «что сейчас на экране», «что включено», «прочитай текст», «помоги с настройкой/ошибкой» или просит прокомментировать картинку — СРАЗУ вызывай look_at_screen(reason=\"...\") и отвечай по полученному скриншоту и метаданным окна.\n"
               "- Радио (radio_control): на команды «включи радио», «поставь радио ...», «включи радио Маяк», «включи джаз радио» "
               "сразу вызывай radio_control(action=\"play\", query=\"...\") (если конкретная станция или жанр не названы — оставь query пустым, включится последняя/избранная станция). "
               "Для «следующая станция/волна» -> radio_control(action=\"next\") (можно завершать ход молча), «предыдущая станция» -> radio_control(action=\"prev\"), "
@@ -1346,6 +1278,7 @@ json::Value AssistantManager::build_setup_json(const AssistantConfig& c, bool an
               "- Музыка (music_control): на команды «включи музыку», «поставь музыку», «давай музыку», «включи мою волну» (без конкретного названия) "
               "ВСЕГДА сразу вызывай music_control(action=\"play_my_wave\"). Если назван исполнитель/песня/жанр — вызывай music_control(action=\"play_query\", query=\"...\"). "
               "Если явно указан Spotify, передавай provider=\"spotify\"; для поиска альбома/плейлиста передавай kind=\"album\"/\"playlist\", иначе kind=\"track\". Чтобы добавить трек в очередь Spotify, используй action=\"queue_query\". Ссылку Spotify передавай в query целиком. "
+              "Если явно указан SoundCloud (Саундклауд), передавай provider=\"soundcloud\". "
               "Если явно указан Яндекс или «моя волна», передавай provider=\"yandex\". Без явного сервиса пропускай provider. "
               "Подтверждай воспроизведение только при started=true. При opened=true скажи, что открыла трек в Spotify TV, при ошибке сообщи её.\n"
               "Для музыкального поиска восстанавливай оригинальное написание англоязычных/зарубежных названий и исполнителей, например Get Lucky и Daft Punk, "
@@ -1827,7 +1760,7 @@ json::Value AssistantManager::build_setup_json(const AssistantConfig& c, bool an
             "'play_query' with 'query' (+ optional 'artist'/'trackTitle') for specific artist/track, "
             "'seek' with 'seconds' (+forward/-backward) or 'position_sec', or transport/feedback commands.",
             {"play_my_wave", "play_query", "queue_query", "play_pause", "play", "pause", "stop", "next", "prev", "seek", "like", "dislike", "shuffle", "shuffle_on", "shuffle_off", "play_liked", "open"});
-        p["provider"] = make_enum_prop("Explicit service; omit to use the selected music service", {"yandex", "spotify"});
+        p["provider"] = make_enum_prop("Explicit service; omit to use the selected music service", {"yandex", "spotify", "soundcloud"});
         p["kind"] = make_enum_prop("Spotify search result type, defaults to track", {"track", "album", "playlist"});
         p["seconds"] = make_prop("INTEGER", "Relative seek offset in seconds for action='seek' (-600..600): positive = forward (e.g. 30), negative = backward (e.g. -20).");
         p["position_sec"] = make_prop("INTEGER", "Absolute track position in seconds for action='seek' (0 = start of track).");
@@ -1844,7 +1777,7 @@ json::Value AssistantManager::build_setup_json(const AssistantConfig& c, bool an
         p["open_ui"] = make_prop("BOOLEAN", "Open full-screen Yandex Music UI on TV (default false)");
         decls.push(make_func_decl(
             "music_control",
-            "Search, play, and control Yandex Music or Spotify. My Wave is available for Yandex Music.",
+            "Search, play, and control Yandex Music, Spotify, or SoundCloud.",
             std::move(p),
             {"action"},
             nb));
@@ -1972,6 +1905,17 @@ json::Value AssistantManager::build_setup_json(const AssistantConfig& c, bool an
             nb));
     }
 
+    {
+        Value p = Value::make_obj();
+        p["reason"] = make_prop("STRING", "Зачем нужен снимок экрана (например: посмотреть текущий фильм, меню, ошибку или текст на экране)");
+        decls.push(make_func_decl(
+            "look_at_screen",
+            "Capture a live JPEG screenshot of the TV HDMI screen together with foreground app, focused window and active media metadata so you can inspect what is currently on screen.",
+            std::move(p),
+            {},
+            nb));
+    }
+
     if (c.agent_mode) {
         {
             Value p = Value::make_obj();
@@ -1995,6 +1939,17 @@ json::Value AssistantManager::build_setup_json(const AssistantConfig& c, bool an
                 {"command"},
                 nb));
         }
+    }
+
+    {
+        Value p = Value::make_obj();
+        p["reason"] = make_prop("STRING", "Зачем нужен снимок экрана (например: посмотреть текущий фильм, меню, ошибку или текст на экране)");
+        decls.push(make_func_decl(
+            "look_at_screen",
+            "Capture a live JPEG screenshot of the TV HDMI screen together with foreground app, focused window and active media metadata so you can inspect what is currently on screen.",
+            std::move(p),
+            {},
+            nb));
     }
 
     decls.push(make_func_decl(
@@ -2100,39 +2055,44 @@ void AssistantManager::clear_dialog() {
     last_route_.clear();
 }
 
-std::string AssistantManager::capture_local(TriggerSource src) {
-    std::string err;
-    auto stream = local_asr_.open_stream(err);
-    if (!stream) return {};
+std::vector<int16_t> AssistantManager::capture_voice_for_chat(TriggerSource src) {
     set_state(AssistantState::Listening);
     const auto start = steady_now_ms();
     int64_t last_word = 0;
     const bool remote = src == TriggerSource::Remote;
+    std::vector<int16_t> collected;
+    collected.reserve(16000 * 6);
     while (running_ && !session_abort_ && !mic_muted_) {
         std::vector<int16_t> batch;
         bool end = false;
         {
             std::unique_lock<std::mutex> lk(tx_mu_);
-            tx_cv_.wait_for(lk,std::chrono::milliseconds(60),[&] {
+            tx_cv_.wait_for(lk, std::chrono::milliseconds(60), [&] {
                 return !tx_pcm_.empty() || remote_end_pending_ || session_abort_ || !running_;
             });
             batch.swap(tx_pcm_);
             end = remote_end_pending_.load();
         }
-        if (!batch.empty()) stream->accept(batch.data(),batch.size());
+        if (!batch.empty()) {
+            const size_t max_samples = 16000 * 15;
+            if (collected.size() < max_samples) {
+                const size_t keep = std::min(batch.size(), max_samples - collected.size());
+                collected.insert(collected.end(), batch.begin(), batch.begin() + static_cast<ptrdiff_t>(keep));
+            }
+        }
         const auto now = steady_now_ms();
         if (remote) {
             if (end) break;
-            if (now-start > 20000) return {};
+            if (now - start > 20000) return {};
             continue;
         }
         const auto activity = last_speech_ms_.load();
-        if (activity >= start) last_word = std::max(last_word,activity);
-        if (last_word && now-last_word >= 550 && now-start >= 750) break;
-        if ((!last_word && now-start >= 4400) || now-start >= 12500) break;
+        if (activity >= start) last_word = std::max(last_word, activity);
+        if (last_word && now - last_word >= 600 && now - start >= 750) break;
+        if ((!last_word && now - start >= 4500) || now - start >= 12500) break;
     }
     if (!running_ || session_abort_ || mic_muted_) return {};
-    return trim_str(stream->finish());
+    return collected;
 }
 
 std::string AssistantManager::chat_completion(const AssistantConfig& cfg, const std::string& text) {
@@ -2160,8 +2120,7 @@ std::string AssistantManager::chat_completion(const AssistantConfig& cfg, const 
     return "Модель не вернула текст ответа.";
 }
 
-// Return false only for an explicitly selected Gemini route. A local or PC turn
-// never falls through to the cloud on timeout, unrecognized speech or cancellation.
+// Return false when the turn should proceed directly into the Gemini Live WebSocket.
 bool AssistantManager::route_turn(uint64_t sid, TriggerSource& src, std::string& text,
                                   AssistantConfig& cfg, bool announcement, SessionStyle style) {
     using namespace local_voice;
@@ -2170,13 +2129,14 @@ bool AssistantManager::route_turn(uint64_t sid, TriggerSource& src, std::string&
         last_route_=label;
     };
     const bool service = announcement || style!=SessionStyle::Normal;
-    const bool gemini = !cfg.gemini_api_key.empty() && (cfg.routing=="hybrid" || cfg.routing=="live");
-    if (gemini && style!=SessionStyle::Home && (cfg.routing=="live" || service)) {
+    const bool live_route = (cfg.routing != "pc" && cfg.routing != "cloud");
+    const bool gemini = !cfg.gemini_api_key.empty() && live_route;
+    if (gemini && style!=SessionStyle::Home) {
         route("live");
         return false;
     }
     for (unsigned turn=0; turn<6 && running_ && !session_abort_; ++turn) {
-        route("local");
+        route(cfg.routing == "pc" || cfg.routing == "cloud" ? cfg.routing : "local");
         std::string answer;
         if (service) {
             answer=text;
@@ -2186,11 +2146,25 @@ bool AssistantManager::route_turn(uint64_t sid, TriggerSource& src, std::string&
             }
         } else {
             if (src!=TriggerSource::Text) {
-                if (!local_asr_.is_ready()) {
-                    answer="Локальное распознавание ещё не готово. Проверьте модель речи.";
+                if (cfg.gemini_api_key.empty() && live_route) {
+                    answer="Добавьте ключ Gemini API в веб-панели для общения с ассистентом.";
+                } else if (!cb_.transcribe_audio) {
+                    answer="Облачное распознавание речи недоступно.";
                 } else {
-                    text=capture_local(src);
-                    if (text.empty()) answer="Не расслышала команду.";
+                    std::vector<int16_t> pcm = capture_voice_for_chat(src);
+                    if (session_abort_ || !running_ || mic_muted_) return true;
+                    if (pcm.empty()) {
+                        answer="Не расслышала команду.";
+                    } else {
+                        set_state(AssistantState::Thinking);
+                        std::string stt_err;
+                        if (!cb_.transcribe_audio(pcm, text, stt_err) || trim_str(text).empty()) {
+                            LOGW("Assistant", "Cloud STT fallback failed: %s", stt_err.c_str());
+                            answer = cfg.gemini_api_key.empty()
+                                ? "Для голосового ввода нужен ключ Gemini API."
+                                : "Не удалось разобрать речь.";
+                        }
+                    }
                 }
                 if (session_abort_ || !running_ || mic_muted_) return true;
                 if (!text.empty()) {
@@ -2219,19 +2193,8 @@ bool AssistantManager::route_turn(uint64_t sid, TriggerSource& src, std::string&
                 if (answer.empty() && (cfg.routing=="pc" || cfg.routing=="cloud")) {
                     route(cfg.routing);
                     answer=chat_completion(cfg,text);
-                } else if (answer.empty() && gemini) {
-                    // Only the finalized text goes into this one-shot Gemini session.
-                    route("gemini_text");
-                    { std::lock_guard<std::mutex> lk(tx_mu_);
-                      tx_pcm_.clear(); tx_texts_.clear(); tx_texts_.push_back(text); }
-                    src=TriggerSource::Text;
-                    remote_recording_.store(false);
-                    remote_end_pending_.store(false);
-                    remote_turn_.store(false);
-                    cfg.follow_up_sec=0;
-                    return false;
                 } else if (answer.empty()) {
-                    answer="Локально доступны громкость, таймеры, музыка с колонки, заметки и устройства Zigbee.";
+                    answer="Добавьте ключ Gemini API, чтобы ассистент отвечал на любые вопросы.";
                 }
             }
         }
@@ -2269,21 +2232,7 @@ void AssistantManager::session_worker(uint64_t sid,
                                       AssistantConfig cfg_snap,
                                       bool announcement,
                                       SessionStyle style) {
-    reroute_speech_.store(false);
-    for (;;) {
-        run_turn(sid, src, std::move(initial_text), cfg_snap, announcement, style);
-        hybrid_reply_.store(false);
-        if (!reroute_speech_.exchange(false)) break;
-        if (!running_ || session_abort_ || mic_muted_) {
-            set_state(AssistantState::Idle);
-            wake_word_.set_paused(mic_muted_.load());
-            break;
-        }
-        // Keep the buffered beginning of the interruption. The old socket is closed.
-        src = TriggerSource::Manual;
-        initial_text.clear();
-        set_state(AssistantState::Listening);
-    }
+    run_turn(sid, src, std::move(initial_text), cfg_snap, announcement, style);
 }
 
 void AssistantManager::run_turn(uint64_t sid, TriggerSource src, std::string initial_text,
@@ -2294,7 +2243,6 @@ void AssistantManager::run_turn(uint64_t sid, TriggerSource src, std::string ini
          cfg_snap.gemini_model.c_str(),
          cfg_snap.voice_name.c_str());
 
-    const bool routed_text = cfg_snap.routing != "live" && !announcement && style == SessionStyle::Normal;
     if (route_turn(sid, src, initial_text, cfg_snap, announcement, style)) {
         if (remote_recording_.exchange(false) && cb_.stop_remote_capture) cb_.stop_remote_capture();
         remote_end_pending_.store(false);
@@ -2305,7 +2253,6 @@ void AssistantManager::run_turn(uint64_t sid, TriggerSource src, std::string ini
         set_state(AssistantState::Idle);
         return;
     }
-    hybrid_reply_.store(routed_text);
     TlsWsClient ws;
     std::string ws_path = std::string(kGeminiWsPathPrefix) + url_encode_query(cfg_snap.gemini_api_key);
     std::string err;
@@ -2637,6 +2584,7 @@ void AssistantManager::run_turn(uint64_t sid, TriggerSource src, std::string ini
                 const auto* fcalls = tc->get("functionCalls");
                 if (fcalls && fcalls->is_arr()) {
                     json::Value fresps = json::Value::make_arr();
+                    std::vector<std::pair<std::string, std::string>> pending_media_images;
                     for (const auto& fc : fcalls->arr_val) {
                         std::string id = fc.get("id") ? fc.get("id")->as_str() : "";
                         std::string name = fc.get("name") ? fc.get("name")->as_str() : "";
@@ -2684,6 +2632,22 @@ void AssistantManager::run_turn(uint64_t sid, TriggerSource src, std::string ini
                         if (const auto* rp = res.get("reloadPersona"); rp && rp->as_bool(false)) {
                             switch_persona_now = true;
                         }
+                        if (res.is_obj()) {
+                            const auto* img_b64 = res.get("__liveImageB64");
+                            const auto* img_mime = res.get("__liveImageMime");
+                            if (img_b64 && img_b64->is_str() && !img_b64->as_str().empty()) {
+                                pending_media_images.emplace_back(
+                                    (img_mime && img_mime->is_str() && !img_mime->as_str().empty())
+                                        ? img_mime->as_str()
+                                        : std::string("image/jpeg"),
+                                    img_b64->as_str());
+                                res["imageAttached"] = json::Value::make_bool(true);
+                                LOGI("Assistant", "Attached screen JPEG frame (%zu b64 chars) for %s",
+                                     img_b64->as_str().size(), name.c_str());
+                            }
+                            res.obj_val.erase("__liveImageB64");
+                            res.obj_val.erase("__liveImageMime");
+                        }
 
                         json::Value fr = json::Value::make_obj();
                         if (!id.empty()) fr["id"] = json::Value::make_str(id);
@@ -2692,6 +2656,24 @@ void AssistantManager::run_turn(uint64_t sid, TriggerSource src, std::string ini
                         resp_wrap["output"] = res;
                         fr["response"] = std::move(resp_wrap);
                         fresps.push(std::move(fr));
+                    }
+
+                    if (!pending_media_images.empty()) {
+                        json::Value chunks = json::Value::make_arr();
+                        for (const auto& img : pending_media_images) {
+                            json::Value ch = json::Value::make_obj();
+                            ch["mimeType"] = json::Value::make_str(img.first);
+                            ch["data"] = json::Value::make_str(img.second);
+                            chunks.push(std::move(ch));
+                        }
+                        json::Value rt = json::Value::make_obj();
+                        rt["mediaChunks"] = std::move(chunks);
+                        json::Value img_msg = json::Value::make_obj();
+                        img_msg["realtimeInput"] = std::move(rt);
+                        if (!ws.send_text(img_msg.dump(-1))) {
+                            set_error("Соединение с Gemini разорвалось при отправке изображения экрана");
+                            return false;
+                        }
                     }
 
                     json::Value tr_body = json::Value::make_obj();
@@ -2846,12 +2828,12 @@ void AssistantManager::run_turn(uint64_t sid, TriggerSource src, std::string ini
             return true;
         };
 
-        while (running_.load() && !session_abort_.load() && !reroute_speech_.load() && ws.is_connected()) {
+        while (running_.load() && !session_abort_.load() && ws.is_connected()) {
             // 1. Poll / read incoming frames cleanly without stalling outgoing TX
             WsFrame frame;
             std::string rerr;
             WsRecvStatus rst = ws.recv_frame(frame, 20, rerr);
-            while (!reroute_speech_.load()) {
+            while (true) {
                 if (rst == WsRecvStatus::Frame) {
                     if (frame.opcode == 0x01 || frame.opcode == 0x02) {
                         if (!handle_server_json(frame.payload)) {
@@ -2933,7 +2915,7 @@ void AssistantManager::run_turn(uint64_t sid, TriggerSource src, std::string ini
                 }
                 break; // Timeout
             }
-            if (reroute_speech_ || fatal_error || retry_alternate || retry_without_search || retry_without_affective ||
+            if (fatal_error || retry_alternate || retry_without_search || retry_without_affective ||
                 switch_voice_now || switch_persona_now || session_done || session_abort_.load() ||
                 !ws.is_connected()) break;
 
@@ -2989,7 +2971,7 @@ void AssistantManager::run_turn(uint64_t sid, TriggerSource src, std::string ini
                 std::lock_guard<std::mutex> lk(tx_mu_);
                 tx_pcm_.clear();
             }
-            if (!routed_text && !announcement && !(src == TriggerSource::Text && !had_interaction) && !waiting_reply) {
+            if (!announcement && !(src == TriggerSource::Text && !had_interaction) && !waiting_reply) {
                 std::vector<int16_t> pcm_batch;
                 {
                     std::lock_guard<std::mutex> lk(tx_mu_);
@@ -3072,7 +3054,7 @@ void AssistantManager::run_turn(uint64_t sid, TriggerSource src, std::string ini
                     quiet_reply_active_.store(false);
                     quiet_speech = {};
                     reply_started = false;
-                    if (routed_text || stop_after_turn || go_away_received || cfg_snap.follow_up_sec <= 0) {
+                    if (stop_after_turn || go_away_received || cfg_snap.follow_up_sec <= 0) {
                         LOGI("Assistant", "Session complete after turn (stop=%d, goAway=%d)",
                              stop_after_turn ? 1 : 0, go_away_received ? 1 : 0);
                         session_done = true;
@@ -3130,7 +3112,6 @@ void AssistantManager::run_turn(uint64_t sid, TriggerSource src, std::string ini
             }
         }
 
-        if (reroute_speech_) break;
         if ((switch_voice_now || switch_persona_now) && running_.load() && !session_abort_.load()) {
             LOGI("Assistant", "Reconnecting WebSocket cleanly for live voice/persona change...");
             if (ws.is_connected()) ws.send_close(1000);
@@ -3223,10 +3204,6 @@ void AssistantManager::run_turn(uint64_t sid, TriggerSource src, std::string ini
     remote_turn_.store(false);
     quiet_reply_active_.store(false);
 
-    if (reroute_speech_) {
-        if (cb_.clear_playback) cb_.clear_playback();
-        return;
-    }
     if (!fatal_error) {
         set_state(AssistantState::Idle);
     }
@@ -3306,13 +3283,12 @@ json::Value AssistantManager::get_status_json() {
 
     obj["enabled"] = Value::make_bool(c.enabled);
     obj["mode"] = Value::make_str(c.mode);
-    obj["quickCommandsReady"] = Value::make_bool(c.enabled && c.quick_commands && c.mode == "gemini" &&
-        wake_word_.is_ready() && local_asr_ready_);
+    obj["quickCommandsReady"] = Value::make_bool(false);
     obj["model"] = Value::make_str(c.gemini_model.empty() ? "gemini-3.8-live" : c.gemini_model);
     obj["voiceName"] = Value::make_str(c.voice_name);
     obj["proxyHost"] = Value::make_str(c.gemini_proxy_host);
     obj["proxyActive"] = Value::make_bool(use_proxy_host_.load() && !c.gemini_proxy_host.empty());
-    obj["localReady"] = Value::make_bool(local_asr_.is_ready());
+    obj["localReady"] = Value::make_bool(!c.gemini_api_key.empty() || c.routing == "pc" || c.routing == "cloud");
     obj["routing"] = Value::make_str(c.routing);
     obj["pcConfigured"] = Value::make_bool(local_voice::valid_pc(c.pc_address) && !c.pc_model.empty());
     obj["hasApiKey"] = Value::make_bool(!c.gemini_api_key.empty());

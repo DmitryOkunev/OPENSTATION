@@ -1,7 +1,6 @@
 #pragma once
 
 #include "assistant/wake_word.hpp"
-#include "assistant/offline_asr.hpp"
 #include "assistant/local_commands.hpp"
 #include "assistant/quick_commands.hpp"
 #include "assistant/live_turn_policy.hpp"
@@ -53,6 +52,8 @@ struct AssistantCallbacks {
     std::function<std::string()> get_plugin_instructions;
     // Final (non-partial) user transcript, used for plugin voiceCommands.
     std::function<void(const std::string& text)> on_final_user_text;
+    // Cloud STT helper used when non-Live text routing (pc / cloud) receives voice audio.
+    std::function<bool(const std::vector<int16_t>& pcm, std::string& out_text, std::string& out_err)> transcribe_audio;
     // Triggered when Gemini closes due to location/region or proxy failure.
     std::function<void()> on_geo_blocked;
 };
@@ -134,15 +135,11 @@ private:
                         SessionStyle style = SessionStyle::Normal);
     void run_turn(uint64_t sid, TriggerSource src, std::string initial_text,
                   AssistantConfig cfg_snap, bool announcement, SessionStyle style);
-    // A hybrid reply can be interrupted without streaming the next utterance to Gemini.
-    std::atomic<bool> hybrid_reply_{false};
-    std::atomic<bool> reroute_speech_{false};
     bool route_turn(uint64_t sid, TriggerSource& src, std::string& text,
                     AssistantConfig& cfg, bool announcement, SessionStyle style);
-    std::string capture_local(TriggerSource src);
+    std::vector<int16_t> capture_voice_for_chat(TriggerSource src);
     std::string chat_completion(const AssistantConfig&, const std::string&);
     void abort_active_session_locked();
-    void start_quick_command_worker();
     void start_announcement_worker();
     void announcement_worker_loop();
 
@@ -161,13 +158,6 @@ private:
     mutable std::mutex cfg_mu_;
     AssistantCallbacks cb_;
     WakeWordEngine wake_word_;
-    OfflineAsr& local_asr_ = OfflineAsr::shared();
-    std::atomic<bool> local_asr_ready_{false};
-    std::mutex quick_worker_mu_;
-    std::thread quick_worker_;
-    std::mutex quick_pcm_mu_;
-    std::condition_variable quick_pcm_cv_;
-    std::vector<int16_t> quick_pending_pcm_;
 
     std::atomic<bool> running_{false};
     std::atomic<bool> mic_muted_{false};

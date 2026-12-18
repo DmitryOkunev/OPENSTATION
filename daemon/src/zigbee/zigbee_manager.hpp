@@ -119,6 +119,7 @@ public:
     void update_config(const ZigbeeConfig& cfg);
 
     bool is_hardware_present() const { return hw_present_.load(); }
+    bool is_expected_by_hardware() const { return expected_by_hw_.load(); }
     bool is_ready() const { return ready_.load(); }
     bool is_permit_join_active() const;
     int permit_join_remaining_sec() const;
@@ -167,6 +168,7 @@ private:
     };
 
     void worker_loop();
+    void sleep_interruptible_ms(int ms);
     void close_uart();
     static bool write_sysfs_gpio(const char* path, const char* val);
 
@@ -244,8 +246,11 @@ private:
 
     std::atomic<bool> running_{false};
     std::atomic<bool> hw_present_{false};
+    std::atomic<bool> expected_by_hw_{false};
     std::atomic<bool> ready_{false};
     std::thread worker_;
+    bool db_loaded_ = false;
+    bool insmod_tried_ = false;
 
     int uart_fd_ = -1;
     std::mutex uart_write_mu_;
@@ -260,6 +265,10 @@ private:
 
     mutable std::mutex state_mu_;
     std::string db_path_ = "/data/local/openstation/zigbee_network.json";
+    std::string uart_path_ = "/dev/zigbee_uart";
+    std::string diag_error_;
+    bool dt_present_ = false;
+    bool pcba_has_zigbee_ = false;
     std::string ncp_version_;
     uint64_t coord_ieee_ = 0;
     uint16_t pan_id_ = 0x1A62;

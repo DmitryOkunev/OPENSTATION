@@ -225,7 +225,15 @@ window.createStationPanel = function({api, switchTab, showToast, pushSystemVolum
   scratch.width=25;scratch.height=16;
   const buf=scratch.getContext("2d",{willReadFrequently:true});
   let timer=0,dialog=false,paused=matchMedia("(prefers-reduced-motion: reduce)").matches,
-      pixels=null,lastKey="",seq=0,hasTrack=false,loaded=false;
+      pixels=null,lastKey="",seq=0,hasTrack=false,loaded=false,clockOffsetMs=0,clockUtcOffsetSec=null;
+  function stationHHMM() {
+    const ms=Date.now()+(clockOffsetMs||0);
+    if(typeof clockUtcOffsetSec==="number"&&Number.isFinite(clockUtcOffsetSec)){
+      const d=new Date(ms+clockUtcOffsetSec*1000);
+      return String(d.getUTCHours()).padStart(2,"0")+":"+String(d.getUTCMinutes()).padStart(2,"0");
+    }
+    return new Date(ms).toTimeString().slice(0,5);
+  }
   const settings=()=>({style:$("scrFace").value,...Object.fromEntries(["background","glitches","emotions","effects"].map(k=>
     [k,$("scr"+k[0].toUpperCase()+k.slice(1)).checked]))});
   function drawTime(time) {
@@ -242,7 +250,7 @@ window.createStationPanel = function({api, switchTab, showToast, pushSystemVolum
     c.clearRect(0,0,300,192);buf.clearRect(0,0,25,16);
     buf.fillStyle=$("scrColor").value;
     if(mode==="clock"){
-      drawTime(new Date().toTimeString().slice(0,5));
+      drawTime(stationHHMM());
     }else if(mode==="text"){
       const str=$("scrText").value;
       buf.font="bold 11px Arial";
@@ -316,6 +324,12 @@ window.createStationPanel = function({api, switchTab, showToast, pushSystemVolum
     },
     sync(d,populate,pending){
       const cfg=d.config||{},m=d.music||{},au=d.audio||{},s=cfg.ledScreen||{};
+      if(d.time&&typeof d.time.epochMs==="number"){
+        clockOffsetMs=d.time.epochMs-Date.now();
+        if(typeof d.time.utcOffsetSec==="number")clockUtcOffsetSec=d.time.utcOffsetSec;
+      }
+      const mockClock=document.querySelector("#tvMock strong");
+      if(mockClock)mockClock.textContent=stationHHMM();
       hasTrack=!!(m.playing||m.paused||m.title);
       $("dashDevice").textContent="OpenStation Max"+(d.firmwareVersion?"   ·   v"+d.firmwareVersion:"");
       $("dashSource").textContent=m.buffering?"Загрузка":m.playing?"Сейчас играет":m.paused?"На паузе":"Музыка";

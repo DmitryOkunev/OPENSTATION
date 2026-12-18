@@ -150,17 +150,85 @@ class MarketCatalogTest {
         listOf(
             "amnezia_vpn",
             "amnezia_wg",
+            "happ_tv",
             "wireguard",
             "v2rayng",
             "hiddify",
             "nekobox",
             "byebyedpi",
             "openvpn",
+            "smarttube",
+            "smarttube_beta",
+            "lampa",
+            "cloudstream",
+            "nova_player",
+            "torrserve_matrix",
+            "torrserve_silo",
+            "tv_bro",
+            "localsend",
+            "rustdesk",
             "kinotrend",
             "freezeyou",
             "artemis"
         ).forEach { expectedId ->
             assertTrue("Missing expected catalog entry: $expectedId", ids.contains(expectedId))
         }
+    }
+
+    @Test
+    fun mergeCatalogsUpgradesStaleCacheAndPreservesNewerRemote() {
+        fun sampleApp(id: String, pkg: String, ver: Long, cat: String = "VPN и сеть") =
+            com.openstation.launcher.market.MarketApp(
+                id = id,
+                name = id,
+                packageName = pkg,
+                versionName = "v$ver",
+                versionCode = ver,
+                description = "desc",
+                changelog = "",
+                category = cat,
+                iconUrl = "https://example.com/icon.png",
+                downloadUrl = "https://example.com/app.apk",
+                sha256 = "0".repeat(64),
+                sizeBytes = 1024L,
+                minSdk = 21,
+                accentHex = "#38BDF8"
+            )
+
+        val primary = com.openstation.launcher.market.MarketCatalog(
+            schema = 1,
+            catalogVersion = "2026.12.3",
+            generatedAt = "old",
+            apps = listOf(
+                sampleApp("smarttube", "org.smarttube.stable", 2470L, "YouTube и фиксы"),
+                sampleApp("amnezia_vpn", "org.amnezia.vpn", 9999L, "VPN и сеть"),
+                sampleApp("custom_remote", "org.custom.app", 1L, "Утилиты")
+            ),
+            source = com.openstation.launcher.market.CatalogSource.CACHE
+        )
+        val bundled = com.openstation.launcher.market.MarketCatalog(
+            schema = 1,
+            catalogVersion = "2026.12.18",
+            generatedAt = "new",
+            apps = listOf(
+                sampleApp("smarttube", "org.smarttube.stable", 2487L, "YouTube и фиксы"),
+                sampleApp("amnezia_vpn", "org.amnezia.vpn", 2194L, "VPN и сеть"),
+                sampleApp("happ_tv", "su.happ.proxyutility", 1773L, "VPN и сеть")
+            ),
+            source = com.openstation.launcher.market.CatalogSource.BUNDLED
+        )
+
+        val merged = com.openstation.launcher.market.MarketRepository.mergeCatalogs(primary, bundled)
+        org.junit.Assert.assertEquals("2026.12.18", merged.catalogVersion)
+        val byPkg = merged.apps.associateBy { it.packageName }
+        org.junit.Assert.assertEquals(2487L, byPkg["org.smarttube.stable"]?.versionCode)
+        org.junit.Assert.assertEquals(9999L, byPkg["org.amnezia.vpn"]?.versionCode)
+        org.junit.Assert.assertEquals(1773L, byPkg["su.happ.proxyutility"]?.versionCode)
+        org.junit.Assert.assertEquals(1L, byPkg["org.custom.app"]?.versionCode)
+        // happ_tv should be grouped next to its VPN category peer, ahead of unrelated trailing entries.
+        val vpnIdx = merged.apps.indexOfFirst { it.packageName == "org.amnezia.vpn" }
+        val happIdx = merged.apps.indexOfFirst { it.packageName == "su.happ.proxyutility" }
+        val customIdx = merged.apps.indexOfFirst { it.packageName == "org.custom.app" }
+        assertTrue("happ_tv should appear near VPN apps ($vpnIdx < $happIdx < $customIdx)", happIdx in (vpnIdx + 1) until customIdx)
     }
 }

@@ -611,7 +611,11 @@ void AudioEngine::process_frame(const int16_t* interleaved, size_t frames, int c
     } else {
         const size_t n16 = f16_batch_buf_.size();
         for (size_t i = 0; i < n16; ++i) {
-            f16_batch_buf_[i] = hp_mic_.process(f16_batch_buf_[i]);
+            const float hp = hp_mic_.process(f16_batch_buf_[i]);
+            // Subtle far-field consonant clarity (~+1.6 dB presence lift above ~2 kHz).
+            const float emp = hp - 0.16f * pre_emph_x_;
+            pre_emph_x_ = hp;
+            f16_batch_buf_[i] = emp;
         }
         if (use_aec) {
             const size_t nref = std::min(n16, ref16_batch_buf_.size());
@@ -624,13 +628,16 @@ void AudioEngine::process_frame(const int16_t* interleaved, size_t frames, int c
         }
 
         double raw_sq = 0.0;
+        float raw_peak = 0.0f;
         for (size_t i = 0; i < n16; ++i) {
             const float y2 = f16_batch_buf_[i];
             raw_sq += static_cast<double>(y2) * y2;
+            const float av = std::fabs(y2);
+            if (av > raw_peak) raw_peak = av;
         }
         float raw_rms = static_cast<float>(std::sqrt(raw_sq / static_cast<double>(n16)));
 
-        // Suppress PDM hardware filter startup transient during first ~500 ms after opening capture
+        // Suppress PDM hardware filter startup transient briefly after opening capture
         if (cap_warmup_frames_ > 0) {
             --cap_warmup_frames_;
             std::fill(out_batch_buf_.begin(), out_batch_buf_.end(), 0);
@@ -641,15 +648,15 @@ void AudioEngine::process_frame(const int16_t* interleaved, size_t frames, int c
             const float sens_norm = std::clamp(cfg_copy.mic_sensitivity, 10, 100) / 100.0f;
             const bool is_raw_multi = (tracked_ch >= 8);
             const bool is_vqe = (tracked_ch <= 2);
-            const bool pb_tail = is_playback_or_tail_active(600);
+            const bool pb_tail = is_playback_or_tail_active(500);
             const float min_gain = 0.50f;
-            const float max_gain = is_raw_multi ? (8.0f + sens_norm * 24.0f) :
+            const float max_gain = is_raw_multi ? (10.0f + sens_norm * 26.0f) :
                                    is_vqe       ? vqe_max_speech_gain(sens_norm) :
-                                                  (1.8f + sens_norm * 5.0f);
-            const float target_rms = is_vqe ? (850.0f + sens_norm * 350.0f) :
-                                              (1800.0f + sens_norm * 800.0f);
-            const float idle_noise_cap = is_vqe ? (60.0f + sens_norm * 40.0f) :
-                                                  (120.0f + sens_norm * 100.0f);
+                                                  (2.4f + sens_norm * 6.0f);
+            const float target_rms = is_vqe ? vqe_target_rms(sens_norm) :
+                                              (2600.0f + sens_norm * 1400.0f);
+            const float idle_noise_cap = is_vqe ? (140.0f + sens_norm * 140.0f) :
+                                                  (160.0f + sens_norm * 140.0f);
 
             // Track idle ambient room floor slowly (never chase active speech or playback residual upward)
             if (raw_rms < agc_noise_floor_ * 2.2f + 15.0f &&
@@ -662,36 +669,48 @@ void AudioEngine::process_frame(const int16_t* interleaved, size_t frames, int c
 
             float ready_gain = std::clamp(
                 idle_noise_cap / std::max(agc_noise_floor_, 18.0f),
-                is_raw_multi ? 2.5f : (is_vqe ? 0.85f : 1.2f),
-                is_vqe ? vqe_idle_gain_cap(sens_norm) : max_gain * 0.75f);
+                is_raw_multi ? 3.0f : (is_vqe ? 1.05f : 1.3f),
+                is_vqe ? vqe_idle_gain_cap(sens_norm) : max_gain * 0.70f);
 
             float speech_trig = is_vqe ? vqe_speech_trigger(agc_noise_floor_, sens_norm)
-                                       : agc_noise_floor_ * (1.18f - sens_norm * 0.12f) + 5.0f;
-            bool speech_present = (raw_rms > speech_trig);
+                                       : agc_noise_floor_ * (1.16f - sens_norm * 0.12f) + 5.0f;
+            float peak_trig = std::max(speech_trig * 2.8f, 320.0f);
+            bool speech_present = (raw_rms > speech_trig) || (raw_peak > peak_trig);
 
             float prev_gain = agc_gain_;
             if (is_vqe && pb_tail) {
-                // During playback + echo tail, hold AGC near idle gain instead of amplifying residual speaker leakage.
-                agc_hold_frames_ = 0;
-                agc_gain_ = agc_gain_ * 0.85f + ready_gain * 0.15f;
+                // During playback + echo tail, let verified speech still boost cleanly (capped below
+                // full far-field max) while decaying gently on idle frames.
+                if (speech_present) {
+                    const float pb_max = std::max(ready_gain, max_gain * 0.65f);
+                    float desired = std::clamp(target_rms / std::max(raw_rms, 25.0f), min_gain, pb_max);
+                    float alpha = (desired < agc_gain_) ? 0.45f : 0.35f;
+                    agc_gain_ = agc_gain_ * (1.0f - alpha) + desired * alpha;
+                    agc_hold_frames_ = 22;
+                } else if (agc_hold_frames_ > 0) {
+                    --agc_hold_frames_;
+                    agc_gain_ = agc_gain_ * 0.96f + ready_gain * 0.04f;
+                } else {
+                    agc_gain_ = agc_gain_ * 0.88f + ready_gain * 0.12f;
+                }
             } else if (speech_present) {
                 float desired = std::clamp(target_rms / std::max(raw_rms, 25.0f), min_gain, max_gain);
-                float alpha = (desired < agc_gain_) ? 0.45f : 0.40f; // fast responsive attack
+                float alpha = (desired < agc_gain_) ? 0.45f : 0.48f; // fast syllable-onset attack
                 agc_gain_ = agc_gain_ * (1.0f - alpha) + desired * alpha;
-                agc_hold_frames_ = 25; // ~500 ms hold across syllable/word gaps
+                agc_hold_frames_ = 30; // ~600 ms hold across natural pauses
             } else if (agc_hold_frames_ > 0) {
                 --agc_hold_frames_;
-                agc_gain_ = agc_gain_ * 0.98f + ready_gain * 0.02f;
+                agc_gain_ = agc_gain_ * 0.985f + ready_gain * 0.015f;
             } else {
-                agc_gain_ = agc_gain_ * 0.91f + ready_gain * 0.09f;
+                agc_gain_ = agc_gain_ * 0.92f + ready_gain * 0.08f;
             }
             agc_gain_ = std::clamp(agc_gain_, min_gain, max_gain);
 
-            // Gentle sub-floor expander ONLY in true idle silence well below speech trig
+            // Gentle sub-floor expander ONLY well below the ambient noise floor (never clips soft speech onsets)
             float ns_mul = 1.0f;
-            if (cfg_copy.ns_enable && !speech_present && agc_hold_frames_ == 0) {
-                float ratio = raw_rms / std::max(agc_noise_floor_ * 1.15f, 15.0f);
-                ns_mul = std::clamp(0.80f + 0.20f * ratio, 0.80f, 1.0f);
+            if (cfg_copy.ns_enable && !speech_present && agc_hold_frames_ == 0 && raw_rms < agc_noise_floor_ * 0.92f) {
+                float ratio = raw_rms / std::max(agc_noise_floor_ * 0.92f, 15.0f);
+                ns_mul = std::clamp(0.84f + 0.16f * ratio, 0.84f, 1.0f);
             }
 
             const float start_g = prev_gain * ns_mul;
@@ -1135,10 +1154,11 @@ bool AudioEngine::run_alsa_capture_session(int retry_after_seconds, int* out_err
     dc_prev_y_.fill(0.0f);
     hp_mic_.reset();
     hp_ref_.reset();
-    agc_gain_ = 1.0f;
+    pre_emph_x_ = 0.0f;
+    agc_gain_ = 1.4f;
     agc_noise_floor_ = 55.0f;
     agc_hold_frames_ = 0;
-    cap_warmup_frames_ = 48; // ~1.02 s for ch[0,2,4] PDM DC offset transient to settle
+    cap_warmup_frames_ = 18; // ~380 ms for PDM DC offset transient to settle
     aec_.reset(true);
     aec_hangover_ = 0;
     aec_x_clean_ = true;
@@ -1438,10 +1458,11 @@ void AudioEngine::capture_loop() {
         dc_prev_y_.fill(0.0f);
         hp_mic_.reset();
         hp_ref_.reset();
-        agc_gain_ = 1.0f;
+        pre_emph_x_ = 0.0f;
+        agc_gain_ = 1.4f;
         agc_noise_floor_ = 120.0f;
         agc_hold_frames_ = 0;
-        cap_warmup_frames_ = 25; // ~0.50 s skip HAL initial transient spike
+        cap_warmup_frames_ = 8; // ~160 ms skip HAL initial transient spike
         aec_.reset(true);
         aec_hangover_ = 0;
         aec_x_clean_ = true;

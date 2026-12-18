@@ -2407,42 +2407,71 @@ void FramebufferHw::render_screen(double t_sec, const LedScreenConfig& cfg) {
     } else if (startup_active) {
         double cx = static_cast<double>(W - 1) * 0.5;
         double cy = static_cast<double>(H - 1) * 0.5;
-        if (startup_elapsed < 1.65) {
-            double rad = startup_elapsed * (std::max(12.0, static_cast<double>(W) * 0.85));
+        if (startup_elapsed < 1.85) {
+            // Smooth transition from bootlogod: centered "OS" emblem + dual orbital spinner expanding outward
+            float fade_in = smoothstep01(static_cast<float>(startup_elapsed / 0.25));
+            float morph_out = (startup_elapsed > 1.35)
+                                  ? (1.0f - smoothstep01(static_cast<float>((startup_elapsed - 1.35) / 0.50)))
+                                  : 1.0f;
+            float ring_rad = 3.2f + static_cast<float>(startup_elapsed * startup_elapsed * 4.5);
             for (uint32_t y = 0; y < H; ++y) {
                 for (uint32_t x = 0; x < W; ++x) {
-                    double dx = (static_cast<double>(x) - cx) * 0.55;
+                    double dx = (static_cast<double>(x) - cx) * 0.56;
                     double dy = (static_cast<double>(y) - cy);
                     double dist = std::sqrt(dx * dx + dy * dy);
-                    double ring = std::exp(-std::pow(dist - rad, 2.0) * 0.45);
-                    double core = std::exp(-dist * dist * 0.32) * std::max(0.0, 1.0 - startup_elapsed * 0.55);
-                    float r = static_cast<float>(ring * 120.0 + core * 235.0);
-                    float g = static_cast<float>(ring * 222.0 + core * 245.0);
-                    float b = static_cast<float>(ring * 255.0 + core * 255.0);
-                    pset_rgb(static_cast<int>(x), static_cast<int>(y), r, g, b);
+                    double wave = std::exp(-std::pow(dist - ring_rad, 2.0) * 0.52) * 0.42;
+                    Rgb wc = lerp_rgb(Rgb{0, 212, 255}, Rgb{232, 198, 134}, static_cast<float>(startup_elapsed / 1.85));
+                    padd(static_cast<int>(x), static_cast<int>(y), wc.r * wave, wc.g * wave, wc.b * wave);
                 }
             }
+            if (W >= 15 && H >= 10 && morph_out > 0.03f) {
+                const uint8_t* o_cols = lookup_glyph('O');
+                const uint8_t* s_cols = lookup_glyph('S');
+                int bx = std::max(0, (static_cast<int>(W) - 11) / 2);
+                int by = std::max(0, (static_cast<int>(H) - 9) / 2);
+                for (int cx_i = 0; cx_i < 5; ++cx_i) {
+                    for (int cy_i = 0; cy_i < 7; ++cy_i) {
+                        if (o_cols[cx_i] & (1 << cy_i)) {
+                            padd(bx + cx_i, by + cy_i, 236.0f * fade_in * morph_out, 248.0f * fade_in * morph_out, 255.0f * fade_in * morph_out);
+                        }
+                        if (s_cols[cx_i] & (1 << cy_i)) {
+                            padd(bx + 6 + cx_i, by + cy_i, 236.0f * fade_in * morph_out, 198.0f * fade_in * morph_out, 132.0f * fade_in * morph_out);
+                        }
+                    }
+                }
+            }
+            double theta = startup_elapsed * 4.4;
+            for (int tail = 0; tail < 5; ++tail) {
+                float tf = (1.0f - tail / 5.0f) * fade_in * morph_out;
+                double a1 = theta - tail * 0.22;
+                float ox = static_cast<float>(cx + std::cos(a1) * (static_cast<double>(W) * 0.36));
+                float oy = static_cast<float>((cy - 0.5) + std::sin(a1) * (static_cast<double>(H) * 0.32));
+                splat_soft(target, ox, oy, (tail == 0) ? Rgb{0, 224, 255} : Rgb{232, 198, 134}, 0.78f * tf * tf);
+            }
         } else {
-            double p = startup_elapsed - 1.65;
+            double p = startup_elapsed - 1.85;
             std::string banner = "OPENSTATION MAX";
             int txt_w = measure_text_pixel_width(banner);
-            double fx = compute_marquee_scroll_x(p, txt_w, static_cast<int>(W), 24.0, false);
+            double fx = compute_marquee_scroll_x(p, txt_w, static_cast<int>(W), 22.0, false);
             Rgb scol{
-                static_cast<uint8_t>(90 + 135 * (0.5 + 0.5 * std::sin(p * 3.1))),
-                static_cast<uint8_t>(215 + 35 * (0.5 + 0.5 * std::cos(p * 2.4))),
+                static_cast<uint8_t>(96 + 135 * (0.5 + 0.5 * std::sin(p * 2.8))),
+                static_cast<uint8_t>(212 + 38 * (0.5 + 0.5 * std::cos(p * 2.3))),
                 255
             };
             draw_text_subpixel(banner, fx, top_y, scol, true);
-            if (H >= 8) {
-                float fill = std::clamp(static_cast<float>(startup_elapsed / 5.2), 0.0f, 1.0f);
-                float fw = fill * static_cast<float>(W);
-                for (int x = 0; x < static_cast<int>(W); ++x) {
-                    float edge = std::clamp(fw - x, 0.0f, 1.0f);
-                    if (edge > 0.04f) {
-                        float k = static_cast<float>(x) / std::max(1, static_cast<int>(W - 1));
-                        Rgb gc = lerp_rgb(Rgb{0, 224, 255}, Rgb{232, 198, 134}, k);
-                        pset_rgb(x, static_cast<int>(H - 1), gc.r * edge, gc.g * edge, gc.b * edge);
-                    }
+        }
+        if (H >= 8) {
+            float fill = std::clamp(0.45f + static_cast<float>(startup_elapsed / 9.2), 0.45f, 1.0f);
+            float fw = fill * static_cast<float>(W);
+            double glint = std::fmod(startup_elapsed * 16.0, static_cast<double>(W + 6)) - 3.0;
+            for (int x = 0; x < static_cast<int>(W); ++x) {
+                float edge = std::clamp(fw - x, 0.0f, 1.0f);
+                float g = static_cast<float>(std::exp(-std::pow(x - glint, 2.0) * 0.25));
+                float k = static_cast<float>(x) / std::max(1, static_cast<int>(W - 1));
+                Rgb gc = lerp_rgb(Rgb{0, 224, 255}, Rgb{232, 198, 134}, std::min(1.0f, k * 0.65f + g * 0.55f));
+                float a = edge * (0.48f + 0.52f * g);
+                if (a > 0.03f) {
+                    padd(x, static_cast<int>(H - 1), gc.r * a, gc.g * a, gc.b * a);
                 }
             }
         }

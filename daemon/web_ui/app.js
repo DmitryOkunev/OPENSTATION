@@ -64,17 +64,56 @@
   let currentEqBands = [1.0, 1.5, 1.0, 0.5, 0.0, 0.0, 0.5, 1.0, 1.5, 1.5];
   let currentMemoryNotes = [];
   let switchingListener = false;
+  let stationClockMeta = { offsetMs: 0, utcOffsetSec: null, tz: "", synced: false, source: "" };
+  let browserClockFallbackSent = false;
+
+  function formatStationHMS(withSec = true, baseMs = Date.now()) {
+    const ms = baseMs + (stationClockMeta.offsetMs || 0);
+    let d;
+    let useUtc = false;
+    if (typeof stationClockMeta.utcOffsetSec === "number" && Number.isFinite(stationClockMeta.utcOffsetSec)) {
+      d = new Date(ms + stationClockMeta.utcOffsetSec * 1000);
+      useUtc = true;
+    } else {
+      d = new Date(ms);
+    }
+    const p2 = (n) => String(n).padStart(2, "0");
+    const h = p2(useUtc ? d.getUTCHours() : d.getHours());
+    const m = p2(useUtc ? d.getUTCMinutes() : d.getMinutes());
+    const s = p2(useUtc ? d.getUTCSeconds() : d.getSeconds());
+    return withSec ? `${h}:${m}:${s}` : `${h}:${m}`;
+  }
+
+  function renderStationTimeWidget() {
+    const badge = $("stationTimeBadge");
+    const banner = $("stationTimeBanner");
+    if (!badge && !banner) return;
+    const hms = formatStationHMS(true);
+    const ms = Date.now() + (stationClockMeta.offsetMs || 0);
+    const useUtc = typeof stationClockMeta.utcOffsetSec === "number" && Number.isFinite(stationClockMeta.utcOffsetSec);
+    const d = useUtc ? new Date(ms + stationClockMeta.utcOffsetSec * 1000) : new Date(ms);
+    const p2 = (n) => String(n).padStart(2, "0");
+    const dStr = `${useUtc ? d.getUTCFullYear() : d.getFullYear()}-${p2((useUtc ? d.getUTCMonth() : d.getMonth()) + 1)}-${p2(useUtc ? d.getUTCDate() : d.getDate())}`;
+    const srcLabel = ({ sntp: "SNTP", http: "HTTP", browser: "Браузер", system: "Системные" })[stationClockMeta.source] || "Локальные";
+    if (badge) {
+      badge.textContent = formatStationHMS(false);
+      badge.className = "badge " + (stationClockMeta.synced ? "ok" : "warn");
+    }
+    if (banner) {
+      const tzTxt = stationClockMeta.tz || "часовой пояс не задан";
+      banner.textContent = `${dStr} ${hms} · ${tzTxt} · ${srcLabel}`;
+      banner.className = "status-banner " + (stationClockMeta.synced ? "ok" : "warn");
+    }
+  }
   function showRouting() {
     const mode = $("astRouting").value;
     $("astPcFields").hidden = mode !== "pc";
     $("astCloudFields").hidden = mode !== "cloud";
     $("astRouteHint").textContent = ({
-      hybrid: "Команды выполняет станция. Для остальных вопросов Gemini получает текст и контекст ассистента, включая заметки. Без ключа доступны только местные команды.",
-      offline: "Распознавание и команды работают на станции. Запросы в Gemini и на ПК отключены.",
-      pc: "Команды выполняет станция. Остальные вопросы уходят текстом на ПК без аудио и заметок. Gemini отключён.",
-      cloud: "Станция сама распознаёт речь и выполняет местные команды. Остальные вопросы уходят текстом выбранному провайдеру без аудио и заметок. Ответ озвучивает локальный синтезатор, если он доступен.",
-      live: "Прямой диалог с Gemini. Аудио передаётся в облако. Нужен ключ Gemini."
-    })[mode];
+      pc: "Быстрые команды и вопросы на домашнем ПК (голосовой ввод через облачное распознавание Gemini).",
+      cloud: "Быстрые команды и текстовый чат с выбранным облачным провайдером (голос распознаётся через Gemini).",
+      live: "Прямой голосовой диалог с Gemini Live без промежуточной оффлайн-модели: быстрее отклик, выше точность речи и распознавание экрана ТВ."
+    })[mode] || "";
   }
   let cloudEditing = false;
   function showCloudProvider() {
@@ -506,6 +545,8 @@
         eqBands: currentEqBands,
         micSensitivity: parseInt($("micSensitivity")?.value || "85", 10),
         captureMode: $("captureMode")?.value || "aaudio",
+        pdmGain: (() => { const v = parseInt($("pdmGain")?.value ?? "3", 10); return Number.isFinite(v) ? Math.max(0, Math.min(6, v)) : 3; })(),
+        pdmFilter: (() => { const v = parseInt($("pdmFilter")?.value ?? "0", 10); return Number.isFinite(v) ? Math.max(0, Math.min(4, v)) : 0; })(),
         startupVolume: Math.max(0, Math.min(100, parseInt($("startupVolume")?.value ?? "2", 10) || 0)),
         startupMaxVolume: Math.max(1, Math.min(100, parseInt($("startupMaxVolume")?.value ?? "30", 10) || 30))
       };
@@ -548,7 +589,6 @@
       ast.pcAddress = $("astPcAddress").value.trim();
       ast.pcModel = $("astPcModel").value.trim();
       ast.listener = $("listenerPick").value || "Общий";
-      if ($("astQuickCommands")) ast.quickCommands = $("astQuickCommands").checked;
       ast.geminiModel = ($("astModel")?.value.trim()) || state?.config?.assistant?.geminiModel || "gemini-3.8-live";
       if ($("astProxyHost")) ast.geminiProxyHost = $("astProxyHost").value.trim();
       if ($("astFollowUp")) ast.followUpSec = Number.isFinite(parseInt($("astFollowUp").value, 10)) ? parseInt($("astFollowUp").value, 10) : 4;
@@ -678,8 +718,7 @@
     const box = $("aliceHistory");
     if (!box || !text) return;
     if (box.querySelector(".hint")) box.innerHTML = "";
-    const now = new Date();
-    const ts = now.toTimeString().slice(0, 8);
+    const ts = formatStationHMS(true);
     const div = document.createElement("div");
     div.className = "dialog-item " + (role || "model");
     const meta = document.createElement("div");
@@ -1373,7 +1412,8 @@
         syncProfiles(c);
         syncCloud(c);
         if (populateInputs || !["astPcAddress", "astPcModel"].includes(document.activeElement?.id)) {
-          $("astRouting").value = c.routing || "hybrid";
+          const effRouting = (c.routing === "pc" || c.routing === "cloud") ? c.routing : "live";
+          $("astRouting").value = effRouting;
           $("astPcAddress").value = c.pcAddress || "";
           $("astPcModel").value = c.pcModel || "";
           showRouting();
@@ -1383,10 +1423,11 @@
       const info = [];
       if (c.mode && c.mode !== "gemini") info.push("Встроенный ассистент отключён");
       else if (c.routing !== "live") {
-        info.push(ast.localReady ? "Распознавание готово" : "Распознавание пока недоступно");
+        if (!c.geminiApiKeySet) info.push("Добавьте ключ Gemini для распознавания голоса");
         if (c.routing === "cloud") info.push(c.cloudKeySet && c.cloudModel ? "Сохранена модель " + c.cloudModel : "Укажите модель и ключ API");
         if (c.routing === "pc" && !ast.pcConfigured) info.push("Укажите частный IPv4, порт и модель");
-        if (c.routing === "hybrid" && !c.geminiApiKeySet) info.push("Без ключа Gemini");
+      } else if (!c.geminiApiKeySet) {
+        info.push("Нужен ключ Gemini");
       }
       if (last) info.push("Последний запрос — " + last);
       $("astRouteStatus").textContent = info.join(" · ");
@@ -1404,7 +1445,7 @@
       if (d.ota?.state === "error") {
         showToast("Откат OTA: " + (d.ota.error || d.ota.lastError || "ошибка обновления"), true);
       } else {
-        showToast("Прошивка OpenStation Max v" + (d.firmwareVersion || "2.0.4") + " активна!");
+        showToast("Прошивка OpenStation Max v" + (d.firmwareVersion || "2.0.5") + " активна!");
         if (isPostOtaValid(d) && $("wizardModal")?.style.display !== "flex") {
           openWizard(1);
         }
@@ -1485,6 +1526,8 @@
         if ($("lblMicSens")) $("lblMicSens").textContent = $("micSensitivity").value + "%";
       }
       if ($("captureMode")) $("captureMode").value = cfg.audio?.captureMode || "aaudio";
+      if ($("pdmGain")) $("pdmGain").value = String(cfg.audio?.pdmGain ?? 3);
+      if ($("pdmFilter")) $("pdmFilter").value = String(cfg.audio?.pdmFilter ?? 0);
       if ($("startupVolume")) $("startupVolume").value = cfg.audio?.startupVolume ?? 2;
       if ($("startupMaxVolume")) $("startupMaxVolume").value = cfg.audio?.startupMaxVolume ?? 30;
       if (Array.isArray(cfg.audio?.eqBands) && cfg.audio.eqBands.length >= 10) {
@@ -1518,7 +1561,6 @@
           $("astName").value = cfg.assistant.name || "Алиса";
         }
         if ($("astMode")) $("astMode").value = cfg.assistant.mode || "gemini";
-        if ($("astQuickCommands")) $("astQuickCommands").checked = cfg.assistant.quickCommands !== false;
         if ($("astApiKey")) {
           $("astApiKey").value = "";
           $("astApiKey").placeholder = cfg.assistant.geminiApiKeySet ? "Ключ уже сохранён; пустое поле оставляет его без изменений" : "Вставьте Gemini API key";
@@ -1611,13 +1653,32 @@
       }
     }
     panel.sync(d,populateInputs,desiredVolume !== null || volumeSending);
+    if (d && d.time && typeof d.time.epochMs === "number") {
+      stationClockMeta.offsetMs = d.time.epochMs - Date.now();
+      stationClockMeta.utcOffsetSec = (typeof d.time.utcOffsetSec === "number") ? d.time.utcOffsetSec : null;
+      stationClockMeta.tz = d.time.tz || "";
+      stationClockMeta.synced = !!d.time.synced;
+      stationClockMeta.source = d.time.source || "system";
+      renderStationTimeWidget();
+      // If station clock was not synced yet (>5 min drift or pre-2025) and browser has valid time,
+      // push browser time + TZ once automatically as fallback.
+      if (!browserClockFallbackSent && Date.now() > 1735689600000 &&
+          (!d.time.synced || Math.abs(stationClockMeta.offsetMs) > 300000)) {
+        browserClockFallbackSent = true;
+        let tz = "";
+        try { tz = Intl.DateTimeFormat().resolvedOptions().timeZone || ""; } catch {}
+        api("/api/system/time/sync", "POST", { epochMs: Date.now(), timeZone: tz, useBrowser: !d.time.synced })
+          .then((res) => { if (res && res.time) { stationClockMeta.offsetMs = res.time.epochMs - Date.now(); stationClockMeta.utcOffsetSec = res.time.utcOffsetSec; stationClockMeta.tz = res.time.tz || ""; stationClockMeta.synced = !!res.time.synced; stationClockMeta.source = res.time.source || ""; renderStationTimeWidget(); } })
+          .catch(() => {});
+      }
+    }
     if (d && d.zigbee) applyZigbeeState(d.zigbee);
   }
 
   function sectionForControlId(id) {
     if (id.startsWith("ring")) return "ledRing";
     if (id.startsWith("scr") || id === "clockStyle" || id === "visualizerStyle" || id === "autoMusicVisualizer") return "ledScreen";
-    if (id === "eqPreset" || id === "bassBoost" || id === "micSensitivity" || id === "captureMode" || id === "startupVolume" || id === "startupMaxVolume") return "audio";
+    if (id === "eqPreset" || id === "bassBoost" || id === "micSensitivity" || id === "captureMode" || id === "pdmGain" || id === "pdmFilter" || id === "startupVolume" || id === "startupMaxVolume") return "audio";
     if (id === "locCity") return "location";
     if (id.startsWith("act") || id.startsWith("remote") || id.startsWith("rotary")) return "input";
     if (id.startsWith("ast")) return "assistant";
@@ -2038,11 +2099,11 @@
     "ringColor", "ringSecColor", "ringAutoBrightness",
     "scrFace", "scrBackground", "scrGlitches", "scrEmotions", "scrEffects",
     "scrMode", "scrText", "scrColor", "scrAutoBri", "scrSleepClock", "scrTimerCountdown", "clockStyle", "visualizerStyle", "autoMusicVisualizer",
-    "eqPreset", "captureMode", "startupVolume", "startupMaxVolume", "actShort", "actLong", "remoteShort", "remoteLong", "remoteDouble",
+    "eqPreset", "captureMode", "pdmGain", "pdmFilter", "startupVolume", "startupMaxVolume", "actShort", "actLong", "remoteShort", "remoteLong", "remoteDouble",
     "remoteLeftLong", "remoteRightLong", "remoteBackLong", "remotePlayDouble",
     "rotaryInvert", "rotaryStep", "locCity",
     "wyoEn", "wyoAlways", "astEnabled", "astMode", "astRouting", "astPcAddress", "astPcModel", "astVoice", "astModel",
-    "astPrompt", "astWakeEn", "astChime", "astQuickCommands", "astSearch", "astEchoGuard", "astFreeBargeIn", "astQuietWhisper", "astSpeakerRecognition",
+    "astPrompt", "astWakeEn", "astChime", "astSearch", "astEchoGuard", "astFreeBargeIn", "astQuietWhisper", "astSpeakerRecognition",
     "astFollowUp", "astMaxSess", "otaAutoCheck", "otaSyncBootanim", "otaRepo", "otaBranch"
   ].forEach((id) => {
     if ($(id)) $(id).addEventListener("change", () => scheduleConfigPush(sectionForControlId(id)));
@@ -2050,6 +2111,43 @@
 
   init10BandEq();
   initAliceMemoryAndLocation();
+  setInterval(renderStationTimeWidget, 1000);
+  if ($("btnSyncTimeNtp")) {
+    $("btnSyncTimeNtp").addEventListener("click", () => {
+      api("/api/system/time/sync", "POST", { ntp: true })
+        .then((res) => {
+          if (res?.time) {
+            stationClockMeta.offsetMs = res.time.epochMs - Date.now();
+            stationClockMeta.utcOffsetSec = res.time.utcOffsetSec;
+            stationClockMeta.tz = res.time.tz || "";
+            stationClockMeta.synced = !!res.time.synced;
+            stationClockMeta.source = res.time.source || "sntp";
+            renderStationTimeWidget();
+          }
+          showToast(res?.time?.synced ? `Время синхронизировано (${res.time.localTime})` : "Не удалось связаться с NTP");
+        })
+        .catch((e) => showToast("Ошибка времени: " + e.message, true));
+    });
+  }
+  if ($("btnSyncTimeBrowser")) {
+    $("btnSyncTimeBrowser").addEventListener("click", () => {
+      let tz = "";
+      try { tz = Intl.DateTimeFormat().resolvedOptions().timeZone || ""; } catch {}
+      api("/api/system/time/sync", "POST", { epochMs: Date.now(), timeZone: tz, useBrowser: true })
+        .then((res) => {
+          if (res?.time) {
+            stationClockMeta.offsetMs = res.time.epochMs - Date.now();
+            stationClockMeta.utcOffsetSec = res.time.utcOffsetSec;
+            stationClockMeta.tz = res.time.tz || "";
+            stationClockMeta.synced = !!res.time.synced;
+            stationClockMeta.source = res.time.source || "browser";
+            renderStationTimeWidget();
+          }
+          showToast("Время и часовой пояс взяты с вашего устройства");
+        })
+        .catch((e) => showToast("Ошибка времени: " + e.message, true));
+    });
+  }
   $("astRouting").addEventListener("change",showRouting);
   for (const id of ["astCloudProvider","astCloudWorkspace","astCloudModel","astCloudKey"]) {
     $(id).addEventListener("input", () => {
@@ -2912,7 +3010,7 @@
             applyOtaState(msg.data, state?.firmwareVersion);
             if (msg.data?.state === "up_to_date" && msg.data?.progressPct === 100 && !msg.data?.updateAvailable && otaPendingRestart) {
               otaPendingRestart = false;
-              showToast("Прошивка обновлена до v" + (msg.data.installedVersion || "2.0.4"));
+              showToast("Прошивка обновлена до v" + (msg.data.installedVersion || "2.0.5"));
               if (isPostOtaValid(state) && $("wizardModal")?.style.display !== "flex") {
                 openWizard(1);
               }
@@ -3393,7 +3491,7 @@
     const ast = d.assistant || {};
     const ww = ast.wakeWord || {};
     const m = d.music || {};
-    const fw = d.firmwareVersion || "2.0.4";
+    const fw = d.firmwareVersion || "2.0.5";
 
     if ($("wizFwBadge")) {
       $("wizFwBadge").textContent = `v${fw}`;
@@ -4008,7 +4106,7 @@
     });
   }
   async function triggerOtaInstall(force) {
-    const ver = state?.ota?.latestVersion || state?.firmwareVersion || "2.0.4";
+    const ver = state?.ota?.latestVersion || state?.firmwareVersion || "2.0.5";
     const msg = force
       ? `Скачать и переустановить OpenStation Max v${ver}? Все ваши ключи и настройки сохранятся.`
       : `Установить обновление OpenStation Max v${ver}? Все ваши ключи и настройки сохранятся.`;
@@ -4542,12 +4640,15 @@
     const card = $("zigbeeCard");
     if (!card) return;
     if (!zb || !zb.hardwarePresent) {
+      const expectedHw = !!(zb && zb.expectedByHardware);
       if ($("zbBadge")) {
-        $("zbBadge").className = "badge";
-        $("zbBadge").textContent = "Нет радиомодуля";
+        $("zbBadge").className = expectedHw ? "badge warn" : "badge";
+        $("zbBadge").textContent = expectedHw ? "Требуется UART / DTB" : "Нет радиомодуля";
       }
       if ($("zbMetaHint")) {
-        $("zbMetaHint").textContent = "Аппаратный Zigbee-модуль (/dev/zigbee_uart) на этой ревизии станции не обнаружен (версия без Zigbee, например YNDX-0008).";
+        $("zbMetaHint").textContent = (zb && zb.diagnosticError)
+          ? zb.diagnosticError
+          : "Аппаратный Zigbee-модуль (/dev/zigbee_uart) на этой ревизии станции не обнаружен (версия без Zigbee, например YNDX-0008).";
       }
       if ($("zbControlsRow")) $("zbControlsRow").hidden = true;
       if ($("zbDevicesGrid")) $("zbDevicesGrid").innerHTML = "";
@@ -4569,8 +4670,10 @@
         : "Инициализация...";
     }
     if ($("zbMetaHint")) {
+      const uart = zb.uartPath ? ` · ${zb.uartPath}` : "";
       const ncp = zb.ncpVersion ? ` · ${zb.ncpVersion.split(";")[0]}` : "";
-      $("zbMetaHint").textContent = `IEEE: ${zb.ieee || "--"} · PAN: ${zb.panId || "--"}${ncp}`;
+      const diag = !ready && zb.diagnosticError ? ` · ${zb.diagnosticError}` : "";
+      $("zbMetaHint").textContent = `IEEE: ${zb.ieee || "--"} · PAN: ${zb.panId || "--"}${uart}${ncp}${diag}`;
     }
     if ($("btnZbPermitJoin")) {
       $("btnZbPermitJoin").disabled = !ready;
@@ -5468,23 +5571,40 @@
 
   function setSpotifyFrameVisibility() {
     const frame = $("musicSpotify");
-    if (!frame || !frame.hasAttribute("src")) return;
-    frame.contentWindow?.postMessage({
-      type: "openstation-spotify-visibility",
-      active: currentMusicProvider === "spotify" && $("tab-music").classList.contains("active"),
-    }, location.origin);
+    if (frame && frame.hasAttribute("src")) {
+      frame.contentWindow?.postMessage({
+        type: "openstation-spotify-visibility",
+        active: currentMusicProvider === "spotify" && $("tab-music").classList.contains("active"),
+      }, location.origin);
+    }
+    const scFrame = $("musicSoundCloud");
+    if (scFrame && scFrame.hasAttribute("src")) {
+      scFrame.contentWindow?.postMessage({
+        type: "openstation-sc-visibility",
+        active: currentMusicProvider === "soundcloud" && $("tab-music").classList.contains("active"),
+      }, location.origin);
+    }
   }
 
   function renderMusicProvider(provider) {
-    currentMusicProvider = provider === "spotify" ? "spotify" : (provider === "radio" ? "radio" : "yandex");
+    currentMusicProvider = provider === "spotify"
+      ? "spotify"
+      : (provider === "soundcloud" ? "soundcloud" : (provider === "radio" ? "radio" : "yandex"));
     const spotify = currentMusicProvider === "spotify";
+    const soundcloud = currentMusicProvider === "soundcloud";
     const radio = currentMusicProvider === "radio";
     $("tab-music").classList.toggle("spotify-selected", spotify);
+    $("tab-music").classList.toggle("soundcloud-selected", soundcloud);
     $("tab-music").classList.toggle("radio-selected", radio);
-    $("musicYandexLogin").hidden = spotify || radio;
+    $("musicYandexLogin").hidden = spotify || soundcloud || radio;
     const frame = $("musicSpotify");
     frame.hidden = !spotify;
     if (spotify && !frame.hasAttribute("src")) frame.src = "/spotify.html";
+    const scFrame = $("musicSoundCloud");
+    if (scFrame) {
+      scFrame.hidden = !soundcloud;
+      if (soundcloud && !scFrame.hasAttribute("src")) scFrame.src = "/soundcloud.html";
+    }
     if ($("musicRadio")) $("musicRadio").hidden = !radio;
     if (radio && !radioLoaded) loadRadioState();
     $("musicProvider").querySelectorAll("[data-provider]").forEach((btn) => {
@@ -5528,12 +5648,20 @@
     });
   });
   $("musicSpotify").addEventListener("load", setSpotifyFrameVisibility);
+  if ($("musicSoundCloud")) $("musicSoundCloud").addEventListener("load", setSpotifyFrameVisibility);
   window.addEventListener("message", (event) => {
     const frame = $("musicSpotify");
-    if (event.origin !== location.origin || event.source !== frame.contentWindow ||
-        event.data?.type !== "openstation-spotify-height") return;
-    const height = Number(event.data.height);
-    if (Number.isFinite(height)) frame.style.height = Math.max(280, Math.min(height, 14000)) + "px";
+    const scFrame = $("musicSoundCloud");
+    if (event.origin === location.origin && frame && event.source === frame.contentWindow &&
+        event.data?.type === "openstation-spotify-height") {
+      const height = Number(event.data.height);
+      if (Number.isFinite(height)) frame.style.height = Math.max(280, Math.min(height, 14000)) + "px";
+    }
+    if (event.origin === location.origin && scFrame && event.source === scFrame.contentWindow &&
+        event.data?.type === "openstation-sc-height") {
+      const height = Number(event.data.height);
+      if (Number.isFinite(height)) scFrame.style.height = Math.max(280, Math.min(height, 14000)) + "px";
+    }
   });
 
   const house = window.createHouse({api,showToast,haCall,loadHome});

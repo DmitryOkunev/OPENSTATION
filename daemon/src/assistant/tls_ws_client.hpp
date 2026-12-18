@@ -26,8 +26,9 @@ enum class WsRecvStatus {
     Error
 };
 
-// Synchronizes CLOCK_REALTIME via SNTP if current clock is pre-2025.
-bool ensure_sntp_time(int timeout_ms = 2000);
+// Synchronizes CLOCK_REALTIME via SNTP (or when force_resync=true, corrects any drift >= 2s).
+bool ensure_sntp_time(int timeout_ms = 2000, bool force_resync = false);
+int64_t last_sntp_sync_epoch();
 
 class TlsWsClient {
 public:

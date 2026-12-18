@@ -36,6 +36,8 @@ class YandexMusicApi(private val context: Context) {
         private const val DOWNLOAD_INFO_SALT = "XGRlBW9FXlekgbPrRHuSiA"
         private const val VIBE_FROM = "web-home-rup_main-radio-personal"
         const val OAUTH_CLIENT_ID = "97fe03033fa34407ac9bcf91d5afed5b"
+        const val OAUTH_DEVICE_CLIENT_ID = "23cabbbdc6cd418abb4b39c32c41195d"
+        const val OAUTH_DEVICE_CLIENT_SECRET = "53bc75238f0c4d08a118e51fe9203300"
         const val OAUTH_REDIRECT_PREFIX = "music-application://desktop/oauth"
         const val OAUTH_AUTHORIZE_URL =
             "https://oauth.yandex.ru/authorize?response_type=token&display=popup" +
@@ -80,6 +82,127 @@ class YandexMusicApi(private val context: Context) {
                 s = s.substring(7).trim()
             }
             return s
+        }
+
+        private fun extractFlatJsonString(raw: String, key: String): String {
+            val pat = Regex("\"" + Regex.escape(key) + "\"\\s*:\\s*\"((?:[^\"\\\\]|\\\\.)*)\"")
+            val m = pat.find(raw) ?: return ""
+            return m.groupValues[1]
+                .replace("\\/", "/")
+                .replace("\\\"", "\"")
+                .replace("\\\\", "\\")
+                .trim()
+        }
+
+        private fun extractFlatJsonInt(raw: String, key: String, def: Int): Int {
+            val pat = Regex("\"" + Regex.escape(key) + "\"\\s*:\\s*(-?\\d+)")
+            return pat.find(raw)?.groupValues?.getOrNull(1)?.toIntOrNull() ?: def
+        }
+
+        internal fun parseDeviceCodeJson(raw: String): DeviceCodeSession? {
+            if (raw.isBlank() || !raw.trimStart().startsWith("{")) return null
+            val dev = extractFlatJsonString(raw, "device_code")
+            val user = extractFlatJsonString(raw, "user_code")
+            val url = extractFlatJsonString(raw, "verification_url").ifEmpty { "https://ya.ru/device" }
+            if (dev.isEmpty() || user.isEmpty()) return null
+            val interval = extractFlatJsonInt(raw, "interval", 5).coerceIn(2, 30)
+            val expires = extractFlatJsonInt(raw, "expires_in", 300).coerceIn(30, 1800)
+            return DeviceCodeSession(dev, user, url, interval, expires)
+        }
+
+        internal fun classifyDeviceTokenResponse(httpCode: Int, rawBody: String): DevicePollResult {
+            val tok = normalizeOAuthToken(extractFlatJsonString(rawBody, "access_token"))
+            if (httpCode in 200..299 && tok.isNotEmpty()) {
+                return DevicePollResult.Authorized(tok)
+            }
+            val err = extractFlatJsonString(rawBody, "error").lowercase(Locale.US)
+            val desc = extractFlatJsonString(rawBody, "error_description")
+            return when (err) {
+                "authorization_pending" -> DevicePollResult.Pending
+                "slow_down" -> DevicePollResult.SlowDown
+                "expired_token" -> DevicePollResult.Expired("Срок действия кода истёк")
+                "access_denied" -> DevicePollResult.Error("Вход отклонён пользователем")
+                "invalid_request", "invalid_client" -> DevicePollResult.Error(desc.ifEmpty { "Ошибка OAuth ($err)" })
+                else -> {
+                    if (httpCode in 200..299) DevicePollResult.Pending
+                    else DevicePollResult.Error(desc.ifEmpty { "HTTP $httpCode${if (err.isNotEmpty()) " ($err)" else ""}" })
+                }
+            }
+        }
+    }
+
+    data class DeviceCodeSession(
+        val deviceCode: String,
+        val userCode: String,
+        val verificationUrl: String,
+        val intervalSec: Int,
+        val expiresInSec: Int
+    )
+
+    sealed class DevicePollResult {
+        object Pending : DevicePollResult()
+        object SlowDown : DevicePollResult()
+        data class Expired(val message: String) : DevicePollResult()
+        data class Error(val message: String) : DevicePollResult()
+        data class Authorized(val accessToken: String) : DevicePollResult()
+    }
+
+    fun requestDeviceCode(): Result<DeviceCodeSession> {
+        return try {
+            val body = "client_id=" + URLEncoder.encode(OAUTH_DEVICE_CLIENT_ID, "UTF-8") +
+                "&scope=" + URLEncoder.encode("music:content music:read music:write", "UTF-8")
+            val conn = (URL("https://oauth.yandex.ru/device/code").openConnection() as HttpURLConnection).apply {
+                requestMethod = "POST"
+                connectTimeout = 10_000
+                readTimeout = 12_000
+                doOutput = true
+                setRequestProperty("Content-Type", "application/x-www-form-urlencoded; charset=UTF-8")
+                setRequestProperty("Accept", "application/json")
+            }
+            try {
+                conn.outputStream.use { it.write(body.toByteArray(Charsets.UTF_8)) }
+                val code = conn.responseCode
+                val stream = if (code < 400) conn.inputStream else conn.errorStream
+                val raw = stream?.bufferedReader(Charsets.UTF_8)?.use { it.readText() } ?: ""
+                val parsed = parseDeviceCodeJson(raw)
+                if (code in 200..299 && parsed != null) {
+                    Result.success(parsed)
+                } else {
+                    Result.failure(IOException("HTTP $code: $raw"))
+                }
+            } finally {
+                conn.disconnect()
+            }
+        } catch (t: Throwable) {
+            Result.failure(t)
+        }
+    }
+
+    fun pollDeviceToken(deviceCode: String): DevicePollResult {
+        return try {
+            val body = "grant_type=device_code" +
+                "&code=" + URLEncoder.encode(deviceCode, "UTF-8") +
+                "&client_id=" + URLEncoder.encode(OAUTH_DEVICE_CLIENT_ID, "UTF-8") +
+                "&client_secret=" + URLEncoder.encode(OAUTH_DEVICE_CLIENT_SECRET, "UTF-8")
+            val conn = (URL("https://oauth.yandex.ru/token").openConnection() as HttpURLConnection).apply {
+                requestMethod = "POST"
+                connectTimeout = 8_000
+                readTimeout = 10_000
+                doOutput = true
+                setRequestProperty("Content-Type", "application/x-www-form-urlencoded; charset=UTF-8")
+                setRequestProperty("Accept", "application/json")
+            }
+            try {
+                conn.outputStream.use { it.write(body.toByteArray(Charsets.UTF_8)) }
+                val code = conn.responseCode
+                val stream = if (code < 400) conn.inputStream else conn.errorStream
+                val raw = stream?.bufferedReader(Charsets.UTF_8)?.use { it.readText() } ?: ""
+                classifyDeviceTokenResponse(code, raw)
+            } finally {
+                conn.disconnect()
+            }
+        } catch (t: Throwable) {
+            DevicePollResult.Error(t.message ?: "Ошибка сети")
         }
     }
 

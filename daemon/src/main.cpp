@@ -5,6 +5,7 @@
 #include "assistant/timer_manager.hpp"
 #include "assistant/tls_ws_client.hpp"
 #include "assistant/proxy_selector.hpp"
+#include "assistant/sntp_packet.hpp"
 #include "assistant/smart_dns.hpp"
 #include "config.hpp"
 #include "hw/alsa_card_discovery.hpp"
@@ -28,6 +29,7 @@
 #include "net/mqtt_client.hpp"
 #include "net/zigbee_mqtt.hpp"
 #include "net/spotify_music.hpp"
+#include "net/soundcloud_music.hpp"
 #include "net/timezone_db.hpp"
 #include "net/web_tools.hpp"
 #include "ota/ota_health.hpp"
@@ -84,7 +86,7 @@
 
 namespace {
 
-constexpr const char* kFirmwareVersion = "2.0.4";
+constexpr const char* kFirmwareVersion = "2.0.5";
 constexpr const char* kPostOtaWizardPath = "/data/local/openstation/post_ota_wizard.ver";
 constexpr const char* kLastBootedFwPath = "/data/local/openstation/.last_booted_fw_ver";
 constexpr const char* kVolumeTargetPath = "/data/local/openstation/volume_target";
@@ -94,6 +96,8 @@ constexpr const char* kVoiceTimeoutMigratedPath = "/data/local/openstation/.voic
 constexpr const char* kSmartProxyMigratedPath = "/data/local/openstation/.smart_proxy_1625";
 constexpr const char* kVqeInputMigratedPath = "/data/local/openstation/.vqe_input_1627";
 constexpr const char* kDspRestoredPath = "/data/local/openstation/.dsp_restored_1638";
+constexpr const char* kMicV3MigratedPath = "/data/local/openstation/.mic_v3_205";
+constexpr const char* kNoOfflineAsrPath = "/data/local/openstation/.no_offline_asr_205";
 
 using openstation::g_stop;
 using openstation::on_signal;
@@ -365,6 +369,45 @@ int main(int argc, char** argv) {
         }
         write_text_file_atomic(kStockAgentMigratedPath, std::string(kFirmwareVersion) + "\n");
     }
+    if (!file_exists_plain(kMicV3MigratedPath)) {
+        bool changed = false;
+        if (cfg.audio.pdm_gain == 2) {
+            cfg.audio.pdm_gain = 3;
+            changed = true;
+        }
+        if (cfg.assistant.pre_roll_ms <= 500) {
+            cfg.assistant.pre_roll_ms = 750;
+            changed = true;
+        }
+        if (cfg.audio.mic_sensitivity < 85) {
+            cfg.audio.mic_sensitivity = 85;
+            changed = true;
+        }
+        if (changed) {
+            cfg.sanitize_and_validate();
+            cfg.save();
+            LOGI("Main", "Upgraded microphone capture defaults (pdmGain=%d, preRoll=%dms)",
+                 cfg.audio.pdm_gain, cfg.assistant.pre_roll_ms);
+        }
+        write_text_file_atomic(kMicV3MigratedPath, "1\n");
+    }
+    if (!file_exists_plain(kNoOfflineAsrPath)) {
+        bool changed = false;
+        if (cfg.assistant.routing == "hybrid" || cfg.assistant.routing == "offline") {
+            cfg.assistant.routing = "live";
+            changed = true;
+        }
+        if (cfg.assistant.quick_commands) {
+            cfg.assistant.quick_commands = false;
+            changed = true;
+        }
+        if (changed) {
+            cfg.sanitize_and_validate();
+            cfg.save();
+            LOGI("Main", "Migrated assistant routing to direct Gemini Live (no offline Vosk ASR)");
+        }
+        write_text_file_atomic(kNoOfflineAsrPath, "1\n");
+    }
     {
         const std::string prev_booted_fw = read_first_line(kLastBootedFwPath);
         if (prev_booted_fw != kFirmwareVersion) {
@@ -543,7 +586,7 @@ int main(int argc, char** argv) {
     InputMonitor inputs;
     AudioEngine audio;
     AssistantManager assistant;
-    DictationManager dictation(OfflineAsr::shared());
+    DictationManager dictation;
     TimerManager timers;
     WyomingServer wyoming;
     MdnsResponder mdns;
@@ -1929,12 +1972,149 @@ int main(int argc, char** argv) {
         }
     });
 
+    std::mutex time_sync_mu;
+    std::string time_sync_source = "system";
+    int64_t time_sync_epoch = 0;
+
+    auto sync_wall_clock_now = [&](bool force_net, int64_t browser_epoch_ms = 0,
+                                   const std::string& browser_tz = "",
+                                   bool prefer_browser = false) -> bool {
+        bool ok = false;
+        std::string src;
+
+        auto apply_epoch = [&](int64_t sec, long nsec, const std::string& s) -> bool {
+            if (sec < 1735689600LL || sec >= 2524608000LL) return false;
+            struct timespec cur {};
+            clock_gettime(CLOCK_REALTIME, &cur);
+            const int64_t drift = sec - static_cast<int64_t>(cur.tv_sec);
+            bool applied = (std::llabs(drift) < 2 && cur.tv_sec >= 1735689600LL);
+            if (!applied) {
+                struct timespec ts {};
+                ts.tv_sec = static_cast<time_t>(sec);
+                ts.tv_nsec = nsec;
+                applied = (clock_settime(CLOCK_REALTIME, &ts) == 0);
+            }
+            if (applied) {
+                std::lock_guard<std::mutex> lk(time_sync_mu);
+                time_sync_source = s;
+                time_sync_epoch = sec;
+            }
+            return applied;
+        };
+
+        if (!prefer_browser) {
+            if (openstation::ensure_sntp_time(1800, force_net) && openstation::last_sntp_sync_epoch() > 0) {
+                ok = true;
+                src = "sntp";
+                std::lock_guard<std::mutex> lk(time_sync_mu);
+                time_sync_source = "sntp";
+                time_sync_epoch = openstation::last_sntp_sync_epoch();
+            } else {
+                // HTTP Date fallback for networks blocking UDP/123 NTP
+                static const char* kHttpDateUrls[] = {
+                    "https://www.google.com/generate_204",
+                    "http://clients3.google.com/generate_204",
+                    "https://ya.ru/generate_204",
+                };
+                for (const char* u : kHttpDateUrls) {
+                    if (g_stop.load()) break;
+                    HttpClientRequest req;
+                    req.method = "HEAD";
+                    req.url = u;
+                    req.timeout_ms = 3500;
+                    req.max_redirects = 0;
+                    req.abort_req = &g_stop;
+                    HttpClientResponse resp = http_perform(req);
+                    auto it = resp.headers.find("date");
+                    int64_t hsec = 0;
+                    if (resp.ok && it != resp.headers.end() &&
+                        openstation::parse_http_date_rfc1123(it->second, 1735689600LL, 2524608000LL, hsec)) {
+                        if (apply_epoch(hsec, 500000000L, "http")) {
+                            LOGI("TimeSync", "Synchronized system clock via HTTP Date (%s): unix=%lld",
+                                 u, static_cast<long long>(hsec));
+                            ok = true;
+                            src = "http";
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
+        if ((!ok || prefer_browser) && browser_epoch_ms >= 1735689600000LL && browser_epoch_ms < 2524608000000LL) {
+            const int64_t sec = browser_epoch_ms / 1000LL;
+            const long nsec = static_cast<long>((browser_epoch_ms % 1000LL) * 1000000L);
+            if (apply_epoch(sec, nsec, "browser")) {
+                LOGI("TimeSync", "Synchronized system clock from browser: unix=%lld",
+                     static_cast<long long>(sec));
+                ok = true;
+                src = "browser";
+            }
+        }
+
+        if (!browser_tz.empty() && timezone_available(browser_tz)) {
+            char current[PROP_VALUE_MAX]{};
+            __system_property_get("persist.sys.timezone", current);
+            if (browser_tz != current) {
+                run_argv_with_timeout({"/system/bin/cmd", "alarm", "set-timezone", browser_tz}, 5, 256);
+                LOGI("Timezone", "Updated timezone to %s (via Web UI)", browser_tz.c_str());
+            }
+        }
+        (void)src;
+        return ok;
+    };
+
+    auto build_time_json = [&]() -> json::Value {
+        using json::Value;
+        const auto now_tp = std::chrono::system_clock::now();
+        const int64_t epoch_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                     now_tp.time_since_epoch())
+                                     .count();
+        const time_t now_s = static_cast<time_t>(epoch_ms / 1000);
+        struct tm tm_loc {};
+        localtime_r(&now_s, &tm_loc);
+        char hhmmss[16], hhmm[16], ymd[20];
+        snprintf(hhmmss, sizeof(hhmmss), "%02d:%02d:%02d", tm_loc.tm_hour, tm_loc.tm_min, tm_loc.tm_sec);
+        snprintf(hhmm, sizeof(hhmm), "%02d:%02d", tm_loc.tm_hour, tm_loc.tm_min);
+        snprintf(ymd, sizeof(ymd), "%04d-%02d-%02d", tm_loc.tm_year + 1900, tm_loc.tm_mon + 1, tm_loc.tm_mday);
+
+        char tz_prop[PROP_VALUE_MAX]{};
+        __system_property_get("persist.sys.timezone", tz_prop);
+        std::string src;
+        int64_t last_sync_ep = 0;
+        {
+            std::lock_guard<std::mutex> lk(time_sync_mu);
+            src = time_sync_source;
+            last_sync_ep = time_sync_epoch;
+        }
+        if (last_sync_ep == 0 && openstation::last_sntp_sync_epoch() > 0) {
+            src = "sntp";
+            last_sync_ep = openstation::last_sntp_sync_epoch();
+        }
+        Value t = Value::make_obj();
+        t["epochMs"] = Value::make_int(epoch_ms);
+        t["localTime"] = Value::make_str(hhmmss);
+        t["localHHMM"] = Value::make_str(hhmm);
+        t["localDate"] = Value::make_str(ymd);
+        t["tz"] = Value::make_str(tz_prop);
+        t["utcOffsetSec"] = Value::make_int(static_cast<int64_t>(tm_loc.tm_gmtoff));
+        t["synced"] = Value::make_bool(now_s >= 1735689600);
+        t["source"] = Value::make_str(src);
+        t["lastSyncEpoch"] = Value::make_int(last_sync_ep);
+        return t;
+    };
+
     std::thread timezone_thread([&]() {
         using Clock = std::chrono::steady_clock;
         auto next_check = Clock::now();
+        auto next_clock_sync = Clock::now();
         bool previously_auto = false;
         int retry_seconds = 30;
         while (!g_stop.load()) {
+            if (Clock::now() >= next_clock_sync) {
+                const bool synced_now = sync_wall_clock_now(true);
+                next_clock_sync = Clock::now() + (synced_now ? std::chrono::hours(3) : std::chrono::minutes(2));
+            }
             ShellResult setting = run_argv_with_timeout(
                 {"/system/bin/settings", "get", "global", "auto_time_zone"}, 4, 64);
             const bool automatic = setting.exit_code == 0 && trim_ws_copy(setting.output) == "1";
@@ -2396,6 +2576,7 @@ int main(int argc, char** argv) {
     };
 
     SpotifyMusic spotify_music(g_stop);
+    SoundCloudMusic soundcloud_music(g_stop);
     InternetRadio internet_radio(g_stop);
     pause_sleep_media_cb = [&]() {
         audio.clear_playback_queue();
@@ -2825,6 +3006,12 @@ int main(int argc, char** argv) {
             ctx += "- Сейчас играет: " + ms.artist + " — " + ms.title + "\n";
         }
         {
+            const std::string fg = openstation::get_tv_foreground_summary();
+            if (!fg.empty()) {
+                ctx += "- Активное окно ТВ: " + fg + " (чтобы увидеть картинку на экране, вызови look_at_screen)\n";
+            }
+        }
+        {
             std::lock_guard<std::mutex> lk(alarm_mu);
             if (alarm_ringing) {
                 ctx += "- ВНИМАНИЕ: Сейчас звенит " +
@@ -2838,9 +3025,38 @@ int main(int argc, char** argv) {
         }
         return ctx;
     };
+    acb.transcribe_audio = [&](const std::vector<int16_t>& pcm, std::string& out_text, std::string& out_err) -> bool {
+        std::string key, proxy;
+        {
+            std::lock_guard<std::mutex> lk(cfg_mu);
+            key = cfg.assistant.gemini_api_key;
+            proxy = cfg.assistant.gemini_proxy_host;
+        }
+        return openstation::gemini_transcribe_16k_pcm(pcm, key, proxy, out_text, out_err);
+    };
     acb.execute_tool = [&](const std::string& name, const json::Value& args) -> json::Value {
         using json::Value;
         Value res = Value::make_obj();
+
+        if (name == "look_at_screen") {
+            leds.trigger_task_icon("tv", 0, 212, 255, 4500);
+            const openstation::TvScreenCapture cap = openstation::capture_tv_screen_for_assistant(640);
+            res["ok"] = Value::make_bool(cap.ok);
+            res["screenAwake"] = Value::make_bool(cap.awake);
+            if (!cap.foreground_app.empty()) res["foregroundApp"] = Value::make_str(cap.foreground_app);
+            if (!cap.focused_window.empty()) res["focusedWindow"] = Value::make_str(cap.focused_window);
+            if (!cap.media_summary.empty()) res["mediaSession"] = Value::make_str(cap.media_summary);
+            if (cap.ok) {
+                res["width"] = Value::make_int(cap.width);
+                res["height"] = Value::make_int(cap.height);
+                res["jpegBytes"] = Value::make_int(static_cast<int64_t>(cap.jpeg_bytes));
+                res["__liveImageMime"] = Value::make_str("image/jpeg");
+                res["__liveImageB64"] = Value::make_str(cap.jpeg_base64);
+            } else {
+                res["error"] = Value::make_str(cap.error.empty() ? "Не удалось получить скриншот экрана ТВ" : cap.error);
+            }
+            return res;
+        }
 
         // --- Live Internet Tools ---
         if (name == "web_search") {
@@ -3886,6 +4102,42 @@ int main(int argc, char** argv) {
 
             const auto* provider_arg = args.get("provider");
             const auto provider = provider_arg ? provider_arg->as_str() : "";
+            const std::string cur_provider = spotify_music.active_provider();
+            if (provider == "soundcloud" || (provider.empty() && act != "open" && cur_provider == "soundcloud")) {
+                if (act == "open") {
+                    bool udp_ok = ensure_launcher_service_udp(8086);
+                    Value payload = Value::make_obj();
+                    payload["cmd"] = Value::make_str("launch_music");
+                    payload["provider"] = Value::make_str("soundcloud");
+                    if (udp_ok) {
+                        send_udp_json(8086, payload.dump(-1));
+                    } else {
+                        spawn_detached({"/system/bin/am", "start", "-n", "com.openstation.launcher/.YandexMusicActivity", "--es", "provider", "soundcloud"});
+                    }
+                    res["ok"] = Value::make_bool(true);
+                    res["action"] = Value::make_str("open");
+                    res["source"] = Value::make_str("SoundCloud");
+                    res["stopSession"] = Value::make_bool(true);
+                    return res;
+                }
+                const auto response = soundcloud_music.voice_command(args);
+                json::Parser::parse(std::string(response.body.begin(), response.body.end()), res);
+                const bool ok = response.status == 200;
+                res["ok"] = Value::make_bool(ok);
+                res["source"] = Value::make_str("SoundCloud");
+                res["action"] = Value::make_str(act);
+                const auto* started = res.get("started");
+                if (ok && started && started->as_bool()) {
+                    spotify_music.set_provider("soundcloud");
+                    spotify_music.pause_if_playing();
+                }
+                if (ok && (act == "next" || act == "prev" || act == "previous" ||
+                           act == "pause" || act == "stop" || act == "seek")) {
+                    if (act == "seek") res["silent"] = Value::make_bool(true);
+                    res["stopSession"] = Value::make_bool(true);
+                }
+                return res;
+            }
             if (provider == "spotify" || (provider.empty() && act != "open" && spotify_music.selected())) {
                 const auto response = spotify_music.voice_command(args);
                 json::Parser::parse(std::string(response.body.begin(), response.body.end()), res);
@@ -4939,6 +5191,19 @@ int main(int argc, char** argv) {
     dcb.before_start = [&]() {
         if (assistant.is_active()) assistant.stop_session("keyboard_dictation");
     };
+    dcb.is_stt_ready = [&]() {
+        std::lock_guard<std::mutex> lk(cfg_mu);
+        return !cfg.assistant.gemini_api_key.empty();
+    };
+    dcb.transcribe_audio = [&](const std::vector<int16_t>& pcm, std::string& out_text, std::string& out_err) -> bool {
+        std::string key, proxy;
+        {
+            std::lock_guard<std::mutex> lk(cfg_mu);
+            key = cfg.assistant.gemini_api_key;
+            proxy = cfg.assistant.gemini_proxy_host;
+        }
+        return openstation::gemini_transcribe_16k_pcm(pcm, key, proxy, out_text, out_err);
+    };
     dictation.start(std::move(dcb));
 
     wyoming.start(
@@ -5320,6 +5585,7 @@ fi
         }
         root["bootanim"] = ota.get_bootanim_status_json();
         root["wifiAdb"] = adb_mgr.get_status_json(local_ip, c.device_hostname);
+        root["time"] = build_time_json();
 
         Value bt = Value::make_obj();
         bt["enabled"] = Value::make_bool(bluetooth_enabled.load());
@@ -5583,6 +5849,21 @@ fi
                 cap["visualizerStyles"] = make_str_arr({"pulse_bars", "beat_wave", "bass_nova", "mirror_meter", "spark_burst", "vu_plasma", "track_title", "stock_wave", "stock_pads", "stock_bricks", "stock_fluid"});
                 cap["inputActions"] = make_str_arr({"assistant", "play_pause", "next", "prev", "mic_mute", "led_cycle", "bt_toggle", "launcher", "stop_alarm", "vol_up", "vol_down", "none"});
                 return HttpResponse::json(cap.dump(-1));
+            }
+            if (req.path.rfind("/api/music/soundcloud/", 0) == 0) {
+                auto response = soundcloud_music.handle(req);
+                if (response.status == 200 && req.path == "/api/music/soundcloud/command") {
+                    json::Value input;
+                    if (json::Parser::parse(req.body, input)) {
+                        const auto* act_v = input.get("action");
+                        const std::string a = act_v ? act_v->as_str() : "";
+                        if (a == "play" || a == "resume" || a == "play_wave" || a == "play_query" || a == "play_liked") {
+                            spotify_music.set_provider("soundcloud");
+                            spotify_music.pause_if_playing();
+                        }
+                    }
+                }
+                return response;
             }
             if (req.path == "/api/music/provider" || req.path.rfind("/api/music/spotify/", 0) == 0) {
                 auto response = spotify_music.handle(req);
@@ -6827,6 +7108,28 @@ fi
                 out["ok"] = json::Value::make_bool(active);
                 return HttpResponse::json(out.dump(-1));
             }
+            if (req.method == "POST" && req.path == "/api/system/time/sync") {
+                json::Value v;
+                int64_t browser_ms = 0;
+                std::string tz_req;
+                bool use_browser = false;
+                if (json::Parser::parse(req.body, v) && v.is_obj()) {
+                    if (const auto* e = v.get("epochMs"); e && e->is_num()) browser_ms = e->as_i64(0);
+                    if (const auto* z = v.get("timeZone"); z && z->is_str()) tz_req = z->as_str();
+                    if (const auto* b = v.get("useBrowser"); b && b->is_bool()) use_browser = b->as_bool(false);
+                }
+                bool ok = sync_wall_clock_now(true, browser_ms, tz_req, use_browser);
+                if (tz_req.empty() && !use_browser) {
+                    const std::string det = detect_timezone_by_ip(&g_stop);
+                    if (!det.empty() && timezone_available(det)) {
+                        run_argv_with_timeout({"/system/bin/cmd", "alarm", "set-timezone", det}, 5, 256);
+                    }
+                }
+                json::Value out = json::Value::make_obj();
+                out["ok"] = json::Value::make_bool(ok || !tz_req.empty());
+                out["time"] = build_time_json();
+                return HttpResponse::json(out.dump(-1));
+            }
             if (req.method == "GET" && req.path == "/api/ota/status") {
                 return HttpResponse::json(ota.get_status_json().dump(-1));
             }
@@ -7122,13 +7425,21 @@ fi
                 bool udp_ok = ensure_launcher_service_udp(8086);
                 std::string raw = v.dump(-1);
                 bool sent = udp_ok && send_udp_json(8086, raw);
-                if (const auto* cmd = v.get("cmd"); cmd && cmd->is_str() && cmd->as_str() == "launch_music") {
+                if (const auto* cmd = v.get("cmd"); cmd && cmd->is_str() &&
+                    (cmd->as_str() == "launch_music" || cmd->as_str() == "launch_sc_login")) {
                     if (!sent) {
-                        const auto* login = v.get("openLogin");
-                        if (login && login->is_bool() && login->as_bool()) {
-                            sent = spawn_detached({"/system/bin/am", "start", "-n", "com.openstation.launcher/.YandexMusicActivity", "--es", "tab", "auth", "--ez", "open_login", "true"});
+                        if (cmd->as_str() == "launch_sc_login") {
+                            sent = spawn_detached({"/system/bin/am", "start", "-n", "com.openstation.launcher/.YandexMusicActivity", "--es", "provider", "soundcloud", "--ez", "open_sc_login", "true"});
                         } else {
-                            sent = spawn_detached({"/system/bin/am", "start", "-n", "com.openstation.launcher/.YandexMusicActivity"});
+                            const auto* login = v.get("openLogin");
+                            const auto* prov = v.get("provider");
+                            if (login && login->is_bool() && login->as_bool()) {
+                                sent = spawn_detached({"/system/bin/am", "start", "-n", "com.openstation.launcher/.YandexMusicActivity", "--es", "tab", "auth", "--ez", "open_login", "true"});
+                            } else if (prov && prov->is_str() && !prov->as_str().empty()) {
+                                sent = spawn_detached({"/system/bin/am", "start", "-n", "com.openstation.launcher/.YandexMusicActivity", "--es", "provider", prov->as_str()});
+                            } else {
+                                sent = spawn_detached({"/system/bin/am", "start", "-n", "com.openstation.launcher/.YandexMusicActivity"});
+                            }
                         }
                     }
                 }

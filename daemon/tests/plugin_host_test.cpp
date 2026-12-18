@@ -126,7 +126,7 @@ public:
 } // namespace
 
 namespace openstation {
-bool ensure_sntp_time(int) { return false; }
+bool ensure_sntp_time(int, bool) { return false; }
 } // namespace openstation
 
 int main() {

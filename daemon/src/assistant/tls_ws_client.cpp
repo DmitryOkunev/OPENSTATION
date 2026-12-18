@@ -34,6 +34,10 @@ namespace {
 constexpr int64_t kMinValidUnixSec = 1735689600LL; // 2025-01-01 UTC
 constexpr size_t kMaxWsPayloadBytes = 16U * 1024U * 1024U;
 
+std::atomic<int64_t> g_last_sntp_ok_steady_ms{0};
+std::atomic<int64_t> g_last_sntp_sync_epoch{0};
+std::atomic<bool> g_initial_sntp_attempted{false};
+
 std::once_flag g_psa_once;
 bool g_psa_ok = false;
 
@@ -116,12 +120,23 @@ bool sntp_query_host(const char* host, int timeout_ms) {
                 SntpTime time;
                 if (n >= 0 && parse_sntp_reply(resp, static_cast<size_t>(n), req + 40,
                                                kMinValidUnixSec, 2524608000LL, time)) {
-                    struct timespec ts {};
-                    ts.tv_sec = static_cast<time_t>(time.seconds);
-                    ts.tv_nsec = time.nanoseconds;
-                    if (clock_settime(CLOCK_REALTIME, &ts) == 0) {
-                        LOGI("TlsWs", "Synchronized system clock via SNTP (%s): unix=%lld",
-                             host, static_cast<long long>(time.seconds));
+                    const int64_t drift = time.seconds - static_cast<int64_t>(now.tv_sec);
+                    bool applied = (drift < 2 && drift > -2 && now.tv_sec >= kMinValidUnixSec);
+                    if (!applied) {
+                        struct timespec ts {};
+                        ts.tv_sec = static_cast<time_t>(time.seconds);
+                        ts.tv_nsec = time.nanoseconds;
+                        applied = (clock_settime(CLOCK_REALTIME, &ts) == 0);
+                        if (applied) {
+                            LOGI("TlsWs", "Synchronized system clock via SNTP (%s): unix=%lld (drift=%+llds)",
+                                 host, static_cast<long long>(time.seconds), static_cast<long long>(drift));
+                        }
+                    }
+                    if (applied) {
+                        const int64_t st_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                            std::chrono::steady_clock::now().time_since_epoch()).count();
+                        g_last_sntp_ok_steady_ms.store(st_ms, std::memory_order_relaxed);
+                        g_last_sntp_sync_epoch.store(time.seconds, std::memory_order_relaxed);
                         ok = true;
                     }
                 }
@@ -241,16 +256,29 @@ std::string to_lower_ascii(std::string s) {
 
 } // namespace
 
-bool ensure_sntp_time(int timeout_ms) {
-    if (std::time(nullptr) >= kMinValidUnixSec) {
-        return true;
+bool ensure_sntp_time(int timeout_ms, bool force_resync) {
+    const time_t now_sec = std::time(nullptr);
+    const int64_t last_ms = g_last_sntp_ok_steady_ms.load(std::memory_order_relaxed);
+    const int64_t st_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count();
+    if (!force_resync && now_sec >= kMinValidUnixSec) {
+        if ((last_ms > 0 && (st_ms - last_ms) < 3600LL * 1000LL) ||
+            g_initial_sntp_attempted.load(std::memory_order_relaxed)) {
+            return true;
+        }
     }
-    LOGW("TlsWs", "System clock pre-2025 (%lld), syncing via SNTP...",
-         static_cast<long long>(std::time(nullptr)));
+    g_initial_sntp_attempted.store(true, std::memory_order_relaxed);
+    LOGI("TlsWs", "Syncing system clock via SNTP (cur=%lld, force=%d)...",
+         static_cast<long long>(now_sec), force_resync ? 1 : 0);
     if (sntp_query_host("time.google.com", timeout_ms)) return true;
     if (sntp_query_host("pool.ntp.org", timeout_ms)) return true;
     if (sntp_query_host("time.cloudflare.com", timeout_ms)) return true;
+    if (sntp_query_host("ntp1.stratum2.ru", timeout_ms)) return true;
     return std::time(nullptr) >= kMinValidUnixSec;
+}
+
+int64_t last_sntp_sync_epoch() {
+    return g_last_sntp_sync_epoch.load(std::memory_order_relaxed);
 }
 
 TlsWsClient::~TlsWsClient() {

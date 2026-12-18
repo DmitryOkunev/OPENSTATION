@@ -176,6 +176,7 @@ SpotifyMusic::SpotifyMusic(const std::atomic<bool>& shutdown) : shutdown_(shutdo
         !json::Parser::parse(std::string(data.data(), static_cast<size_t>(size)), state)) return;
     if (str(state, "provider") == "spotify") provider_ = "spotify";
     else if (str(state, "provider") == "radio") provider_ = "radio";
+    else if (str(state, "provider") == "soundcloud") provider_ = "soundcloud";
     if (str(state, "player") == "tv") player_ = "tv";
     const auto client = str(state, "clientId");
     if (client.size() == 32 && hex_string(client)) {
@@ -235,7 +236,7 @@ HttpResponse SpotifyMusic::handle(const HttpRequest& request) {
     if (request.path == "/api/music/provider") {
         std::lock_guard<std::mutex> lock(mutex_);
         const auto next = str(input, "provider");
-        if (next != "yandex" && next != "spotify" && next != "radio") return error("Неизвестный музыкальный сервис.", 400);
+        if (next != "yandex" && next != "spotify" && next != "radio" && next != "soundcloud") return error("Неизвестный музыкальный сервис.", 400);
         if (next != provider_) {
             if (!save(next, client_, refresh_)) return error("Не удалось сохранить выбор сервиса.", 500);
             provider_ = next;
@@ -832,12 +833,17 @@ HttpResponse SpotifyMusic::voice_command(const Value& args) {
 }
 
 void SpotifyMusic::set_provider(const std::string& provider) {
-    if (provider != "yandex" && provider != "spotify" && provider != "radio") return;
+    if (provider != "yandex" && provider != "spotify" && provider != "radio" && provider != "soundcloud") return;
     std::lock_guard<std::mutex> lock(mutex_);
     if (provider == provider_) return;
     if (save(provider, client_, refresh_)) {
         provider_ = provider;
     }
+}
+
+std::string SpotifyMusic::active_provider() const {
+    std::lock_guard<std::mutex> lock(const_cast<std::mutex&>(mutex_));
+    return provider_;
 }
 
 } // namespace openstation

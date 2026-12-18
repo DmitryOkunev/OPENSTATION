@@ -48,15 +48,15 @@ struct WakeIdleGate {
         const float ref_rms = initialized
             ? std::clamp(stationary_rms, 25.0f, 800.0f)
             : std::clamp(audio_noise_rms, 25.0f, 800.0f);
-        // High sensitivity wakes on +18%..+22% above stationary floor; lower sensitivity needs +30%.
-        const float ratio = 1.32f - sens_norm * 0.14f;
-        const float margin = 20.0f - sens_norm * 7.0f;
-        return std::max(45.0f, ref_rms * ratio + margin);
+        // High sensitivity wakes on +12%..+16% above stationary floor; lower sensitivity needs +24%.
+        const float ratio = 1.25f - sens_norm * 0.12f;
+        const float margin = 16.0f - sens_norm * 6.0f;
+        return std::max(40.0f, ref_rms * ratio + margin);
     }
 
     float fallback_energy_rms(int mic_sensitivity, float audio_noise_rms) const {
         const float wake_thr = rms_wake_threshold(mic_sensitivity, audio_noise_rms);
-        return std::max(450.0f, std::max(dialogue_activity_threshold(audio_noise_rms), wake_thr) * 1.35f);
+        return std::max(380.0f, std::max(dialogue_activity_threshold(audio_noise_rms), wake_thr) * 1.30f);
     }
 
     bool should_bypass_vad(float rms_i16, float peak_i16,
@@ -87,8 +87,8 @@ struct WakeIdleGate {
 
         const float wake_thr = rms_wake_threshold(mic_sensitivity, audio_noise_rms);
         // 512-sample stationary room noise commonly hits ~3.7-4.0x RMS peaks (Gaussian tail);
-        // use 4.6x wake_thr so stationary hiss stays bypassed while transients/speech wake VAD.
-        const float peak_thr = std::max(260.0f, wake_thr * 4.6f);
+        // use 4.4x wake_thr so stationary hiss stays bypassed while soft whispers/plosives wake VAD.
+        const float peak_thr = std::max(210.0f, wake_thr * 4.4f);
         if (rms_i16 > wake_thr || peak_i16 > peak_thr) {
             hold_wins = kDefaultWakeHoldWins;
             return false;

@@ -236,7 +236,7 @@ void DaemonConfig::sanitize_and_validate() {
     if (!std::isfinite(location.lon)) location.lon = 0.0;
     location.lat = std::clamp(location.lat, -90.0, 90.0);
     location.lon = std::clamp(location.lon, -180.0, 180.0);
-    audio.pdm_gain = std::clamp(audio.pdm_gain, 0, 8);
+    audio.pdm_gain = std::clamp(audio.pdm_gain, 0, 6);
     audio.pdm_filter = std::clamp(audio.pdm_filter, 0, 4);
     audio.mic_sensitivity = std::clamp(audio.mic_sensitivity, 10, 100);
     audio.startup_volume = std::clamp(audio.startup_volume, 0, 100);
@@ -274,7 +274,7 @@ void DaemonConfig::sanitize_and_validate() {
     norm_action(input.remote_back_long, "stop_alarm", true, false);
     norm_action(input.remote_play_double, "next", true, false);
 
-    if (!is_one_of(assistant.routing, {"live","hybrid","offline","pc","cloud"})) assistant.routing = "offline";
+    if (!is_one_of(assistant.routing, {"live", "pc", "cloud"})) assistant.routing = "live";
     utf8_truncate(assistant.pc_address, 40);
     utf8_truncate(assistant.pc_model, 128);
     utf8_truncate(assistant.cloud_model, 128);

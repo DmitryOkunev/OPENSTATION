@@ -1,4 +1,5 @@
 #include "zigbee/zigbee_manager.hpp"
+#include "zigbee/zigbee_probe_policy.hpp"
 #include "utils/logger.hpp"
 
 #include <algorithm>
@@ -19,6 +20,7 @@ namespace openstation {
 namespace {
 
 constexpr const char* kZigbeeUartPath = "/dev/zigbee_uart";
+constexpr const char* kZigbeePowerGpio = "/sys/devices/platform/zigbee/zb-power/value";
 constexpr const char* kZigbeeBootGpio = "/sys/devices/platform/zigbee/zb-boot/value";
 constexpr const char* kZigbeeResetGpio = "/sys/devices/platform/zigbee/zb-reset/value";
 
@@ -140,16 +142,29 @@ void ZigbeeManager::start(const ZigbeeConfig& cfg, ZigbeeCallbacks cb) {
     }
     cb_ = std::move(cb);
 
-    if (access(kZigbeeUartPath, R_OK | W_OK) != 0) {
+    const auto probe = zigbee::probe_zigbee_hardware(zigbee::ZigbeeProbePaths{}, &insmod_tried_);
+    {
+        std::lock_guard<std::mutex> lk(state_mu_);
+        dt_present_ = probe.dt_present;
+        pcba_has_zigbee_ = probe.pcba_has_zigbee;
+        diag_error_ = probe.diagnostic_error;
+        if (!probe.uart_path.empty()) uart_path_ = probe.uart_path;
+    }
+    expected_by_hw_.store(probe.expected_by_hw);
+    if (probe.hardware_present) {
+        hw_present_.store(true);
+        db_loaded_ = load_network_db();
+        LOGI("Zigbee", "Hardware detected at %s (dt=%d, pcba53=%d)",
+             probe.uart_path.c_str(), probe.dt_present ? 1 : 0, probe.pcba_has_zigbee ? 1 : 0);
+    } else {
         hw_present_.store(false);
         ready_.store(false);
-        LOGI("Zigbee", "No Zigbee UART device at %s; controller disabled", kZigbeeUartPath);
-        return;
+        LOGI("Zigbee", "Zigbee UART not ready yet at startup (expected=%d, dt=%d, pcba53=%d)%s%s",
+             probe.expected_by_hw ? 1 : 0, probe.dt_present ? 1 : 0, probe.pcba_has_zigbee ? 1 : 0,
+             probe.diagnostic_error.empty() ? "" : ": ", probe.diagnostic_error.c_str());
     }
 
-    hw_present_.store(true);
-    load_network_db();
-
+    // Always run the background worker so late init/hotplug, zb-power sequencing, and diagnostics work.
     running_.store(true);
     worker_ = std::thread(&ZigbeeManager::worker_loop, this);
 }
@@ -285,8 +300,15 @@ bool ZigbeeManager::send_raw_mac_frame(const std::vector<uint8_t>& psdu,
     return true;
 }
 
+void ZigbeeManager::sleep_interruptible_ms(int ms) {
+    const int steps = std::max(1, ms / 50);
+    for (int i = 0; i < steps && running_.load() && !cfg_dirty_.load(); ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    }
+}
+
 void ZigbeeManager::worker_loop() {
-    LOGI("Zigbee", "Starting Zigbee coordinator worker on %s", kZigbeeUartPath);
+    LOGI("Zigbee", "Starting Zigbee coordinator worker");
 
     std::thread tx_thread;
     auto start_tx_thread = [&]() {
@@ -328,7 +350,42 @@ void ZigbeeManager::worker_loop() {
 
     start_tx_thread();
 
+    int probe_attempts = 0;
+    int spinel_timeouts = 0;
+    bool alt_reset_polarity = false;
+
     while (running_.load()) {
+        if (!hw_present_.load()) {
+            const auto probe = zigbee::probe_zigbee_hardware(zigbee::ZigbeeProbePaths{}, &insmod_tried_);
+            bool should_emit = false;
+            {
+                std::lock_guard<std::mutex> lk(state_mu_);
+                dt_present_ = probe.dt_present;
+                pcba_has_zigbee_ = probe.pcba_has_zigbee;
+                if (probe.diagnostic_error != diag_error_) {
+                    diag_error_ = probe.diagnostic_error;
+                    should_emit = true;
+                }
+                if (!probe.uart_path.empty()) uart_path_ = probe.uart_path;
+            }
+            expected_by_hw_.store(probe.expected_by_hw);
+            if (probe.hardware_present) {
+                if (!db_loaded_) db_loaded_ = load_network_db();
+                hw_present_.store(true);
+                LOGI("Zigbee", "Hotplug detected Zigbee UART at %s", probe.uart_path.c_str());
+                emit_zigbee_event("hardware_detected");
+            } else {
+                ready_.store(false);
+                if (should_emit) emit_zigbee_event("status_changed");
+                // Fast scan during the first ~90s of boot so late init scripts are caught immediately,
+                // then calm background polling.
+                ++probe_attempts;
+                const int wait_ms = (probe_attempts <= 36) ? 2500 : (probe.expected_by_hw ? 12000 : 30000);
+                sleep_interruptible_ms(wait_ms);
+                continue;
+            }
+        }
+
         ZigbeeConfig cfg_snap;
         {
             std::lock_guard<std::mutex> lk(cfg_mu_);
@@ -339,21 +396,35 @@ void ZigbeeManager::worker_loop() {
         if (!cfg_snap.enabled) {
             ready_.store(false);
             close_uart();
-            for (int i = 0; i < 10 && running_.load() && !cfg_dirty_.load(); ++i) {
-                usleep(100000);
-            }
+            sleep_interruptible_ms(500);
             continue;
         }
 
-        // Open UART cleanly and reset EFR32
+        // Open UART cleanly and sequence EFR32 power + reset GPIOs
         close_uart();
         mux_parser_.reset();
         hdlc_parser_.reset();
 
-        int fd = open(kZigbeeUartPath, O_RDWR | O_NOCTTY | O_NONBLOCK);
+        std::string active_uart;
+        bool known_hw = false;
+        {
+            std::lock_guard<std::mutex> lk(state_mu_);
+            active_uart = uart_path_.empty() ? std::string(kZigbeeUartPath) : uart_path_;
+            known_hw = dt_present_ || pcba_has_zigbee_;
+        }
+
+        int fd = open(active_uart.c_str(), O_RDWR | O_NOCTTY | O_NONBLOCK);
         if (fd < 0) {
-            LOGW("Zigbee", "open %s failed: %s; retrying in 3s", kZigbeeUartPath, strerror(errno));
-            for (int i = 0; i < 30 && running_.load(); ++i) usleep(100000);
+            const int err_no = errno;
+            LOGW("Zigbee", "open %s failed: %s; re-probing in 2.5s", active_uart.c_str(), strerror(err_no));
+            {
+                std::lock_guard<std::mutex> lk(state_mu_);
+                diag_error_ = std::string("Ошибка открытия ") + active_uart + ": " + strerror(err_no);
+            }
+            if (err_no == ENOENT || err_no == ENODEV) {
+                hw_present_.store(false);
+            }
+            sleep_interruptible_ms(2500);
             continue;
         }
         struct termios tio{};
@@ -370,10 +441,21 @@ void ZigbeeManager::worker_loop() {
             uart_fd_ = fd;
         }
 
+        // Ensure radio power rail is enabled (some revisions gate VCC behind zb-power).
+        write_sysfs_gpio(kZigbeePowerGpio, "1\n");
         write_sysfs_gpio(kZigbeeBootGpio, "0\n");
-        write_sysfs_gpio(kZigbeeResetGpio, "1\n");
-        usleep(60000);
-        write_sysfs_gpio(kZigbeeResetGpio, "0\n");
+        usleep(45000);
+        if (!alt_reset_polarity) {
+            write_sysfs_gpio(kZigbeeResetGpio, "1\n");
+            usleep(60000);
+            write_sysfs_gpio(kZigbeeResetGpio, "0\n");
+        } else {
+            write_sysfs_gpio(kZigbeeResetGpio, "0\n");
+            usleep(60000);
+            write_sysfs_gpio(kZigbeeResetGpio, "1\n");
+            usleep(20000);
+            write_sysfs_gpio(kZigbeeResetGpio, "0\n");
+        }
 
         // Spawn reader loop locally in this function? Wait: send_mux_spinel_wait needs reader running!
         // Launch temporary reader or read directly via a dedicated rx thread so init commands use send_mux_spinel_wait cleanly!
@@ -399,14 +481,30 @@ void ZigbeeManager::worker_loop() {
             }
         });
 
-        usleep(300000); // Wait for boot Spinel frame
+        usleep(350000); // Wait for boot Spinel frame
 
         bool init_ok = true;
         std::vector<uint8_t> reply;
-        if (!send_mux_spinel_wait(zigbee::build_spinel_prop_get(alloc_tid(), kPropNcpVersion), reply, 800)) {
-            LOGW("Zigbee", "Spinel NCP_VERSION query timed out");
+        if (!send_mux_spinel_wait(zigbee::build_spinel_prop_get(alloc_tid(), kPropNcpVersion), reply, 900)) {
+            ++spinel_timeouts;
+            alt_reset_polarity = !alt_reset_polarity;
+            LOGW("Zigbee", "Spinel NCP_VERSION query timed out on %s (attempt=%d)",
+                 active_uart.c_str(), spinel_timeouts);
+            {
+                std::lock_guard<std::mutex> lk(state_mu_);
+                diag_error_ = std::string("Нет ответа Spinel от ") + active_uart +
+                              " (таймаут NCP_VERSION, попытка " + std::to_string(spinel_timeouts) + ")";
+            }
+            if (!known_hw && active_uart == "/dev/ttyS4" && spinel_timeouts >= 3) {
+                hw_present_.store(false);
+            }
             init_ok = false;
         } else {
+            spinel_timeouts = 0;
+            {
+                std::lock_guard<std::mutex> lk(state_mu_);
+                diag_error_.clear();
+            }
             if (reply.size() > 3 && reply[1] == 0x06 && reply[2] == 0x02) {
                 std::string ver(reinterpret_cast<const char*>(reply.data() + 3), reply.size() - 3);
                 while (!ver.empty() && ver.back() == '\0') ver.pop_back();
@@ -517,7 +615,7 @@ void ZigbeeManager::worker_loop() {
         close_uart();
         if (running_.load() && !cfg_dirty_.load()) {
             LOGW("Zigbee", "Restarting Zigbee radio link in 2s...");
-            for (int i = 0; i < 20 && running_.load(); ++i) usleep(100000);
+            sleep_interruptible_ms(2000);
         }
     }
 
@@ -1811,12 +1909,17 @@ json::Value ZigbeeManager::get_status_json() const {
     using json::Value;
     Value root = Value::make_obj();
     root["hardwarePresent"] = Value::make_bool(hw_present_.load());
+    root["expectedByHardware"] = Value::make_bool(expected_by_hw_.load());
     root["ready"] = Value::make_bool(ready_.load());
     const int pj_rem = permit_join_remaining_sec();
     root["permitJoin"] = Value::make_bool(pj_rem > 0);
     root["permitJoinRemainingSec"] = Value::make_int(pj_rem);
 
     std::lock_guard<std::mutex> lk(state_mu_);
+    root["dtPresent"] = Value::make_bool(dt_present_);
+    root["pcbaHasZigbee"] = Value::make_bool(pcba_has_zigbee_);
+    root["uartPath"] = Value::make_str(hw_present_.load() ? uart_path_ : "");
+    root["diagnosticError"] = Value::make_str(diag_error_);
     root["ncpVersion"] = Value::make_str(ncp_version_);
     root["ieee"] = Value::make_str(coord_ieee_ ? zigbee::ieee_to_hex(coord_ieee_) : "");
     char pbuf[16];
