@@ -67,6 +67,7 @@ class SoundCloudStreamProxy {
 
             var pendingDuration = 0.0
             var pendingByteRange: String? = null
+            var lastByteRangeEnd = 0L
             var pendingVariantBandwidth = -1
             var pendingVariantCodec = ""
             var bestVariantUrl: String? = null
@@ -101,7 +102,21 @@ class SoundCloudStreamProxy {
                             mapByteRange = extractQuotedAttr(line, "BYTERANGE")
                         }
                         line.startsWith("#EXT-X-BYTERANGE:") -> {
-                            pendingByteRange = line.substringAfter(':').trim().ifEmpty { null }
+                            val rawRange = line.substringAfter(':').trim()
+                            if (rawRange.isNotEmpty()) {
+                                val parts = rawRange.split('@')
+                                val len = parts.getOrNull(0)?.trim()?.toLongOrNull()
+                                val explicitOff = parts.getOrNull(1)?.trim()?.toLongOrNull()
+                                if (len != null && len > 0L) {
+                                    val off = explicitOff ?: lastByteRangeEnd
+                                    lastByteRangeEnd = off + len
+                                    pendingByteRange = "$len@$off"
+                                } else {
+                                    pendingByteRange = rawRange
+                                }
+                            } else {
+                                pendingByteRange = null
+                            }
                         }
                         line.startsWith("#EXTINF:") -> {
                             val durStr = line.substringAfter(':').substringBefore(',').trim()
@@ -157,11 +172,8 @@ class SoundCloudStreamProxy {
             sb.append("#EXT-X-MEDIA-SEQUENCE:").append(parsed.mediaSequence).append('\n')
             sb.append("#EXT-X-PLAYLIST-TYPE:VOD\n")
             if (!parsed.mapUri.isNullOrBlank()) {
-                sb.append("#EXT-X-MAP:URI=\"").append(base).append("/seg/").append(token).append("/map\"")
-                if (!parsed.mapByteRange.isNullOrBlank()) {
-                    sb.append(",BYTERANGE=\"").append(parsed.mapByteRange).append("\"")
-                }
-                sb.append('\n')
+                // Do not emit BYTERANGE here: /seg/<token>/map already serves the sliced init bytes.
+                sb.append("#EXT-X-MAP:URI=\"").append(base).append("/seg/").append(token).append("/map\"\n")
             }
             for (i in parsed.segments.indices) {
                 val seg = parsed.segments[i]
@@ -640,12 +652,41 @@ class SoundCloudStreamProxy {
         if (!rangeHeader.isNullOrBlank() && rangeHeader.lowercase().startsWith("bytes=")) {
             val spec = rangeHeader.substringAfter('=').substringBefore(',').trim()
             val dash = spec.indexOf('-')
-            val s = if (dash > 0) spec.substring(0, dash).toLongOrNull() ?: 0L else 0L
-            val e = if (dash >= 0) spec.substring(dash + 1).toLongOrNull() else null
             val total = data.size.toLong()
-            val start = s.coerceIn(0L, total)
-            val end = (e ?: (total - 1L)).coerceIn(start, (total - 1L).coerceAtLeast(start))
-            val sliceLen = if (total == 0L) 0 else (end - start + 1L).toInt()
+            if (total == 0L || dash < 0) {
+                val hdr416 = "HTTP/1.1 416 Range Not Satisfiable\r\n" +
+                    "Content-Range: bytes */$total\r\n" +
+                    "Content-Length: 0\r\n" +
+                    "Connection: close\r\n\r\n"
+                out.write(hdr416.toByteArray(Charsets.US_ASCII))
+                out.flush()
+                return
+            }
+            val start: Long
+            val end: Long
+            if (dash == 0) {
+                val suffix = spec.substring(1).toLongOrNull() ?: 0L
+                if (suffix <= 0L) {
+                    val hdr416 = "HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */$total\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    out.write(hdr416.toByteArray(Charsets.US_ASCII))
+                    out.flush()
+                    return
+                }
+                start = (total - suffix).coerceAtLeast(0L)
+                end = total - 1L
+            } else {
+                val s = spec.substring(0, dash).toLongOrNull() ?: 0L
+                val e = spec.substring(dash + 1).toLongOrNull()
+                if (s < 0L || s >= total) {
+                    val hdr416 = "HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */$total\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    out.write(hdr416.toByteArray(Charsets.US_ASCII))
+                    out.flush()
+                    return
+                }
+                start = s
+                end = (e ?: (total - 1L)).coerceIn(start, total - 1L)
+            }
+            val sliceLen = (end - start + 1L).toInt()
             val hdr = "HTTP/1.1 206 Partial Content\r\n" +
                 "Content-Type: $ct\r\n" +
                 "Accept-Ranges: bytes\r\n" +
@@ -663,24 +704,29 @@ class SoundCloudStreamProxy {
 
     private fun serveConcatMp4(entry: StreamEntry, headOnly: Boolean, out: BufferedOutputStream) {
         val parsed = ensurePlaylist(entry)
-        if (parsed == null || parsed.segments.isEmpty() || parsed.mapUri.isNullOrBlank()) {
+        if (parsed == null || parsed.segments.isEmpty()) {
             sendSimple(out, 404, "Not Found", "text/plain", ByteArray(0), true)
             return
         }
-        val mapBytes = fetchOrCachedSegment(entry, parsed, "map")
-        if (mapBytes == null) {
-            sendSimple(out, 502, "Bad Gateway", "text/plain", ByteArray(0), true)
-            return
-        }
+        val hasMap = !parsed.mapUri.isNullOrBlank()
+        val mapBytes = if (hasMap) {
+            fetchOrCachedSegment(entry, parsed, "map") ?: run {
+                sendSimple(out, 502, "Bad Gateway", "text/plain", ByteArray(0), true)
+                return
+            }
+        } else null
+        val ct = if (hasMap || entry.mimeType.contains("mp4", ignoreCase = true)) "audio/mp4" else "audio/mpeg"
         val hdr = "HTTP/1.1 200 OK\r\n" +
-            "Content-Type: audio/mp4\r\n" +
+            "Content-Type: $ct\r\n" +
             "Connection: close\r\n\r\n"
         out.write(hdr.toByteArray(Charsets.US_ASCII))
         out.flush()
         if (headOnly) return
 
-        out.write(mapBytes)
-        out.flush()
+        if (mapBytes != null) {
+            out.write(mapBytes)
+            out.flush()
+        }
         for (i in parsed.segments.indices) {
             if (!running.get() || !entries.containsKey(entry.token)) break
             val segBytes = fetchOrCachedSegment(entry, parsed, i.toString()) ?: break

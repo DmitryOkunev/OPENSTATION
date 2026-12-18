@@ -105,6 +105,7 @@ class OtaProgressActivity : Activity() {
                             title.text = "Не удалось обновиться"
                             details.text = "$errMsg\nНажмите Назад, чтобы закрыть"
                             percent.text = ""
+                            return@post
                         }
                         OtaProgressOutcome.ROLLED_BACK -> {
                             title.text = "Обновление остановлено (откат)"
@@ -112,11 +113,14 @@ class OtaProgressActivity : Activity() {
                             val tgtLabel = targetVersion.ifBlank { "?" }
                             details.text = "Служба openstationd вернулась к версии v$instLabel вместо v$tgtLabel.\nНажмите Назад, чтобы закрыть"
                             percent.text = ""
+                            return@post
                         }
                         OtaProgressOutcome.SUCCESS_REBOOTING -> {
                             title.text = "Обновление установлено"
-                            details.text = "Перезагружаем станцию…"
+                            details.text = "Перезапуск сервисов завершён…"
                             percent.text = "100%"
+                            handler.postDelayed({ if (!closed && !isFinishing && !isDestroyed) finish() }, 2500L)
+                            return@post
                         }
                         OtaProgressOutcome.WAIT -> {}
                     }

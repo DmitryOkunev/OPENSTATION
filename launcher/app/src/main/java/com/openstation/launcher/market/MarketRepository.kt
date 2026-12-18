@@ -100,11 +100,27 @@ object MarketRepository {
                 merged.add(b)
             }
         }
+        val primaryNewer = compareCatalogVersion(primary.catalogVersion, bundled.catalogVersion) > 0
         return primary.copy(
-            catalogVersion = bundled.catalogVersion.ifEmpty { primary.catalogVersion },
-            generatedAt = bundled.generatedAt.ifEmpty { primary.generatedAt },
+            catalogVersion = if (primaryNewer) primary.catalogVersion.ifEmpty { bundled.catalogVersion } else bundled.catalogVersion.ifEmpty { primary.catalogVersion },
+            generatedAt = if (primaryNewer) primary.generatedAt.ifEmpty { bundled.generatedAt } else bundled.generatedAt.ifEmpty { primary.generatedAt },
             apps = merged
         )
+    }
+
+    private fun compareCatalogVersion(a: String, b: String): Int {
+        if (a.isBlank() && b.isBlank()) return 0
+        if (a.isBlank()) return -1
+        if (b.isBlank()) return 1
+        val pa = a.split('.', '-', '_').mapNotNull { it.toIntOrNull() }
+        val pb = b.split('.', '-', '_').mapNotNull { it.toIntOrNull() }
+        val n = maxOf(pa.size, pb.size)
+        for (i in 0 until n) {
+            val va = pa.getOrElse(i) { 0 }
+            val vb = pb.getOrElse(i) { 0 }
+            if (va != vb) return va.compareTo(vb)
+        }
+        return a.compareTo(b)
     }
 
     private fun loadBundledDemo(context: Context): MarketCatalog {

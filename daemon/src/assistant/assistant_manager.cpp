@@ -465,11 +465,9 @@ void AssistantManager::update_config(const AssistantConfig& cfg) {
         stock_fallback_to_kws_.store(false);
     }
     const WakeWordSettings ww = to_ww_settings(cfg, sens, is_stock_wake_active(cfg));
-    if (reload_wake) {
-        wake_word_.restart(ww);
-    } else {
-        wake_word_.update_settings(ww);
-    }
+    // Always apply asynchronously via update_settings() rather than blocking worker_.join()
+    // inside restart(), preventing AB-BA deadlock when update_config() runs on session_thread_.
+    wake_word_.update_settings(ww);
     if (cfg.enabled && is_voice_mode(cfg.mode)) start_voice_stop_worker();
     if (stop_cur) {
         stop_session("mode_changed");
@@ -2525,20 +2523,18 @@ void AssistantManager::run_turn(uint64_t sid, TriggerSource src, std::string ini
                     }
                 } else {
                     if (!pending_media_images.empty()) {
-                        json::Value chunks = json::Value::make_arr();
                         for (const auto& img : pending_media_images) {
-                            json::Value ch = json::Value::make_obj();
-                            ch["mimeType"] = json::Value::make_str(img.first);
-                            ch["data"] = json::Value::make_str(img.second);
-                            chunks.push(std::move(ch));
-                        }
-                        json::Value rt = json::Value::make_obj();
-                        rt["mediaChunks"] = std::move(chunks);
-                        json::Value img_msg = json::Value::make_obj();
-                        img_msg["realtimeInput"] = std::move(rt);
-                        if (!ws.send_text(img_msg.dump(-1))) {
-                            set_error("Соединение с Gemini разорвалось при отправке изображения экрана");
-                            return false;
+                            json::Value video = json::Value::make_obj();
+                            video["mimeType"] = json::Value::make_str(img.first);
+                            video["data"] = json::Value::make_str(img.second);
+                            json::Value rt = json::Value::make_obj();
+                            rt["video"] = std::move(video);
+                            json::Value img_msg = json::Value::make_obj();
+                            img_msg["realtimeInput"] = std::move(rt);
+                            if (!ws.send_text(img_msg.dump(-1))) {
+                                set_error("Соединение с Gemini разорвалось при отправке изображения экрана");
+                                return false;
+                            }
                         }
                     }
 

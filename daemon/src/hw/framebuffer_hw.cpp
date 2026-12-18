@@ -3195,6 +3195,7 @@ void FramebufferHw::worker_loop() {
     using clock = std::chrono::steady_clock;
     auto start_tp = clock::now();
     auto last_sensor_tp = clock::now() - std::chrono::seconds(5);
+    auto last_fb4_probe_tp = clock::now() - std::chrono::seconds(5);
     auto last_fb5_probe_tp = clock::now() - std::chrono::seconds(5);
     auto last_fb5_health_tp = clock::now();
     auto last_fb5_refresh_tp = clock::now();
@@ -3247,6 +3248,31 @@ void FramebufferHw::worker_loop() {
         if (fb5_.fd >= 0 && now - last_fb5_refresh_tp >= std::chrono::milliseconds(20000)) {
             fb5_.has_prev = false;
             last_fb5_refresh_tp = now;
+        }
+
+        if (fb4_.fd < 0 && now - last_fb4_probe_tp >= std::chrono::milliseconds(3000)) {
+            FbDevice cand;
+            if (open_fb_by_name("YNDX LED ring", "/dev/graphics/fb4", cand)) {
+                int max_bl = 255;
+                std::string max_s;
+                if (read_trimmed_file(cand.bl_path + "/max_brightness", max_s)) {
+                    max_bl = std::max(1, atoi(max_s.c_str()));
+                }
+                std::string cand_dev = cand.dev_path;
+                uint32_t cand_w = cand.xres;
+                uint32_t cand_h = cand.yres;
+                uint32_t cand_bpp = cand.bpp;
+                {
+                    std::lock_guard<std::mutex> lk(mu_);
+                    fb4_ = std::move(cand);
+                    fb4_max_bl_ = max_bl;
+                    last_fb4_bl_ = -1;
+                    fb4_present_.store(true);
+                }
+                LOGI("Framebuffer", "LED ring recovered on %s (%ux%u %ubpp, max_bl=%d)",
+                     cand_dev.c_str(), cand_w, cand_h, cand_bpp, max_bl);
+            }
+            last_fb4_probe_tp = now;
         }
 
         if (fb5_.fd < 0 && now - last_fb5_probe_tp >= std::chrono::milliseconds(1200)) {

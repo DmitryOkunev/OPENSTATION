@@ -11,6 +11,7 @@
 #include "mbedtls/net_sockets.h"
 #include "mbedtls/ssl.h"
 #include "mbedtls/x509_crt.h"
+#include "psa/crypto.h"
 
 #include <algorithm>
 #include <arpa/inet.h>
@@ -143,6 +144,9 @@ std::vector<std::string> query_dns_dot(const std::string& server_ip,
     int fd = connect_ipv4_nonblock(server_ip, 853, timeout_ms);
     if (fd < 0) return {};
 
+    static std::once_flag s_psa_once;
+    std::call_once(s_psa_once, []() { psa_crypto_init(); });
+
     std::vector<std::string> answers;
     mbedtls_ssl_context ssl;
     mbedtls_ssl_config conf;
@@ -179,9 +183,20 @@ std::vector<std::string> query_dns_dot(const std::string& server_ip,
             if (mbedtls_ssl_setup(&ssl, &conf) == 0 &&
                 mbedtls_ssl_set_hostname(&ssl, sni_host.c_str()) == 0) {
                 mbedtls_ssl_set_bio(&ssl, &bio, dot_bio_send, dot_bio_recv, dot_bio_recv_timeout);
-                int hrc;
+                const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+                auto wait_dot_io = [&](int rc) -> bool {
+                    const auto rem = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                         deadline - std::chrono::steady_clock::now())
+                                         .count();
+                    if (rem <= 0) return false;
+                    struct pollfd pfd {fd, static_cast<short>(rc == MBEDTLS_ERR_SSL_WANT_WRITE ? POLLOUT : POLLIN), 0};
+                    int pr = ::poll(&pfd, 1, static_cast<int>(rem));
+                    return pr > 0 && !(pfd.revents & (POLLERR | POLLHUP | POLLNVAL));
+                };
+                int hrc = 0;
                 while ((hrc = mbedtls_ssl_handshake(&ssl)) == MBEDTLS_ERR_SSL_WANT_READ ||
                        hrc == MBEDTLS_ERR_SSL_WANT_WRITE) {
+                    if (!wait_dot_io(hrc)) break;
                 }
                 if (hrc == 0) {
                     std::vector<unsigned char> framed(2 + packet.size());
@@ -191,13 +206,17 @@ std::vector<std::string> query_dns_dot(const std::string& server_ip,
                     size_t sent = 0;
                     while (sent < framed.size()) {
                         int w = mbedtls_ssl_write(&ssl, framed.data() + sent, framed.size() - sent);
-                        if (w > 0) sent += static_cast<size_t>(w);
-                        else if (w != MBEDTLS_ERR_SSL_WANT_READ && w != MBEDTLS_ERR_SSL_WANT_WRITE) break;
+                        if (w > 0) {
+                            sent += static_cast<size_t>(w);
+                        } else if (w == MBEDTLS_ERR_SSL_WANT_READ || w == MBEDTLS_ERR_SSL_WANT_WRITE) {
+                            if (!wait_dot_io(w)) break;
+                        } else {
+                            break;
+                        }
                     }
                     if (sent == framed.size()) {
                         unsigned char buf[4098];
                         size_t got = 0;
-                        const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
                         while (got < sizeof(buf) && std::chrono::steady_clock::now() < deadline) {
                             int n = mbedtls_ssl_read(&ssl, buf + got, sizeof(buf) - got);
                             if (n > 0) {
@@ -211,7 +230,7 @@ std::vector<std::string> query_dns_dot(const std::string& server_ip,
                                     }
                                 }
                             } else if (n == MBEDTLS_ERR_SSL_WANT_READ || n == MBEDTLS_ERR_SSL_WANT_WRITE) {
-                                continue;
+                                if (!wait_dot_io(n)) break;
                             } else {
                                 break;
                             }

@@ -6,8 +6,8 @@
 #>
 [CmdletBinding()]
 param(
-    [string]$Version = "2.0.6",
-    [string]$Changelog = "OpenStation Max v2.0.6 — исправление дублирования look_at_screen в Gemini Live (close 1007), выключение ТВ Samsung по кнопке питания (HDMI-CEC Standby/PowerOff до KEY_SLEEP + код клавиши 152), OpenAI Realtime (ChatGPT) и настройка перебивания, единый MusicRouter с плагинами (Music Assistant) и SoundCloud, HDMI-звук +10 дБ / CEC-громкость / «Авто» и «Вместе» (PR #28), опрос состояния термостатов Zigbee при старте (PR #25).",
+    [string]$Version = "2.0.7",
+    [string]$Changelog = "OpenStation Max v2.0.7 — мега-багфикс стабильности и производительности (65+ исправлений): устранён 5-секундный краш-луп FocusHelper/app_process (ANDROID_DATA при холодном старте), снижена нагрузка CPU (убраны 5с-скан librespot, шторм потоков, spin-лупы DoT DNS / Zigbee / mDNS и memmove в SpeakerClassifier), снижено потребление RAM лаунчера на ~190 МБ, устранены дедлоки (Dictation, SoundCloudPlayer, Assistant/WakeWord), UAF (TlsWsClient, Spotify, PluginManager), баги SoundCloud proxy, QR Я.Музыки, HDMI-CEC LA=0, MQTT, Web UI (Auto-DNS, EQ, плагины, Zigbee), Маркета и IME.",
     [switch]$Clean,
     [switch]$RebuildIme
 )

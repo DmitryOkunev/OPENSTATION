@@ -996,8 +996,12 @@ class BleRemoteManager(private val context: Context) {
 
         val listener = object : BluetoothProfile.ServiceListener {
             override fun onServiceConnected(p: Int, proxy: BluetoothProfile) {
+                val prev = hidProxy
                 hidProxy = proxy
                 hidProxyRequested = false
+                if (prev != null && prev !== proxy) {
+                    try { adapter.closeProfileProxy(PROFILE_HID_HOST, prev) } catch (_: Throwable) {}
+                }
                 runWithProxy(proxy, tempProxy = false)
             }
 

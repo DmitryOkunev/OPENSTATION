@@ -255,6 +255,7 @@ private:
     int uart_fd_ = -1;
     std::mutex uart_write_mu_;
     std::mutex spinel_tx_mu_;
+    std::mutex db_save_mu_;
     zigbee::MuxParser mux_parser_;
     zigbee::HdlcParser hdlc_parser_;
     std::atomic<uint8_t> next_tid_{1};

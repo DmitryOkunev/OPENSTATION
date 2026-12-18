@@ -40,6 +40,8 @@ private:
     const std::atomic<bool>& shutdown_;
     std::mutex mu_;
     std::string installing_receiver_;
+    std::string busy_receiver_;
+    bool spotify_runtime_synced_ = false;
     std::map<std::string, std::string> errors_;
     std::thread job_;
 };

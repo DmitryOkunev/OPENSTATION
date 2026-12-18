@@ -688,6 +688,28 @@ HttpResponse SpotifyMusic::command(const Value& input, const std::atomic<bool>* 
     return response == 200 || response == 202 || response == 204 ? ok() : api_error(response);
 }
 
+SpotifyMusic::~SpotifyMusic() {
+    std::thread t;
+    {
+        std::lock_guard<std::mutex> lock(pause_mu_);
+        t.swap(pause_thread_);
+    }
+    if (t.joinable()) t.join();
+}
+
+void SpotifyMusic::pause_if_playing_async() {
+    if (shutdown_.load()) return;
+    std::thread prev;
+    {
+        std::lock_guard<std::mutex> lock(pause_mu_);
+        prev.swap(pause_thread_);
+    }
+    if (prev.joinable()) prev.join();
+    if (shutdown_.load()) return;
+    std::lock_guard<std::mutex> lock(pause_mu_);
+    pause_thread_ = std::thread([this] { pause_if_playing(); });
+}
+
 void SpotifyMusic::pause_if_playing() {
     bool tv = false;
     bool connect_playing = false;
@@ -711,7 +733,9 @@ void SpotifyMusic::pause_if_playing() {
     const int code = api("/me/player/pause?device_id=" + target, response, "PUT");
     if (code == 200 || code == 204) {
         std::lock_guard<std::mutex> lock(mutex_);
-        playback_["playing"] = Value::make_bool(false);
+        if (playback_.is_obj()) {
+            playback_["playing"] = Value::make_bool(false);
+        }
         status_until_ = {};
     }
 }
@@ -961,9 +985,10 @@ json::Value SpotifyMusic::music_command(const std::string& action, const Value& 
     HttpResponse response;
     int64_t seek_target = -1;
     if (action == "seek") {
-        if (!field(args, "seconds").is_num()) return music::error("invalid_seconds", "Нужно указать время перемотки");
+        const auto sec_field = field(args, "seconds").is_num() ? field(args, "seconds") : field(args, "position_sec");
+        if (!sec_field.is_num()) return music::error("invalid_seconds", "Нужно указать время перемотки");
         // Clamp before multiplication, including malicious/out-of-range numeric input.
-        seek_target = std::clamp<int64_t>(field(args, "seconds").as_i64(), -86400, 86400) * 1000;
+        seek_target = std::clamp<int64_t>(sec_field.as_i64(), -86400, 86400) * 1000;
         if (str(args, "mode") == "relative") {
             const auto current = music_status(abort);
             if (!music::success(current) || !field(current, "positionMs").is_num())

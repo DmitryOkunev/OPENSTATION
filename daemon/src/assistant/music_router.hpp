@@ -131,6 +131,9 @@ public:
   const auto executed=Clock::now();
   // Do not trust a shell exit code or accepted=true as confirmation of playback.
   bool confirmed=success(result)&&field(result,"confirmed").as_bool();
+  if(success(result)&&!confirmed&&(action=="like"||action=="seek"||action=="shuffle"||action=="shuffle_on"||action=="shuffle_off")){
+   if(!field(result,"pending").as_bool())confirmed=true;
+  }
   if(success(result)&&!confirmed){
    const auto deadline=Clock::now()+std::chrono::seconds(5);
    do{

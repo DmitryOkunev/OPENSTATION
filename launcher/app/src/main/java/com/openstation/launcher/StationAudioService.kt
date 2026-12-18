@@ -551,6 +551,12 @@ class StationAudioService : Service() {
         try { musicPlayer.release() } catch (_: Throwable) {}
         try { radioPlayer.release() } catch (_: Throwable) {}
         try { soundCloudPlayer.release() } catch (_: Throwable) {}
+        try {
+            val p = a2dpSinkProxy
+            a2dpSinkProxy = null
+            a2dpSinkRequested = false
+            if (p != null) BluetoothAdapter.getDefaultAdapter()?.closeProfileProxy(11, p)
+        } catch (_: Throwable) {}
         synchronized(dspGuard) { releaseEffects() }
         synchronized(visualizerLock) {
             try { visualizer?.release() } catch (_: Throwable) {}
@@ -667,7 +673,11 @@ class StationAudioService : Service() {
         return true
     }
 
+    private fun isAnyMusicPlayingFast(): Boolean =
+        musicPlayer.isPlayingFast() || radioPlayer.isPlayingFast() || soundCloudPlayer.isPlayingFast()
+
     fun applyEq(preset: String, customBands: FloatArray? = null, bassBoostPct: Int = 20) {
+        synchronized(dspGuard) {
         currentPreset = preset
         val gainsDb = EqBandSelection.resolve(customBands) { when (preset) {
             "flat" -> floatArrayOf(0f, 0f, 0f, 0f, 0f, 0f, 0f, 0f, 0f, 0f)
@@ -683,7 +693,7 @@ class StationAudioService : Service() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P && dynProc != null) {
             try {
                 val effectiveBands = DspEffectMapper.resolvePreEqWithBassBoost(gainsDb, bassBoostPct)
-                if (applyPreEqToDynamicsProcessing(effectiveBands)) return
+                if (applyPreEqToDynamicsProcessing(effectiveBands)) return@synchronized
             } catch (t: Throwable) {
                 Log.w(TAG, "DynamicsProcessing apply error: ${t.message}")
             }
@@ -708,6 +718,7 @@ class StationAudioService : Service() {
             }
         } catch (t: Throwable) {
             Log.w(TAG, "Legacy EQ apply error: ${t.message}")
+        }
         }
     }
 
@@ -1802,16 +1813,20 @@ class StationAudioService : Service() {
                     val v = curVis
                     val fft = fftBuf
                     if (v != null && fft != null && running) {
-                        val audioLikelyActive = activeMusicSnapshot().playing ||
+                        val audioLikelyActive = isAnyMusicPlayingFast() ||
                             audioManager.isMusicActive ||
                             LiveOrbState.assistantState != "idle"
 
                         if (!visEnabled) {
                             if (audioLikelyActive) {
                                 try {
-                                    v.enabled = true
-                                    visEnabled = true
-                                    silentTicks = 0
+                                    synchronized(visualizerLock) {
+                                        if (visualizer === v) {
+                                            v.enabled = true
+                                            visEnabled = true
+                                            silentTicks = 0
+                                        }
+                                    }
                                 } catch (t: Throwable) {
                                     Log.w(TAG, "Visualizer resume error: ${t.message}")
                                     synchronized(visualizerLock) {
@@ -1830,7 +1845,9 @@ class StationAudioService : Service() {
                         }
 
                         try {
-                            val rc = v.getFft(fft)
+                            val rc = synchronized(visualizerLock) {
+                                if (visualizer === v && running) v.getFft(fft) else Visualizer.ERROR
+                            }
                             if (rc == Visualizer.SUCCESS) {
                                 var peak = 0f
                                 for (b in 0 until 24) {
@@ -1855,7 +1872,7 @@ class StationAudioService : Service() {
                                     if (sm > peak) peak = sm
                                 }
 
-                                val isPlaying = activeMusicSnapshot().playing
+                                val isPlaying = isAnyMusicPlayingFast()
                                 sendUdpMusicState(isPlaying)
                                 if (peak > 0.025f) {
                                     silentTicks = 0
@@ -1878,7 +1895,9 @@ class StationAudioService : Service() {
                                     }
                                     if (silentTicks >= 45 && !audioLikelyActive && visEnabled) {
                                         try {
-                                            v.enabled = false
+                                            synchronized(visualizerLock) {
+                                                if (visualizer === v) v.enabled = false
+                                            }
                                             visEnabled = false
                                         } catch (_: Throwable) {}
                                         try { Thread.sleep(250) } catch (_: InterruptedException) {}

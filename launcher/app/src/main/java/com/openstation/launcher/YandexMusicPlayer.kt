@@ -84,7 +84,9 @@ class YandexMusicPlayer(private val context: Context) {
     private var mediaSession: MediaSession? = null
     private var focusRequest: AudioFocusRequest? = null
 
+    @Volatile
     private var isPlaying = false
+    fun isPlayingFast(): Boolean = isPlaying
     private var isPaused = false
     private var isBuffering = false
     private var assistantDucked = false

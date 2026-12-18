@@ -113,6 +113,7 @@ class MarketActivity : Activity() {
     }
 
     override fun onDestroy() {
+        mainHandler.removeCallbacksAndMessages(null)
         MarketInstallReceiver.activeCallback = null
         inspectExecutor.shutdownNow()
         super.onDestroy()
@@ -167,7 +168,6 @@ class MarketActivity : Activity() {
         rootFrame = FrameLayout(this)
 
         val bgHost = FrameLayout(this).apply {
-            setLayerType(View.LAYER_TYPE_HARDWARE, null)
             layoutParams = FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.MATCH_PARENT
@@ -962,7 +962,8 @@ class MarketActivity : Activity() {
             ) {
                 requestPermissions(arrayOf(Manifest.permission.READ_EXTERNAL_STORAGE), REQ_STORAGE_PERM)
             }.apply {
-                (this as? LinearLayout)?.addView(
+                val targetCol = (this as? LinearLayout) ?: ((this as? ViewGroup)?.getChildAt(0) as? LinearLayout)
+                targetCol?.addView(
                     MarketUiKit.createPill(this@MarketActivity, "Настройки разрешений Android", PillStyle.GLASS) {
                         openAppPermissionSettings()
                     }.apply {
@@ -1648,6 +1649,7 @@ class MarketActivity : Activity() {
     }
 
     private fun startCatalogInstall(app: MarketApp, rowAnchor: View?) {
+        if (activeTaskRunning) return
         val cancelFlag = AtomicBoolean(false)
         activeTaskCancel = cancelFlag
         activeTaskRunning = true
@@ -1831,9 +1833,10 @@ class MarketActivity : Activity() {
     }
 
     private fun startLocalApkInstall(apkFile: File, label: String, anchor: View?) {
+        if (activeTaskRunning) return
         val cancelFlag = AtomicBoolean(false)
         activeTaskCancel = cancelFlag
-        activeTaskRunning = false
+        activeTaskRunning = true
 
         val (uiRoot, tvTitle, tvStage, pb, tvStats, btnAction) = buildProgressModalViews(label, cancelFlag)
         btnAction.text = "Закрыть"

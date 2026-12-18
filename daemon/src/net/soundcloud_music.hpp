@@ -31,9 +31,11 @@ private:
 
     bool ensure_client_id(bool force_refresh = false);
     bool refresh_profile(std::string& err_out);
-    int api_get(const std::string& url_or_path, json::Value& out, bool send_oauth = true);
+    int api_get(const std::string& url_or_path, json::Value& out, bool send_oauth = true,
+                const std::string* override_oauth = nullptr);
     int api_method(const std::string& method, const std::string& url_or_path,
-                   const std::string& body, json::Value& out, bool send_oauth = true);
+                   const std::string& body, json::Value& out, bool send_oauth = true,
+                   const std::string* override_oauth = nullptr);
     bool resolve_track_stream(const std::string& track_id, json::Value& out);
     bool load_state();
     bool save_state() const;

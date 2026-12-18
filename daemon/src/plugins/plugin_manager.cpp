@@ -466,6 +466,34 @@ json::Value run_shell_capture(const std::string& cmd,
     for (const auto& kv : settings) settings_obj[kv.first] = kv.second;
     const std::string args_str = args.is_obj() ? args.dump(-1) : "{}";
     const std::string set_str = settings_obj.dump(-1);
+    // Prepare shell path, argv, and envp BEFORE fork() so child executes only async-signal-safe calls.
+    const std::string sh = shell_bin_path();
+    std::vector<std::string> env_storage;
+    auto is_override_key = [](const char* entry) -> bool {
+        return std::strncmp(entry, "OPENSTATION_PLUGIN_ID=", 22) == 0 ||
+               std::strncmp(entry, "OPENSTATION_PLUGIN_DIR=", 23) == 0 ||
+               std::strncmp(entry, "OPENSTATION_ARGS_JSON=", 22) == 0 ||
+               std::strncmp(entry, "OPENSTATION_SETTINGS_JSON=", 26) == 0;
+    };
+    if (environ) {
+        for (char** ep = environ; *ep; ++ep) {
+            if (!is_override_key(*ep)) env_storage.emplace_back(*ep);
+        }
+    }
+    env_storage.push_back("OPENSTATION_PLUGIN_ID=" + plugin_id);
+    env_storage.push_back("OPENSTATION_PLUGIN_DIR=" + plugin_dir);
+    env_storage.push_back("OPENSTATION_ARGS_JSON=" + args_str);
+    env_storage.push_back("OPENSTATION_SETTINGS_JSON=" + set_str);
+    std::vector<char*> envp;
+    envp.reserve(env_storage.size() + 1);
+    for (auto& s : env_storage) envp.push_back(const_cast<char*>(s.c_str()));
+    envp.push_back(nullptr);
+    char* const argv_exec[] = {
+        const_cast<char*>(sh.c_str()),
+        const_cast<char*>("-c"),
+        const_cast<char*>(cmd.c_str()),
+        nullptr
+    };
 
     pid_t pid = ::fork();
     if (pid < 0) {
@@ -484,15 +512,10 @@ json::Value run_shell_capture(const std::string& cmd,
         for (int fd = 3; fd < 1024; ++fd) {
             ::close(fd);
         }
-        ::setenv("OPENSTATION_PLUGIN_ID", plugin_id.c_str(), 1);
-        ::setenv("OPENSTATION_PLUGIN_DIR", plugin_dir.c_str(), 1);
-        ::setenv("OPENSTATION_ARGS_JSON", args_str.c_str(), 1);
-        ::setenv("OPENSTATION_SETTINGS_JSON", set_str.c_str(), 1);
         if (!plugin_dir.empty()) {
             (void)::chdir(plugin_dir.c_str());
         }
-        const std::string sh = shell_bin_path();
-        ::execl(sh.c_str(), sh.c_str(), "-c", cmd.c_str(), nullptr);
+        ::execve(sh.c_str(), argv_exec, envp.data());
         ::_exit(127);
     }
 
@@ -781,7 +804,10 @@ bool PluginManager::init(const std::string& base_dir, PluginCallbacks cb) {
             }
         }
     }
-    save_state_locked();
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        save_state_locked();
+    }
     return true;
 }
 
@@ -799,6 +825,11 @@ void PluginManager::stop() {
     for (auto& w : workers) {
         if (w.th.joinable()) w.th.join();
     }
+    // Wait for any detached plugin HTTP handlers to exit before tearing down native plugins.
+    std::unique_lock<std::mutex> ulk(http_handlers_mu_);
+    http_handlers_cv_.wait_for(ulk, std::chrono::seconds(5), [&] {
+        return http_handlers_in_flight_ <= 0;
+    });
 }
 
 void PluginManager::set_callbacks(PluginCallbacks cb) {
@@ -1177,12 +1208,12 @@ bool PluginManager::install_from_manifest(const json::Value& manifest_obj,
 }
 
 bool PluginManager::uninstall(const std::string& plugin_id, std::string& out_error) {
-    auto lifecycle = lifecycle_mutex(plugin_id);
-    std::unique_lock<std::recursive_mutex> package_lock(*lifecycle);
     if (!is_valid_plugin_id(plugin_id)) {
         out_error = "Invalid plugin id";
         return false;
     }
+    auto lifecycle = lifecycle_mutex(plugin_id);
+    std::unique_lock<std::recursive_mutex> package_lock(*lifecycle);
     std::function<void()> on_changed;
     {
         std::lock_guard<std::mutex> lk(mu_);
@@ -1707,6 +1738,12 @@ json::Value PluginManager::execute_tool(const std::string& tool_name,
             if (!lifecycle_id.empty()) break;
         }
     }
+    if (lifecycle_id.empty()) {
+        json::Value out = json::Value::make_obj();
+        out["ok"] = json::Value::make_bool(false);
+        out["error"] = json::Value::make_str("unknown plugin tool");
+        return out;
+    }
     auto lifecycle = lifecycle_mutex(lifecycle_id);
     std::unique_lock<std::recursive_mutex> package_lock(*lifecycle);
     using json::Value;
@@ -1922,34 +1959,51 @@ json::Value PluginManager::serialize_record_locked(const InstalledPluginRecord& 
         }
     }
     o["tools"] = std::move(tool_names);
-
-    if (rec.native) {
-        o["runtime"] = rec.native->get_runtime_json();
-    }
     return o;
 }
 
 json::Value PluginManager::get_plugin_json(const std::string& plugin_id) const {
-    std::lock_guard<std::mutex> lk(mu_);
-    for (const auto& rec : installed_) {
-        if (rec.id == plugin_id) return serialize_record_locked(rec);
+    json::Value out = json::Value::make_null();
+    std::shared_ptr<INativePlugin> native_ptr;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        for (const auto& rec : installed_) {
+            if (rec.id == plugin_id) {
+                out = serialize_record_locked(rec);
+                native_ptr = rec.native;
+                break;
+            }
+        }
     }
-    return json::Value::make_null();
+    if (native_ptr && out.is_obj()) {
+        out["runtime"] = native_ptr->get_runtime_json();
+    }
+    return out;
 }
 
 json::Value PluginManager::get_plugins_json() const {
     using json::Value;
-    std::lock_guard<std::mutex> lk(mu_);
-    Value arr = Value::make_arr();
+    std::vector<std::pair<Value, std::shared_ptr<INativePlugin>>> items;
     int enabled_cnt = 0;
-    for (const auto& rec : installed_) {
-        if (rec.enabled) ++enabled_cnt;
-        arr.push(serialize_record_locked(rec));
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        items.reserve(installed_.size());
+        for (const auto& rec : installed_) {
+            if (rec.enabled) ++enabled_cnt;
+            items.emplace_back(serialize_record_locked(rec), rec.native);
+        }
+    }
+    Value arr = Value::make_arr();
+    for (auto& item : items) {
+        if (item.second && item.first.is_obj()) {
+            item.first["runtime"] = item.second->get_runtime_json();
+        }
+        arr.push(std::move(item.first));
     }
     Value root = Value::make_obj();
     root["ok"] = Value::make_bool(true);
     root["schemaVersion"] = Value::make_int(2);
-    root["installedCount"] = Value::make_int(static_cast<int64_t>(installed_.size()));
+    root["installedCount"] = Value::make_int(static_cast<int64_t>(items.size()));
     root["enabledCount"] = Value::make_int(enabled_cnt);
     root["plugins"] = std::move(arr);
     return root;
@@ -2361,16 +2415,18 @@ bool PluginManager::handle_http(const HttpRequest& req, HttpResponse& out) {
         HttpResponse res;
     };
     // Each call runs on its own thread so a slow handler cannot stall the HTTP server; handlers
-    // that overran their budget are detached, so cap how many may still be running.
-    static std::atomic<int> handlers_in_flight{0};
-    if (handlers_in_flight.load() >= 4) {
-        out = HttpResponse::json("{\"ok\":false,\"error\":\"plugin handlers busy\"}", 503);
-        return true;
+    // that overran their budget are detached, so cap how many may still be running and track them for stop().
+    {
+        std::lock_guard<std::mutex> hlk(http_handlers_mu_);
+        if (stopping_.load() || http_handlers_in_flight_ >= 4) {
+            out = HttpResponse::json("{\"ok\":false,\"error\":\"plugin handlers busy\"}", 503);
+            return true;
+        }
+        ++http_handlers_in_flight_;
     }
     auto task = std::make_shared<Task>();
     PluginHost::HttpHandler handler = route.handler;
-    handlers_in_flight.fetch_add(1);
-    std::thread th([task, handler, req]() {
+    std::thread th([this, task, handler, req]() {
         HttpResponse r;
         try {
             r = handler(req);
@@ -2388,7 +2444,11 @@ bool PluginManager::handle_http(const HttpRequest& req, HttpResponse& out) {
             task->done = true;
             task->cv.notify_all();
         }
-        handlers_in_flight.fetch_sub(1);
+        {
+            std::lock_guard<std::mutex> hlk(http_handlers_mu_);
+            --http_handlers_in_flight_;
+            if (http_handlers_in_flight_ <= 0) http_handlers_cv_.notify_all();
+        }
     });
     bool ok = false;
     {

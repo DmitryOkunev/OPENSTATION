@@ -536,6 +536,7 @@ std::string LocalHomeAssistant::ensure_installer() {
                   "/openstation-ha-installer";
     request.timeout_ms = 180000;
     request.max_body_bytes = 64u * 1024 * 1024;
+    request.abort_req = &shutdown_;
     const auto response = http_perform(request);
     if (response.status_code != 200 || response.truncated || response.body.empty()) {
         LOGW("HomeAssistant", "Installer download failed (HTTP %d, %s)", response.status_code,

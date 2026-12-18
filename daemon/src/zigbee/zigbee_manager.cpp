@@ -248,9 +248,17 @@ bool ZigbeeManager::send_mux_spinel_wait(const std::vector<uint8_t>& spinel,
             return false;
         }
         size_t off = 0;
+        const auto tx_deadline = std::chrono::steady_clock::now() +
+                                 std::chrono::milliseconds(std::max(timeout_ms, 500));
         while (off < mux.size()) {
+            if (!running_.load() || std::chrono::steady_clock::now() >= tx_deadline) {
+                std::lock_guard<std::mutex> plk(pending_mu_);
+                pending_.tid = 0;
+                return false;
+            }
             ssize_t w = write(uart_fd_, mux.data() + off, mux.size() - off);
             if (w < 0) {
+                if (errno == EINTR) continue;
                 if (errno == EAGAIN || errno == EWOULDBLOCK) {
                     usleep(1000);
                     continue;
@@ -258,6 +266,10 @@ bool ZigbeeManager::send_mux_spinel_wait(const std::vector<uint8_t>& spinel,
                 std::lock_guard<std::mutex> plk(pending_mu_);
                 pending_.tid = 0;
                 return false;
+            }
+            if (w == 0) {
+                usleep(1000);
+                continue;
             }
             off += static_cast<size_t>(w);
         }
@@ -282,7 +294,11 @@ bool ZigbeeManager::send_raw_mac_frame(const std::vector<uint8_t>& psdu,
                                          int delay_before_ms,
                                          bool urgent,
                                          uint8_t max_csma_backoffs) {
-    if (!ready_.load() || uart_fd_ < 0 || psdu.empty()) return false;
+    if (!ready_.load() || psdu.empty()) return false;
+    {
+        std::lock_guard<std::mutex> wlk(uart_write_mu_);
+        if (uart_fd_ < 0) return false;
+    }
     {
         std::lock_guard<std::mutex> lk(tx_mu_);
         if (tx_queue_.size() > 64) tx_queue_.pop_front();
@@ -465,11 +481,20 @@ void ZigbeeManager::worker_loop() {
             uint8_t buf[1024];
             while (running_.load() && session_alive.load()) {
                 int pr = poll(&pfd, 1, 50);
+                if (pr > 0 && (pfd.revents & (POLLERR | POLLHUP | POLLNVAL))) {
+                    LOGW("Zigbee", "UART poll error/hangup (revents=0x%x)", pfd.revents);
+                    session_alive.store(false);
+                    break;
+                }
                 if (pr > 0 && (pfd.revents & POLLIN)) {
                     ssize_t n = read(fd, buf, sizeof(buf));
                     if (n > 0) {
                         handle_uart_bytes(buf, static_cast<size_t>(n));
-                    } else if (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK) {
+                    } else if (n == 0) {
+                        LOGW("Zigbee", "UART EOF");
+                        session_alive.store(false);
+                        break;
+                    } else if (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
                         LOGW("Zigbee", "UART read error: %s", strerror(errno));
                         session_alive.store(false);
                         break;
@@ -1891,6 +1916,8 @@ bool ZigbeeManager::reset_network() {
         devices_.clear();
         indirect_queue_.clear();
         pending_transport_key_.clear();
+        src_matched_exts_.clear();
+        src_matched_shorts_.clear();
         if (!read_urandom(nwk_key_.data(), nwk_key_.size())) {
             nwk_key_ = {0x4F,0x50,0x45,0x4E,0x53,0x54,0x41,0x54,0x49,0x4F,0x4E,0x5A,0x42,0x33,0x30,0x21};
         }
@@ -1898,6 +1925,11 @@ bool ZigbeeManager::reset_network() {
         aps_frame_counter_ = 100;
         permit_join_until_ms_ = 0;
         db_dirty_ = true;
+    }
+    if (ready_.load()) {
+        std::vector<uint8_t> reply;
+        send_mux_spinel_wait(zigbee::build_spinel_prop_set(alloc_tid(), kPropSrcMatchShort, {}), reply, 300);
+        send_mux_spinel_wait(zigbee::build_spinel_prop_set(alloc_tid(), kPropSrcMatchExt, {}), reply, 300);
     }
     save_network_db(true);
     emit_zigbee_event("network_reset");
@@ -2133,6 +2165,7 @@ bool ZigbeeManager::save_network_db(bool force) {
         body = v.dump(2) + "\n";
     }
 
+    std::lock_guard<std::mutex> flk(db_save_mu_);
     auto slash = db_path_.find_last_of('/');
     if (slash != std::string::npos) mkdir(db_path_.substr(0, slash).c_str(), 0755);
     std::string tmp = db_path_ + ".tmp";

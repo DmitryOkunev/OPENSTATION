@@ -4,6 +4,7 @@
 #include "assistant/wake_interrupt_policy.hpp"
 #include "assistant/wake_word_tokens.hpp"
 #include "assistant/wake_recovery_policy.hpp"
+#include "hw/alsa_card_discovery.hpp"
 #include "hw/voice_gain_policy.hpp"
 #include "sherpa_onnx/c-api.h"
 #include "utils/logger.hpp"
@@ -526,13 +527,19 @@ void WakeWordEngine::worker_loop() {
     };
 
     auto is_speaker_playback_running = []() -> bool {
-        static constexpr const char* kPaths[] = {
-            "/proc/asound/card0/pcm0p/sub0/status",
-            "/proc/asound/card0/pcm2p/sub0/status",
-            "/proc/asound/card0/pcm3p/sub0/status",
-        };
-        for (const char* p : kPaths) {
-            FILE* f = std::fopen(p, "r");
+        static int cached_card = -1;
+        static auto next_card_probe = std::chrono::steady_clock::time_point{};
+        const auto now = std::chrono::steady_clock::now();
+        if (cached_card < 0 || now >= next_card_probe) {
+            const int idx = hw::probe_live_asound().hw_card_index();
+            cached_card = (idx >= 0) ? idx : 0;
+            next_card_probe = now + std::chrono::seconds(10);
+        }
+        static constexpr int kDevs[] = {0, 2, 3};
+        for (int dev : kDevs) {
+            char path[64];
+            std::snprintf(path, sizeof(path), "/proc/asound/card%d/pcm%dp/sub0/status", cached_card, dev);
+            FILE* f = std::fopen(path, "r");
             if (!f) continue;
             char line[64] = {};
             const bool ok = (std::fgets(line, sizeof(line), f) != nullptr);

@@ -311,6 +311,7 @@ bool WyomingServer::send_raw(int fd, const void* buf, size_t len) {
     size_t sent = 0;
     while (sent < len) {
         ssize_t n = send(fd, p + sent, len - sent, MSG_NOSIGNAL);
+        if (n < 0 && errno == EINTR) continue;
         if (n <= 0) {
             // A partial event leaves the stream unframed; drop the connection so the reader exits.
             shutdown(fd, SHUT_RDWR);
@@ -412,6 +413,7 @@ void WyomingServer::handle_client(const std::shared_ptr<ClientConn>& conn) {
         size_t got = 0;
         while (got < n && running_.load()) {
             ssize_t r = recv(cfd, dst + got, n - got, 0);
+            if (r < 0 && errno == EINTR) continue;
             if (r <= 0) return false;
             got += static_cast<size_t>(r);
         }
@@ -423,6 +425,7 @@ void WyomingServer::handle_client(const std::shared_ptr<ClientConn>& conn) {
         char c = 0;
         while (running_.load() && out.size() < 16384) {
             ssize_t r = recv(cfd, &c, 1, 0);
+            if (r < 0 && errno == EINTR) continue;
             if (r <= 0) return false;
             if (c == '\n') return true;
             if (c != '\r') out.push_back(c);

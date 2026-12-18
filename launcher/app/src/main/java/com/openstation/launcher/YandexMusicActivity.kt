@@ -1740,7 +1740,7 @@ class YandexMusicActivity : Activity() {
             tvStatus.text = "Запрашиваем одноразовый QR-код..."
             tvStatus.setTextColor(Color.parseColor("#7DD3FC"))
             ivQr.setImageDrawable(null)
-            thread(name = "ym-qr-auth") {
+            thread(name = "ym-qr-auth", isDaemon = true) {
                 val api = player()?.api ?: YandexMusicApi(this@YandexMusicActivity)
                 val res = api.requestDeviceCode()
                 if (cancelled.get() || flowGen.get() != myGen) return@thread
@@ -1748,7 +1748,7 @@ class YandexMusicActivity : Activity() {
                 if (sess == null) {
                     val errMsg = res.exceptionOrNull()?.message ?: "нет связи с oauth.yandex.ru"
                     handler.post {
-                        if (cancelled.get() || flowGen.get() != myGen) return@post
+                        if (cancelled.get() || flowGen.get() != myGen || isFinishing || isDestroyed) return@post
                         tvCode.text = "Ошибка"
                         tvStatus.text = "Не удалось получить код: $errMsg"
                         tvStatus.setTextColor(Color.parseColor("#FCA5A5"))
@@ -1757,7 +1757,7 @@ class YandexMusicActivity : Activity() {
                 }
                 val bmp = QrGenerator.generateBitmap(sess.verificationUrl, dp(196))
                 handler.post {
-                    if (cancelled.get() || flowGen.get() != myGen) return@post
+                    if (cancelled.get() || flowGen.get() != myGen || isFinishing || isDestroyed) return@post
                     ivQr.setImageBitmap(bmp)
                     tvCode.text = formatUserCode(sess.userCode)
                     tvStatus.text = "Ожидаем подтверждения на телефоне (${sess.expiresInSec} с)..."
@@ -1765,9 +1765,11 @@ class YandexMusicActivity : Activity() {
                 }
 
                 var intervalSec = sess.intervalSec.coerceAtLeast(3)
+                var transientErrors = 0
+                var terminalHandled = false
                 val deadlineMs = SystemClock.elapsedRealtime() + sess.expiresInSec * 1000L
                 while (!cancelled.get() && flowGen.get() == myGen &&
-                    SystemClock.elapsedRealtime() < deadlineMs && !isFinishing) {
+                    SystemClock.elapsedRealtime() < deadlineMs && !isFinishing && !isDestroyed) {
                     try {
                         Thread.sleep(intervalSec * 1000L)
                     } catch (_: InterruptedException) {
@@ -1775,13 +1777,17 @@ class YandexMusicActivity : Activity() {
                     }
                     if (cancelled.get() || flowGen.get() != myGen) break
                     when (val r = api.pollDeviceToken(sess.deviceCode)) {
-                        is YandexMusicApi.DevicePollResult.Pending -> {}
+                        is YandexMusicApi.DevicePollResult.Pending -> {
+                            transientErrors = 0
+                        }
                         is YandexMusicApi.DevicePollResult.SlowDown -> {
+                            transientErrors = 0
                             intervalSec = (intervalSec + 2).coerceAtMost(20)
                         }
                         is YandexMusicApi.DevicePollResult.Expired -> {
+                            terminalHandled = true
                             handler.post {
-                                if (!cancelled.get() && flowGen.get() == myGen) {
+                                if (!cancelled.get() && flowGen.get() == myGen && !isFinishing && !isDestroyed) {
                                     tvStatus.text = "${r.message}. Нажмите «Новый код»."
                                     tvStatus.setTextColor(Color.parseColor("#FCD34D"))
                                 }
@@ -1789,8 +1795,15 @@ class YandexMusicActivity : Activity() {
                             break
                         }
                         is YandexMusicApi.DevicePollResult.Error -> {
+                            val fatal = r.message.contains("access_denied", ignoreCase = true) ||
+                                r.message.contains("отклон", ignoreCase = true) ||
+                                r.message.contains("invalid_client", ignoreCase = true)
+                            if (!fatal && ++transientErrors <= 5) {
+                                continue
+                            }
+                            terminalHandled = true
                             handler.post {
-                                if (!cancelled.get() && flowGen.get() == myGen) {
+                                if (!cancelled.get() && flowGen.get() == myGen && !isFinishing && !isDestroyed) {
                                     tvStatus.text = r.message
                                     tvStatus.setTextColor(Color.parseColor("#FCA5A5"))
                                 }
@@ -1798,10 +1811,16 @@ class YandexMusicActivity : Activity() {
                             break
                         }
                         is YandexMusicApi.DevicePollResult.Authorized -> {
+                            terminalHandled = true
                             val tok = r.accessToken
-                            player()?.setOAuthToken(tok, autoResumeMyWave = false)
+                            val p = player()
+                            if (p != null) {
+                                p.setOAuthToken(tok, autoResumeMyWave = false)
+                            } else {
+                                sendServiceCmd("oauth") { putExtra("token", tok) }
+                            }
                             handler.post {
-                                if (!cancelled.get() && flowGen.get() == myGen) {
+                                if (!cancelled.get() && flowGen.get() == myGen && !isFinishing && !isDestroyed) {
                                     Toast.makeText(
                                         this@YandexMusicActivity,
                                         "Вход в Яндекс Музыку выполнен!",
@@ -1812,6 +1831,14 @@ class YandexMusicActivity : Activity() {
                                 }
                             }
                             break
+                        }
+                    }
+                }
+                if (!terminalHandled && !cancelled.get() && flowGen.get() == myGen && !isFinishing && !isDestroyed) {
+                    handler.post {
+                        if (!cancelled.get() && flowGen.get() == myGen && !isFinishing && !isDestroyed) {
+                            tvStatus.text = "Срок действия кода истёк. Нажмите «Новый код»."
+                            tvStatus.setTextColor(Color.parseColor("#FCD34D"))
                         }
                     }
                 }
@@ -2021,6 +2048,7 @@ class YandexMusicActivity : Activity() {
                 passportDialog = null
                 try {
                     wv.stopLoading()
+                    (wv.parent as? ViewGroup)?.removeView(wv)
                     wv.destroy()
                 } catch (_: Throwable) {}
             }
@@ -2230,6 +2258,7 @@ class YandexMusicActivity : Activity() {
                 scLoginDialog = null
                 try {
                     wv.stopLoading()
+                    (wv.parent as? ViewGroup)?.removeView(wv)
                     wv.destroy()
                 } catch (_: Throwable) {}
             }

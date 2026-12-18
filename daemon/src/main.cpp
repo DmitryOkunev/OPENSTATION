@@ -93,7 +93,7 @@
 
 namespace {
 
-constexpr const char* kFirmwareVersion = "2.0.6";
+constexpr const char* kFirmwareVersion = "2.0.7";
 constexpr const char* kPostOtaWizardPath = "/data/local/openstation/post_ota_wizard.ver";
 constexpr const char* kLastBootedFwPath = "/data/local/openstation/.last_booted_fw_ver";
 constexpr const char* kVolumeTargetPath = "/data/local/openstation/volume_target";
@@ -311,6 +311,28 @@ int main(int argc, char** argv) {
     // under SIG_IGN waitpid() fails with ECHILD and every child status check below would
     // report a successful command as failed. The daemon reaps all of its children itself.
     signal(SIGCHLD, SIG_DFL);
+
+    // Cold boots via /odm/bin/os-boot -> rc_block.sh do not inherit Android's init.environ.rc
+    // variables. Without ANDROID_DATA=/data (and ANDROID_ROOT/BOOTCLASSPATH), every child
+    // /system/bin/app_process (FocusHelper, pm, am, settings, ime, appops) aborts in ICU
+    // with SIGABRT and spams tombstones. Populate defaults when missing (overwrite=0).
+    setenv("ANDROID_DATA", "/data", 0);
+    setenv("ANDROID_ROOT", "/system", 0);
+    setenv("ANDROID_ASSETS", "/system/app", 0);
+    setenv("ANDROID_STORAGE", "/storage", 0);
+    setenv("EXTERNAL_STORAGE", "/sdcard", 0);
+    setenv("DOWNLOAD_CACHE", "/data/cache", 0);
+    setenv("BOOTCLASSPATH",
+           "/system/framework/core-oj.jar:/system/framework/core-libart.jar:"
+           "/system/framework/conscrypt.jar:/system/framework/okhttp.jar:"
+           "/system/framework/bouncycastle.jar:/system/framework/apache-xml.jar:"
+           "/system/framework/ext.jar:/system/framework/framework.jar:"
+           "/system/framework/telephony-common.jar:/system/framework/voip-common.jar:"
+           "/system/framework/ims-common.jar:/system/framework/android.hidl.base-V1.0-java.jar:"
+           "/system/framework/android.hidl.manager-V1.0-java.jar:"
+           "/system/framework/framework-oahl-backward-compatibility.jar:"
+           "/system/framework/android.test.base.jar",
+           0);
 
     for (int i = 1; i < argc; ++i) {
         if (strcmp(argv[i], "--version") == 0 || strcmp(argv[i], "-v") == 0) {
@@ -656,7 +678,18 @@ int main(int argc, char** argv) {
         const bool ok = (fscanf(f, "%ld", &pid) == 1);
         fclose(f);
         if (!ok || pid <= 0) return false;
-        return ::kill(static_cast<pid_t>(pid), 0) == 0;
+        if (::kill(static_cast<pid_t>(pid), 0) != 0) return false;
+        char cpath[64];
+        snprintf(cpath, sizeof(cpath), "/proc/%ld/cmdline", pid);
+        FILE* cf = fopen(cpath, "rb");
+        if (!cf) return false;
+        char cbuf[256] {};
+        const size_t n = fread(cbuf, 1, sizeof(cbuf) - 1, cf);
+        fclose(cf);
+        for (size_t i = 0; i < n; ++i) {
+            if (cbuf[i] == '\0') cbuf[i] = ' ';
+        }
+        return std::strstr(cbuf, "FocusHelper") != nullptr;
     };
     auto install_focus_dex = [&]() {
         struct stat st {};
@@ -673,13 +706,28 @@ int main(int argc, char** argv) {
             }
         }
     };
+    int64_t next_focus_launch_ms = 0;
+    int focus_launch_failures = 0;
     auto ensure_focus_helper = [&]() {
-        if (focus_helper_alive()) return;
+        char bc_buf[PROP_VALUE_MAX] {};
+        if (__system_property_get("sys.boot_completed", bc_buf) <= 0 || bc_buf[0] != '1') return;
+        if (focus_helper_alive()) {
+            focus_launch_failures = 0;
+            return;
+        }
+        const int64_t now_ms = steady_ms_main();
+        if (now_ms < next_focus_launch_ms) return;
         install_focus_dex();
         if (access(kFocusDex, R_OK) != 0) return;
+        const int backoff_sec = (focus_launch_failures == 0) ? 15
+                              : (focus_launch_failures == 1) ? 60
+                                                             : 300;
+        next_focus_launch_ms = now_ms + static_cast<int64_t>(backoff_sec) * 1000;
+        ++focus_launch_failures;
         char cmd[512];
         snprintf(cmd, sizeof(cmd),
-                 "env -u LD_LIBRARY_PATH CLASSPATH=%s nohup /system/bin/app_process "
+                 "env -u LD_LIBRARY_PATH ANDROID_DATA=/data ANDROID_ROOT=/system "
+                 "CLASSPATH=%s nohup /system/bin/app_process "
                  "/system/bin FocusHelper %s </dev/null >/data/local/openstation/focus.log 2>&1 &",
                  kFocusDex, kFocusFlag);
         int rc = std::system(cmd);
@@ -1270,7 +1318,7 @@ int main(int argc, char** argv) {
                 std::lock_guard<std::mutex> lk(cfg_mu);
                 route_now = cfg.audio.effective_route();
             }
-            if (route_now != "hdmi") {
+            if (route_now != "hdmi" || hdmi_policy_state.load() == 1) {
                 push_hdmi_route_to_launcher(route_now, cur_pct, false);
             }
         }
@@ -2249,10 +2297,12 @@ int main(int argc, char** argv) {
                 time_sync_source = "sntp";
                 time_sync_epoch = openstation::last_sntp_sync_epoch();
             } else {
-                // HTTP Date fallback for networks blocking UDP/123 NTP
+                // HTTP Date fallback for networks blocking UDP/123 NTP.
+                // Try plaintext HTTP first so an unsynced clock never triggers TLS BADCERT_FUTURE.
                 static const char* kHttpDateUrls[] = {
-                    "https://www.google.com/generate_204",
+                    "http://ya.ru/generate_204",
                     "http://clients3.google.com/generate_204",
+                    "http://captive.apple.com/hotspot-detect.html",
                     "https://ya.ru/generate_204",
                 };
                 for (const char* u : kHttpDateUrls) {
@@ -2260,8 +2310,9 @@ int main(int argc, char** argv) {
                     HttpClientRequest req;
                     req.method = "HEAD";
                     req.url = u;
-                    req.timeout_ms = 3500;
+                    req.timeout_ms = 3000;
                     req.max_redirects = 0;
+                    req.verify_tls = false; // Clock may be unsynced during time bootstrap
                     req.abort_req = &g_stop;
                     HttpClientResponse resp = http_perform(req);
                     auto it = resp.headers.find("date");
@@ -2347,16 +2398,21 @@ int main(int argc, char** argv) {
         using Clock = std::chrono::steady_clock;
         auto next_check = Clock::now();
         auto next_clock_sync = Clock::now();
+        auto next_setting_poll = Clock::now();
         bool previously_auto = false;
+        bool automatic = false;
         int retry_seconds = 30;
         while (!g_stop.load()) {
             if (Clock::now() >= next_clock_sync) {
                 const bool synced_now = sync_wall_clock_now(true);
                 next_clock_sync = Clock::now() + (synced_now ? std::chrono::hours(3) : std::chrono::minutes(2));
             }
-            ShellResult setting = run_argv_with_timeout(
-                {"/system/bin/settings", "get", "global", "auto_time_zone"}, 4, 64);
-            const bool automatic = setting.exit_code == 0 && trim_ws_copy(setting.output) == "1";
+            if (Clock::now() >= next_setting_poll) {
+                ShellResult setting = run_argv_with_timeout(
+                    {"/system/bin/settings", "get", "global", "auto_time_zone"}, 4, 64);
+                automatic = setting.exit_code == 0 && trim_ws_copy(setting.output) == "1";
+                next_setting_poll = Clock::now() + std::chrono::minutes(10);
+            }
             if (automatic && !previously_auto) {
                 next_check = Clock::now();
                 retry_seconds = 30;
@@ -2369,7 +2425,7 @@ int main(int argc, char** argv) {
                 const std::string zone = detect_timezone_by_ip(&g_stop);
                 if (!g_stop.load() && timezone_available(zone)) {
                     // Respect a manual change made while the network request was in flight.
-                    setting = run_argv_with_timeout(
+                    ShellResult setting = run_argv_with_timeout(
                         {"/system/bin/settings", "get", "global", "auto_time_zone"}, 4, 64);
                     if (setting.exit_code == 0 && trim_ws_copy(setting.output) == "1") {
                         char current[PROP_VALUE_MAX]{};
@@ -2821,7 +2877,7 @@ int main(int argc, char** argv) {
         audio.clear_playback_queue();
         leds.set_music_playing(false);
         uinput.send_android_action("pause");
-        std::thread([&spotify_music] { spotify_music.pause_if_playing(); }).detach();
+        spotify_music.pause_if_playing_async();
     };
 
     auto current_radio_station_id = [&]() -> std::string {
@@ -3757,12 +3813,19 @@ int main(int argc, char** argv) {
             int count = args.get("count") ? args.get("count")->as_int(5) : 5;
             leds.trigger_task_icon("search", 70, 210, 255, 5000);
             SearchOptions options;
+            std::string active_mode;
             {
                 std::lock_guard<std::mutex> lk(cfg_mu);
+                active_mode = cfg.assistant.mode;
                 options.openai_key = cfg.assistant.openai_api_key;
                 options.gemini_key = cfg.assistant.gemini_api_key;
             }
-            if (options.openai_key.empty()) {
+            if (active_mode == "openai") {
+                options.provider = !options.openai_key.empty() ? "openai" : "google";
+            } else {
+                options.provider = !options.gemini_key.empty() ? "google" : "openai";
+            }
+            if (options.provider == "google") {
                 const auto status = assistant.get_status_json();
                 if (status.get("proxyActive") && status.get("proxyActive")->as_bool()) {
                     const auto host = status.get("proxyHost") ? status.get("proxyHost")->as_str() : "";
@@ -5999,8 +6062,7 @@ fi
             diag["loadedDtId"] = Value::make_str(cached_loaded_dt_id);
             diag["hwRevision"] = Value::make_str(cached_hw_rev);
             diag["backupDtId"] = Value::make_str(cached_backup_dt_id);
-            diag["i2cAudio"] = Value::make_str(
-                !cached_i2c_audio.empty() ? cached_i2c_audio : openstation::hw::scan_sysfs_i2c_audio_codecs());
+            diag["i2cAudio"] = Value::make_str(cached_i2c_audio);
             std::string csum = eng_json.get("cardsSummary") ? eng_json.get("cardsSummary")->as_str() : "";
             if (csum.empty() && mixer_json.get("cardsSummary")) csum = mixer_json.get("cardsSummary")->as_str();
             if (csum.empty() || !mixer.is_open()) {
@@ -6532,7 +6594,7 @@ fi
             }
             if (req.method == "POST" && req.path == "/api/config") {
                 json::Value v;
-                if (!json::Parser::parse(req.body, v)) {
+                if (!json::Parser::parse(req.body, v) || !v.is_obj()) {
                     return HttpResponse::json("{\"error\":\"invalid json\"}", 400);
                 }
                 std::lock_guard<std::mutex> apply_lk(config_apply_mu);
@@ -6938,6 +7000,9 @@ fi
                         }
                         save_cfg(c);
                         push_style_sync_to_launcher(c);
+                    } else {
+                        // Avoid a redundant second detect_location_by_ip() inside tool_get_weather
+                        fb_city = "Moscow";
                     }
                 }
                 json::Value wres = tool_get_weather(city, days, fb_lat, fb_lon, fb_city, &g_stop);
@@ -8061,7 +8126,7 @@ fi
                 if (act == "standby" || act == "wake") {
                     std::lock_guard<std::mutex> lk(power_mu);
                     power_tracker.note_cec_power_tx(steady_ms_now());
-                    if (act == "wake") power_tracker.set_explicit_awake(true, steady_ms_now());
+                    power_tracker.set_explicit_awake(act == "wake", steady_ms_now());
                 }
                 if (act == "wake") {
                     leds.set_sleep_mode(false);
@@ -8956,7 +9021,9 @@ fi
         night_tick();
         alarm_tick();
         static std::atomic<bool> plugin_sched_busy{false};
-        if (!plugin_sched_busy.exchange(true)) {
+        static auto last_plugin_tick_tp = std::chrono::steady_clock::now() - std::chrono::seconds(2);
+        if ((now - last_plugin_tick_tp) >= std::chrono::seconds(1) && !plugin_sched_busy.exchange(true)) {
+            last_plugin_tick_tp = now;
             if (plugin_sched_thread.joinable()) plugin_sched_thread.join();
             plugin_sched_thread = std::thread([&]() {
                 plugins.tick_schedules(&g_stop);

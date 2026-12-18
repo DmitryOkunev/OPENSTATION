@@ -213,10 +213,9 @@ class SpatialScreensaverOverlay(
         }
         root.addView(solidBackdrop)
 
-        // Layer 1: Dual Ken Burns Photo Crossfade Views (hardware textured layers for zero CPU pan/zoom)
+        // Layer 1: Dual Ken Burns Photo Crossfade Views (avoid permanent 4K GPU FBOs when hidden)
         ivPhotoA = ImageView(context).apply {
             scaleType = ImageView.ScaleType.CENTER_CROP
-            setLayerType(View.LAYER_TYPE_HARDWARE, null)
             alpha = 0f
             visibility = View.GONE
             layoutParams = FrameLayout.LayoutParams(
@@ -226,7 +225,6 @@ class SpatialScreensaverOverlay(
         }
         ivPhotoB = ImageView(context).apply {
             scaleType = ImageView.ScaleType.CENTER_CROP
-            setLayerType(View.LAYER_TYPE_HARDWARE, null)
             alpha = 0f
             visibility = View.GONE
             layoutParams = FrameLayout.LayoutParams(
@@ -784,7 +782,19 @@ class SpatialScreensaverOverlay(
         videoBackground.setRunning(false)
         atmosphereView.setRunning(false)
 
+        val releaseScenicMemory = {
+            ivPhotoA.animate().cancel()
+            ivPhotoB.animate().cancel()
+            ivPhotoA.setImageDrawable(null)
+            ivPhotoB.setImageDrawable(null)
+            ivPhotoA.visibility = View.GONE
+            ivPhotoB.visibility = View.GONE
+            loadedBitmaps.clear()
+            lastLoadedResId = 0
+        }
+
         if (immediate) {
+            releaseScenicMemory()
             rootOverlay.visibility = View.GONE
             rootOverlay.alpha = 0f
             rootOverlay.scaleX = 1f
@@ -800,6 +810,7 @@ class SpatialScreensaverOverlay(
             .setInterpolator(MotionPrefs.easeOutCurve)
             .withEndAction {
                 if (!isOpen) {
+                    releaseScenicMemory()
                     rootOverlay.visibility = View.GONE
                     rootOverlay.scaleX = 1f
                     rootOverlay.scaleY = 1f
@@ -896,18 +907,16 @@ class SpatialScreensaverOverlay(
 
     private fun obtainScenicBitmap(resId: Int): Bitmap? {
         loadedBitmaps[resId]?.takeIf { !it.isRecycled }?.let { return it }
-        // Evict distant bitmaps if more than 1 cached to keep memory ultra-light (~4MB max)
+        // Evict distant bitmaps without calling recycle() (an ImageView crossfade may still draw it).
         if (loadedBitmaps.size >= 2) {
             val toDrop = loadedBitmaps.keys.filter { it != resId && it != lastLoadedResId }
-            toDrop.forEach { key ->
-                loadedBitmaps.remove(key)?.let { bmp -> if (!bmp.isRecycled) bmp.recycle() }
-            }
+            toDrop.forEach { key -> loadedBitmaps.remove(key) }
         }
         val decoded = try {
             val dm = context.resources.displayMetrics
-            val targetW = dm.widthPixels.coerceIn(1920, 3840)
-            val targetH = ((targetW * 9L) / 16L).toInt().coerceIn(1080, 2160)
-            LiquidGlassKit.decodeSampledResource(context, resId, targetW, targetH)
+            val targetW = dm.widthPixels.coerceIn(1280, 1920)
+            val targetH = ((targetW * 9L) / 16L).toInt().coerceIn(720, 1080)
+            LiquidGlassKit.decodeSampledResource(context, resId, targetW, targetH, Bitmap.Config.RGB_565)
         } catch (_: Throwable) { null }
         if (decoded != null) {
             loadedBitmaps[resId] = decoded
@@ -1150,7 +1159,7 @@ class SpatialScreensaverOverlay(
 
     fun onHostResume() {
         if (isOpen) {
-            if (currentScene.id == ScreensaverScenes.SCENE_MIST_FOREST) {
+            if (currentScene.id == ScreensaverScenes.SCENE_PLANET_EARTH) {
                 videoBackground.setRunning(true)
             }
             atmosphereView.setRunning(true)

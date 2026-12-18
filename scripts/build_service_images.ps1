@@ -349,6 +349,12 @@ try {
     # - На старте убирает Setup/FallbackHome, держит ADB USB ConfigFS (0x4e40) + TCP 5555, задаёт права/IME/Launcher и стартует openstationd
     $rcBlock = @'
 # --- OPENSTATION DAEMON START ---
+export ANDROID_DATA=${ANDROID_DATA:-/data}
+export ANDROID_ROOT=${ANDROID_ROOT:-/system}
+export ANDROID_ASSETS=${ANDROID_ASSETS:-/system/app}
+export ANDROID_STORAGE=${ANDROID_STORAGE:-/storage}
+export EXTERNAL_STORAGE=${EXTERNAL_STORAGE:-/sdcard}
+export DOWNLOAD_CACHE=${DOWNLOAD_CACHE:-/data/cache}
 (
   ver_gt() {
     a="$1"

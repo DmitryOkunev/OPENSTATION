@@ -145,8 +145,9 @@ private:
     std::atomic<uint32_t> ping_count_{0};
     std::atomic<int64_t> last_ping_ms_{0}; // steady clock ms of the last received ping
 
-    std::mutex send_mu_;
     std::mutex state_mu_;
+    std::mutex recv_mu_;
+    std::mutex send_mu_;
     std::mutex sock_fd_mu_;
 
     mbedtls_ssl_context ssl_{};

@@ -13,6 +13,8 @@
   let seekDrag = false;
   let pollTimer = null;
   let visible = document.visibilityState !== "hidden";
+  let refreshPending = false;
+  let browseSeq = 0;
 
   async function api(path, body) {
     const opts = body === undefined ? {} : {
@@ -149,13 +151,16 @@
   }
 
   async function openPlaylist(id, title) {
+    const seq = ++browseSeq;
     showNotice("");
     try {
       byId("scPlBackRow").hidden = false;
       byId("scPlTitle").textContent = title || "Плейлист";
       const r = await api("/api/music/soundcloud/browse", { section: "playlist", id });
+      if (seq !== browseSeq) return;
       renderItems(r.items);
     } catch (e) {
+      if (seq !== browseSeq) return;
       showNotice(e.message);
     }
   }
@@ -185,6 +190,7 @@
   }
 
   async function loadSection(sec) {
+    const seq = ++browseSeq;
     section = sec;
     playlistReturnItems = null;
     byId("scPlBackRow").hidden = true;
@@ -209,8 +215,10 @@
     }
     try {
       const r = await api("/api/music/soundcloud/browse", { section: sec });
+      if (seq !== browseSeq) return;
       renderItems(r.items);
     } catch (e) {
+      if (seq !== browseSeq) return;
       showNotice(e.message);
       renderItems([]);
     }
@@ -219,6 +227,7 @@
   async function runSearch() {
     const q = byId("scQuery").value.trim();
     if (!q) return;
+    const seq = ++browseSeq;
     showNotice("");
     section = "search";
     document.querySelectorAll("#scSections [data-sec]").forEach((b) => {
@@ -228,13 +237,17 @@
     });
     try {
       const r = await api("/api/music/soundcloud/browse", { section: "search", query: q });
+      if (seq !== browseSeq) return;
       renderItems(r.items);
     } catch (e) {
+      if (seq !== browseSeq) return;
       showNotice(e.message);
     }
   }
 
   async function refreshStatus() {
+    if (refreshPending) return;
+    refreshPending = true;
     try {
       const [sc, sys] = await Promise.all([
         api("/api/music/soundcloud/status"),
@@ -242,7 +255,9 @@
       ]);
       renderAccount(sc);
       renderPlayback(sys.music || {});
-    } catch (_) {}
+    } catch (_) {} finally {
+      refreshPending = false;
+    }
   }
 
   byId("scSections").addEventListener("click", (e) => {
@@ -332,11 +347,23 @@
   });
   const seek = byId("scSeek");
   seek.addEventListener("pointerdown", () => { seekDrag = true; });
+  seek.addEventListener("pointerup", () => { seekDrag = false; });
+  seek.addEventListener("pointercancel", () => { seekDrag = false; });
+  seek.addEventListener("input", () => {
+    const ms = parseInt(seek.value, 10) || 0;
+    const posEl = byId("scPosition");
+    if (posEl && typeof fmtMs === "function") posEl.textContent = fmtMs(ms);
+  });
   seek.addEventListener("change", async () => {
     seekDrag = false;
     try {
       await api("/api/music/soundcloud/command", { action: "seek", positionMs: parseInt(seek.value, 10) || 0 });
     } catch (_) {}
+  });
+
+  document.addEventListener("visibilitychange", () => {
+    visible = document.visibilityState !== "hidden";
+    if (visible) refreshStatus();
   });
 
   window.scVisible = (active) => {

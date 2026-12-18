@@ -689,7 +689,8 @@
   ];
 
   function personaColor(p) {
-    return (p && p.ringColor) ? p.ringColor : "#00d4ff";
+    const raw = (p && typeof p.ringColor === "string") ? p.ringColor.trim() : "";
+    return /^#[0-9a-f]{6}$/i.test(raw) ? raw : "#00d4ff";
   }
 
   function setPersonaVoiceContext(status) {
@@ -803,6 +804,15 @@
     q(".js-pb-temp").addEventListener("input", (e) => {
       q(".js-pb-temp-out").textContent = Number(e.target.value).toFixed(2);
     });
+    ["pb-exp", "pb-humor", "pb-talk"].forEach((cls) => {
+      const inp = q(`.js-${cls}`);
+      const out = q(`.js-${cls}-out`);
+      if (inp && out) {
+        inp.addEventListener("input", (e) => {
+          out.textContent = String(Number(e.target.value) || 0);
+        });
+      }
+    });
     q(".js-pb-close").addEventListener("click", () => modal.remove());
     const collect = () => ({
       id: base.id,
@@ -853,8 +863,9 @@
   }
 
   function sliderRow(cls, label, value) {
-    return `<div class="form-row"><label>${label} <output class="js-${cls}-out">${value}</output></label>
-      <input type="range" class="js-${cls}" min="0" max="100" step="5" value="${value}" /></div>`;
+    const num = Number.isFinite(Number(value)) ? Math.max(0, Math.min(100, Number(value))) : 50;
+    return `<div class="form-row"><label>${esc(label)} <output class="js-${cls}-out">${num}</output></label>
+      <input type="range" class="js-${cls}" min="0" max="100" step="5" value="${num}" /></div>`;
   }
 
   function buildPersonaCard(pl) {
@@ -1330,7 +1341,7 @@
       render();
       updateAlertsBanner(Array.isArray(dataState.plugins) ? dataState.plugins : []);
     } catch (err) {
-      toast("Ошибка загрузки плагинов: " + err.message, true);
+      if (!background) toast("Ошибка загрузки плагинов: " + err.message, true);
     }
   }
 
@@ -1643,6 +1654,10 @@
   // while the user edits a field on this tab or has the persona editor open.
   function userIsEditing() {
     if (dspBusy || dspPushTimer || activeTouchRollback || document.querySelector(".pl-persona-modal")) return true;
+    const detailModal = $("pluginDetailModal");
+    if (detailModal && detailModal.style.display === "flex") return true;
+    const importModal = $("pluginImportModal");
+    if (importModal && importModal.style.display === "flex") return true;
     const a = document.activeElement;
     return Boolean(a && tabEl.contains(a) && /^(INPUT|TEXTAREA|SELECT)$/.test(a.tagName));
   }

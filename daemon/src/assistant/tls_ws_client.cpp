@@ -424,7 +424,11 @@ void TlsWsClient::request_abort() {
 void TlsWsClient::close() {
     connected_.store(false);
     request_abort();
+    // Acquire in fixed order (state_mu_ -> recv_mu_ -> send_mu_) so cleanup_tls()
+    // never frees ssl_/ctr_drbg_ while recv_frame() or send_ws_frame() is active.
     std::lock_guard<std::mutex> lk(state_mu_);
+    std::lock_guard<std::mutex> rlk(recv_mu_);
+    std::lock_guard<std::mutex> slk(send_mu_);
     cleanup_tls();
 }
 
@@ -808,7 +812,7 @@ int TlsWsClient::tls_read_some(uint8_t* dst, size_t cap, int timeout_ms, int& ou
 bool TlsWsClient::send_ws_frame(uint8_t opcode, const uint8_t* data, size_t len) {
     if (!connected_.load()) return false;
     std::lock_guard<std::mutex> lk(send_mu_);
-    if (!connected_.load() || abort_req_.load()) return false;
+    if (!connected_.load() || !tls_inited_ || abort_req_.load()) return false;
 
     uint8_t mask[4];
     mbedtls_ctr_drbg_random(&ctr_drbg_, mask, sizeof(mask));
@@ -964,7 +968,8 @@ bool TlsWsClient::try_pop_ws_frame(bool& complete_msg, WsFrame& out, bool& proto
 }
 
 WsRecvStatus TlsWsClient::recv_frame(WsFrame& out, int timeout_ms, std::string& err_out) {
-    if (!connected_.load()) {
+    std::lock_guard<std::mutex> rlk(recv_mu_);
+    if (!connected_.load() || !tls_inited_) {
         err_out = "not connected";
         return WsRecvStatus::Closed;
     }

@@ -147,8 +147,12 @@ function packet(){
 async function audio(){
   if(!selected().length)throw Error("Сначала подключите и выберите комнату");
   if(!context){
-    context=new AudioContext({sampleRate:48000});
-    if(context.sampleRate!==48000)throw Error("Браузер не поддерживает звук 48 кГц");
+    const ctx=new AudioContext({sampleRate:48000});
+    if(ctx.sampleRate!==48000){
+      ctx.close().catch(()=>{});
+      throw Error("Браузер не поддерживает звук 48 кГц");
+    }
+    context=ctx;
   }
   await context.resume();
 }

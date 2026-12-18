@@ -7,6 +7,7 @@
 #include <chrono>
 #include <mutex>
 #include <string>
+#include <thread>
 
 namespace openstation {
 
@@ -15,8 +16,10 @@ struct SpotifyTrackRequest;
 class SpotifyMusic {
 public:
     explicit SpotifyMusic(const std::atomic<bool>& shutdown);
+    ~SpotifyMusic();
     HttpResponse handle(const HttpRequest& request);
     void pause_if_playing();
+    void pause_if_playing_async();
     std::string legacy_provider();
     json::Value music_status(const std::atomic<bool>* abort);
     json::Value music_command(const std::string& action, const json::Value& args, const std::atomic<bool>* abort);
@@ -60,6 +63,8 @@ private:
     std::string saved_track_;
     std::string checked_track_;
     int playback_status_ = 204;
+    std::mutex pause_mu_;
+    std::thread pause_thread_;
 };
 
 } // namespace openstation

@@ -402,7 +402,14 @@ json::Value LivePersonasPlugin::on_action(const std::string& action_id, const js
     if (action_id == "select") {
         std::string query = args.get("persona") ? args.get("persona")->as_str() : "";
         if (query.empty() && args.get("id")) query = args.get("id")->as_str();
-        if (query.empty()) query = setting_str(settings, "activePersona", active_id_);
+        if (query.empty()) {
+            std::string cur_active;
+            {
+                std::lock_guard<std::mutex> lk(mu_);
+                cur_active = active_id_;
+            }
+            query = setting_str(settings, "activePersona", cur_active);
+        }
         const bool visuals = args.get("applyVisuals") ? args.get("applyVisuals")->as_bool(true) : true;
         const bool do_greet = args.get("greet") ? args.get("greet")->as_bool(true) : false;
         return select_persona(query, visuals, do_greet, settings);
@@ -524,8 +531,13 @@ json::Value LivePersonasPlugin::on_action(const std::string& action_id, const js
             out["error"] = Value::make_str("custom persona not found");
             return out;
         }
+        std::string cur_active;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            cur_active = active_id_;
+        }
         persist_custom();
-        settings["activePersona"] = Value::make_str(active_id_);
+        settings["activePersona"] = Value::make_str(cur_active);
         return apply_active(settings, false, false);
     }
     if (action_id == "set_face") {

@@ -273,6 +273,10 @@ class VoiceSearchActivity : Activity() {
                 pollFuture?.cancel(false)
                 showErrorState(snap.error.ifBlank { "Распознавание речи недоступно" })
             }
+            "cancelled", "idle" -> {
+                pollFuture?.cancel(false)
+                showErrorState("Голосовой ввод отменён")
+            }
         }
     }
 
@@ -281,19 +285,21 @@ class VoiceSearchActivity : Activity() {
         if (sid.isBlank() || finishedResult || !finishingEarly.compareAndSet(false, true)) return
         tvStatus.text = "Завершаю..."
         btnDone.isEnabled = false
-        io.execute {
-            val res = DictationHttpClient.stop(sid)
-            if (sessionId != sid) return@execute
-            handler.post {
-                if (finishedResult) return@post
-                val clean = SpeechSearchPolicy.normalizeRecognizedQuery(res.text)
-                if (res.ok && clean.isNotEmpty()) {
-                    returnSuccess(clean)
-                } else {
-                    showErrorState("Речь не распознана")
+        try {
+            io.execute {
+                val res = DictationHttpClient.stop(sid)
+                if (sessionId != sid) return@execute
+                handler.post {
+                    if (finishedResult || isFinishing || isDestroyed) return@post
+                    val clean = SpeechSearchPolicy.normalizeRecognizedQuery(res.text)
+                    if (res.ok && clean.isNotEmpty()) {
+                        returnSuccess(clean)
+                    } else {
+                        showErrorState("Речь не распознана")
+                    }
                 }
             }
-        }
+        } catch (_: Throwable) {}
     }
 
     private fun showErrorState(msg: String) {

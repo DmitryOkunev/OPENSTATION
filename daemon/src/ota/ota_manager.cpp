@@ -23,6 +23,9 @@
 #include <sys/statvfs.h>
 #include <sys/types.h>
 #include <sys/wait.h>
+#ifdef __ANDROID__
+#include <sys/system_properties.h>
+#endif
 #include <unistd.h>
 
 namespace openstation {
@@ -429,6 +432,8 @@ bool run_shell_capture(const std::string& cmd, int timeout_sec, int& exit_code, 
                     output.append(buf, std::min<size_t>(static_cast<size_t>(n), 8192 - output.size()));
                 }
             } else if (n == 0) {
+                break;
+            } else if (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
                 break;
             }
         } else if (pr < 0 && errno != EINTR) {
@@ -947,11 +952,17 @@ void OtaManager::start(const std::string& current_version,
         bool boot_done = false;
         for (int i = 0; i < 240 && !stop_req_.load(); ++i) {
             bool apply_gone = (access(kOtaApplyScriptPath, F_OK) != 0);
+            char bc_buf[92] {};
+#ifdef __ANDROID__
+            __system_property_get("sys.boot_completed", bc_buf);
+            boot_done = apply_gone && (strcmp(bc_buf, "1") == 0);
+#else
             int bc_rc = -1;
             std::string bc_out;
             boot_done = apply_gone &&
                         run_shell_capture("getprop sys.boot_completed", 3, bc_rc, bc_out) &&
                         bc_rc == 0 && trim_ota_ws(bc_out) == "1";
+#endif
             if (boot_done && i >= 10) break;
             std::this_thread::sleep_for(std::chrono::milliseconds(500));
         }
@@ -1969,6 +1980,12 @@ void OtaManager::run_install_sync(bool force) {
     std::string script;
     script += "#!/system/bin/sh\n";
     script += "exec >/data/local/openstation/ota.log 2>&1\n";
+    script += "export ANDROID_DATA=${ANDROID_DATA:-/data}\n";
+    script += "export ANDROID_ROOT=${ANDROID_ROOT:-/system}\n";
+    script += "export ANDROID_ASSETS=${ANDROID_ASSETS:-/system/app}\n";
+    script += "export ANDROID_STORAGE=${ANDROID_STORAGE:-/storage}\n";
+    script += "export EXTERNAL_STORAGE=${EXTERNAL_STORAGE:-/sdcard}\n";
+    script += "export DOWNLOAD_CACHE=${DOWNLOAD_CACHE:-/data/cache}\n";
     script += "TARGET_VER=" + sh_target + "\n";
     script += "echo " + escape_sh_single("=== OpenStation OTA Apply v" + norm_target_ver + " ===") + "\n";
     script += kTrialPrepare;

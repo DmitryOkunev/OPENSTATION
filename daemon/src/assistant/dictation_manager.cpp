@@ -357,8 +357,10 @@ void DictationManager::run_session(const std::string& session) {
     if (recorded.size() >= kMinSpeechSamples && (last_voice_ms_.load(std::memory_order_relaxed) > 0 || finished)) {
         std::string raw_text;
         if (!cb_.transcribe_audio(recorded, raw_text, err)) {
-            std::lock_guard<std::mutex> lk(mu_);
-            last_error_ = err;
+            {
+                std::lock_guard<std::mutex> lk(mu_);
+                last_error_ = err;
+            }
             emit(session, "error", "", nullptr, -1.0f, err);
             if (cb_.play_error_chime) cb_.play_error_chime();
             publish_done(session, "");

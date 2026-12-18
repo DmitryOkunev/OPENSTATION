@@ -43,6 +43,14 @@ private:
     bool subscribe_raw(const std::string& topic);
     void publish_discovery(const MqttConfig& c);
 
+    struct OutboundMsg {
+        std::string topic;
+        std::string payload;
+        bool retain = false;
+    };
+    void enqueue_publish(std::string topic, std::string payload, bool retain);
+    void flush_outbound_queue();
+
     MqttConfig cfg_;
     mutable std::mutex cfg_mu_;
     uint64_t cfg_gen_ = 0;
@@ -54,6 +62,8 @@ private:
     std::atomic<bool> connected_{false};
     int sock_fd_ = -1;
     std::mutex sock_mu_;
+    std::mutex outbox_mu_;
+    std::vector<OutboundMsg> outbox_;
     std::thread worker_;
     uint16_t next_pid_ = 1;
 };

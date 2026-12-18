@@ -110,7 +110,8 @@ window.createStationPanel = function({api, switchTab, showToast, pushSystemVolum
   let layout,layoutId=0;
   const widgetTitles={eq:"Эквалайзер",bt:"Bluetooth",weather:"Погода",remote:"Пульт"};
   function tvMock() {
-    const theme=layout.themes.find(t=>t.id===layout.theme);
+    const theme=layout.themes.find(t=>t.id===layout.theme)||layout.themes[0];
+    if(!theme)return;
     $("tvMock").style.background="linear-gradient(140deg,"+theme.base+","+theme.accent+")";
     for(const [id,keys] of [["tvLeft",["eq","bt"]],["tvRight",["weather","remote"]]])
       $(id).replaceChildren(...keys.filter(k=>layout.widgets[k]).map(k=>el("span",widgetTitles[k])));
@@ -184,7 +185,11 @@ window.createStationPanel = function({api, switchTab, showToast, pushSystemVolum
         const next=await post("progress");
         track(next);
         if(next.stage==="done"&&$("tvMarket").open){loadApps();shop(false);}
-      }catch(e){$("marketProgress").textContent=e.message;}
+      }catch(e){
+        installing=false;
+        $("marketProgress").textContent=e.message;
+        renderMarket();
+      }
     },900);
   }
   async function shop(refresh){

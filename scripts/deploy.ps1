@@ -1261,6 +1261,12 @@ fi
 # Вставить неблокирующий автозапуск openstationd и стойкий USB+TCP ADB-сторож без awk
 cat <<'EOF' > /data/local/openstation/rc_block.sh
 # --- OPENSTATION DAEMON START ---
+export ANDROID_DATA=${ANDROID_DATA:-/data}
+export ANDROID_ROOT=${ANDROID_ROOT:-/system}
+export ANDROID_ASSETS=${ANDROID_ASSETS:-/system/app}
+export ANDROID_STORAGE=${ANDROID_STORAGE:-/storage}
+export EXTERNAL_STORAGE=${EXTERNAL_STORAGE:-/sdcard}
+export DOWNLOAD_CACHE=${DOWNLOAD_CACHE:-/data/cache}
 (
   i=0
   while [ $i -lt 30 ]; do

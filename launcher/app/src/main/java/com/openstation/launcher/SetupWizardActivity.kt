@@ -888,8 +888,12 @@ class SetupWizardActivity : Activity() {
 
         btnOtaInstall =
             makeActionPill("Установить обновление", goldHighlight = true) {
+                btnOtaInstall.isEnabled = false
                 postAsync("http://127.0.0.1:8080/api/ota/install", """{"force":false}""")
                 Toast.makeText(this, "Запускаем установку OTA...", Toast.LENGTH_SHORT).show()
+                try {
+                    startActivity(Intent(this, OtaProgressActivity::class.java))
+                } catch (_: Throwable) {}
             }.apply {
                 SpriteIcons.setStart(this, R.drawable.ic_sp_download, 15, 6, Color.parseColor("#0B0F17"))
                 visibility = View.GONE
@@ -2033,10 +2037,12 @@ class SetupWizardActivity : Activity() {
 
     private fun completeSetupAndClose() {
         btnFinish.isEnabled = false
+        handler.removeCallbacks(pollRunnable)
         auroraView.triggerCelebration()
         thread(isDaemon = true) {
             val ok = httpPostJson("http://127.0.0.1:8080/api/setup/complete", "{}")
             handler.post {
+                if (isFinishing || isDestroyed) return@post
                 getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
                     .edit()
                     .putInt(KEY_WIZARD_DISMISSED_VER, CURRENT_WIZARD_VER)
@@ -2047,7 +2053,7 @@ class SetupWizardActivity : Activity() {
                         if (ok) "Настройка завершена!" else "Готово!",
                         Toast.LENGTH_SHORT,
                     ).show()
-                handler.postDelayed({ finishWithFade() }, 360L)
+                handler.postDelayed({ if (!isFinishing && !isDestroyed) finishWithFade() }, 360L)
             }
         }
     }
@@ -2117,6 +2123,7 @@ class SetupWizardActivity : Activity() {
                     val mPlus = sysMusicSnap?.account?.hasPlus ?: (music?.optBoolean("hasPlus", false) ?: false)
 
                     handler.post {
+                        if (isFinishing || isDestroyed) return@post
                         if (initialSetupCompleted == null) {
                             initialSetupCompleted = setupDone
                         } else if (!manualLaunch && initialSetupCompleted == false && setupDone && !postOtaPending) {

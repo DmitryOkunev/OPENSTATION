@@ -188,12 +188,18 @@ object LiquidGlassKit {
         return sample
     }
 
-    fun decodeSampledResource(ctx: Context, resId: Int, reqW: Int, reqH: Int): Bitmap? {
+    fun decodeSampledResource(
+        ctx: Context,
+        resId: Int,
+        reqW: Int,
+        reqH: Int,
+        config: Bitmap.Config = Bitmap.Config.ARGB_8888
+    ): Bitmap? {
         return try {
             val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
             BitmapFactory.decodeResource(ctx.resources, resId, bounds)
             val opts = BitmapFactory.Options().apply {
-                inPreferredConfig = Bitmap.Config.ARGB_8888
+                inPreferredConfig = config
                 inSampleSize = computeInSampleSize(bounds.outWidth, bounds.outHeight, reqW, reqH)
             }
             val raw = BitmapFactory.decodeResource(ctx.resources, resId, opts) ?: return null
@@ -207,23 +213,14 @@ object LiquidGlassKit {
     }
 
     fun loadThumbnail(ctx: Context, themeId: String, widthPx: Int, heightPx: Int): Bitmap? =
-        decodeSampledResource(ctx, themeDrawableRes(themeId), widthPx.coerceAtLeast(32), heightPx.coerceAtLeast(18))
-
-    private fun getStagePhotoScaled(ctx: Context, w: Int, h: Int, resId: Int): Bitmap? {
-        stagePhotoCache?.let { cached ->
-            if (stagePhotoResId == resId && !cached.isRecycled && cached.width == w && cached.height == h) return cached
-        }
-        val scaled = decodeSampledResource(ctx, resId, w, h) ?: return null
-        stagePhotoCache = scaled
-        stagePhotoResId = resId
-        return scaled
-    }
+        decodeSampledResource(ctx, themeDrawableRes(themeId), widthPx.coerceAtLeast(32), heightPx.coerceAtLeast(18), Bitmap.Config.RGB_565)
 
     private fun renderThemePair(ctx: Context, theme: WallpaperTheme): Pair<Bitmap, Bitmap> {
         val dm = ctx.resources.displayMetrics
-        val w = dm.widthPixels.coerceIn(1920, 3840)
-        val h = ((w * 9L) / 16L).toInt().coerceIn(1080, 2160)
-        val sharp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+        // Cap backdrop resolution at 1080p RGB_565 (~4.1 MB vs 31.6 MB at 4K ARGB_8888)
+        val w = dm.widthPixels.coerceIn(1280, 1920)
+        val h = ((w * 9L) / 16L).toInt().coerceIn(720, 1080)
+        val sharp = Bitmap.createBitmap(w, h, Bitmap.Config.RGB_565)
         val c = Canvas(sharp)
 
         val base = Color.parseColor(theme.baseDarkHex)
@@ -233,9 +230,12 @@ object LiquidGlassKit {
 
         c.drawColor(base)
         val photoRes = themeDrawableRes(theme.id)
-        getStagePhotoScaled(ctx, w, h, photoRes)?.let { photo ->
+        decodeSampledResource(ctx, photoRes, w, h, Bitmap.Config.RGB_565)?.let { photo ->
             c.drawBitmap(photo, 0f, 0f, Paint(Paint.FILTER_BITMAP_FLAG))
+            if (!photo.isRecycled) photo.recycle()
         }
+        stagePhotoCache = null
+        stagePhotoResId = 0
 
         // Subtle studio edge blooms + readable top-sky contrast without washing out 4K photography
         val p = Paint(Paint.ANTI_ALIAS_FLAG or Paint.DITHER_FLAG)

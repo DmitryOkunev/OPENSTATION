@@ -548,7 +548,7 @@
         micSensitivity: parseInt($("micSensitivity")?.value || "85", 10),
         captureMode: $("captureMode")?.value || "aaudio",
         pdmGain: (() => { const v = parseInt($("pdmGain")?.value ?? "3", 10); return Number.isFinite(v) ? Math.max(0, Math.min(6, v)) : 3; })(),
-        pdmFilter: (() => { const v = parseInt($("pdmFilter")?.value ?? "0", 10); return Number.isFinite(v) ? Math.max(0, Math.min(4, v)) : 0; })(),
+        pdmFilter: (() => { const v = parseInt($("pdmFilter")?.value ?? "1", 10); return Number.isFinite(v) ? Math.max(0, Math.min(4, v)) : 1; })(),
         startupVolume: Math.max(0, Math.min(100, parseInt($("startupVolume")?.value ?? "2", 10) || 0)),
         startupMaxVolume: Math.max(1, Math.min(100, parseInt($("startupMaxVolume")?.value ?? "30", 10) || 30))
       };
@@ -1674,10 +1674,14 @@
           showRouting();
         }
       }
-      const last = ({local:"станция",pc:"домашний ПК",cloud:"облачная модель",gemini_text:"текст в Gemini",live:"Gemini Live"})[ast.lastRoute];
+      const last = ({local:"станция",pc:"домашний ПК",cloud:"облачная модель",gemini_text:"текст в Gemini",live:(c.mode === "openai" ? "OpenAI Realtime" : "Gemini Live")})[ast.lastRoute];
       const info = [];
-      if (c.mode && c.mode !== "gemini") info.push("Встроенный ассистент отключён");
-      else if (c.routing !== "live") {
+      if (c.mode === "openai") {
+        if (!c.openaiApiKeySet) info.push("Нужен ключ OpenAI");
+        else info.push("OpenAI Realtime");
+      } else if (c.mode && c.mode !== "gemini") {
+        info.push("Встроенный ассистент отключён");
+      } else if (c.routing !== "live") {
         if (!c.geminiApiKeySet) info.push("Добавьте ключ Gemini для распознавания голоса");
         if (c.routing === "cloud") info.push(c.cloudKeySet && c.cloudModel ? "Сохранена модель " + c.cloudModel : "Укажите модель и ключ API");
         if (c.routing === "pc" && !ast.pcConfigured) info.push("Укажите частный IPv4, порт и модель");
@@ -1700,7 +1704,7 @@
       if (d.ota?.state === "error") {
         showToast("Откат OTA: " + (d.ota.error || d.ota.lastError || "ошибка обновления"), true);
       } else {
-        showToast("Прошивка OpenStation Max v" + (d.firmwareVersion || "2.0.6") + " активна!");
+        showToast("Прошивка OpenStation Max v" + (d.firmwareVersion || "2.0.7") + " активна!");
         if (isPostOtaValid(d) && $("wizardModal")?.style.display !== "flex") {
           openWizard(1);
         }
@@ -1782,7 +1786,7 @@
       }
       if ($("captureMode")) $("captureMode").value = cfg.audio?.captureMode || "aaudio";
       if ($("pdmGain")) $("pdmGain").value = String(cfg.audio?.pdmGain ?? 3);
-      if ($("pdmFilter")) $("pdmFilter").value = String(cfg.audio?.pdmFilter ?? 0);
+      if ($("pdmFilter")) $("pdmFilter").value = String(cfg.audio?.pdmFilter ?? 1);
       if ($("startupVolume")) $("startupVolume").value = cfg.audio?.startupVolume ?? 2;
       if ($("startupMaxVolume")) $("startupMaxVolume").value = cfg.audio?.startupMaxVolume ?? 30;
       if (Array.isArray(cfg.audio?.eqBands) && cfg.audio.eqBands.length >= 10) {
@@ -2232,13 +2236,31 @@
     renderEqCurve();
 
     if ($("eqPreset")) {
-      $("eqPreset").addEventListener("change", () => {
+      $("eqPreset").addEventListener("change", async () => {
         const p = $("eqPreset").value;
-        if (EQ_PRESETS[p]) {
-          currentEqBands = EQ_PRESETS[p].slice();
-          updateEqSliders();
-          renderEqCurve();
+        if (p === "custom") {
           pushEqDebounced();
+          return;
+        }
+        clearTimeout(eqPushTimer);
+        eqPushTimer = null;
+        try {
+          const res = await api("/api/audio/eq", "POST", { preset: p });
+          if (Array.isArray(res?.eqBands) && res.eqBands.length >= 10) {
+            currentEqBands = res.eqBands.slice(0, 10);
+            updateEqSliders();
+            renderEqCurve();
+          } else if (EQ_PRESETS[p]) {
+            currentEqBands = EQ_PRESETS[p].slice();
+            updateEqSliders();
+            renderEqCurve();
+          }
+          if (typeof res?.bassBoost === "number" && $("bassBoost")) {
+            $("bassBoost").value = String(res.bassBoost);
+            if ($("lblBassBoost")) $("lblBassBoost").textContent = `${res.bassBoost}%`;
+          }
+        } catch (e) {
+          showToast("Ошибка эквалайзера: " + e.message, true);
         }
       });
     }
@@ -2364,7 +2386,7 @@
     "ringColor", "ringSecColor", "ringAutoBrightness",
     "scrFace", "scrBackground", "scrGlitches", "scrEmotions", "scrEffects",
     "scrMode", "scrText", "scrColor", "scrAutoBri", "scrSleepClock", "scrTimerCountdown", "clockStyle", "visualizerStyle", "autoMusicVisualizer",
-    "eqPreset", "captureMode", "pdmGain", "pdmFilter", "startupVolume", "startupMaxVolume", "actShort", "actLong", "remoteShort", "remoteLong", "remoteDouble",
+    "captureMode", "pdmGain", "pdmFilter", "startupVolume", "startupMaxVolume", "actShort", "actLong", "remoteShort", "remoteLong", "remoteDouble",
     "remoteLeftLong", "remoteRightLong", "remoteBackLong", "remotePlayDouble",
     "rotaryInvert", "rotaryStep", "locCity",
     "wyoEn", "wyoAlways", "astEnabled", "astMode", "astRouting", "astPcAddress", "astPcModel", "astVoice", "astModel",
@@ -2563,11 +2585,27 @@
     $("btnQuickMusic").addEventListener("click", () => {
       const m = state?.music || {};
       if (m.playing || m.paused) {
-        sendMusicCmd({ cmd: "music_action", action: "PLAY_PAUSE" });
+        if (m.sourceType === "soundcloud") {
+          api("/api/music/soundcloud/command", "POST", { action: "play_pause" })
+            .catch((e) => showToast("Ошибка SoundCloud: " + e.message, true));
+        } else if (m.sourceType === "spotify" || (currentMusicProvider && currentMusicProvider.startsWith("plugin:"))) {
+          api("/api/music/control", "POST", { action: "play_pause" })
+            .catch((e) => showToast("Ошибка музыки: " + e.message, true));
+        } else {
+          sendMusicCmd({ cmd: "music_action", action: "PLAY_PAUSE" });
+        }
       } else if (currentMusicProvider === "radio") {
         api("/api/radio/command", "POST", { action: "play" })
           .then(() => showToast("Включаем радио..."))
           .catch((e) => showToast("Ошибка радио: " + e.message, true));
+      } else if (currentMusicProvider === "soundcloud") {
+        api("/api/music/soundcloud/command", "POST", { action: "play_wave" })
+          .then(() => showToast("Включаем SoundCloud..."))
+          .catch((e) => showToast("Ошибка SoundCloud: " + e.message, true));
+      } else if (currentMusicProvider === "spotify" || (currentMusicProvider && currentMusicProvider.startsWith("plugin:"))) {
+        api("/api/music/control", "POST", { action: "play", service: currentMusicProvider })
+          .then(() => showToast("Включаем музыку..."))
+          .catch((e) => showToast("Ошибка музыки: " + e.message, true));
       } else {
         sendMusicCmd({ cmd: "play_my_wave", mood: "any", openUi: false }, "Запускаем Мою волну...");
       }
@@ -3365,7 +3403,7 @@
             applyOtaState(msg.data, state?.firmwareVersion);
             if (msg.data?.state === "up_to_date" && msg.data?.progressPct === 100 && !msg.data?.updateAvailable && otaPendingRestart) {
               otaPendingRestart = false;
-              showToast("Прошивка обновлена до v" + (msg.data.installedVersion || "2.0.6"));
+              showToast("Прошивка обновлена до v" + (msg.data.installedVersion || "2.0.7"));
               if (isPostOtaValid(state) && $("wizardModal")?.style.display !== "flex") {
                 openWizard(1);
               }
@@ -3863,7 +3901,7 @@
     const ast = d.assistant || {};
     const ww = ast.wakeWord || {};
     const m = d.music || {};
-    const fw = d.firmwareVersion || "2.0.6";
+    const fw = d.firmwareVersion || "2.0.7";
 
     if ($("wizFwBadge")) {
       $("wizFwBadge").textContent = `v${fw}`;
@@ -3956,13 +3994,24 @@
       const choice = $("sysDnsChoice");
       const known = Array.from(choice.options).some(o => o.value === dnsHost);
       const targetVal = dnsMode === "hostname" ? (known ? dnsHost : "custom") : (dnsMode === "off" ? "off" : "opportunistic");
+      const serverSig = `${dnsMode}|${dnsHost}`;
       if (!choice.dataset.initialized) {
         choice.value = targetVal;
         if (dnsMode === "hostname" && !known && $("sysDnsHost")) $("sysDnsHost").value = dnsHost;
         if ($("sysDnsHost")) $("sysDnsHost").hidden = choice.value !== "custom";
         choice.dataset.initialized = "1";
+        choice.dataset.lastServerSig = serverSig;
         setTimeout(() => checkDnsLatency(false), 0);
-      } else if (document.activeElement !== choice && document.activeElement !== $("sysDnsHost")) {
+      } else if (choice.dataset.lastServerSig !== serverSig) {
+        // Server DNS actually changed (e.g. Apply or Auto-DNS): resync control
+        choice.dataset.lastServerSig = serverSig;
+        dnsChoiceDirty = false;
+        if (document.activeElement !== choice && document.activeElement !== $("sysDnsHost")) {
+          choice.value = targetVal;
+          if (dnsMode === "hostname" && !known && $("sysDnsHost")) $("sysDnsHost").value = dnsHost;
+          if ($("sysDnsHost")) $("sysDnsHost").hidden = choice.value !== "custom";
+        }
+      } else if (!dnsChoiceDirty && document.activeElement !== choice && document.activeElement !== $("sysDnsHost")) {
         choice.value = targetVal;
         if ($("sysDnsHost")) $("sysDnsHost").hidden = choice.value !== "custom";
       }
@@ -4114,18 +4163,21 @@
   }
 
   async function pushPartialConfig(patch, toastMsg = "") {
+    let next = null;
     try {
       configPushInFlight++;
-      const next = await api("/api/config", "POST", patch);
-      applyTelemetry(next, true);
-      if (toastMsg) showToast(toastMsg);
-      return next;
+      next = await api("/api/config", "POST", patch);
     } catch (e) {
       showToast("Ошибка применения настроек: " + e.message, true);
       return null;
     } finally {
       configPushInFlight--;
     }
+    if (next) {
+      applyTelemetry(next, true);
+      if (toastMsg) showToast(toastMsg);
+    }
+    return next;
   }
 
   async function applyDnsHost(hostVal) {
@@ -4176,15 +4228,21 @@
     "dns.google": "Google",
     "dns.quad9.net": "Quad9"
   };
+  let dnsChoiceDirty = false;
   if ($("sysDnsChoice")) $("sysDnsChoice").addEventListener("change", () => {
+    dnsChoiceDirty = true;
     $("sysDnsHost").hidden = $("sysDnsChoice").value !== "custom";
   });
+  if ($("sysDnsHost")) $("sysDnsHost").addEventListener("input", () => {
+    dnsChoiceDirty = true;
+  });
   if ($("sysAutoDns")) $("sysAutoDns").addEventListener("change", async () => {
-    markDirty("network");
-    await pushConfig(["network"]);
+    dirtySections.add("network");
+    await pushConfig(false);
     if ($("sysAutoDns").checked) await checkDnsLatency(true);
   });
   if ($("btnApplyDns")) $("btnApplyDns").addEventListener("click", async () => {
+    dnsChoiceDirty = false;
     const choice = $("sysDnsChoice").value;
     if (choice === "custom") {
       const host = $("sysDnsHost").value.trim();
@@ -4534,7 +4592,7 @@
     });
   }
   async function triggerOtaInstall(force) {
-    const ver = state?.ota?.latestVersion || state?.firmwareVersion || "2.0.6";
+    const ver = state?.ota?.latestVersion || state?.firmwareVersion || "2.0.7";
     const msg = force
       ? `Скачать и переустановить OpenStation Max v${ver}? Все ваши ключи и настройки сохранятся.`
       : `Установить обновление OpenStation Max v${ver}? Все ваши ключи и настройки сохранятся.`;
@@ -4578,7 +4636,9 @@
     el.addEventListener("click", () => {
       const m = state?.music || {};
       if (m.sourceType === "radio") openRadioFromLink = true;
-      else if (currentMusicProvider === "radio") renderMusicProvider("yandex");
+      else if (m.sourceType === "soundcloud") renderMusicProvider("soundcloud");
+      else if (m.sourceType === "spotify") openSpotifyFromLink = true;
+      else if (currentMusicProvider === "radio" || currentMusicProvider === "soundcloud") renderMusicProvider("yandex");
       switchTab("music");
       window.scrollTo({ top: 0, behavior: "smooth" });
     });
@@ -5110,12 +5170,15 @@
       $("zbChannelSelect").value = String(ch);
     }
 
+    const grid = $("zbDevicesGrid");
+    if (!grid) return;
+    if (document.activeElement && grid.contains(document.activeElement) &&
+        /^(INPUT|SELECT|TEXTAREA)$/.test(document.activeElement.tagName)) {
+      return;
+    }
     const sig = JSON.stringify(devs);
     if (sig === lastZigbeeSig) return;
     lastZigbeeSig = sig;
-
-    const grid = $("zbDevicesGrid");
-    if (!grid) return;
     grid.innerHTML = "";
     if ($("zbEmptyHint")) $("zbEmptyHint").hidden = devs.length > 0;
 
@@ -6042,16 +6105,15 @@
   }
 
   async function syncMusicProvider() {
+    let overrideProvider = "";
     if (openSpotifyFromLink) {
       openSpotifyFromLink = false;
-      renderMusicProvider("spotify");
-      return;
-    }
-    if (openRadioFromLink) {
+      overrideProvider = "spotify";
+    } else if (openRadioFromLink) {
       openRadioFromLink = false;
-      renderMusicProvider("radio");
-      return;
+      overrideProvider = "radio";
     }
+    if (overrideProvider) renderMusicProvider(overrideProvider);
     const choice = providerChoice;
     try {
       await providerWrites;
@@ -6063,7 +6125,7 @@
           const btn = document.createElement("button"); btn.type = "button"; btn.className = "seg";
           btn.dataset.provider = service.id; btn.textContent = service.name; group.append(btn);
         }
-        renderMusicProvider(data.provider);
+        renderMusicProvider(overrideProvider || data.provider);
       }
     } catch (_) {}
   }
@@ -6152,6 +6214,7 @@
         openWizard(hs || 1);
       }
       loadApps();
+      syncMusicProvider();
     } catch {
       setConn(false);
       showToast("Нет связи со станцией, переподключение...", true);

@@ -553,7 +553,7 @@ class MainActivity : Activity() {
             intent?.removeExtra("go_home")
             closeAllOverlays(immediate = true)
             if (::weatherOverlay.isInitialized && weatherOverlay.visibility == View.VISIBLE) {
-                weatherOverlay.visibility = View.GONE
+                weatherOverlay.dismiss()
             }
             if (::page0View.isInitialized) {
                 setPage(0, animate = true)
@@ -664,7 +664,7 @@ class MainActivity : Activity() {
                 reorderingPkg = null
                 closeAllOverlays(immediate = false)
                 if (::weatherOverlay.isInitialized && weatherOverlay.visibility == View.VISIBLE) {
-                    weatherOverlay.visibility = View.GONE
+                    weatherOverlay.dismiss()
                 }
                 setPage(0, animate = true)
                 btnHeroOrbClick.post {
@@ -754,7 +754,7 @@ class MainActivity : Activity() {
                     KeyEvent.KEYCODE_DPAD_UP -> {
                         val cur = currentFocus
                         val idx = activeAppEntries.indexOfFirst { drawerTileViews[it.pkg] === cur }
-                        if (idx in 0 until 5 && (!::drawerScrollView.isInitialized || drawerScrollView.scrollY <= dp(8))) {
+                        if (idx in 0 until APP_GRID_COLUMNS && (!::drawerScrollView.isInitialized || drawerScrollView.scrollY <= dp(8))) {
                             closeAppsDrawer()
                             return true
                         }
@@ -979,7 +979,6 @@ class MainActivity : Activity() {
 
         // 0. Atmospheric Dynamic Wallpaper Backdrop + Obsidian Gradient Scrim
         val bgLayerHost = FrameLayout(this).apply {
-            setLayerType(View.LAYER_TYPE_HARDWARE, null)
             layoutParams = FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.MATCH_PARENT

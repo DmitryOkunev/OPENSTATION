@@ -233,11 +233,13 @@ void MdnsResponder::ensure_multicast_membership(const std::string& ip_str) {
     setsockopt(fd, IPPROTO_IP, IP_ADD_MEMBERSHIP, &mreq, sizeof(mreq));
     setsockopt(fd, IPPROTO_IP, IP_MULTICAST_IF, &ina, sizeof(ina));
 
+    std::string host_copy;
     {
         std::lock_guard<std::mutex> lk(mu_);
         joined_ip_ = ip_str;
+        host_copy = hostname_;
     }
-    LOGI("mDNS", "Multicast bound to IPv4 %s (%s.local)", ip_str.c_str(), hostname_.c_str());
+    LOGI("mDNS", "Multicast bound to IPv4 %s (%s.local)", ip_str.c_str(), host_copy.c_str());
 }
 
 void MdnsResponder::send_adb_goodbye() {
@@ -457,13 +459,18 @@ void MdnsResponder::worker_loop() {
                 }
             }
         } else {
+            const int err = (n < 0) ? errno : 0;
+            if (n < 0 && err != EAGAIN && err != EWOULDBLOCK && err != EINTR) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(500));
+                if (!running_.load()) break;
+            }
             std::string cur_ip = detect_local_ipv4();
             bool ip_changed = false;
             {
                 std::lock_guard<std::mutex> lk(mu_);
                 ip_changed = (!cur_ip.empty() && cur_ip != joined_ip_);
             }
-            if (ip_changed || ++ticks >= 25) {
+            if (ip_changed || (n < 0 && (err == EAGAIN || err == EWOULDBLOCK) && ++ticks >= 25)) {
                 ticks = 0;
                 send_announcement(120);
             }

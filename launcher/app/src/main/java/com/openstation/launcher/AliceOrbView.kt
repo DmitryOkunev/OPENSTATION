@@ -420,7 +420,6 @@ class AliceOrbView @JvmOverloads constructor(
         val pureIdle = (st == "idle" &&
             !LiveOrbState.musicPlaying &&
             LiveOrbState.musicOverall <= 0.045f &&
-            compactGlowBoost < 0.01f &&
             System.currentTimeMillis() >= LiveOrbState.previewUntilMs)
         // Calm idle breathes gently at ~8fps via delayed Runnable instead of waking 60Hz VSync;
         // active voice/music states run at 60fps and wake immediately on LiveOrbState changes.

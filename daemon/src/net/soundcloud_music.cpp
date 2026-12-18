@@ -186,7 +186,8 @@ int SoundCloudMusic::api_method(const std::string& method,
                                 const std::string& url_or_path,
                                 const std::string& body,
                                 Value& out,
-                                bool send_oauth) {
+                                bool send_oauth,
+                                const std::string* override_oauth) {
     if (!ensure_client_id(false)) return 503;
 
     auto perform_once = [&](int& status_code) -> bool {
@@ -194,7 +195,7 @@ int SoundCloudMusic::api_method(const std::string& method,
         {
             std::lock_guard<std::mutex> lk(mu_);
             cid = client_id_;
-            tok = oauth_token_;
+            tok = override_oauth ? *override_oauth : oauth_token_;
         }
         std::string full = url_or_path;
         if (full.rfind("http://", 0) != 0 && full.rfind("https://", 0) != 0) {
@@ -240,8 +241,9 @@ int SoundCloudMusic::api_method(const std::string& method,
     return code;
 }
 
-int SoundCloudMusic::api_get(const std::string& url_or_path, Value& out, bool send_oauth) {
-    return api_method("GET", url_or_path, "", out, send_oauth);
+int SoundCloudMusic::api_get(const std::string& url_or_path, Value& out, bool send_oauth,
+                             const std::string* override_oauth) {
+    return api_method("GET", url_or_path, "", out, send_oauth, override_oauth);
 }
 
 bool SoundCloudMusic::refresh_profile(std::string& err_out) {
@@ -354,28 +356,29 @@ HttpResponse SoundCloudMusic::post_auth(const Value& input) {
         return error_json("Укажите корректный oauth_token SoundCloud.", 400);
     }
 
-    std::string prev_tok, prev_user, prev_name, prev_ava;
-    int64_t prev_uid = 0;
-    {
-        std::lock_guard<std::mutex> lk(mu_);
-        prev_tok = oauth_token_;
-        prev_uid = user_id_;
-        prev_user = username_;
-        prev_name = full_name_;
-        prev_ava = avatar_url_;
-        oauth_token_ = tok;
-    }
-
-    std::string err;
-    if (!refresh_profile(err)) {
-        std::lock_guard<std::mutex> lk(mu_);
-        oauth_token_ = prev_tok;
-        user_id_ = prev_uid;
-        username_ = prev_user;
-        full_name_ = prev_name;
-        avatar_url_ = prev_ava;
+    // Validate candidate token before mutating shared oauth_token_ (avoids exposing unvalidated token on race)
+    Value me;
+    const int code = api_get("/me", me, true, &tok);
+    if (code < 200 || code >= 300 || !me.is_obj()) {
+        const std::string err = (code == 401 || code == 403)
+                                    ? "Недействительный токен SoundCloud (OAuth)"
+                                    : ("SoundCloud вернул HTTP " + std::to_string(code));
         return error_json(err, 401);
     }
+    const int64_t uid = me.get("id") ? me.get("id")->as_i64(0) : 0;
+    if (uid <= 0) {
+        return error_json("Не удалось прочитать профиль SoundCloud", 401);
+    }
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        oauth_token_ = tok;
+        user_id_ = uid;
+        username_ = str_field(me, "username");
+        full_name_ = str_field(me, "full_name");
+        avatar_url_ = str_field(me, "avatar_url");
+        last_error_.clear();
+    }
+    save_state();
     return get_status();
 }
 
@@ -580,7 +583,16 @@ HttpResponse SoundCloudMusic::post_command(const Value& input) {
         udp["cmd"] = Value::make_str("sc_play");
         udp["track"] = track;
         if (const auto* q = input.get("queue"); q && q->is_arr()) {
-            udp["queue"] = *q;
+            // Cap UDP datagram payload safely below 64 KB / launcher receive buffer (<= 14 KB)
+            Value capped = Value::make_arr();
+            size_t budget = track.dump(-1).size() + 256;
+            for (const auto& item : q->arr_val) {
+                const size_t item_sz = item.dump(-1).size() + 2;
+                if (capped.arr_val.size() >= 20 || budget + item_sz > 14000) break;
+                budget += item_sz;
+                capped.push(item);
+            }
+            udp["queue"] = std::move(capped);
         }
         if (const auto* src_lbl = input.get("sourceLabel"); src_lbl && src_lbl->is_str()) {
             udp["sourceLabel"] = *src_lbl;

@@ -1087,8 +1087,9 @@ std::vector<live::LiveEvent> Session::on_server_frame(const std::string& raw, in
     }
 
     if (type == "response.output_audio_transcript.done" || type == "response.output_text.done") {
+        if (dropped) return out;
         // The final transcript replaces the streamed one (what an echo of this reply transcribes to).
-        const std::string done_text = str_field(msg, "transcript");
+        const std::string done_text = str_field(msg, type == "response.output_text.done" ? "text" : "transcript");
         if (!done_text.empty()) output_text_ = done_text;
         return out;
     }

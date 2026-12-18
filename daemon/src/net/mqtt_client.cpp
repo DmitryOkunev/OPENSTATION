@@ -166,7 +166,23 @@ bool MqttClient::connect_broker(const MqttConfig& c) {
     vh.push_back(30); // KeepAlive 30s
 
     std::vector<uint8_t> pl;
-    append_mqtt_str(pl, "openstation_max");
+    std::string client_id = "openstation_max";
+    if (FILE* mf = fopen("/sys/class/net/wlan0/address", "r")) {
+        char mbuf[32] {};
+        if (fgets(mbuf, sizeof(mbuf), mf)) {
+            std::string suffix;
+            for (const char* p = mbuf; *p; ++p) {
+                if (std::isxdigit(static_cast<unsigned char>(*p))) {
+                    suffix.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(*p))));
+                }
+            }
+            if (suffix.size() >= 6) {
+                client_id += "_" + suffix.substr(suffix.size() - 6);
+            }
+        }
+        fclose(mf);
+    }
+    append_mqtt_str(pl, client_id);
     if (!c.username.empty()) append_mqtt_str(pl, c.username);
     if (!c.password.empty()) append_mqtt_str(pl, c.password);
 
@@ -342,6 +358,38 @@ void MqttClient::publish_discovery(const MqttConfig& c) {
     }
 }
 
+void MqttClient::enqueue_publish(std::string topic, std::string payload, bool retain) {
+    std::lock_guard<std::mutex> lk(outbox_mu_);
+    // Coalesce duplicate topic updates so stale state never piles up
+    for (auto& m : outbox_) {
+        if (m.topic == topic) {
+            m.payload = std::move(payload);
+            m.retain = retain;
+            return;
+        }
+    }
+    if (outbox_.size() >= 64) {
+        outbox_.erase(outbox_.begin());
+    }
+    outbox_.push_back(OutboundMsg{std::move(topic), std::move(payload), retain});
+}
+
+void MqttClient::flush_outbound_queue() {
+    std::vector<OutboundMsg> batch;
+    {
+        std::lock_guard<std::mutex> lk(outbox_mu_);
+        if (outbox_.empty()) return;
+        batch.swap(outbox_);
+    }
+    for (const auto& m : batch) {
+        if (!connected_.load() || !running_.load()) break;
+        if (!publish_raw(m.topic, m.payload, m.retain)) {
+            disconnect_broker();
+            break;
+        }
+    }
+}
+
 void MqttClient::publish_state(const std::string& ring_mode, bool ring_on, int brightness,
                                const std::string& hex_color, bool mic_muted,
                                int woofer_vol, const std::string& route,
@@ -365,17 +413,17 @@ void MqttClient::publish_state(const std::string& ring_mode, bool ring_on, int b
     col["b"] = json::Value::make_int(b);
     ring["color"] = std::move(col);
 
-    publish_raw(c.base_topic + "/ring/state", ring.dump(-1), true);
-    publish_raw(c.base_topic + "/mute/state", mic_muted ? "ON" : "OFF", true);
-    publish_raw(c.base_topic + "/woofer_vol/state", std::to_string(woofer_vol), true);
-    publish_raw(c.base_topic + "/route/state", route, true);
+    enqueue_publish(c.base_topic + "/ring/state", ring.dump(-1), true);
+    enqueue_publish(c.base_topic + "/mute/state", mic_muted ? "ON" : "OFF", true);
+    enqueue_publish(c.base_topic + "/woofer_vol/state", std::to_string(woofer_vol), true);
+    enqueue_publish(c.base_topic + "/route/state", route, true);
 
     char lbuf[32], tbuf[32];
     snprintf(lbuf, sizeof(lbuf), "%.1f", lux);
     snprintf(tbuf, sizeof(tbuf), "%.1f", temp_c);
-    publish_raw(c.base_topic + "/lux/state", lbuf);
-    publish_raw(c.base_topic + "/temp/state", tbuf);
-    publish_raw(c.base_topic + "/jack/state", jack_plugged ? "ON" : "OFF");
+    enqueue_publish(c.base_topic + "/lux/state", lbuf, false);
+    enqueue_publish(c.base_topic + "/temp/state", tbuf, false);
+    enqueue_publish(c.base_topic + "/jack/state", jack_plugged ? "ON" : "OFF", false);
 }
 
 void MqttClient::worker_loop() {
@@ -386,6 +434,8 @@ void MqttClient::worker_loop() {
     };
 
     auto last_ping = std::chrono::steady_clock::now();
+    auto last_rx_tp = last_ping;
+    bool awaiting_pingresp = false;
     auto next_sync = last_ping;
     uint64_t active_gen = 0;
     while (running_.load()) {
@@ -428,8 +478,13 @@ void MqttClient::worker_loop() {
             }
             active_gen = snap_gen;
             last_ping = std::chrono::steady_clock::now();
+            last_rx_tp = last_ping;
+            awaiting_pingresp = false;
             reconnected = true;
         }
+
+        flush_outbound_queue();
+        if (!connected_.load()) continue;
 
         // Reconcile on this worker only. Radio callbacks never block on a socket.
         if (sync_cb_ && (reconnected || std::chrono::steady_clock::now() >= next_sync)) {
@@ -460,12 +515,31 @@ void MqttClient::worker_loop() {
                 continue;
             }
         } else {
-            // Decode varint remaining length
+            // Decode varint remaining length with bounded deadline (handles slow TCP segmentation)
+            auto read_exact_deadline = [&](uint8_t* dst, size_t len) -> bool {
+                size_t got = 0;
+                const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+                while (got < len && running_.load()) {
+                    ssize_t r = recv(fd, dst + got, len - got, 0);
+                    if (r > 0) {
+                        got += static_cast<size_t>(r);
+                        continue;
+                    }
+                    if (r == 0) return false;
+                    if (errno == EINTR) continue;
+                    if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                        if (std::chrono::steady_clock::now() >= deadline) return false;
+                        continue;
+                    }
+                    return false;
+                }
+                return got == len;
+            };
             size_t rem_len = 0, mult = 1;
             uint8_t d = 0;
             bool ok = true;
             do {
-                if (recv(fd, &d, 1, MSG_WAITALL) != 1) { ok = false; break; }
+                if (!read_exact_deadline(&d, 1)) { ok = false; break; }
                 rem_len += (d & 0x7F) * mult;
                 mult *= 128;
             } while ((d & 0x80) != 0 && mult <= 2097152);
@@ -475,19 +549,16 @@ void MqttClient::worker_loop() {
                 continue;
             }
             std::vector<uint8_t> body(rem_len);
-            size_t got = 0;
-            while (got < rem_len) {
-                ssize_t r = recv(fd, body.data() + got, rem_len - got, 0);
-                if (r <= 0) { ok = false; break; }
-                got += static_cast<size_t>(r);
-            }
-            if (!ok) {
+            if (rem_len > 0 && !read_exact_deadline(body.data(), rem_len)) {
                 disconnect_broker();
                 continue;
             }
+            last_rx_tp = std::chrono::steady_clock::now();
 
             uint8_t ptype = hdr_b & 0xF0;
-            if (ptype == 0x30 && body.size() >= 2) { // PUBLISH
+            if (ptype == 0xD0) { // PINGRESP
+                awaiting_pingresp = false;
+            } else if (ptype == 0x30 && body.size() >= 2) { // PUBLISH
                 uint16_t tlen = (static_cast<uint16_t>(body[0]) << 8) | body[1];
                 if (2u + tlen <= body.size()) {
                     std::string topic(reinterpret_cast<const char*>(body.data() + 2), tlen);
@@ -511,10 +582,20 @@ void MqttClient::worker_loop() {
         }
 
         auto now = std::chrono::steady_clock::now();
+        if (awaiting_pingresp && (now - last_ping) >= std::chrono::seconds(15)) {
+            LOGW("MQTT", "PINGRESP timeout; reconnecting broker");
+            disconnect_broker();
+            awaiting_pingresp = false;
+            continue;
+        }
         if (now - last_ping >= std::chrono::seconds(20)) {
             uint8_t pingreq[2] = {0xC0, 0x00};
-            if (!send_packet(pingreq, 2)) disconnect_broker();
-            last_ping = now;
+            if (!send_packet(pingreq, 2)) {
+                disconnect_broker();
+            } else {
+                awaiting_pingresp = true;
+                last_ping = now;
+            }
         }
     }
 }

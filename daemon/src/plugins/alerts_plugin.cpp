@@ -20,8 +20,16 @@ constexpr const char* kForecastUrl = "https://api.open-meteo.com/v1/forecast";
 constexpr const char* kMarineUrl = "https://marine-api.open-meteo.com/v1/marine";
 constexpr const char* kGeocodeUrl = "https://geocoding-api.open-meteo.com/v1/search";
 
-int64_t now_ms() { return static_cast<int64_t>(std::time(nullptr)) * 1000; }
-int64_t now_s() { return static_cast<int64_t>(std::time(nullptr)); }
+int64_t now_ms() {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(
+               std::chrono::steady_clock::now().time_since_epoch())
+        .count();
+}
+int64_t now_s() {
+    return std::chrono::duration_cast<std::chrono::seconds>(
+               std::chrono::steady_clock::now().time_since_epoch())
+        .count();
+}
 
 bool constant_time_equals(const std::string& a, const std::string& b) {
     unsigned char diff = static_cast<unsigned char>(a.size() != b.size());
@@ -171,16 +179,32 @@ bool AlertsPlugin::on_init(const std::map<std::string, json::Value>& settings, b
         if (webhook_registered_) LOGI("Alerts", "Webhook registered at /api/plugins/alerts/webhook");
     }
     if (enabled) start_worker();
-    LOGI("Alerts", "Init: enabled=%d city=%s scope=%s poll=%ds", enabled ? 1 : 0, s_.city.c_str(), s_.scope.c_str(),
-         s_.poll_sec);
+    std::string log_city, log_scope;
+    int log_poll = 45;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        log_city = s_.city;
+        log_scope = s_.scope;
+        log_poll = s_.poll_sec;
+    }
+    LOGI("Alerts", "Init: enabled=%d city=%s scope=%s poll=%ds", enabled ? 1 : 0, log_city.c_str(), log_scope.c_str(),
+         log_poll);
     return true;
 }
 
 void AlertsPlugin::start_worker() {
     if (worker_.joinable()) return;
     stop_.store(false);
-    // Give the daemon time to finish starting the assistant before the first poll.
-    if (last_poll_ms_.load() == 0) last_poll_ms_.store(now_ms() + 3000);
+    // Give the daemon ~3s to finish starting the assistant before the first poll.
+    if (last_poll_ms_.load() == 0) {
+        int poll = 45;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            poll = s_.poll_sec;
+        }
+        const int64_t offset = static_cast<int64_t>(std::max(0, poll - 3)) * 1000;
+        last_poll_ms_.store(now_ms() - offset);
+    }
     worker_ = std::thread(&AlertsPlugin::worker_loop, this);
 }
 
@@ -335,7 +359,7 @@ void AlertsPlugin::poll_once() {
         json::Value forecast;
         const std::string url = std::string(kForecastUrl) + "?latitude=" + std::to_string(s.lat) +
                                 "&longitude=" + std::to_string(s.lon) +
-                                "&hourly=wind_speed_10m&wind_speed_unit=ms&forecast_days=2&timezone=auto";
+                                "&hourly=wind_speed_10m&wind_speed_unit=ms&forecast_hours=6&timezone=auto";
         weather_ok = fetch_json(url, forecast, weather_status, 256 * 1024);
         if (weather_ok) wind_eval = alerts::evaluate_wind(forecast, s);
     }
@@ -350,7 +374,7 @@ void AlertsPlugin::poll_once() {
     if (s.sea_storm && !s.city.empty() && s.lat != 0.0 && s.lon != 0.0) {
         json::Value marine;
         const std::string url = std::string(kMarineUrl) + "?latitude=" + std::to_string(s.lat) +
-                                "&longitude=" + std::to_string(s.lon) + "&hourly=wave_height&forecast_days=2";
+                                "&longitude=" + std::to_string(s.lon) + "&hourly=wave_height&forecast_hours=12";
         marine_ok = fetch_json(url, marine, marine_status, 256 * 1024);
         if (marine_ok) sea_eval = alerts::evaluate_marine(marine, s);
     }

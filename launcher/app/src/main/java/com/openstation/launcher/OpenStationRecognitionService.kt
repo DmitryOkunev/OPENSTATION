@@ -129,7 +129,7 @@ class OpenStationRecognitionService : RecognitionService() {
                 listener,
                 SpeechSearchPolicy.mapDictationErrorToSpeechError(snap.error, snap.state)
             )
-            "cancelled" -> {
+            "cancelled", "idle" -> {
                 resultDelivered.set(true)
                 stopCurrentSession(cancelDaemon = false)
             }

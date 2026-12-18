@@ -356,7 +356,7 @@ void exec_hdmi_cec_action(const std::string& raw_act) {
     unsigned int la = 4;
     if (FILE* f = fopen("/sys/class/cec/log_addr", "r")) {
         unsigned int v = 4;
-        if (fscanf(f, "%x", &v) == 1 && v < 15) la = v;
+        if (fscanf(f, "%x", &v) == 1 && v >= 1 && v < 15) la = v;
         fclose(f);
     }
     unsigned int p0 = 0x10, p1 = 0x00;
@@ -588,6 +588,12 @@ ShellResult run_argv_with_timeout(const std::vector<std::string>& args, int time
         return sr;
     }
 
+    // Build argv pointer array BEFORE fork() so the child never allocates on heap (async-signal-safe).
+    std::vector<char*> c_args;
+    c_args.reserve(args.size() + 1);
+    for (const auto& s : args) c_args.push_back(const_cast<char*>(s.c_str()));
+    c_args.push_back(nullptr);
+
     pid_t pid = fork();
     if (pid < 0) {
         sr.output = std::string("fork() failed: ") + strerror(errno);
@@ -615,10 +621,6 @@ ShellResult run_argv_with_timeout(const std::vector<std::string>& args, int time
         ::close(pipefd[0]);
         ::close(pipefd[1]);
         for (int fd = 3; fd < 1024; ++fd) ::close(fd);
-        std::vector<char*> c_args;
-        c_args.reserve(args.size() + 1);
-        for (const auto& s : args) c_args.push_back(const_cast<char*>(s.c_str()));
-        c_args.push_back(nullptr);
         execvp(c_args[0], c_args.data());
         _exit(127);
     }
@@ -668,7 +670,11 @@ ShellResult run_argv_with_timeout(const std::vector<std::string>& args, int time
     ::close(pipefd[0]);
 
     int st = 0;
-    pid_t wp = waitpid(pid, &st, sr.timed_out || g_stop.load() ? WNOHANG : 0);
+    const int wait_flags = (sr.timed_out || g_stop.load()) ? WNOHANG : 0;
+    pid_t wp = -1;
+    do {
+        wp = waitpid(pid, &st, wait_flags);
+    } while (wp < 0 && errno == EINTR);
     if (wp == 0) {
         kill(-pid, SIGKILL);
         kill(pid, SIGKILL);

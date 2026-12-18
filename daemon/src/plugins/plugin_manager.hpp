@@ -1,6 +1,7 @@
 #pragma once
 
 #include <atomic>
+#include <condition_variable>
 #include <cstdint>
 #include <functional>
 #include <map>
@@ -212,6 +213,9 @@ private:
     mutable std::mutex mu_;
     std::mutex hook_threads_mu_;
     std::vector<HookWorker> hook_workers_;
+    std::mutex http_handlers_mu_;
+    std::condition_variable http_handlers_cv_;
+    int http_handlers_in_flight_ = 0;
     std::atomic<bool> stopping_{false};
     std::string base_dir_;
     std::string installed_dir_;

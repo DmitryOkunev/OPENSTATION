@@ -106,7 +106,10 @@ public:
     // Invoked once per playback chunk after start (used for first-sound startup volume ramp).
     using FirstSoundCallback = std::function<void()>;
     void set_first_sound_cb(FirstSoundCallback cb);
-    void set_playback_reference_sink(WsAudioCallback cb) { playback_reference_cb_ = std::move(cb); }
+    void set_playback_reference_sink(WsAudioCallback cb) {
+        std::lock_guard<std::mutex> lk(ws_cb_mu_);
+        playback_reference_cb_ = std::move(cb);
+    }
     void set_spectrum_needed_cb(SpectrumNeededCallback cb);
     void push_external_spectrum(const std::array<float, 24>& bands);
 

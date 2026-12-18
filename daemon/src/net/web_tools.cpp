@@ -364,11 +364,20 @@ std::string detect_timezone_by_ip(const std::atomic<bool>* abort_req) {
 
 GeoLocationResult detect_location_by_ip(const std::atomic<bool>* abort_req) {
     GeoLocationResult out;
+    // Negative cache (3 min) prevents repeated 6-10s stalls when IP geo services are unreachable
+    static std::atomic<int64_t> s_geo_fail_until_ms{0};
+    const int64_t now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                               std::chrono::steady_clock::now().time_since_epoch())
+                               .count();
+    if (now_ms < s_geo_fail_until_ms.load()) {
+        out.error = "IP geolocation recently unreachable (cooldown)";
+        return out;
+    }
     // Provider 1: ip-api.com (fast JSON with Russian city names)
     {
         HttpClientRequest req;
         req.url = "http://ip-api.com/json/?lang=ru&fields=status,message,country,regionName,city,lat,lon,timezone";
-        req.timeout_ms = 4500;
+        req.timeout_ms = 2500;
         req.abort_req = abort_req;
         HttpClientResponse r = http_perform(req);
         json::Value doc;
@@ -386,11 +395,15 @@ GeoLocationResult detect_location_by_ip(const std::atomic<bool>* abort_req) {
             }
         }
     }
+    if (abort_req && abort_req->load()) {
+        out.error = "aborted";
+        return out;
+    }
     // Provider 2 fallback: ipwho.is
     {
         HttpClientRequest req;
         req.url = "https://ipwho.is/?lang=ru";
-        req.timeout_ms = 5500;
+        req.timeout_ms = 3000;
         req.abort_req = abort_req;
         HttpClientResponse r = http_perform(req);
         json::Value doc;
@@ -409,6 +422,9 @@ GeoLocationResult detect_location_by_ip(const std::atomic<bool>* abort_req) {
             }
         }
         out.error = r.error.empty() ? "IP geolocation unreachable" : r.error;
+    }
+    if (!(abort_req && abort_req->load())) {
+        s_geo_fail_until_ms.store(now_ms + 3LL * 60 * 1000);
     }
     return out;
 }

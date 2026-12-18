@@ -147,12 +147,21 @@ inline std::vector<std::string> parse_smart_dns_reply(const unsigned char* p, si
         if (off >= n) return {};
         if ((p[off] & 0xc0) == 0xc0) { if (off + 2 > n) return {}; off += 2; }
         else {
+            bool jumped = false;
             while (off < n && p[off]) {
+                if ((p[off] & 0xc0) == 0xc0) {
+                    if (off + 2 > n) return {};
+                    off += 2;
+                    jumped = true;
+                    break;
+                }
                 if ((p[off] & 0xc0) || p[off] > 63 || off + 1 + p[off] > n) return {};
                 off += 1 + p[off];
             }
-            if (off >= n) return {};
-            ++off;
+            if (!jumped) {
+                if (off >= n) return {};
+                ++off;
+            }
         }
         if (off + 10 > n) return {};
         const unsigned type = (p[off] << 8) | p[off + 1];

@@ -42,7 +42,9 @@ class SoundCloudPlayer(private val context: Context) {
     private var mediaSession: MediaSession? = null
     private var focusRequest: AudioFocusRequest? = null
 
+    @Volatile
     private var isPlaying = false
+    fun isPlayingFast(): Boolean = isPlaying
     private var isPaused = false
     private var isBuffering = false
     private var pausedByTransientFocus = false
@@ -318,7 +320,12 @@ class SoundCloudPlayer(private val context: Context) {
                 return@submitNet
             }
 
-            val prepared = proxy.registerStream(resolved.streamUrl, resolved.protocol, resolved.mimeType)
+            // Re-check generation right before registerStream() so a stale resolve never wipes a newer active stream.
+            if (released || playGen.get() != gen || yieldedToExternal) return@submitNet
+            val prepared = synchronized(lock) {
+                if (released || playGen.get() != gen || yieldedToExternal) null
+                else proxy.registerStream(resolved.streamUrl, resolved.protocol, resolved.mimeType)
+            } ?: return@submitNet
             val dataSourceUrl = if (useConcatFallback && prepared.fallbackConcatUrl != null) {
                 prepared.fallbackConcatUrl
             } else {
@@ -536,10 +543,12 @@ class SoundCloudPlayer(private val context: Context) {
 
     fun play() {
         submitWorker {
+            // Invoke onActivationRequested OUTSIDE synchronized(lock) to prevent AB-BA deadlock
+            // with RadioPlayer / YandexMusicPlayer stopping SoundCloudPlayer concurrently.
+            onActivationRequested?.invoke()
             var restarted = false
             synchronized(lock) {
                 yieldedToExternal = false
-                onActivationRequested?.invoke()
                 val mp = mediaPlayer
                 if (mp != null && isPaused && !isBuffering) {
                     requestFocusLocked()

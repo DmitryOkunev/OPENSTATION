@@ -555,8 +555,20 @@ void HttpWsServer::handle_connection(std::shared_ptr<ConnSlot> slot) {
         // Read client WS frames with idle heartbeat so half-open sockets are reaped cleanly
         bool awaiting_pong = false;
         bool paired = false;
+        size_t leftover_pos = 0;
         auto recv_exact_ws = [&](uint8_t* dst, size_t n, bool allow_idle_ping) -> bool {
             size_t got = 0;
+            if (leftover_pos < leftover.size()) {
+                const size_t avail = leftover.size() - leftover_pos;
+                const size_t take = std::min(avail, n);
+                std::memcpy(dst, leftover.data() + leftover_pos, take);
+                leftover_pos += take;
+                got += take;
+                if (leftover_pos == leftover.size()) {
+                    leftover.clear();
+                    leftover_pos = 0;
+                }
+            }
             while (got < n && running_.load()) {
                 struct pollfd pfd {cfd, POLLIN, 0};
                 const int wait_ms = room ? (paired ? 12000 : 4000) : (allow_idle_ping && got == 0) ? (awaiting_pong ? 15000 : 45000) : 15000;

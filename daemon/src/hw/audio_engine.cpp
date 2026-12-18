@@ -792,10 +792,12 @@ void AudioEngine::process_frame(const int16_t* interleaved, size_t frames, int c
             pcm_cb_(frame16, 320, rms, vqe_input, raw_rms,
                     cfg_copy.mic_muted ? 0.0f : std::clamp(agc_noise_floor_, 15.0f, 1200.0f));
         }
+        WsAudioCallback ws_cb_copy;
         {
             std::lock_guard<std::mutex> lk(ws_cb_mu_);
-            if (ws_audio_cb_) ws_audio_cb_(frame16, 320);
+            ws_cb_copy = ws_audio_cb_;
         }
+        if (ws_cb_copy) ws_cb_copy(frame16, 320);
 
         // Internal audio visualizer spectrum: never react to room mic sound; only reset to zero
         // once an external Android Visualizer (UDP 8087) stream stops sending while TTS is idle.
@@ -1924,7 +1926,12 @@ void AudioEngine::emit_playback_metrics_and_ref(const int16_t* stereo_48k, size_
             spec_cb_(compute_spectrum_16k(mono16k.data(), mono16k.size()));
         }
     }
-    if (playback_reference_cb_) {
+    WsAudioCallback ref_cb_copy;
+    {
+        std::lock_guard<std::mutex> lk(ws_cb_mu_);
+        ref_cb_copy = playback_reference_cb_;
+    }
+    if (ref_cb_copy) {
         playback_reference.clear();
         for (size_t i = 0; i < frames; ++i) {
             reference_sum += stereo_48k[i * 2] + stereo_48k[i * 2 + 1];
@@ -1934,7 +1941,7 @@ void AudioEngine::emit_playback_metrics_and_ref(const int16_t* stereo_48k, size_
             }
         }
         if (!playback_reference.empty()) {
-            playback_reference_cb_(playback_reference.data(), playback_reference.size());
+            ref_cb_copy(playback_reference.data(), playback_reference.size());
         }
     }
 }

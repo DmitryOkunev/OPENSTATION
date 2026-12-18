@@ -67,7 +67,13 @@ class YandexMusicApi(private val context: Context) {
             return QUALITY_NORMAL
         }
 
-        private val coverCache = object : LruCache<String, Bitmap>(32) {}
+        private val coverCache = object : LruCache<String, Bitmap>(8 * 1024) {
+            override fun sizeOf(key: String, value: Bitmap): Int = (value.allocationByteCount / 1024).coerceAtLeast(1)
+        }
+
+        fun clearCoverCache() {
+            coverCache.evictAll()
+        }
 
         fun normalizeOAuthToken(raw: String?): String {
             var s = (raw ?: "").trim().trim('"', '\'')
@@ -224,10 +230,12 @@ class YandexMusicApi(private val context: Context) {
             return
         }
 
-        // Scan Chromium LevelDB once if user had previously signed into the old WebView UI
-        try {
-            val ldbDir = File(context.applicationInfo.dataDir, "app_webview/Local Storage/leveldb")
-            if (ldbDir.isDirectory) {
+        // Scan Chromium LevelDB off the main thread once if user had previously signed into the old WebView UI
+        val ldbDir = File(context.applicationInfo.dataDir, "app_webview/Local Storage/leveldb")
+        if (!ldbDir.isDirectory) return
+        Thread({
+            try {
+                if (getToken().isNotEmpty()) return@Thread
                 val files = ldbDir.listFiles { _, name -> name.endsWith(".log") || name.endsWith(".ldb") }
                 val tokRegex = Regex("""y0_[A-Za-z0-9_-]{18,}""")
                 if (files != null) {
@@ -242,15 +250,15 @@ class YandexMusicApi(private val context: Context) {
                             if (m != null) {
                                 saveToken(m.value)
                                 Log.i(TAG, "Imported OAuth token from Chromium LevelDB")
-                                return
+                                return@Thread
                             }
                         }
                     }
                 }
+            } catch (t: Throwable) {
+                Log.w(TAG, "LevelDB OAuth scan skipped: ${t.message}")
             }
-        } catch (t: Throwable) {
-            Log.w(TAG, "LevelDB OAuth scan skipped: ${t.message}")
-        }
+        }, "ym-legacy-token-scan").apply { isDaemon = true }.start()
     }
 
     fun getToken(): String = normalizeOAuthToken(prefs.getString(KEY_OAUTH_TOKEN, ""))
@@ -1284,8 +1292,20 @@ class YandexMusicApi(private val context: Context) {
                 readTimeout = 8_000
                 setRequestProperty("User-Agent", "Mozilla/5.0")
             }
+            val maxDim = sizePx.coerceIn(128, 512)
             val bmp = try {
-                conn.inputStream.use { BitmapFactory.decodeStream(it) }
+                val rawBytes = conn.inputStream.use { it.readBytes() }
+                val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                BitmapFactory.decodeByteArray(rawBytes, 0, rawBytes.size, bounds)
+                var sample = 1
+                while (bounds.outWidth / (sample * 2) >= maxDim && bounds.outHeight / (sample * 2) >= maxDim) {
+                    sample *= 2
+                }
+                val opts = BitmapFactory.Options().apply {
+                    inSampleSize = sample
+                    inPreferredConfig = Bitmap.Config.RGB_565
+                }
+                BitmapFactory.decodeByteArray(rawBytes, 0, rawBytes.size, opts)
             } finally {
                 conn.disconnect()
             }

@@ -305,12 +305,25 @@ const char* MediaReceiverManager::install_receiver(const MediaReceiverSpec& rece
 
 void MediaReceiverManager::sync_dns_and_runtime() {
     write_tmp_resolv_conf_from_android_props();
-    std::lock_guard<std::mutex> lock(mu_);
-    for (const auto& receiver : kReceivers) {
-        if (!is_airplay(receiver) && trusted_receiver(receiver)) {
-            prepare_spotify_runtime(receiver, true);
-            break;
+    // Only patch/sync Spotify runtime once per process boot (and on install/start),
+    // avoiding re-reading the ~19 MB librespot binary from flash every 5 seconds.
+    MediaReceiverSpec to_sync {};
+    bool need_sync = false;
+    {
+        std::lock_guard<std::mutex> lock(mu_);
+        if (!spotify_runtime_synced_ && installing_receiver_.empty() && busy_receiver_.empty()) {
+            for (const auto& receiver : kReceivers) {
+                if (!is_airplay(receiver) && trusted_receiver(receiver)) {
+                    to_sync = receiver;
+                    need_sync = true;
+                    spotify_runtime_synced_ = true;
+                    break;
+                }
+            }
         }
+    }
+    if (need_sync) {
+        prepare_spotify_runtime(to_sync, true);
     }
 }
 
@@ -344,47 +357,63 @@ HttpResponse MediaReceiverManager::handle_post(const HttpRequest& req, const std
     const MediaReceiverSpec* receiver = find_spec(id->as_str());
     if (!receiver) return HttpResponse::json("{\"error\":\"unknown receiver\"}", 404);
 
-    std::lock_guard<std::mutex> lock(mu_);
-    if (!installing_receiver_.empty()) {
-        return HttpResponse::json("{\"error\":\"Дождитесь завершения установки приёмника\"}", 409);
-    }
-    if (const char* unsupported = receiver_compatibility(*receiver)) {
-        auto value = json::Value::make_obj();
-        value["error"] = json::Value::make_str(unsupported);
-        return HttpResponse::json(value.dump(-1), 409);
-    }
-    if (action == "install") {
-        if (trusted_receiver(*receiver))
-            return HttpResponse::json(receiver_status_locked(*receiver).dump(-1));
-        if (job_.joinable()) job_.join();
+    MediaReceiverSpec spec_copy {};
+    {
+        std::lock_guard<std::mutex> lock(mu_);
+        if (!installing_receiver_.empty() || !busy_receiver_.empty()) {
+            return HttpResponse::json("{\"error\":\"Дождитесь завершения операции приёмника\"}", 409);
+        }
+        if (const char* unsupported = receiver_compatibility(*receiver)) {
+            auto value = json::Value::make_obj();
+            value["error"] = json::Value::make_str(unsupported);
+            return HttpResponse::json(value.dump(-1), 409);
+        }
+        if (action == "install") {
+            if (trusted_receiver(*receiver))
+                return HttpResponse::json(receiver_status_locked(*receiver).dump(-1));
+            if (job_.joinable()) job_.join();
+            errors_.erase(receiver->id);
+            installing_receiver_ = receiver->id;
+            const MediaReceiverSpec spec = *receiver;
+            job_ = std::thread([this, spec] {
+                const char* error = install_receiver(spec);
+                std::lock_guard<std::mutex> done(mu_);
+                if (error) errors_[spec.id] = error;
+                else if (!is_airplay(spec)) spotify_runtime_synced_ = true;
+                installing_receiver_.clear();
+            });
+            return HttpResponse::json(receiver_status_locked(*receiver).dump(-1), 202);
+        }
+        if (!trusted_receiver(*receiver)) {
+            return HttpResponse::json("{\"error\":\"Сначала установите приёмник\"}", 404);
+        }
         errors_.erase(receiver->id);
-        installing_receiver_ = receiver->id;
-        const MediaReceiverSpec spec = *receiver;
-        job_ = std::thread([this, spec] {
-            const char* error = install_receiver(spec);
-            std::lock_guard<std::mutex> done(mu_);
-            if (error) errors_[spec.id] = error;
-            installing_receiver_.clear();
-        });
-        return HttpResponse::json(receiver_status_locked(*receiver).dump(-1), 202);
+        busy_receiver_ = receiver->id;
+        spec_copy = *receiver;
     }
-    if (!trusted_receiver(*receiver)) {
-        return HttpResponse::json("{\"error\":\"Сначала установите приёмник\"}", 404);
+
+    // Run potentially blocking shell/file work without holding mu_
+    if (!is_airplay(spec_copy) && action == "start") {
+        prepare_spotify_runtime(spec_copy, false);
     }
-    errors_.erase(receiver->id);
-    if (!is_airplay(*receiver) && action == "start") {
-        prepare_spotify_runtime(*receiver, false);
+    const auto result = receiver_command(spec_copy, action);
+
+    json::Value value;
+    bool changed = false;
+    {
+        std::lock_guard<std::mutex> lock(mu_);
+        busy_receiver_.clear();
+        if (!is_airplay(spec_copy) && action == "start") spotify_runtime_synced_ = true;
+        value = receiver_status_locked(spec_copy);
+        const auto* state = value.get("state");
+        changed = state && state->as_str() == (action == "start" ? "running" : "stopped");
+        value["ok"] = json::Value::make_bool(changed);
+        if (!changed) value["error"] = json::Value::make_str(
+            result.timed_out ? "Приёмник не ответил вовремя" : "Не удалось переключить приёмник");
     }
-    const auto result = receiver_command(*receiver, action);
-    auto value = receiver_status_locked(*receiver);
-    const auto* state = value.get("state");
-    const bool changed = state && state->as_str() == (action == "start" ? "running" : "stopped");
-    value["ok"] = json::Value::make_bool(changed);
-    if (changed && action == "start" && !is_airplay(*receiver) && on_spotify_started) {
+    if (changed && action == "start" && !is_airplay(spec_copy) && on_spotify_started) {
         on_spotify_started();
     }
-    if (!changed) value["error"] = json::Value::make_str(
-        result.timed_out ? "Приёмник не ответил вовремя" : "Не удалось переключить приёмник");
     return HttpResponse::json(value.dump(-1), changed ? 200 : 500);
 }
 

@@ -492,7 +492,8 @@ HttpClientResponse perform_single(const HttpClientRequest& req) {
             } else {
                 ssize_t n = ::send(fd, data + off, len - off, MSG_NOSIGNAL);
                 if (n > 0) { off += static_cast<size_t>(n); continue; }
-                if (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) return false;
+                if (n == 0) return false;
+                if (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) return false;
                 rc = MBEDTLS_ERR_SSL_WANT_WRITE;
             }
             int r = rem_ms();
@@ -505,13 +506,15 @@ HttpClientResponse perform_single(const HttpClientRequest& req) {
 
     auto read_some = [&](uint8_t* dst, size_t cap, int& err_code) -> int {
         err_code = 0;
+        short want_ev = POLLIN;
         while (!aborted(req.abort_req)) {
-            if (use_tls && mbedtls_ssl_get_bytes_avail(&ssl) == 0) {
+            if (use_tls && (want_ev == POLLOUT || mbedtls_ssl_get_bytes_avail(&ssl) == 0)) {
                 int r = rem_ms();
                 if (r <= 0) return 0; // timeout
-                int pr = wait_fd(fd, POLLIN, r, req.abort_req);
+                int pr = wait_fd(fd, want_ev, r, req.abort_req);
                 if (pr == 0) return 0;
                 if (pr < 0) { err_code = -1; return -1; }
+                want_ev = POLLIN;
             } else if (!use_tls) {
                 int r = rem_ms();
                 if (r <= 0) return 0;
@@ -523,7 +526,8 @@ HttpClientResponse perform_single(const HttpClientRequest& req) {
             if (use_tls) {
                 int rc = mbedtls_ssl_read(&ssl, dst, cap);
                 if (rc > 0) return rc;
-                if (rc == MBEDTLS_ERR_SSL_WANT_READ || rc == MBEDTLS_ERR_SSL_WANT_WRITE) continue;
+                if (rc == MBEDTLS_ERR_SSL_WANT_READ) { want_ev = POLLIN; continue; }
+                if (rc == MBEDTLS_ERR_SSL_WANT_WRITE) { want_ev = POLLOUT; continue; }
                 if (rc == MBEDTLS_ERR_SSL_PEER_CLOSE_NOTIFY || rc == 0) return -2;
                 err_code = rc;
                 return -1;
@@ -671,12 +675,42 @@ HttpClientResponse perform_single(const HttpClientRequest& req) {
 
     bool io_incomplete = false;
     bool body_timed_out = false;
+    // Incremental O(N) chunked terminator tracker (replaces naive "\r\n0\r\n" substring scan)
+    size_t chunk_scan_pos = 0;
+    bool chunk_finished = false;
+    auto advance_chunk_scan = [&]() {
+        while (!chunk_finished) {
+            const size_t eol = body_raw.find("\r\n", chunk_scan_pos);
+            if (eol == std::string::npos) return;
+            std::string sz_line = body_raw.substr(chunk_scan_pos, eol - chunk_scan_pos);
+            const size_t semi = sz_line.find(';');
+            if (semi != std::string::npos) sz_line.resize(semi);
+            sz_line = trim_ws(sz_line);
+            if (sz_line.empty()) return;
+            char* endp = nullptr;
+            const unsigned long long csz = std::strtoull(sz_line.c_str(), &endp, 16);
+            if (!endp || endp == sz_line.c_str()) return;
+            if (csz == 0) {
+                // Zero-length final chunk: wait for trailing CRLF (or end of trailers "\r\n\r\n")
+                const size_t after_zero = eol + 2;
+                if (body_raw.size() >= after_zero + 2 &&
+                    body_raw[after_zero] == '\r' && body_raw[after_zero + 1] == '\n') {
+                    chunk_finished = true;
+                } else if (body_raw.find("\r\n\r\n", eol) != std::string::npos) {
+                    chunk_finished = true;
+                }
+                return;
+            }
+            const size_t next_chunk = eol + 2 + static_cast<size_t>(csz) + 2;
+            if (next_chunk < eol + 2 || body_raw.size() < next_chunk) return;
+            chunk_scan_pos = next_chunk;
+        }
+    };
     if (!no_body) {
         while (true) {
             if (is_chunked) {
-                if (body_raw.find("\r\n0\r\n") != std::string::npos ||
-                    body_raw.rfind("0\r\n\r\n", 0) == 0 ||
-                    body_raw.size() >= raw_cap) {
+                advance_chunk_scan();
+                if (chunk_finished || body_raw.size() >= raw_cap) {
                     break;
                 }
             } else if (content_len >= 0) {

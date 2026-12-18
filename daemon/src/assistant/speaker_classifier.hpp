@@ -63,6 +63,7 @@ public:
 
     void reset() {
         buf_fill_ = 0;
+        ring_head_ = 0;
         samples_since_hop_ = 0;
         last_voiced_ms_ = 0;
         pitches_.clear();
@@ -77,9 +78,8 @@ public:
             if (buf_fill_ < static_cast<size_t>(kFrameTotal)) {
                 ring_[buf_fill_++] = s;
             } else {
-                std::memmove(ring_.data(), ring_.data() + 1,
-                             static_cast<size_t>(kFrameTotal - 1) * sizeof(float));
-                ring_[kFrameTotal - 1] = s;
+                ring_[ring_head_] = s;
+                if (++ring_head_ >= static_cast<size_t>(kFrameTotal)) ring_head_ = 0;
             }
             ++samples_since_hop_;
             if (buf_fill_ == static_cast<size_t>(kFrameTotal) && samples_since_hop_ >= static_cast<size_t>(kHop)) {
@@ -107,13 +107,17 @@ private:
     void analyze_frame(float noise_rms, int64_t now_ms) {
         std::array<float, kFrameTotal> w{};
         double sum = 0.0;
-        for (int i = 0; i < kFrameTotal; ++i) sum += ring_[static_cast<size_t>(i)];
+        for (size_t i = 0; i < static_cast<size_t>(kFrameTotal); ++i) {
+            const float v = ring_[(ring_head_ + i) % static_cast<size_t>(kFrameTotal)];
+            w[i] = v;
+            sum += v;
+        }
         const float mean = static_cast<float>(sum / static_cast<double>(kFrameTotal));
 
         double energy = 0.0;
         int zc = 0;
-        for (int i = 0; i < kFrameTotal; ++i) {
-            w[static_cast<size_t>(i)] = ring_[static_cast<size_t>(i)] - mean;
+        for (size_t i = 0; i < static_cast<size_t>(kFrameTotal); ++i) {
+            w[i] -= mean;
         }
         for (int i = 0; i < kWin; ++i) {
             const float v = w[static_cast<size_t>(i)];
@@ -225,6 +229,7 @@ private:
 
     std::array<float, kFrameTotal> ring_{};
     size_t buf_fill_ = 0;
+    size_t ring_head_ = 0;
     size_t samples_since_hop_ = 0;
     int64_t last_voiced_ms_ = 0;
     std::deque<float> pitches_;

@@ -713,11 +713,13 @@
               <div class="form-row">
                 <label for="pdmGain">Усиление PDM микрофонов (аппаратное)</label>
                 <select id="pdmGain">
+                  <option value="0">0 (0 дБ · минимальное)</option>
                   <option value="1">1 (+6 дБ · очень тихо)</option>
                   <option value="2">2 (+12 дБ · заводское)</option>
                   <option value="3">3 (+18 дБ · оптимально без перегруза)</option>
                   <option value="4">4 (+24 дБ · высокое, риск перегруза)</option>
-                  <option value="5">5 (+30 дБ · максимум)</option>
+                  <option value="5">5 (+30 дБ · очень высокое)</option>
+                  <option value="6">6 (+36 дБ · максимум)</option>
                 </select>
                 <div class="hint">Значение 3 удваивает полезный сигнал по всем 7 микрофонам без клиппинга.</div>
               </div>
@@ -1728,7 +1730,7 @@
             </div>
           </div>
           <div class="wizard-header-actions">
-            <span class="badge ok" id="wizFwBadge">v2.0.6</span>
+            <span class="badge ok" id="wizFwBadge">v2.0.7</span>
             <button class="btn btn-sm" id="btnWizClose" type="button" title="Свернуть мастер" aria-label="Свернуть мастер"><img class="sp-ico sp-ico-btn" src="/sprites/close.svg" alt="" aria-hidden="true" /></button>
           </div>
         </div>
@@ -1995,6 +1997,7 @@
                 <label>Подсветка кольца</label>
                 <select id="wizRingMode">
                   <option value="music">Светомузыка (спектр)</option>
+                  <option value="voice">Реакция на голос</option>
                   <option value="rainbow">Радуга</option>
                   <option value="solid">Сплошной цвет</option>
                   <option value="breathe">Дыхание</option>
@@ -2010,7 +2013,7 @@
             <div class="grid-2-tight">
               <div class="form-row">
                 <label>Верхняя кнопка на корпусе</label>
-                <select id="wizActShort">
+                <select id="wizActShort" class="js-input-act">
                   <option value="assistant">Запустить ассистента</option>
                   <option value="wyoming">Home Assistant</option>
                   <option value="play_pause">Пауза / Музыка</option>

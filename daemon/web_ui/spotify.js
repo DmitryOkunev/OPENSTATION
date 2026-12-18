@@ -102,11 +102,11 @@
   }
 
   function renderAccount(status) {
-    const tv = status.player === "tv";
-    tvPlayer = tv;
-    if (!byId("spPlayer").disabled) byId("spPlayer").value = tv ? "tv" : "connect";
-    byId("spConnect").hidden = tv;
-    byId("spTvHint").hidden = !tv;
+    const isTvPlayer = status.player === "tv";
+    tvPlayer = isTvPlayer;
+    if (!byId("spPlayer").disabled) byId("spPlayer").value = isTvPlayer ? "tv" : "connect";
+    byId("spConnect").hidden = isTvPlayer;
+    byId("spTvHint").hidden = !isTvPlayer;
     redirect = status.redirect || "";
     byId("spRedirect").textContent = redirect;
     if (configured !== !!status.clientConfigured) {
@@ -136,7 +136,7 @@
       }
     }
     if (typeof status.playback?.saved === "boolean") lastSavedId = status.playback.saved ? status.playback.id : "";
-    renderPlayback(tv ? null : status.playback);
+    renderPlayback(isTvPlayer ? null : status.playback);
   }
 
   function renderReceiver(receiver) {

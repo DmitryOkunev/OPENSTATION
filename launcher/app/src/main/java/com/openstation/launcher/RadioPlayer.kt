@@ -54,7 +54,9 @@ class RadioPlayer(
     private var liveArtist = ""
     private var liveTitle = ""
     private var activeProxyToken = ""
+    @Volatile
     private var isPlaying = false
+    fun isPlayingFast(): Boolean = isPlaying
     private var isPaused = false
     private var isBuffering = false
     private var lastError = ""

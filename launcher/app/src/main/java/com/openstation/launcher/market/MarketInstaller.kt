@@ -370,8 +370,15 @@ object MarketInstaller {
             override fun onPackageInstallerResult(success: Boolean, message: String) {
                 if (finished.compareAndSet(false, true)) {
                     MarketInstallReceiver.activeCallback = null
-                    if (success && expectedPackage.isNotEmpty() && !verifyPackageInstalledForUser(context, expectedPackage)) {
-                        postError(listener, "Установщик завершился, но пакет $expectedPackage не появился у пользователя user 0")
+                    if (success && expectedPackage.isNotEmpty()) {
+                        // Never block the main thread with Thread.sleep() during package verification.
+                        thread(name = "MarketVerifyInstall", isDaemon = true) {
+                            if (!verifyPackageInstalledForUser(context, expectedPackage)) {
+                                postError(listener, "Установщик завершился, но пакет $expectedPackage не появился у пользователя user 0")
+                            } else {
+                                postSuccess(listener, message)
+                            }
+                        }
                     } else if (success) {
                         postSuccess(listener, message)
                     } else {
@@ -416,6 +423,11 @@ object MarketInstaller {
             if (finished.compareAndSet(false, true)) {
                 MarketInstallReceiver.activeCallback = null
                 postError(listener, e.message ?: "Ошибка PackageInstaller")
+            }
+        } finally {
+            try {
+                session?.close()
+            } catch (_: Throwable) {
             }
         }
     }
