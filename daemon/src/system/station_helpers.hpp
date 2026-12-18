@@ -42,8 +42,11 @@ struct MusicPlaybackState {
     bool has_auth = false;
     std::string user_login;
     bool has_plus = false;
+    std::string permalink_url;
     std::string error;
     uint64_t seq = 0;
+    uint64_t remote_seq = 0;
+    std::string remote_source;
     int64_t updated_ms = 0;
 
     json::Value to_json() const;

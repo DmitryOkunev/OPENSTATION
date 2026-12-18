@@ -6,8 +6,8 @@
 #>
 [CmdletBinding()]
 param(
-    [string]$Version = "2.0.7",
-    [string]$Changelog = "OpenStation Max v2.0.7 — мега-багфикс стабильности и производительности (65+ исправлений): устранён 5-секундный краш-луп FocusHelper/app_process (ANDROID_DATA при холодном старте), снижена нагрузка CPU (убраны 5с-скан librespot, шторм потоков, spin-лупы DoT DNS / Zigbee / mDNS и memmove в SpeakerClassifier), снижено потребление RAM лаунчера на ~190 МБ, устранены дедлоки (Dictation, SoundCloudPlayer, Assistant/WakeWord), UAF (TlsWsClient, Spotify, PluginManager), баги SoundCloud proxy, QR Я.Музыки, HDMI-CEC LA=0, MQTT, Web UI (Auto-DNS, EQ, плагины, Zigbee), Маркета и IME.",
+    [string]$Version = "2.0.8",
+    [string]$Changelog = "OpenStation Max v2.0.8 — стабильный SoundCloud (обход 16 КБ лимита и префетч HLS), фикс экрана загрузки (bootlogod) и вёрстки веб-панели, возврат чувствительности микрофонов (pdm_gain/VQE) и быстрый отклик Gemini без ложных «Не расслышал команду», рабочее полное перебивание, синхронизация локального времени без отката -3 ч, улучшенный инит Zigbee (сброс и авто-подбор скорости) и кнопка «Новогоднее настроение» со снегом на экране, гирляндой и музыкой.",
     [switch]$Clean,
     [switch]$RebuildIme
 )

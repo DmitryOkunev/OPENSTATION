@@ -23,6 +23,7 @@
 #include "assistant/information_policy.hpp"
 #include "assistant/assistant_personalization.hpp"
 #include "assistant/assistant_voices.hpp"
+#include "assistant/tool_scheduling_policy.hpp"
 #include "config.hpp"
 #include "utils/json_min.hpp"
 
@@ -146,8 +147,15 @@ constexpr const char* kLookAtScreenPromptAddition =
 const std::set<std::string> kAddedToolNames = {
     "radio_control", "ha_get_states", "ha_call_service",
     "zigbee_list_devices", "zigbee_control", "zigbee_permit_join",
-    "look_at_screen"
+    "look_at_screen", "new_year_mood", "set_alarm"
 };
+
+constexpr const char* kNewYearPromptAddition =
+    "- Новогоднее настроение (new_year_mood): если пользователь просит включить/выключить новогоднее настроение, снег на экране или праздничную атмосферу — вызывай new_year_mood(enabled=true/false, with_music=true), включай праздничный снег и создавай тёплую новогоднюю атмосферу (поздравление, история или зимний факт + музыка).\n";
+
+constexpr const char* kAlarmAndSilentPromptAddition =
+    "\n- Будильники (set_alarm, manage_timer): set_alarm(hour, minute, label, music_query, days_csv, morning) ставит будильник в формате 24ч; если просят разбудить музыкой или радио, передай запрос в music_query (например 'моя волна', 'спокойная волна', 'радио Европа Плюс', исполнитель или жанр). Для списка или отмены будильников используй manage_timer(action='list'/'cancel').\n"
+    "- Фоновые команды (громкость, музыка, радио, ТВ-пульт, подсветка): вызывай без вступлений и не добавляй 'Сделано' после тихого ответа.\n";
 
 std::set<std::string> checked_strings(const json::Value& values) {
     assert(values.is_arr());
@@ -212,7 +220,8 @@ void assert_catalog_contract(const json::Value& decls, bool agent,
         "set_audio_route", "play_sound", "set_mic_mute", "set_mic_sensitivity", "set_led_ring",
         "set_led_screen", "show_screen_banner", "manage_timer", "tv_hdmi_cec", "remote_control",
         "find_remote", "setup_remote", "type_text", "music_control", "manage_apps", "mqtt_publish",
-        "draw_led_icon", "look_at_screen", "stop_assistant", "radio_control", "ha_get_states", "ha_call_service",
+        "draw_led_icon", "look_at_screen", "stop_assistant", "new_year_mood", "set_alarm",
+        "radio_control", "ha_get_states", "ha_call_service",
         "zigbee_list_devices", "zigbee_control", "zigbee_permit_join"
     };
     if (agent) { expected.insert("shell_exec"); expected.insert("adb_exec"); }
@@ -222,7 +231,9 @@ void assert_catalog_contract(const json::Value& decls, bool agent,
     for (const auto& fn : decls.arr_val) {
         assert(fn.get("name") && actual.insert(fn.get("name")->as_str()).second);
         assert(fn.get("description") && !fn.get("description")->as_str().empty());
-        assert(fn.get("behavior") && fn.get("behavior")->as_str() == "BLOCKING");
+        const char* expected_beh = is_non_blocking_tool_name(fn.get("name")->as_str()) ? "NON_BLOCKING" : "BLOCKING";
+        if (fn.get("name")->as_str() == "plugin_my_tool") expected_beh = "BLOCKING";
+        assert(fn.get("behavior") && fn.get("behavior")->as_str() == expected_beh);
     }
     assert(actual == expected);
     if (plugin) assert(decls.arr_val.back().dump(-1) == stub_plugin_tool().dump(-1));
@@ -249,6 +260,13 @@ void assert_catalog_contract(const json::Value& decls, bool agent,
 
     expect_enum(catalog_properties(catalog_function(decls, "manage_timer")), "action",
                 {"set", "list", "cancel", "stop"});
+    expect_properties(catalog_function(decls, "set_alarm"),
+                      {{"hour", "INTEGER"}, {"minute", "INTEGER"}, {"label", "STRING"},
+                       {"music_query", "STRING"}, {"days_csv", "STRING"}, {"morning", "BOOLEAN"}},
+                      {"hour", "minute"});
+    expect_properties(catalog_function(decls, "new_year_mood"),
+                      {{"enabled", "BOOLEAN"}, {"with_music", "BOOLEAN"}},
+                      {});
     const auto& music = catalog_function(decls, "music_control");
     expect_properties(music, {{"action", "STRING"}, {"kind", "STRING"}, {"query", "STRING"},
                              {"podcast", "BOOLEAN"}, {"trackTitle", "STRING"}, {"artist", "STRING"},
@@ -306,6 +324,12 @@ json::Value project_known_additions(json::Value fresh) {
     const auto player_at = prompt.find(kPlayerAndAlarmInstructions);
     assert(player_at != std::string::npos);
     prompt.erase(player_at, std::string(kPlayerAndAlarmInstructions).size());
+    const auto ny_at = prompt.find(kNewYearPromptAddition);
+    assert(ny_at != std::string::npos);
+    prompt.erase(ny_at, std::string(kNewYearPromptAddition).size());
+    const auto al_at = prompt.find(kAlarmAndSilentPromptAddition);
+    assert(al_at != std::string::npos);
+    prompt.erase(al_at, std::string(kAlarmAndSilentPromptAddition).size());
     text = json::Value::make_str(prompt);
     // Check the 2.0 additions and ordering before projecting back to legacy vocabulary.
     auto& transcription = fresh["setup"]["inputAudioTranscription"];
@@ -335,6 +359,9 @@ json::Value project_known_additions(json::Value fresh) {
         auto& functions = tool["functionDeclarations"].arr_val;
         for (auto& fn : functions) {
             const auto name = fn.get("name")->as_str();
+            if (is_non_blocking_tool_name(name)) {
+                fn["behavior"] = json::Value::make_str("BLOCKING");
+            }
             if (name == "set_led_screen") remove_enum_id(fn["parameters"]["properties"]["mode"], "face");
             if (name == "manage_timer") {
                 auto& action = fn["parameters"]["properties"]["action"];
@@ -491,11 +518,13 @@ int main(int argc, char** argv) {
         assert(s->get("tools")->arr_val[0].get("googleSearch"));
         assert(s->get("realtimeInputConfig")->get("automaticActivityDetection")->get("silenceDurationMs")->as_int() == 900);
         const std::vector<std::string> names = decl_names(*s);
-        assert(names.size() == 42); // Legacy 35 + radio/HA/Zigbee six-tool union + look_at_screen
+        assert(names.size() == 44); // Legacy 35 + radio/HA/Zigbee/look_at_screen/new_year_mood/set_alarm
         assert(names.front() == "web_search" && names.back() == "zigbee_permit_join");
         assert(has(names, "shell_exec") && has(names, "adb_exec") && has(names, "set_assistant_voice"));
+        assert(has(names, "set_alarm") && has(names, "new_year_mood"));
         for (const auto& d : s->get("tools")->arr_val[1].get("functionDeclarations")->arr_val) {
-            assert(d.get("behavior") && d.get("behavior")->as_str() == "BLOCKING"); // thinking locked off
+            const char* expected_beh = is_non_blocking_tool_name(d.get("name")->as_str()) ? "NON_BLOCKING" : "BLOCKING";
+            assert(d.get("behavior") && d.get("behavior")->as_str() == expected_beh);
         }
         // Gemini union retains the original eight-id prefix and tool description
         for (const auto& d : s->get("tools")->arr_val[1].get("functionDeclarations")->arr_val) {
@@ -516,13 +545,13 @@ int main(int argc, char** argv) {
         const json::Value* s2 = f2.get("setup");
         assert(s2->get("tools")->arr_val.size() == 1 && s2->get("tools")->arr_val[0].get("functionDeclarations"));
         const std::vector<std::string> names2 = decl_names(*s2);
-        assert(names2.size() == 40 && !has(names2, "shell_exec") && !has(names2, "adb_exec"));
+        assert(names2.size() == 42 && !has(names2, "shell_exec") && !has(names2, "adb_exec"));
         assert(s2->get("realtimeInputConfig")->get("automaticActivityDetection")->get("silenceDurationMs")->as_int() == 900);
 
         // Plugin tools are appended after the full built-in union, verbatim
         const json::Value f3 = new_setup(fixed, false, false, [&] { json::Value a = json::Value::make_arr(); a.push(stub_plugin_tool()); return a; }());
         const std::vector<std::string> names3 = decl_names(*f3.get("setup"));
-        assert(names3.size() == 43 && names3.back() == "plugin_my_tool");
+        assert(names3.size() == 45 && names3.back() == "plugin_my_tool");
 
         // Provider switch: only set_assistant_voice differs (10 OpenAI ids, table description).
         const json::Value g_decls = build_tool_decls(fixed, "gemini", json::Value::make_arr());

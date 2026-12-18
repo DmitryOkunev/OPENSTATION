@@ -81,6 +81,23 @@ class SoundCloudParserTest {
     }
 
     @Test
+    fun ignoresAverageBandwidthAndParsesAes128Key() {
+        assertEquals("256000", SoundCloudStreamProxy.extractQuotedAttr("""#EXT-X-STREAM-INF:AVERAGE-BANDWIDTH=96000,BANDWIDTH=256000""", "BANDWIDTH"))
+        val media = SoundCloudStreamProxy.parseM3u8(
+            "https://cdn.sndcdn.com/pl.m3u8",
+            """
+            #EXTM3U
+            #EXT-X-KEY:METHOD=AES-128,URI="seg.key",IV=0x000102030405060708090a0b0c0d0e0f
+            #EXTINF:8.0,
+            seg0.ts
+            """.trimIndent()
+        )
+        assertEquals("AES-128", media.segments[0].keyMethod)
+        assertEquals("https://cdn.sndcdn.com/seg.key", media.segments[0].keyUri)
+        assertFalse(media.hasUnsupportedKey)
+    }
+
+    @Test
     fun parsesTrackQueueAndResolveResponsesSafely() {
         val resolveJson = """
             {"ok":true,"streamUrl":"https://cf-media.sndcdn.com/abc.128.mp3","protocol":"progressive","mimeType":"audio/mpeg","snip":false,"track":{"id":"777","title":"IgnoredNested"}}

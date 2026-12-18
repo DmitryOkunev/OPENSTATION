@@ -38,4 +38,18 @@ int main() {
     assert(listening_deadline_expired(0s, 18s, 4, true, true));
     assert(!listening_deadline_expired(0s, 18s, 4, false, true));
     assert(listening_deadline_expired(0s, 24s, 4, false, true));
+
+    // Local/capture window extends from 3.5s up to 5.5s during active speech.
+    using openstation::speech_window_expired;
+    using openstation::listening_deadline_expired_with_speech_grace;
+    assert(!speech_window_expired(3400, -1, false, 3500, 5500, 1200));
+    assert(speech_window_expired(3500, -1, false, 3500, 5500, 1200));
+    assert(!speech_window_expired(4200, 500, false, 3500, 5500, 1200));
+    assert(!speech_window_expired(5000, 2000, true, 3500, 5500, 1200));
+    assert(speech_window_expired(5500, 100, true, 3500, 5500, 1200));
+
+    // Follow-up idle window extends from 4s to 5.5s when voice was recently active.
+    assert(listening_deadline_expired_with_speech_grace(4000ms, 4000ms, 4, true, false, -1));
+    assert(!listening_deadline_expired_with_speech_grace(4500ms, 4500ms, 4, true, true, 400));
+    assert(listening_deadline_expired_with_speech_grace(5500ms, 5500ms, 4, true, true, 400));
 }

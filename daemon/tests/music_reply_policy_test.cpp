@@ -1,4 +1,5 @@
 #include "assistant/music_reply_policy.hpp"
+#include "assistant/tool_scheduling_policy.hpp"
 #include <cassert>
 
 int main() {
@@ -26,5 +27,27 @@ int main() {
             assert(bad.get("stopSession")->as_bool());
             assert(!bad.get("error")->as_str().empty());
         }
+    }
+
+    // Tool scheduling policy: NON_BLOCKING background actions use SILENT when explicitly silent
+    // or when the model already spoke in this turn; errors and BLOCKING queries stay audible.
+    assert(is_non_blocking_tool_name("music_control"));
+    assert(is_non_blocking_tool_name("set_volume"));
+    assert(is_non_blocking_tool_name("set_alarm"));
+    assert(!is_non_blocking_tool_name("web_search"));
+    {
+        auto ok_res = json::Value::make_obj();
+        ok_res["ok"] = json::Value::make_bool(true);
+        auto ok_silent = ok_res;
+        ok_silent["silent"] = json::Value::make_bool(true);
+        auto err_res = ok_silent;
+        err_res["ok"] = json::Value::make_bool(false);
+
+        assert(should_use_silent_scheduling("set_volume", ok_silent, false, false));
+        assert(should_use_silent_scheduling("set_alarm", ok_res, true, false));
+        assert(!should_use_silent_scheduling("set_alarm", ok_res, false, false));
+        assert(!should_use_silent_scheduling("set_volume", err_res, true, false));
+        assert(!should_use_silent_scheduling("set_volume", ok_silent, true, true));
+        assert(!should_use_silent_scheduling("web_search", ok_silent, true, false));
     }
 }

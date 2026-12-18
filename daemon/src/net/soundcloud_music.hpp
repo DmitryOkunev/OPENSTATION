@@ -36,11 +36,14 @@ private:
     int api_method(const std::string& method, const std::string& url_or_path,
                    const std::string& body, json::Value& out, bool send_oauth = true,
                    const std::string* override_oauth = nullptr);
-    bool resolve_track_stream(const std::string& track_id, json::Value& out);
+    void append_hydrated_tracks(const json::Value* arr, json::Value& items,
+                                bool unwrap_track_field, bool default_liked = false);
+    bool resolve_track_stream(const std::string& track_id, json::Value& out, int* http_status_out = nullptr);
     bool load_state();
     bool save_state() const;
 
     const std::atomic<bool>& shutdown_;
+    mutable std::mutex refresh_mu_;
     mutable std::mutex mu_;
     std::string client_id_;
     Clock::time_point client_id_until_{};

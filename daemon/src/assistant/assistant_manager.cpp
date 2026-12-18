@@ -6,6 +6,7 @@
 #include "assistant/command_transcript_gate.hpp"
 #include "assistant/assistant_catalog.hpp"
 #include "assistant/music_speech_gate.hpp"
+#include "assistant/tool_scheduling_policy.hpp"
 #include "assistant/voice_stop_policy.hpp"
 #include "assistant/wake_interrupt_policy.hpp"
 #include "assistant/assistant_personalization.hpp"
@@ -543,14 +544,17 @@ void AssistantManager::feed_audio_16k(const int16_t* samples, size_t count, floa
     // kept ambient sound classified as speech and renewed listening indefinitely.
     const float activity_rms = vqe_input ? raw_rms : rms;
     const float activity_noise = vqe_input ? raw_noise : noise_rms;
-    if (!reply_guard_active && activity_rms >= dialogue_activity_threshold(activity_noise)) {
+    const float activity_thresh = vqe_input
+        ? vqe_raw_activity_threshold(activity_noise)
+        : dialogue_activity_threshold(activity_noise);
+    if (!reply_guard_active && activity_rms >= activity_thresh) {
         last_speech_ms_.store(now_ms);
     }
-    // OpenAI closes turns client-side: after the barge-in gate has fired (>= kTriggerFrames
+    // OpenAI and Gemini full barge-in: after the barge-in gate has fired (>= kTriggerFrames
     // of proven speech) the activity stamp must keep running through the playback tail,
-    // otherwise a short command right after "stop"/"next" never commits.
+    // otherwise a short command right after "stop"/"next" never commits or refreshes listening.
     bool voice_gate_playback = reply_guard_active;
-    if (uses_openai(c) && reply_guard_active) {
+    if (reply_guard_active) {
         bool latched = false;
         {
             std::lock_guard<std::mutex> blk(barge_mu_);
@@ -558,11 +562,14 @@ void AssistantManager::feed_audio_16k(const int16_t* samples, size_t count, floa
         }
         voice_gate_playback = !latched;
     }
-    if (should_update_live_voice_ms(activity_rms, activity_noise, voice_gate_playback)) {
+    const bool voice_active = vqe_input
+        ? (!voice_gate_playback && activity_rms >= activity_thresh)
+        : should_update_live_voice_ms(activity_rms, activity_noise, voice_gate_playback);
+    if (voice_active) {
         last_voice_ms_.store(now_ms);
     }
     if (uses_openai(c) && state_.load() != AssistantState::Idle && state_.load() != AssistantState::Error) {
-        if (!voice_gate_playback && activity_rms >= dialogue_activity_threshold(activity_noise)) {
+        if (!voice_gate_playback && activity_rms >= activity_thresh) {
             if (++speech_run_frames_ >= 10) uncommitted_speech_.store(true);
         } else {
             speech_run_frames_.store(0);
@@ -1674,8 +1681,11 @@ std::vector<int16_t> AssistantManager::capture_voice_for_chat(TriggerSource src)
         }
         const auto activity = last_speech_ms_.load();
         if (activity >= start) last_word = std::max(last_word, activity);
-        if (last_word && now - last_word >= 600 && now - start >= 750) break;
-        if ((!last_word && now - start >= 4500) || now - start >= 12500) break;
+        if (last_word && now - last_word >= 900 && now - start >= 750) break;
+        const auto voice_activity = last_voice_ms_.load();
+        const int64_t since_voice_ms = (voice_activity >= start) ? (now - voice_activity) : -1;
+        if ((!last_word && speech_window_expired(now - start, since_voice_ms, false, 3500, 5500, 1200)) ||
+            now - start >= 12500) break;
     }
     if (!running_ || session_abort_ || mic_muted_) return {};
     return collected;
@@ -1908,6 +1918,10 @@ void AssistantManager::run_turn(uint64_t sid, TriggerSource src, std::string ini
     bool retried_search = false;
     // OpenAI wire adapter: one per connection, recreated after every reconnect.
     std::unique_ptr<openai_rt::Session> proto;
+    {
+        std::lock_guard<std::mutex> elk(echo_mu_);
+        echo_tracker_.reset();
+    }
     uint32_t seen_barge_seq = barge_in_seq_.load();
     uint64_t cur_hold_start_48k = 0;   // engine total when the current response's first chunk was queued
     uint64_t prev_hold_start_48k = 0;  // ... of the previous response (0 = none pending)
@@ -1988,6 +2002,8 @@ void AssistantManager::run_turn(uint64_t sid, TriggerSource src, std::string ini
     QuietSpeech quiet_speech;
     bool reply_started = false;
     bool response_tag_open = false;
+    bool barge_suppress_old_turn = false;
+    int64_t barge_suppress_deadline_ms = 0;
     int64_t model_audio_ms = 0; // last audio chunk from the model in this session
     int64_t turn_closed_ms = 0; // when the client closed the user's turn; 0 while open
 
@@ -2260,12 +2276,15 @@ void AssistantManager::run_turn(uint64_t sid, TriggerSource src, std::string ini
         bool switch_persona_now = false;
         bool profile_switch = false; // persona/profile override changed by a plugin tool
         bool silent_turn = false;
+        bool model_spoke_this_turn = false;
         bool session_done = false;
         model_turn_done = false;
         awaiting_playback_drain = false;
         stop_after_turn = false;
         had_interaction = false;
         go_away_received = false;
+        barge_suppress_old_turn = false;
+        barge_suppress_deadline_ms = 0;
 
         session_start_tp = std::chrono::steady_clock::now();
         setup_deadline_tp = session_start_tp + std::chrono::seconds(10);
@@ -2292,7 +2311,10 @@ void AssistantManager::run_turn(uint64_t sid, TriggerSource src, std::string ini
             flush_live_model();
             interrupt_context();
             response_tag_open = false;
+            barge_suppress_old_turn = false;
+            barge_suppress_deadline_ms = 0;
             model_turn_done = false;
+            model_spoke_this_turn = false;
             awaiting_playback_drain = false;
             stop_after_turn = false;
             self_stop_requested = false;
@@ -2502,6 +2524,11 @@ void AssistantManager::run_turn(uint64_t sid, TriggerSource src, std::string ini
                     json::Value fr = json::Value::make_obj();
                     if (!id.empty()) fr["id"] = json::Value::make_str(id);
                     fr["name"] = json::Value::make_str(name);
+                    if (!openai && is_non_blocking_tool_name(name)) {
+                        const bool use_silent = should_use_silent_scheduling(
+                            name, res, model_spoke_this_turn, tool_error_seen);
+                        fr["scheduling"] = json::Value::make_str(use_silent ? "SILENT" : "WHEN_IDLE");
+                    }
                     json::Value resp_wrap = json::Value::make_obj();
                     resp_wrap["output"] = res;
                     fr["response"] = std::move(resp_wrap);
@@ -2538,6 +2565,13 @@ void AssistantManager::run_turn(uint64_t sid, TriggerSource src, std::string ini
                         }
                     }
 
+                    if (tool_error_seen) {
+                        for (auto& fr : fresps.arr_val) {
+                            if (fr.get("scheduling")) {
+                                fr["scheduling"] = json::Value::make_str("WHEN_IDLE");
+                            }
+                        }
+                    }
                     json::Value tr_body = json::Value::make_obj();
                     tr_body["functionResponses"] = std::move(fresps);
                     json::Value tr_msg = json::Value::make_obj();
@@ -2567,6 +2601,7 @@ void AssistantManager::run_turn(uint64_t sid, TriggerSource src, std::string ini
                 const std::string& delta = ev.text;
                 if (!delta.empty()) {
                     silent_turn = false;
+                    model_spoke_this_turn = false;
                     had_interaction = true;
                     listen_idle_since = std::chrono::steady_clock::now();
                     listen_unconfirmed_since = listen_idle_since;
@@ -2631,6 +2666,7 @@ void AssistantManager::run_turn(uint64_t sid, TriggerSource src, std::string ini
                 std::vector<uint8_t> pcm_bytes = ev.audio;
                 const int rate = ev.audio_rate;
                 if (!silent_turn && rate > 0 && !pcm_bytes.empty() && cb_.play_pcm) {
+                    model_spoke_this_turn = true;
                     size_t frames = pcm_bytes.size() / 2;
                     if (frames > 0 && !session_abort_.load()) {
                         if (!reply_started) {
@@ -2643,7 +2679,7 @@ void AssistantManager::run_turn(uint64_t sid, TriggerSource src, std::string ini
                                  quiet_reply_active_.load() ? 1 : 0, quiet_reply_active_.load() ? 0.35 : 1.0,
                                  quiet_speech.active_frames(), quiet_speech.voiced_frames(), quiet_speech.unvoiced_frames());
                             reply_started = true;
-                            if (openai) {
+                            {
                                 // A new response is about to play: re-arm the barge-in gate (the
                                 // latch from the previous reply must not survive the tail).
                                 std::lock_guard<std::mutex> blk(barge_mu_);
@@ -2673,6 +2709,7 @@ void AssistantManager::run_turn(uint64_t sid, TriggerSource src, std::string ini
             case live::LiveEvent::Kind::ModelTextDelta: {
                 const std::string& delta = ev.text;
                 if (!delta.empty()) {
+                    model_spoke_this_turn = true;
                     flush_live_user();
                     had_interaction = true;
                     {
@@ -2711,6 +2748,7 @@ void AssistantManager::run_turn(uint64_t sid, TriggerSource src, std::string ini
                 turn_closed_ms = 0;
                 awaiting_playback_drain = !silent_turn;
                 silent_turn = false;
+                model_spoke_this_turn = false;
                 audio_sent_since_end = false;
                 last_audio_end_ms = steady_now_ms();
                 listen_idle_since = std::chrono::steady_clock::now();
@@ -2859,20 +2897,11 @@ void AssistantManager::run_turn(uint64_t sid, TriggerSource src, std::string ini
             session_done = true;
             return true;
         };
-        auto resolve_command_gate = [&]() -> bool {
-            if (command_gate.resolved) return true;
-            if (!command_gate.ready(openai, steady_now_ms())) {
-                if (!command_gate.expired(steady_now_ms())) return true;
-                command_error_reply = "Не расслышала команду. Повтори, пожалуйста.";
-                command_retry_requested = true;
-                command_gate.reset();
-                music_speech.discard();
-                session_done = true;
-                return false;
-            }
+        auto flush_command_gate = [&]() -> bool {
             command_gate.resolved = true;
-            if (route_short_command(command_gate.text)) {
+            if (!command_gate.text.empty() && route_short_command(command_gate.text)) {
                 command_gate.held.clear();
+                command_gate.bytes = 0;
                 return !session_done && !session_abort_.load();
             }
             auto pending = std::move(command_gate.held);
@@ -2886,8 +2915,45 @@ void AssistantManager::run_turn(uint64_t sid, TriggerSource src, std::string ini
             }
             return true;
         };
+        auto resolve_command_gate = [&]() -> bool {
+            if (command_gate.resolved) return true;
+            const int64_t now_ms = steady_now_ms();
+            const bool playback_active = cb_.is_playback_or_tail_active && cb_.is_playback_or_tail_active();
+            const int64_t wait_budget_ms = (!openai && !playback_active) ? 450 : 950;
+            const bool timed_out = command_gate.first_output &&
+                (now_ms - command_gate.first_output >= wait_budget_ms);
+            if (!command_gate.ready(openai, now_ms) && !timed_out) return true;
+            return flush_command_gate();
+        };
         auto dispatch_event = [&](const live::LiveEvent& ev) -> bool {
             using K = live::LiveEvent::Kind;
+            if (barge_suppress_old_turn && steady_now_ms() >= barge_suppress_deadline_ms) {
+                barge_suppress_old_turn = false;
+                barge_suppress_deadline_ms = 0;
+            }
+            if (!openai && barge_suppress_old_turn) {
+                if (ev.kind == K::ModelAudio || ev.kind == K::ModelTextDelta || ev.kind == K::ModelTurnBegin) {
+                    return true;
+                }
+                if (ev.kind == K::TurnDone) {
+                    LOGI("Assistant", "Consumed stale TurnDone after local Gemini barge-in");
+                    barge_suppress_old_turn = false;
+                    barge_suppress_deadline_ms = 0;
+                    response_tag_open = false;
+                    awaiting_playback_drain = false;
+                    silent_turn = false;
+                    model_turn_done = true;
+                    turn_closed_ms = 0;
+                    command_gate.reset();
+                    music_speech.discard();
+                    set_state(AssistantState::Listening);
+                    return true;
+                }
+                if (ev.kind == K::Interrupted || ev.kind == K::ToolCalls) {
+                    barge_suppress_old_turn = false;
+                    barge_suppress_deadline_ms = 0;
+                }
+            }
             const bool gate_enabled = !announcement && !command_error_mode && (cb_.short_music_command || cb_.execute_tool) && (!openai || cfg_snap.openai_transcription);
             if (ev.kind == K::Interrupted || ev.kind == K::TurnDropped) command_gate.reset();
             if (gate_enabled && ev.kind == K::UserTextDelta) {
@@ -2897,10 +2963,8 @@ void AssistantManager::run_turn(uint64_t sid, TriggerSource src, std::string ini
             }
             if (gate_enabled && !command_gate.resolved && CommandTranscriptGate::output(ev.kind)) {
                 if (!command_gate.stash(ev, steady_now_ms())) {
-                    command_error_reply = "Не расслышала команду. Повтори, пожалуйста.";
-                    command_retry_requested = true;
-                    session_done = true;
-                    return false;
+                    if (!flush_command_gate()) return false;
+                    return dispatch_music_event(ev);
                 }
                 return resolve_command_gate();
             }
@@ -3052,6 +3116,12 @@ void AssistantManager::run_turn(uint64_t sid, TriggerSource src, std::string ini
                     if (!send_frames(tx)) { invalidate_full_barge(); return false; }
                 }
                 if (!run_barge_in_handler()) { invalidate_full_barge(); return false; }
+                if (!openai) {
+                    // Suppress in-flight audio/text/turnComplete chunks from the interrupted
+                    // Gemini turn until TurnDone/Interrupted arrives or the grace window elapses.
+                    barge_suppress_old_turn = true;
+                    barge_suppress_deadline_ms = steady_now_ms() + 1400;
+                }
                 {
                     std::lock_guard<std::mutex> lk(tx_mu_);
                     if (pending_full_.active && pending_full_.sid == sid &&
@@ -3512,17 +3582,24 @@ void AssistantManager::run_turn(uint64_t sid, TriggerSource src, std::string ini
                     initial_voice_ms = std::max(initial_voice_ms, cur_voice_ms);
                     listen_idle_since = now;
                 }
-                const bool recent_speech = (cur_speech_ms > 0 && (now_ms - cur_speech_ms) <= 3000) ||
-                                           (cur_voice_ms > 0 && (now_ms - cur_voice_ms) <= 3000);
+                const bool recent_speech = (cur_speech_ms > 0 && (now_ms - cur_speech_ms) <= 4500) ||
+                                           (cur_voice_ms > 0 && (now_ms - cur_voice_ms) <= 4500);
+                const int64_t recent_activity_ms = std::max(cur_speech_ms, cur_voice_ms);
+                const int64_t since_recent_voice_ms =
+                    (!speaking_now && recent_activity_ms > 0 && now_ms >= recent_activity_ms)
+                        ? (now_ms - recent_activity_ms)
+                        : -1;
                 const bool awaiting_model = turn_closed_ms > 0 && model_audio_ms < turn_closed_ms &&
                                            (now_ms - turn_closed_ms) <= 8000;
                 const bool listen_expired = openai
                     ? openai_listening_deadline_expired(now - listen_idle_since, now - listen_unconfirmed_since,
                                                        cfg_snap.follow_up_sec, had_interaction,
                                                        uncommitted_speech_.load())
-                    : listening_deadline_expired(now - listen_idle_since, now - listen_unconfirmed_since,
-                                                 cfg_snap.follow_up_sec, had_interaction,
-                                                 !speaking_now && (recent_speech || awaiting_model));
+                    : listening_deadline_expired_with_speech_grace(
+                          now - listen_idle_since, now - listen_unconfirmed_since,
+                          cfg_snap.follow_up_sec, had_interaction,
+                          !speaking_now && (recent_speech || awaiting_model),
+                          since_recent_voice_ms);
                 if (!remote_recording_.load() && listen_expired) {
                     LOGI("Assistant", "Listening timeout (idle=%llds, unconfirmed=%llds), closing session",
                          static_cast<long long>(std::chrono::duration_cast<std::chrono::seconds>(now - listen_idle_since).count()),

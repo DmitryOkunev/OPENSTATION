@@ -1854,7 +1854,12 @@ class MainActivity : Activity() {
         }
         ctrlRow.addView(View(this).apply { layoutParams = LinearLayout.LayoutParams(0, 1, 1f) })
         btnHomeOpen = makeTextIconPill(R.drawable.ic_open_external, "Полный плеер", gold = false) {
-            if (latestMusicSnap.sourceType == "radio") launchRadio() else launchYandexMusic()
+            when (latestMusicSnap.sourceType) {
+                "radio" -> launchRadio()
+                "soundcloud" -> launchYandexMusic(provider = "soundcloud")
+                "spotify" -> launchYandexMusic(provider = "spotify")
+                else -> launchYandexMusic()
+            }
         }.apply {
             layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(40))
         }
@@ -4251,6 +4256,10 @@ class MainActivity : Activity() {
                     SpriteIcons.setBadge(tvHomeAuthBadge, R.drawable.ic_sp_dot_ok, "$nm$plus", 10, 5)
                     tvHomeAuthBadge.setTextColor(Color.parseColor("#86EFAC"))
                 }
+                snap.sourceType == "soundcloud" -> {
+                    SpriteIcons.setBadge(tvHomeAuthBadge, R.drawable.ic_sp_dot_ok, "SOUNDCLOUD · ПОТОК", 10, 5)
+                    tvHomeAuthBadge.setTextColor(Color.parseColor("#FDBA74"))
+                }
                 else -> {
                     SpriteIcons.setBadge(tvHomeAuthBadge, 0, "Нужен вход · нажмите «Плеер»")
                     tvHomeAuthBadge.setTextColor(Color.parseColor("#94A3B8"))
@@ -4311,7 +4320,7 @@ class MainActivity : Activity() {
                 }
                 btnHomePlayPause.icon.setImageDrawable(ppIcon)
             }
-            btnHomeShuffle.root.visibility = if (snap.sourceType == "radio") View.GONE else View.VISIBLE
+            btnHomeShuffle.root.visibility = if (snap.sourceType == "radio" || snap.sourceType == "soundcloud") View.GONE else View.VISIBLE
             if (forceViews || lastTrackShuffle != snap.shuffle) {
                 lastTrackShuffle = snap.shuffle
                 btnHomeShuffle.root.isSelected = snap.shuffle
@@ -4373,11 +4382,12 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun launchYandexMusic(sourceView: View? = null) {
+    private fun launchYandexMusic(sourceView: View? = null, provider: String? = null) {
         launchWithGlassTransition(sourceView) {
             try {
                 val i = Intent(this, YandexMusicActivity::class.java).apply {
                     addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+                    if (!provider.isNullOrBlank()) putExtra("provider", provider)
                 }
                 startActivity(i)
                 overridePendingTransition(android.R.anim.fade_in, android.R.anim.fade_out)

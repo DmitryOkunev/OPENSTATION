@@ -15,6 +15,7 @@ data class YmTrack(
     val batchId: String = "",
     val available: Boolean = true,
     val liked: Boolean = false,
+    val permalinkUrl: String = "",
     internal val localPath: String? = null // never serialized to the TV/web status
 ) {
     val stableId: String
@@ -46,6 +47,7 @@ data class YmTrack(
         .put("batchId", batchId)
         .put("available", available)
         .put("liked", liked)
+        .apply { if (permalinkUrl.isNotBlank()) put("permalinkUrl", permalinkUrl) }
 
     companion object {
         fun fromApiJson(obj: JSONObject, batchId: String = "", likedOverride: Boolean? = null): YmTrack? {
@@ -118,7 +120,8 @@ data class YmTrack(
                 durationMs = obj.optLong("durationMs", 0L),
                 batchId = obj.optString("batchId", ""),
                 available = obj.optBoolean("available", true),
-                liked = obj.optBoolean("liked", false)
+                liked = obj.optBoolean("liked", false),
+                permalinkUrl = obj.optString("permalinkUrl", "")
             )
         }
     }
@@ -222,6 +225,7 @@ data class YmPlayerSnapshot(
             o.put("album", currentTrack.album)
             o.put("coverUrl", currentTrack.coverUrl(400))
             o.put("liked", currentTrack.liked)
+            o.put("permalinkUrl", currentTrack.permalinkUrl)
             o.put("currentTrack", currentTrack.toJson())
         } else {
             o.put("trackId", "")
@@ -230,6 +234,7 @@ data class YmPlayerSnapshot(
             o.put("album", "")
             o.put("coverUrl", "")
             o.put("liked", false)
+            o.put("permalinkUrl", "")
         }
         val qArr = JSONArray()
         for (t in queuePreview) qArr.put(t.toJson())

@@ -370,7 +370,8 @@ bool AudioEngine::start(const AudioConfig& cfg, Pcm16kCallback pcm_cb, SpectrumC
         pcm_card_present_ = hw::hw_pcm_capture_or_playback_node_exists(init_probe);
     }
     wav_ring_.assign(kWavRingMax, 0);
-    aec_.reset(true);
+    webrtc_apm_.reset();
+    last_erle_db_.store(0.0f);
     aec_x_clean_ = true;
     aec_hangover_ = 0;
     hp_mic_.reset();
@@ -538,7 +539,6 @@ void AudioEngine::process_frame(const int16_t* interleaved, size_t frames, int c
             --aec_hangover_;
         } else {
             if (!aec_x_clean_) {
-                aec_.reset_history();
                 hp_ref_.reset();
                 aec_x_clean_ = true;
             }
@@ -620,20 +620,33 @@ void AudioEngine::process_frame(const int16_t* interleaved, size_t frames, int c
     } else {
         const size_t n16 = f16_batch_buf_.size();
         for (size_t i = 0; i < n16; ++i) {
-            const float hp = hp_mic_.process(f16_batch_buf_[i]);
-            // Subtle far-field consonant clarity (~+1.6 dB presence lift above ~2 kHz).
-            const float emp = hp - 0.16f * pre_emph_x_;
-            pre_emph_x_ = hp;
-            f16_batch_buf_[i] = emp;
+            f16_batch_buf_[i] = hp_mic_.process(f16_batch_buf_[i]);
         }
         if (use_aec) {
             const size_t nref = std::min(n16, ref16_batch_buf_.size());
             for (size_t i = 0; i < nref; ++i) {
                 ref16_batch_buf_[i] = hp_ref_.process(ref16_batch_buf_[i]);
             }
-            if (nref > 0) {
-                aec_.process_block(f16_batch_buf_.data(), ref16_batch_buf_.data(), nref);
+        }
+        const bool is_raw_array = (tracked_ch >= 10);
+        if (is_raw_array) {
+            if (cfg_copy.aec_enable || cfg_copy.ns_enable) {
+                webrtc_apm_.configure(cfg_copy.aec_enable, cfg_copy.ns_enable, 1 /*kModerate*/, false);
+                const float* ref_ptr = (use_aec && ref16_batch_buf_.size() >= n16)
+                    ? ref16_batch_buf_.data()
+                    : nullptr;
+                webrtc_apm_.process(f16_batch_buf_.data(), ref_ptr, n16, 6);
+                last_erle_db_.store(webrtc_apm_.last_erle_db());
+            } else {
+                last_erle_db_.store(0.0f);
             }
+        } else if (cfg_copy.ns_enable) {
+            // AAudio VQE (hardware AEC/beamformer) or multi-ch without loopback: apply gentle WebRTC NS2.
+            webrtc_apm_.configure(false, true, vqe_input ? 0 /*kLow*/ : 1 /*kModerate*/, false);
+            webrtc_apm_.process(f16_batch_buf_.data(), nullptr, n16, 0);
+            last_erle_db_.store(0.0f);
+        } else {
+            last_erle_db_.store(0.0f);
         }
 
         // Pre-AGC copy of the block (after HPF/AEC): what the microphone really picked up.
@@ -673,8 +686,8 @@ void AudioEngine::process_frame(const int16_t* interleaved, size_t frames, int c
             }
             const float target_rms = is_vqe ? vqe_target_rms(sens_norm) :
                                               (2600.0f + sens_norm * 1400.0f);
-            const float idle_noise_cap = is_vqe ? (140.0f + sens_norm * 140.0f) :
-                                                  (160.0f + sens_norm * 140.0f);
+            const float idle_noise_cap = is_vqe ? (75.0f + sens_norm * 55.0f) :
+                                                  (140.0f + sens_norm * 120.0f);
 
             // Track idle ambient room floor slowly (never chase active speech or playback residual upward)
             if (raw_rms < agc_noise_floor_ * 2.2f + 15.0f &&
@@ -1189,7 +1202,7 @@ bool AudioEngine::run_alsa_capture_session(int retry_after_seconds, int* out_err
     agc_noise_floor_ = 55.0f;
     agc_hold_frames_ = 0;
     cap_warmup_frames_ = 18; // ~380 ms for PDM DC offset transient to settle
-    aec_.reset(true);
+    webrtc_apm_.reset();
     aec_hangover_ = 0;
     aec_x_clean_ = true;
     mic_spec_zero_sent_ = false;
@@ -1494,7 +1507,7 @@ void AudioEngine::capture_loop() {
         agc_noise_floor_ = 120.0f;
         agc_hold_frames_ = 0;
         cap_warmup_frames_ = 8; // ~160 ms skip HAL initial transient spike
-        aec_.reset(true);
+        webrtc_apm_.reset();
         aec_hangover_ = 0;
         aec_x_clean_ = true;
         mic_spec_zero_sent_ = false;
@@ -2496,6 +2509,15 @@ json::Value AudioEngine::get_status_json() {
     obj["playingTts"] = Value::make_bool(playing_active_.load());
     obj["agcGain"] = Value::make_num(std::round(last_agc_gain_.load() * 100.0) / 100.0);
     obj["noiseFloor"] = Value::make_num(std::round(last_noise_floor_.load()));
+    obj["erleDb"] = Value::make_num(std::round(last_erle_db_.load() * 10.0) / 10.0);
+    {
+        AudioConfig cc;
+        { std::lock_guard<std::mutex> lk(cfg_mu_); cc = cfg_; }
+        const int ch_now = active_channels_.load();
+        const bool is_raw = (ch_now >= 10);
+        obj["aecEngine"] = Value::make_str(is_raw ? (cc.aec_enable ? "WebRTC AEC3" : "OFF") : (ch_now > 0 ? "Yandex VQE" : "OFF"));
+        obj["nsEngine"] = Value::make_str(cc.ns_enable ? "WebRTC NS2" : "OFF");
+    }
 
     Value meters = Value::make_arr();
     {

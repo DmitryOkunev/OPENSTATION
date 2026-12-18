@@ -197,6 +197,7 @@ class RadioActivity : Activity() {
         }
         brandRow.addView(makeNavPill("Яндекс Музыка", selected = false) { openMusicProvider("yandex") })
         brandRow.addView(makeNavPill("Spotify", selected = false) { openMusicProvider("spotify") })
+        brandRow.addView(makeNavPill("SoundCloud", selected = false) { openMusicProvider("soundcloud") })
         brandRow.addView(makeNavPill("Радио", selected = true) { loadRadioState() })
 
         val btnHome = makeNavPill("Домой", selected = false) { finish() }.apply {

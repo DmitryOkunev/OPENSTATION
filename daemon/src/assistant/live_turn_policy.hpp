@@ -232,7 +232,7 @@ struct BargeInGate {
         // short command quieter than an unrelated post-AGC fixed threshold.
         const bool have_raw = raw_rms >= 0.0f;
         const float level = have_raw ? raw_rms : rms;
-        const float thresh = have_raw ? std::max(100.0f, raw_noise * 2.2f)
+        const float thresh = have_raw ? std::max(60.0f, raw_noise * 2.0f)
             : std::max(dialogue_activity_threshold(noise_rms) * 1.8f, noise_rms + 320.0f);
         if ((!echo_guard || !echo_explained) && level >= thresh) {
             frame_candidate = true;

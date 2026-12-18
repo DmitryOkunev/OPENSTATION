@@ -347,19 +347,43 @@ std::string classify_weather_condition(const std::string& sym_or_code, const std
 } // namespace
 
 std::string detect_timezone_by_ip(const std::atomic<bool>* abort_req) {
-    HttpClientRequest req;
-    req.url = "https://ipwho.is/?lang=ru";
-    req.timeout_ms = 5500;
-    req.max_redirects = 0;
-    req.abort_req = abort_req;
-    HttpClientResponse r = http_perform(req);
-    json::Value doc;
-    if (!r.ok || r.status_code != 200 || !json::Parser::parse(r.body, doc)) return "";
-    if (!doc.get("success") || !doc.get("success")->as_bool(false)) return "";
-    const auto* tz = doc.get("timezone");
-    if (!tz || !tz->is_obj()) return "";
-    const auto* id = tz->get("id");
-    return id && id->is_str() ? trim_ws(id->as_str()) : "";
+    {
+        HttpClientRequest req;
+        req.url = "https://ipwho.is/?lang=ru";
+        req.timeout_ms = 4000;
+        req.max_redirects = 0;
+        req.abort_req = abort_req;
+        HttpClientResponse r = http_perform(req);
+        json::Value doc;
+        if (r.ok && r.status_code == 200 && json::Parser::parse(r.body, doc) &&
+            doc.get("success") && doc.get("success")->as_bool(false)) {
+            const auto* tz = doc.get("timezone");
+            const auto* id = (tz && tz->is_obj()) ? tz->get("id") : nullptr;
+            if (id && id->is_str()) {
+                std::string z = trim_ws(id->as_str());
+                if (!z.empty()) return z;
+            }
+        }
+    }
+    if (abort_req && abort_req->load()) return "";
+    {
+        HttpClientRequest req;
+        req.url = "http://ip-api.com/json/?fields=status,timezone";
+        req.timeout_ms = 3500;
+        req.max_redirects = 0;
+        req.abort_req = abort_req;
+        HttpClientResponse r = http_perform(req);
+        json::Value doc;
+        if (r.ok && r.status_code == 200 && json::Parser::parse(r.body, doc) &&
+            doc.get("status") && doc.get("status")->as_str() == "success") {
+            const auto* tz = doc.get("timezone");
+            if (tz && tz->is_str()) {
+                std::string z = trim_ws(tz->as_str());
+                if (!z.empty()) return z;
+            }
+        }
+    }
+    return "";
 }
 
 GeoLocationResult detect_location_by_ip(const std::atomic<bool>* abort_req) {

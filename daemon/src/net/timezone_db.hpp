@@ -1,9 +1,15 @@
 #pragma once
 
+#include <cstdlib>
 #include <cstdint>
 #include <cstring>
+#include <ctime>
 #include <fstream>
+#include <mutex>
 #include <string>
+#ifdef __ANDROID__
+#include <sys/system_properties.h>
+#endif
 
 namespace openstation {
 
@@ -44,6 +50,27 @@ inline bool timezone_available(const std::string& zone) {
     const char* update = "/data/misc/zoneinfo/current/tzdata";
     std::ifstream updated(update, std::ios::binary);
     return updated ? timezone_in_db(zone, update) : timezone_in_db(zone, "/system/usr/share/zoneinfo/tzdata");
+}
+
+// Re-sync libc localtime_r() with Android's persist.sys.timezone property whenever it changes.
+inline void refresh_process_timezone(bool force = false) {
+#ifdef __ANDROID__
+    static std::mutex mu;
+    static std::string last_tz;
+    char prop[PROP_VALUE_MAX]{};
+    __system_property_get("persist.sys.timezone", prop);
+    const std::string cur(prop);
+    std::lock_guard<std::mutex> lk(mu);
+    if (force || (!cur.empty() && cur != last_tz)) {
+        if (!cur.empty() && std::getenv("TZ") != nullptr) {
+            setenv("TZ", cur.c_str(), 1);
+        }
+        tzset();
+        if (!cur.empty()) last_tz = cur;
+    }
+#else
+    (void)force;
+#endif
 }
 
 } // namespace openstation

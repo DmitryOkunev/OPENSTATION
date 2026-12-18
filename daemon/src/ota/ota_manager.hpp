@@ -117,6 +117,7 @@ private:
     OtaArtifactInfo remote_launcher_;
     OtaArtifactInfo remote_ime_;
     OtaArtifactInfo remote_bootanim_;
+    OtaArtifactInfo remote_bootlogod_;
     std::string remote_manifest_raw_;
 };
 

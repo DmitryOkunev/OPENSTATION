@@ -22,7 +22,7 @@
 .sp-account ol { padding-left: 22px; }
 .sp-account li + li { margin-top: 6px; }
 .sp-account code { overflow-wrap: anywhere; }
-#spQuery, #spAuthUrl, #spClient {
+#spQuery, #spAuthUrl, #spClient, #scQuery, #scTokenInput {
   min-width: 0;
   border: 1px solid rgba(193, 217, 247, .24);
   border-radius: 12px;
@@ -31,9 +31,10 @@
   background: #0e1727;
   font: inherit;
 }
-#spQuery, #spAuthUrl { flex: 1; }
+#spQuery, #spAuthUrl, #scQuery, #scTokenInput { flex: 1; }
 #spClient { width: 100%; }
-#spQuery::placeholder, #spAuthUrl::placeholder, #spClient::placeholder { color: #a8bbd2; }
+#spQuery::placeholder, #spAuthUrl::placeholder, #spClient::placeholder,
+#scQuery::placeholder, #scTokenInput::placeholder { color: #a8bbd2; }
 #spBegin { margin-top: 10px; }
 #spFinish { margin-top: 10px; }
 #spSetupQr { display: block; background: white; padding: 6px; border-radius: 12px; }

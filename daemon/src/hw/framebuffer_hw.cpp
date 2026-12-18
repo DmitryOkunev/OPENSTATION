@@ -3,6 +3,7 @@
 #include "hw/led_ring_policy.hpp"
 #include "hw/face_styles.hpp"
 #include "hw/screen_animation_policy.hpp"
+#include "net/timezone_db.hpp"
 #include "utils/logger.hpp"
 
 #include <algorithm>
@@ -258,17 +259,36 @@ void FramebufferHw::start(const LedRingConfig& ring_cfg, const LedScreenConfig& 
         ring_cfg_ = ring_cfg;
         screen_cfg_ = screen_cfg;
     }
-    // Signal /sbin/bootlogod for a seamless zero-flicker framebuffer handoff before opening fb4/fb5
+    // Disable SPI MCU canned boot animation so we own fb4/fb5 cleanly
+    auto write_sysfs_opt = [](const char* p, const char* val) {
+        int sfd = open(p, O_WRONLY | O_CLOEXEC);
+        if (sfd >= 0) {
+            const ssize_t wr = write(sfd, val, strlen(val));
+            (void)wr;
+            ::close(sfd);
+        }
+    };
+    write_sysfs_opt("/sys/devices/platform/soc/ffd00000.cbus/ffd15000.spi/spi_master/spi32766/spi32766.0/lp_common/power_saving_mode", "0\n");
+    write_sysfs_opt("/sys/devices/platform/soc/ffd00000.cbus/ffd15000.spi/spi_master/spi32766/spi32766.0/lp_common/set_animation_mode", "0\n");
+
+    // Signal /sbin/bootlogod for a seamless zero-flicker framebuffer handoff and wait for release
     {
         int hfd = open("/dev/.openstation_boot_handoff", O_WRONLY | O_CREAT | O_TRUNC, 0644);
         if (hfd >= 0) ::close(hfd);
-        std::string open_cnt;
-        if (read_trimmed_file("/sys/devices/platform/soc/ffd00000.cbus/ffd15000.spi/spi_master/spi32766/spi32766.0/lp_common/open_fb_count", open_cnt) &&
-            atoi(open_cnt.c_str()) > 0) {
-            usleep(130000);
+        const char* cnt_path = "/sys/devices/platform/soc/ffd00000.cbus/ffd15000.spi/spi_master/spi32766/spi32766.0/lp_common/open_fb_count";
+        for (int wait_i = 0; wait_i < 32; ++wait_i) {
+            std::string open_cnt;
+            if (!read_trimmed_file(cnt_path, open_cnt) || atoi(open_cnt.c_str()) <= 0) {
+                if (wait_i > 0) usleep(25000);
+                break;
+            }
+            usleep(25000);
         }
     }
-    open_fb_by_name("YNDX LED ring", "/dev/graphics/fb4", fb4_);
+    for (int retry = 0; retry < 6 && fb4_.fd < 0; ++retry) {
+        if (open_fb_by_name("YNDX LED ring", "/dev/graphics/fb4", fb4_)) break;
+        if (retry + 1 < 6) usleep(25000);
+    }
     fb4_present_.store(fb4_.fd >= 0);
     if (fb4_.fd >= 0) {
         std::string max_s;
@@ -280,7 +300,15 @@ void FramebufferHw::start(const LedRingConfig& ring_cfg, const LedScreenConfig& 
              fb4_.red_off, fb4_.green_off, fb4_.blue_off);
     }
 
-    if (open_fb_by_name("YNDX LED screen", "/dev/graphics/fb5", fb5_)) {
+    bool fb5_ok = false;
+    for (int retry = 0; retry < 6; ++retry) {
+        if (open_fb_by_name("YNDX LED screen", "/dev/graphics/fb5", fb5_)) {
+            fb5_ok = true;
+            break;
+        }
+        if (retry + 1 < 6) usleep(25000);
+    }
+    if (fb5_ok) {
         fb5_expected_ = true;
         fb5_present_.store(true);
         last_fb5_ok_tp_ = std::chrono::steady_clock::now();
@@ -493,6 +521,29 @@ void FramebufferHw::set_sleep_mode(bool asleep) {
         ++wake_seq_;
     }
     cv_.notify_all();
+}
+
+void FramebufferHw::set_new_year_mode(bool active, int duration_ms) {
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        const auto now = std::chrono::steady_clock::now();
+        new_year_active_ = active;
+        new_year_start_ = now;
+        if (active && duration_ms > 0) {
+            new_year_until_ = now + std::chrono::milliseconds(std::clamp(duration_ms, 5000, 3600000));
+        } else {
+            new_year_until_ = std::chrono::steady_clock::time_point::max();
+        }
+        ++wake_seq_;
+    }
+    cv_.notify_all();
+    LOGI("Framebuffer", "New Year mode %s", active ? "ON" : "OFF");
+}
+
+bool FramebufferHw::is_new_year_mode() const {
+    std::lock_guard<std::mutex> lk(mu_);
+    if (!new_year_active_) return false;
+    return std::chrono::steady_clock::now() < new_year_until_;
 }
 
 void FramebufferHw::trigger_volume_osd(int percent) {
@@ -875,10 +926,12 @@ void FramebufferHw::render_ring(double t_sec, const LedRingConfig& cfg) {
     double startup_elapsed = 0.0;
     std::string led_ind_kind;
     bool led_ind_active = false;
+    bool ny_active = false;
     {
         std::lock_guard<std::mutex> lk(mu_);
         led_ind_kind = led_indicator_kind_;
         led_ind_active = !led_ind_kind.empty();
+        ny_active = new_year_active_ && now < new_year_until_;
         vstate = voice_state_;
         muted = mic_muted_;
         spec = spectrum_;
@@ -916,8 +969,8 @@ void FramebufferHw::render_ring(double t_sec, const LedRingConfig& cfg) {
     const bool asleep = sleep_mode_.load();
     const bool ring_override =
         startup_active || cal_active || osd_active || bt_active || flash_active || led_ind_active ||
-        (vstate != VoiceVisualState::Idle);
-    const std::string eff_ring_mode = asleep ? std::string("off") : cfg.mode;
+        (vstate != VoiceVisualState::Idle) || (ny_active && !asleep);
+    const std::string eff_ring_mode = asleep ? std::string("off") : (ny_active ? std::string("rainbow") : cfg.mode);
     const int hw_bl = std::min(night_light_limit.load()*255/100,
                                effective_ring_backlight(eff_ring_mode, ring_override, muted, peak_spec, bl));
     eff_brightness_.store(hw_bl);
@@ -940,6 +993,7 @@ void FramebufferHw::render_ring(double t_sec, const LedRingConfig& cfg) {
     else if (vstate != VoiceVisualState::Idle) ring_key = "voice:" + std::to_string(static_cast<int>(vstate));
     else if (asleep) ring_key = "sleep";
     else if (muted && cfg.mode != "off") ring_key = "muted";
+    else if (ny_active) ring_key = "new_year";
     else ring_key = "mode:" + cfg.mode;
 
     if (led_ind_active) {
@@ -1072,6 +1126,18 @@ void FramebufferHw::render_ring(double t_sec, const LedRingConfig& cfg) {
         float pulse = 0.35f + 0.65f * (0.5f + 0.5f * std::sin(static_cast<float>(t_sec * 2.2)));
         Rgb rcol = scale_rgb(Rgb{255, 22, 32}, pulse);
         for (int i = 0; i < 24; ++i) logical[i] = rcol;
+    } else if (ny_active) {
+        static constexpr Rgb kGarlandPalette[4] = {
+            {255, 198, 58},   // warm gold
+            {255, 38, 66},    // ruby red
+            {34, 228, 118},   // emerald pine
+            {85, 212, 255},   // frosty ice
+        };
+        for (int i = 0; i < 24; ++i) {
+            float wave = 0.42f + 0.58f * (0.5f + 0.5f * std::sin(static_cast<float>(t_sec * 2.6 + i * 1.15)));
+            float beat = peak_spec > 0.04f ? std::clamp(0.75f + spec[i] * 0.55f, 0.75f, 1.3f) : 1.0f;
+            logical[i] = scale_rgb(kGarlandPalette[i % 4], std::min(1.0f, wave * beat));
+        }
     } else if (cfg.mode == "off") {
         logical.fill(Rgb{0, 0, 0});
     } else if (cfg.mode == "solid") {
@@ -1244,6 +1310,7 @@ void FramebufferHw::render_screen(double t_sec, const LedScreenConfig& cfg) {
     bool scr_override_one_shot = false;
     double scr_override_speed = 22.0;
     bool music_vis_active = false;
+    bool ny_active = false;
     std::string music_track_txt;
     double track_scroll_elapsed = t_sec;
     bool weather_active = false;
@@ -1307,6 +1374,7 @@ void FramebufferHw::render_screen(double t_sec, const LedScreenConfig& cfg) {
             led_alert_active = true;
             led_alert_kind = led_scene_kind_;
         }
+        ny_active = new_year_active_ && now < new_year_until_;
     }
 
     int bri_pct = std::clamp(cfg.brightness, 0, 100);
@@ -1323,7 +1391,7 @@ void FramebufferHw::render_screen(double t_sec, const LedScreenConfig& cfg) {
     const bool timer_active_scr =
         (timer_sec >= 0) && cfg.timer_countdown && (cfg.mode != "off") && (!asleep || cfg.sleep_show_clock);
     const bool scr_has_override =
-        (vstate != VoiceVisualState::Idle || scr_override_active || osd_active || startup_active || bt_active || task_active || weather_active || ota_active || (timer_active_scr && !asleep));
+        (vstate != VoiceVisualState::Idle || scr_override_active || osd_active || startup_active || bt_active || task_active || weather_active || ota_active || (timer_active_scr && !asleep) || (ny_active && !asleep));
     if (asleep && !scr_has_override) {
         bl = sleep_clock ? effective_sleep_clock_backlight(bl, max_bl, cfg.auto_brightness) : 0;
     } else if ((scr_has_override || (music_vis_active && !asleep)) && bl < std::max(1, max_bl / 3)) {
@@ -1376,6 +1444,8 @@ void FramebufferHw::render_screen(double t_sec, const LedScreenConfig& cfg) {
         scene_key = "timer";
     } else if (asleep) {
         scene_key = sleep_clock ? ("clock:" + cfg.clock_style) : "sleep";
+    } else if (ny_active) {
+        scene_key = "new_year";
     } else if (cfg.mode == "off") {
         scene_key = "off";
     } else if (music_vis_active) {
@@ -2861,7 +2931,66 @@ void FramebufferHw::render_screen(double t_sec, const LedScreenConfig& cfg) {
                 pset(x, y0 + 7, scale_rgb(tcol, x == pulse_x ? 0.70f : 0.14f));
             }
         }
-    } else if (cfg.mode == "off" || (asleep && !sleep_clock)) {
+    } else if (asleep && !sleep_clock) {
+        // target remains black, crossfades smoothly off
+    } else if (ny_active && !asleep) {
+        // Festive New Year snowfall + stylized tree + twinkling garland lights on the 25x16 matrix.
+        for (int y = 0; y < static_cast<int>(H); ++y) {
+            const float v = static_cast<float>(y) / std::max(1, static_cast<int>(H) - 1);
+            Rgb sky{
+                static_cast<uint8_t>(2 + 4 * v),
+                static_cast<uint8_t>(6 + 14 * v),
+                static_cast<uint8_t>(24 + 26 * v)
+            };
+            for (int x = 0; x < static_cast<int>(W); ++x) pset(x, y, sky);
+        }
+        // Subtle settled snowdrift along bottom rows.
+        for (int x = 0; x < static_cast<int>(W); ++x) {
+            const float crest = 0.5f + 0.5f * std::sin(static_cast<float>(x * 0.42));
+            pset(x, 15, Rgb{155, 205, 245});
+            if (crest > 0.42f) pset(x, 14, scale_rgb(Rgb{120, 175, 230}, 0.65f + 0.35f * crest));
+        }
+        // Twinkling cozy tree on right (x=17..23, y=5..14)
+        for (int row = 0; row < 8; ++row) {
+            const int y = 6 + row;
+            const int half_w = std::min(3, (row + 1) / 2);
+            for (int dx = -half_w; dx <= half_w; ++dx) {
+                pset(20 + dx, y, (row & 1) ? Rgb{18, 128, 52} : Rgb{24, 156, 66});
+            }
+        }
+        pset(20, 14, Rgb{110, 62, 24});
+        const float star_p = 0.72f + 0.28f * std::sin(static_cast<float>(t_sec * 4.5));
+        pset(20, 5, scale_rgb(Rgb{255, 222, 85}, star_p));
+        struct Ornament { int x; int y; Rgb col; double phase; };
+        static constexpr Ornament kOrnaments[4] = {
+            {19, 8,  {255, 42, 70},  0.0},
+            {21, 10, {80, 220, 255}, 1.4},
+            {19, 12, {255, 205, 65}, 2.7},
+            {22, 13, {255, 65, 115}, 4.1},
+        };
+        for (const auto& o : kOrnaments) {
+            const float g = 0.50f + 0.50f * std::sin(static_cast<float>(t_sec * 3.8 + o.phase));
+            pset(o.x, o.y, scale_rgb(o.col, g));
+        }
+        // Top garland corner bulbs
+        static constexpr Rgb kBulbs[4] = {{255, 195, 55}, {255, 42, 72}, {40, 225, 125}, {80, 215, 255}};
+        for (int b = 0; b < 6; ++b) {
+            const int bx = 1 + b * 3;
+            const float blink = 0.38f + 0.62f * (0.5f + 0.5f * std::sin(static_cast<float>(t_sec * 3.1 + b * 1.1)));
+            pset(bx, 0, scale_rgb(kBulbs[b % 4], blink));
+        }
+        // Soft falling snowflakes with wind drift across full 25x16 matrix.
+        for (int f = 0; f < 18; ++f) {
+            const double speed = 2.3 + (f % 4) * 0.72;
+            const double sy = std::fmod(t_sec * speed + f * 2.13, static_cast<double>(H) + 1.5) - 0.5;
+            const double base_x = std::fmod(f * 3.7 + 0.8, static_cast<double>(W));
+            const double sway = 0.9 * std::sin(t_sec * (1.2 + (f % 3) * 0.35) + f * 1.7);
+            double sx = std::fmod(base_x + sway + static_cast<double>(W), static_cast<double>(W));
+            const float bright = 0.58f + 0.42f * (0.5f + 0.5f * std::sin(static_cast<float>(t_sec * 2.8 + f)));
+            const Rgb flake = (f % 3 == 0) ? Rgb{255, 255, 255} : Rgb{185, 232, 255};
+            splat_soft(target, static_cast<float>(sx), static_cast<float>(sy), flake, bright);
+        }
+    } else if (cfg.mode == "off") {
         // target remains black, crossfades smoothly off
     } else if (music_vis_active && !asleep) {
         render_visualizer(cfg.visualizer_style, col);
@@ -2871,6 +3000,7 @@ void FramebufferHw::render_screen(double t_sec, const LedScreenConfig& cfg) {
         auto sec_tp = std::chrono::system_clock::from_time_t(tt);
         double subsec = std::clamp(std::chrono::duration<double>(sys_now - sec_tp).count(), 0.0, 0.999);
         std::tm tm_now{};
+        openstation::refresh_process_timezone(false);
         localtime_r(&tt, &tm_now);
         int h = std::clamp(tm_now.tm_hour, 0, 23);
         int m = std::clamp(tm_now.tm_min, 0, 59);
@@ -3400,6 +3530,7 @@ json::Value FramebufferHw::get_status_json() {
         obj["activeTaskIcon"] = Value::make_str(now_st < task_icon_until_ ? task_icon_id_ : "");
         obj["ledScene"] = Value::make_str(now_st < led_scene_until_ ? led_scene_kind_ : "");
         obj["ledIndicator"] = Value::make_str(led_indicator_kind_);
+        obj["newYearMode"] = Value::make_bool(new_year_active_ && now_st < new_year_until_);
         const char* vs_str = "idle";
         if (voice_state_ == VoiceVisualState::Listening) vs_str = "listening";
         else if (voice_state_ == VoiceVisualState::Thinking) vs_str = "thinking";

@@ -73,19 +73,16 @@ public:
     void transcript(const std::string& text) {
         if (tool_seen_) return;
         const std::string s = ascii_and_ru_lower(text);
-        // Questions/story requests can keep streaming once the transcript is final.
-        // Unknown or imperative requests stay held until the chosen tool is known.
-        bool conversational=false, command=false;
-        for (const char* q : {"что ", "кто ", "почему ", "зачем ", "как ", "сколько ", "когда ",
-                              "расскажи ", "объясни ", "придумай "})
-            if (s.find(q)!=std::string::npos) conversational=true;
-        for (const char* c : {"включи", "выключи", "переключи", "поставь", "добавь", "убери", "удали",
-                              "создай", "сохрани", "перемотай", "останови", "продолжи", "лайк", "повтори"})
+        // Non-imperative speech keeps streaming once the transcript arrives;
+        // playback/media commands stay held until the chosen tool is known.
+        bool command = false;
+        for (const char* c : {"включ", "выключ", "переключ", "постав", "добав", "убери", "удал",
+                              "созда", "сохран", "перемота", "останов", "продолж", "лайк", "повтори"})
             if (s.find(c)!=std::string::npos) command=true;
         // Polite questions can still be commands: "Как насчёт следующего трека?".
-        for (const char* m : {"музык", "трек", "песн", "плейлист", "очеред", "дальше", "следующ", "предыдущ"})
+        for (const char* m : {"музык", "трек", "песн", "плейлист", "очеред", "дальше", "назад", "пауз", "следующ", "предыдущ"})
             if (s.find(m)!=std::string::npos) command=true;
-        resolved_=true; hold_=!conversational || command;
+        resolved_=true; hold_=command;
     }
     bool holding() const { return !resolved_ || hold_; }
     bool stash(const live::LiveEvent& ev) {

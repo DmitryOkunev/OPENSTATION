@@ -58,5 +58,59 @@ int main() {
     const auto back = alarm_fired_parse(text + "junk\n\n9\n");
     assert(back.size() == 2 && back[0].id == 7 && back[1].minute == 123457);
     assert(alarm_fired_parse("").empty());
+
+    // 5. Music/radio query classification for wake alarms.
+    {
+        AlarmEntry a;
+        a.sound = "chime";
+        assert(classify_alarm_music(a).kind == AlarmMusicKind::Chime);
+        a.sound = "wave";
+        assert(classify_alarm_music(a).kind == AlarmMusicKind::MyWave);
+        a.sound = "calm";
+        assert(classify_alarm_music(a).kind == AlarmMusicKind::CalmWave);
+        a.sound = "chime";
+        a.music_query = "радио Европа Плюс";
+        auto p1 = classify_alarm_music(a);
+        assert(p1.kind == AlarmMusicKind::Radio && p1.query == "Европа Плюс");
+        a.music_query = "DFM";
+        auto p2 = classify_alarm_music(a);
+        assert(p2.kind == AlarmMusicKind::MusicQuery && p2.query == "DFM");
+        a.music_query = "Record fm";
+        auto p3 = classify_alarm_music(a);
+        assert(p3.kind == AlarmMusicKind::Radio && p3.query == "Record fm");
+        a.music_query = "Моя волна";
+        assert(classify_alarm_music(a).kind == AlarmMusicKind::MyWave);
+        a.music_query = "Спокойная волна";
+        assert(classify_alarm_music(a).kind == AlarmMusicKind::CalmWave);
+        a.music_query = "Любимые треки";
+        assert(classify_alarm_music(a).kind == AlarmMusicKind::Liked);
+    }
+
+    // 6. Days parsing, deduplicating upsert, and Cyrillic/time cancel matching.
+    {
+        const auto wd = parse_alarm_days_csv("1,2,3,4,5");
+        assert(wd[0] && wd[4] && !wd[5] && !wd[6]);
+        assert(parse_alarm_days_csv("будни") == wd);
+
+        std::vector<AlarmEntry> list;
+        AlarmEntry saved;
+        bool replaced = false;
+        assert(!upsert_alarm(list, 24, 0, "", "", {}, false, saved, replaced));
+        assert(upsert_alarm(list, 7, 5, "Утро", "", {}, true, saved, replaced));
+        assert(!replaced && list.size() == 1 && saved.time == "07:05" && saved.sound == "chime");
+        const int first_id = saved.id;
+
+        // Duplicate time + same days updates in place instead of piling duplicates.
+        assert(upsert_alarm(list, 7, 5, "Бодрое утро", "радио Европа Плюс", {}, false, saved, replaced));
+        assert(replaced && list.size() == 1 && saved.id == first_id);
+        assert(saved.sound == "music" && saved.music_query == "радио Европа Плюс");
+
+        assert(upsert_alarm(list, 8, 30, "Йога", "Моя волна", wd, true, saved, replaced));
+        assert(!replaced && list.size() == 2 && saved.sound == "wave" && saved.music_query.empty());
+
+        // Case-insensitive Cyrillic label match removes only Yoga alarm.
+        assert(cancel_matching_alarms(list, "йога") == 1 && list.size() == 1);
+        assert(cancel_matching_alarms(list, "7:05") == 1 && list.empty());
+    }
     return 0;
 }

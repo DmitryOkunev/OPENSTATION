@@ -540,7 +540,7 @@ class RadioPlayer(
         )
     }
 
-    private fun emitSnapshot(forceDaemon: Boolean) {
+    fun emitSnapshot(forceDaemon: Boolean) {
         if (released || yieldedToExternal) return
         snapshotSeq.incrementAndGet()
         val snap = getSnapshot()

@@ -1,8 +1,10 @@
 #include "assistant/assistant_catalog.hpp"
-#include "assistant/music_reply_policy.hpp"
-#include "assistant/information_policy.hpp"
 #include "assistant/assistant_personalization.hpp"
 #include "assistant/assistant_voices.hpp"
+#include "assistant/information_policy.hpp"
+#include "assistant/music_reply_policy.hpp"
+#include "assistant/tool_scheduling_policy.hpp"
+#include "net/timezone_db.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -74,7 +76,7 @@ json::Value make_func_decl(const char* name,
     Value fn = Value::make_obj();
     fn["name"] = Value::make_str(name);
     fn["description"] = Value::make_str(desc);
-    if (non_blocking) {
+    if (non_blocking || is_non_blocking_tool_name(name)) {
         fn["behavior"] = Value::make_str("NON_BLOCKING");
     } else {
         fn["behavior"] = Value::make_str("BLOCKING");
@@ -98,6 +100,7 @@ static void fill_local_tm(std::time_t t, struct tm& out) {
 #if defined(_WIN32)
     if (localtime_s(&out, &t) != 0) out = {};
 #else
+    refresh_process_timezone(false);
     if (!localtime_r(&t, &out)) out = {};
 #endif
 }
@@ -179,7 +182,8 @@ sp += "Системный контекст OpenStation Max:\n"
       "Исключение: при переключении трека (music_control next/prev) НЕ произноси вообще ничего и завершай ход молча. "
       "Если же пользователь просто разговаривает, задаёт вопросы, рассуждает или просит что-то рассказать — отвечай развёрнуто, поддерживай беседу и продолжай живой диалог.\n"
       "- Визуализация задач на экранчике (draw_led_icon): при выполнении не-музыкальной команды через draw_led_icon выводи на передний LED-экранчик станции подходящую иконку "
-      "(например: youtube при запуске YouTube/SmartTube, telegram при Telegram, timer при таймере, search/browser при поиске, eq при эквалайзере, terminal при системных командах), после чего экран плавно вернётся к обычному виду. НЕ вызывай draw_led_icon(music) для музыки — название трека само прокручивается на экране.\n";
+      "(например: youtube при запуске YouTube/SmartTube, telegram при Telegram, timer при таймере, search/browser при поиске, eq при эквалайзере, terminal при системных командах), после чего экран плавно вернётся к обычному виду. НЕ вызывай draw_led_icon(music) для музыки — название трека само прокручивается на экране.\n"
+      "- Новогоднее настроение (new_year_mood): если пользователь просит включить/выключить новогоднее настроение, снег на экране или праздничную атмосферу — вызывай new_year_mood(enabled=true/false, with_music=true), включай праздничный снег и создавай тёплую новогоднюю атмосферу (поздравление, история или зимний факт + музыка).\n";
 if (c.agent_mode) {
     sp += "- РЕЖИМ АГЕНТА АКТИВЕН (ПОЛНЫЙ ADB И ROOT-ДОСТУП): ты — автономный системный агент OpenStation Max с полным доступом к ОС Linux/Android и ADB через инструменты adb_exec и shell_exec! "
           "Ты можешь выполнять любые ADB/shell команды на станции (settings, pm, am, dumpsys, input, wm, service call, просмотр логов, настройка сервисов, файлов и автоматизации) для решения любых задач пользователя. "
@@ -209,6 +213,8 @@ if (!c.memory_notes.empty()) {
           "Не утверждай, что воспроизведение началось, если результат сообщает только открытие приложения.\n";
     sp += kMusicReplyInstructions;
     sp += kInformationPolicy;
+    sp += "\n- Будильники (set_alarm, manage_timer): set_alarm(hour, minute, label, music_query, days_csv, morning) ставит будильник в формате 24ч; если просят разбудить музыкой или радио, передай запрос в music_query (например 'моя волна', 'спокойная волна', 'радио Европа Плюс', исполнитель или жанр). Для списка или отмены будильников используй manage_timer(action='list'/'cancel').\n"
+          "- Фоновые команды (громкость, музыка, радио, ТВ-пульт, подсветка): вызывай без вступлений и не добавляй 'Сделано' после тихого ответа.\n";
     return sp;
 }
 
@@ -528,6 +534,22 @@ json::Value build_tool_decls(const AssistantConfig& c, const char* provider, con
             nb));
     }
 
+    {
+        Value p = Value::make_obj();
+        p["hour"] = make_prop("INTEGER", "Alarm hour 0..23 in 24-hour local time");
+        p["minute"] = make_prop("INTEGER", "Alarm minute 0..59");
+        p["label"] = make_prop("STRING", "Optional alarm label e.g. Подъём, Тренировка");
+        p["music_query"] = make_prop("STRING", "Optional music or radio query to wake up with, e.g. 'моя волна', 'спокойная волна', 'радио Европа Плюс', artist or track");
+        p["days_csv"] = make_prop("STRING", "Optional comma-separated weekdays Mon=1..Sun=7 e.g. '1,2,3,4,5' (omit for one-shot alarm)");
+        p["morning"] = make_prop("BOOLEAN", "Optional gradual warm sunrise light before/with alarm (default false)");
+        decls.push(make_func_decl(
+            "set_alarm",
+            "Set or update a wall-clock alarm on the speaker, optionally waking up with music or internet radio.",
+            std::move(p),
+            {"hour", "minute"},
+            nb));
+    }
+
     // --- TV, HDMI-CEC, Remote, Typing, Yandex Music & Apps ---
     {
         Value p = Value::make_obj();
@@ -695,6 +717,18 @@ json::Value build_tool_decls(const AssistantConfig& c, const char* provider, con
         Value::make_obj(),
         {},
         nb));
+
+    {
+        Value p = Value::make_obj();
+        p["enabled"] = make_prop("BOOLEAN", "true to enable New Year snowfall & garland mode, false to turn it off (default true)");
+        p["with_music"] = make_prop("BOOLEAN", "Start festive New Year music if not already playing (default true when enabled)");
+        decls.push(make_func_decl(
+            "new_year_mood",
+            "Toggle festive New Year mode: Falling snow animation on the front LED screen, warm garland ring, and festive atmosphere.",
+            std::move(p),
+            {},
+            nb));
+    }
 
 
     {

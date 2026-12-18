@@ -1401,7 +1401,11 @@ class StationAudioService : Service() {
                 if (ok) syncBluetoothAdapterState()
                 if (ok && !initialMusicPushed) {
                     initialMusicPushed = true
-                    musicPlayer.emitSnapshot(forceDaemon = true)
+                    when {
+                        radioPlayer.isActiveOwner() -> radioPlayer.emitSnapshot(forceDaemon = true)
+                        soundCloudPlayer.isActiveOwner() -> soundCloudPlayer.emitSnapshot(forceDaemon = true)
+                        else -> musicPlayer.emitSnapshot(forceDaemon = true)
+                    }
                     syncInitialAssistantState()
                 }
                 try {

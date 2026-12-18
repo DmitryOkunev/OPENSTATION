@@ -89,6 +89,7 @@
           <button class="btn btn-sm" id="btnQuickBt" title="Режим Bluetooth (A2DP колонка для телефона)"><img class="sp-ico" src="/sprites/bluetooth.svg" alt="" aria-hidden="true" /> Bluetooth: ВЫКЛ</button>
           <button class="btn btn-sm btn-accent" id="btnQuickAlice">Алиса: Спит</button>
           <button class="btn btn-sm" id="btnQuickMusic"><img class="sp-ico" src="/sprites/wave.svg" alt="" aria-hidden="true" /> Моя волна</button>
+          <button class="btn btn-sm btn-newyear" id="btnQuickNewYear" type="button" title="Снег на экране, гирлянда, рассказ Алисы и праздничная музыка">❄ Новый год</button>
           <button class="btn btn-sm btn-ota" id="badgeOtaUpdate" style="display:none;"><img class="sp-ico" src="/sprites/download.svg" alt="" aria-hidden="true" /> Обновление</button>
           <button class="btn btn-sm btn-accent" id="btnOpenWizard"><img class="sp-ico" src="/sprites/sparkle.svg" alt="" aria-hidden="true" /> Мастер</button>
         </div>
@@ -377,8 +378,9 @@
                 <div id="tmAlarmFields" hidden>
                   <div class="grid-2-tight">
                     <div class="form-row"><label for="alTime">Время</label><input type="time" id="alTime" value="07:30" /></div>
-                    <div class="form-row"><label for="alSound">Звук</label><select id="alSound"><option value="wave">Моя волна</option><option value="calm">Спокойная волна</option><option value="chime">Мелодия станции</option></select></div>
+                    <div class="form-row"><label for="alSound">Звук</label><select id="alSound"><option value="wave">Моя волна</option><option value="calm">Спокойная волна</option><option value="chime">Мелодия станции</option><option value="music">Музыка или радио</option></select></div>
                   </div>
+                  <div class="form-row" id="alMusicRow" hidden><label for="alMusicQuery">Музыка / радио</label><input type="text" id="alMusicQuery" placeholder="Например: Европа Плюс или Би-2" /></div>
                   <div class="days" id="alDays">
                     <button class="seg active" data-day="0" type="button">Пн</button><button class="seg active" data-day="1" type="button">Вт</button><button class="seg active" data-day="2" type="button">Ср</button><button class="seg active" data-day="3" type="button">Чт</button><button class="seg active" data-day="4" type="button">Пт</button><button class="seg" data-day="5" type="button">Сб</button><button class="seg" data-day="6" type="button">Вс</button>
                   </div>
@@ -533,6 +535,7 @@
 
             <div class="btn-row">
               <button class="btn btn-accent" id="btnAliceTrigger">Разбудить Алису</button>
+              <button class="btn btn-newyear" id="btnNewYearMood" type="button">❄ Новогоднее настроение</button>
               <button class="btn btn-danger" id="btnAliceStop">Остановить диалог</button>
             </div>
 
@@ -702,11 +705,22 @@
             <div class="form-row">
               <label for="captureMode">Режим захвата микрофона</label>
               <select id="captureMode">
-                <option value="aaudio">Авто / AAudio VQE (по умолчанию)</option>
-                <option value="alsa_16ch">ALSA 16ch + AEC (прямой захват)</option>
-                <option value="alsa_pcm1">ALSA 16ch (принудительно pcmC0D1c)</option>
+                <option value="aaudio">Авто / AAudio VQE + WebRTC NS (по умолчанию)</option>
+                <option value="alsa_16ch">ALSA 16ch + WebRTC AEC3 + NS (прямой захват)</option>
+                <option value="alsa_pcm1">ALSA 16ch + WebRTC AEC3 (принудительно pcmC0D1c)</option>
               </select>
-              <div class="hint">При тишине или зависании VQE «Авто» сам переключится на живой ALSA PDM (`D1c`).</div>
+              <div class="hint">AAudio использует аппаратный VQE + программный шумодав WebRTC NS2; ALSA 16ch запускает полный WebRTC AEC3 (ERLE) по петле динамика.</div>
+            </div>
+
+            <div class="grid-2-tight">
+              <div class="toggle-row">
+                <label for="nsEnable">Шумоподавление WebRTC NS2<div class="hint">Подавляет фоновый гул вентиляторов и комнаты перед распознаванием</div></label>
+                <input type="checkbox" id="nsEnable" checked />
+              </div>
+              <div class="toggle-row">
+                <label for="aecEnable">Эхоподавление WebRTC AEC3<div class="hint">Убирает эхо музыки/ответа по loopback-каналу (в режиме ALSA 16ch)</div></label>
+                <input type="checkbox" id="aecEnable" checked />
+              </div>
             </div>
 
             <div class="grid-2-tight">
@@ -805,11 +819,11 @@
 
                 <div class="grid-2-tight">
                   <div class="form-row toggle-row">
-                    <label>Откликаться на «<span class="js-ast-name">Алиса</span>»</label>
+                    <label for="astWakeEn">Откликаться на «<span class="js-ast-name">Алиса</span>»</label>
                     <input type="checkbox" id="astWakeEn" checked />
                   </div>
                   <div class="form-row toggle-row">
-                    <label>Звуковой отклик</label>
+                    <label for="astChime">Звуковой отклик</label>
                     <input type="checkbox" id="astChime" checked />
                   </div>
                 </div>
@@ -1730,7 +1744,7 @@
             </div>
           </div>
           <div class="wizard-header-actions">
-            <span class="badge ok" id="wizFwBadge">v2.0.7</span>
+            <span class="badge ok" id="wizFwBadge">v2.0.8</span>
             <button class="btn btn-sm" id="btnWizClose" type="button" title="Свернуть мастер" aria-label="Свернуть мастер"><img class="sp-ico sp-ico-btn" src="/sprites/close.svg" alt="" aria-hidden="true" /></button>
           </div>
         </div>
@@ -1903,7 +1917,7 @@
             </div>
             <div class="grid-2-tight">
               <div class="form-row toggle-row">
-                <label id="wizWakeLabel">Откликаться на слово «Алиса»</label>
+                <label id="wizWakeLabel" for="wizWakeEn">Откликаться на слово «Алиса»</label>
                 <input type="checkbox" id="wizWakeEn" checked />
               </div>
               <div class="form-row toggle-row">

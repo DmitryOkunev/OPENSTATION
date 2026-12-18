@@ -2,6 +2,7 @@
 
 #include "config.hpp"
 #include "hw/aec_filter.hpp"
+#include "hw/webrtc_apm_filter.hpp"
 #include "hw/room_measurement.hpp"
 #include "hw/audio_recovery_policy.hpp"
 #include "hw/playback_gap_policy.hpp"
@@ -241,9 +242,10 @@ private:
     size_t wav_filled_ = 0;
     std::mutex wav_mu_;
 
-    Aec16kFilter aec_;
+    WebRtcApmFilter webrtc_apm_;
     int aec_hangover_ = 0;
     bool aec_x_clean_ = true;
+    std::atomic<float> last_erle_db_{0.0f};
     Hpf95State hp_mic_;
     Hpf95State hp_ref_;
     float pre_emph_x_ = 0.0f;

@@ -119,6 +119,7 @@ json::Value MusicPlaybackState::to_json() const {
     o["hasAuth"] = Value::make_bool(has_auth);
     o["userLogin"] = Value::make_str(user_login);
     o["hasPlus"] = Value::make_bool(has_plus);
+    o["permalinkUrl"] = Value::make_str(permalink_url);
     o["error"] = Value::make_str(error);
     o["seq"] = Value::make_int(static_cast<int64_t>(seq));
     o["updatedMs"] = Value::make_int(updated_ms);
@@ -126,6 +127,23 @@ json::Value MusicPlaybackState::to_json() const {
 }
 
 void MusicPlaybackState::update_from_json(const json::Value& v, int64_t now_ms) {
+    const std::string in_src = (v.get("sourceType") && v.get("sourceType")->is_str())
+                                   ? v.get("sourceType")->as_str()
+                                   : source;
+    const uint64_t in_seq = (v.get("seq") && v.get("seq")->is_num())
+                                ? static_cast<uint64_t>(std::max<int64_t>(0, v.get("seq")->as_i64(0)))
+                                : 0ULL;
+    // Ignore stale out-of-order asynchronous HTTP snapshots from the same Android player.
+    if (in_seq > 0 && remote_seq > 0 && in_src == remote_source && in_seq < remote_seq) {
+        return;
+    }
+    if (in_seq > 0) {
+        remote_seq = in_seq;
+        remote_source = in_src;
+    } else if (in_src != remote_source) {
+        remote_seq = 0;
+        remote_source = in_src;
+    }
     if (const auto* p = v.get("playing")) playing = p->as_bool(playing);
     if (const auto* p = v.get("paused")) paused = p->as_bool(paused);
     if (const auto* p = v.get("buffering")) buffering = p->as_bool(buffering);
@@ -140,6 +158,12 @@ void MusicPlaybackState::update_from_json(const json::Value& v, int64_t now_ms) 
     if (const auto* p = v.get("artist"); p && p->is_str()) artist = p->as_str();
     if (const auto* p = v.get("album"); p && p->is_str()) album = p->as_str();
     if (const auto* p = v.get("coverUrl"); p && p->is_str()) cover_url = p->as_str();
+    if (const auto* p = v.get("permalinkUrl"); p && p->is_str()) permalink_url = p->as_str();
+    else if (const auto* ct = v.get("currentTrack"); ct && ct->is_obj()) {
+        if (const auto* pu = ct->get("permalinkUrl"); pu && pu->is_str()) permalink_url = pu->as_str();
+    } else if (v.get("trackId")) {
+        permalink_url.clear();
+    }
     if (const auto* p = v.get("durationMs"); p && p->is_num()) duration_ms = p->as_i64(duration_ms);
     if (const auto* p = v.get("positionMs"); p && p->is_num()) position_ms = p->as_i64(position_ms);
     if (const auto* p = v.get("liked")) liked = p->as_bool(liked);

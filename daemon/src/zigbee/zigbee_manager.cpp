@@ -368,7 +368,7 @@ void ZigbeeManager::worker_loop() {
 
     int probe_attempts = 0;
     int spinel_timeouts = 0;
-    bool alt_reset_polarity = false;
+    int reset_attempt = 0;
 
     while (running_.load()) {
         if (!hw_present_.load()) {
@@ -443,11 +443,28 @@ void ZigbeeManager::worker_loop() {
             sleep_interruptible_ms(2500);
             continue;
         }
+        struct ZigbeeBaudCandidate {
+            speed_t speed;
+            int rate;
+        };
+        static constexpr ZigbeeBaudCandidate kZigbeeBauds[] = {
+            {B115200, 115200},
+            {B460800, 460800},
+            {B230400, 230400},
+            {B57600, 57600},
+        };
+        // Try both reset polarities at 115200 first (attempts 0..1), then cycle bauds cleanly.
+        const size_t baud_idx = (reset_attempt < 2)
+            ? 0
+            : (static_cast<size_t>((reset_attempt - 2) / 2) % 4);
+        const int reset_mode = reset_attempt % 3;
+        const auto& active_baud = kZigbeeBauds[baud_idx];
+
         struct termios tio{};
         if (tcgetattr(fd, &tio) == 0) {
             cfmakeraw(&tio);
-            cfsetispeed(&tio, B115200);
-            cfsetospeed(&tio, B115200);
+            cfsetispeed(&tio, active_baud.speed);
+            cfsetospeed(&tio, active_baud.speed);
             tio.c_cflag |= (CLOCAL | CREAD);
             tio.c_cflag &= ~CRTSCTS;
             tcsetattr(fd, TCSANOW, &tio);
@@ -461,17 +478,21 @@ void ZigbeeManager::worker_loop() {
         write_sysfs_gpio(kZigbeePowerGpio, "1\n");
         write_sysfs_gpio(kZigbeeBootGpio, "0\n");
         usleep(45000);
-        if (!alt_reset_polarity) {
+        if (reset_mode == 0) {
+            // Active-high reset pulse -> release at 0
             write_sysfs_gpio(kZigbeeResetGpio, "1\n");
             usleep(60000);
             write_sysfs_gpio(kZigbeeResetGpio, "0\n");
+        } else if (reset_mode == 1) {
+            // Active-low reset pulse -> release at 1 (do NOT leave held at 0!)
+            write_sysfs_gpio(kZigbeeResetGpio, "0\n");
+            usleep(60000);
+            write_sysfs_gpio(kZigbeeResetGpio, "1\n");
         } else {
-            write_sysfs_gpio(kZigbeeResetGpio, "0\n");
-            usleep(60000);
+            // Soft/idle-high without toggling polarity first
             write_sysfs_gpio(kZigbeeResetGpio, "1\n");
-            usleep(20000);
-            write_sysfs_gpio(kZigbeeResetGpio, "0\n");
         }
+        tcflush(fd, TCIOFLUSH);
 
         // Spawn reader loop locally in this function? Wait: send_mux_spinel_wait needs reader running!
         // Launch temporary reader or read directly via a dedicated rx thread so init commands use send_mux_spinel_wait cleanly!
@@ -510,22 +531,32 @@ void ZigbeeManager::worker_loop() {
 
         bool init_ok = true;
         std::vector<uint8_t> reply;
-        if (!send_mux_spinel_wait(zigbee::build_spinel_prop_get(alloc_tid(), kPropNcpVersion), reply, 900)) {
+        bool ncp_ok = send_mux_spinel_wait(zigbee::build_spinel_prop_get(alloc_tid(), kPropNcpVersion), reply, 800);
+        if (!ncp_ok && session_alive.load()) {
+            // Soft Spinel CMD_RESET (0x01) for adapters that ignored GPIO reset or were already running.
+            send_mux_spinel_wait(std::vector<uint8_t>{0x80, 0x01}, reply, 350);
+            usleep(180000);
+            ncp_ok = send_mux_spinel_wait(zigbee::build_spinel_prop_get(alloc_tid(), kPropNcpVersion), reply, 900);
+        }
+        if (!ncp_ok) {
             ++spinel_timeouts;
-            alt_reset_polarity = !alt_reset_polarity;
-            LOGW("Zigbee", "Spinel NCP_VERSION query timed out on %s (attempt=%d)",
-                 active_uart.c_str(), spinel_timeouts);
+            ++reset_attempt;
+            LOGW("Zigbee", "Spinel NCP_VERSION query timed out on %s (baud=%d, reset_mode=%d, attempt=%d)",
+                 active_uart.c_str(), active_baud.rate, reset_mode, spinel_timeouts);
             {
                 std::lock_guard<std::mutex> lk(state_mu_);
                 diag_error_ = std::string("Нет ответа Spinel от ") + active_uart +
-                              " (таймаут NCP_VERSION, попытка " + std::to_string(spinel_timeouts) + ")";
+                              " (" + std::to_string(active_baud.rate) + " бод, попытка " +
+                              std::to_string(spinel_timeouts) + ")";
             }
-            if (!known_hw && active_uart == "/dev/ttyS4" && spinel_timeouts >= 3) {
+            if (!known_hw && active_uart == "/dev/ttyS4" && spinel_timeouts >= 6) {
                 hw_present_.store(false);
             }
             init_ok = false;
         } else {
             spinel_timeouts = 0;
+            LOGI("Zigbee", "Spinel NCP synced on %s (%d baud, reset_mode=%d)",
+                 active_uart.c_str(), active_baud.rate, reset_mode);
             {
                 std::lock_guard<std::mutex> lk(state_mu_);
                 diag_error_.clear();

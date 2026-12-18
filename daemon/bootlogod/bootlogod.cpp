@@ -368,11 +368,11 @@ int main() {
                 completed_at = now;
             } else {
                 double post = std::chrono::duration<double>(now - completed_at).count();
-                if (post > 8.0) break;
-                if (post > 7.5) exit_fade = std::max(0.0f, 1.0f - static_cast<float>((post - 7.5) / 0.5));
+                if (post > 45.0) break;
+                if (post > 44.5) exit_fade = std::max(0.0f, 1.0f - static_cast<float>((post - 44.5) / 0.5));
             }
         }
-        if (t > 110.0) break;
+        if (t > 135.0) break;
 
         // 1. Animate 24-LED Top Ring (harmonic emerald/cyan/gold orbital fluid flow)
         if (ring.fd >= 0) {

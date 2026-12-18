@@ -403,10 +403,33 @@ class YandexMusicActivity : Activity() {
         loadUrl("http://127.0.0.1:8080/spotify.html?tv=1")
     }
 
+    private fun clearScCookies() {
+        val cm = CookieManager.getInstance()
+        val exp = "oauth_token=; Expires=Thu, 01 Jan 1970 00:00:00 GMT; Path=/"
+        for (dom in listOf(
+            "https://soundcloud.com",
+            "https://m.soundcloud.com",
+            "https://secure.soundcloud.com",
+            "https://api-v2.soundcloud.com"
+        )) {
+            cm.setCookie(dom, exp)
+            cm.setCookie(dom, "$exp; Domain=.soundcloud.com")
+        }
+        cm.flush()
+    }
+
     private inner class OpenStationScBridge {
         @android.webkit.JavascriptInterface
         fun openSignIn() {
             handler.post { openSoundCloudLoginDialog() }
+        }
+
+        @android.webkit.JavascriptInterface
+        fun onSignOut() {
+            handler.post {
+                clearScCookies()
+                StationAudioService.instance?.soundCloudPlayer?.refreshAccountAsync()
+            }
         }
     }
 
@@ -423,6 +446,11 @@ class YandexMusicActivity : Activity() {
             override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
                 val uri = request.url
                 if (uri.scheme == "http" && uri.host == "127.0.0.1" && uri.port == 8080) return false
+                if (uri.scheme == "https" && (uri.host?.endsWith("soundcloud.com") == true)) {
+                    runCatching { startActivity(Intent(Intent.ACTION_VIEW, uri)) }.onFailure {
+                        Toast.makeText(this@YandexMusicActivity, "Откройте ссылку в веб-панели", Toast.LENGTH_SHORT).show()
+                    }
+                }
                 return true
             }
 
@@ -2112,6 +2140,9 @@ class YandexMusicActivity : Activity() {
         if (scLoginDialog?.isShowing == true) return
         val cm = CookieManager.getInstance()
         cm.setAcceptCookie(true)
+        // Always start from a clean cookie jar so switching accounts or re-signing after logout
+        // never auto-captures an evicted or previously logged-out session cookie.
+        clearScCookies()
 
         val root = FrameLayout(this).apply {
             setBackgroundColor(Color.parseColor("#0B0F17"))
@@ -2132,10 +2163,12 @@ class YandexMusicActivity : Activity() {
         wv.settings.apply {
             javaScriptEnabled = true
             domStorageEnabled = true
+            databaseEnabled = true
             useWideViewPort = true
             loadWithOverviewMode = true
             setSupportZoom(true)
-            builtInZoomControls = false
+            builtInZoomControls = true
+            displayZoomControls = false
             userAgentString = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
         }
 
@@ -2144,28 +2177,33 @@ class YandexMusicActivity : Activity() {
         var cursorEnabled = true
         var downTime = 0L
         var tokenSubmitted = false
+        val failedTokens = HashSet<String>()
         val dlgHolder = arrayOfNulls<AlertDialog>(1)
 
         fun tryExtractScCookie() {
-            if (tokenSubmitted) return
+            if (tokenSubmitted || scLoginDialog?.isShowing != true) return
             val allCookies = listOf(
+                cm.getCookie("https://m.soundcloud.com"),
                 cm.getCookie("https://soundcloud.com"),
                 cm.getCookie("https://secure.soundcloud.com"),
                 cm.getCookie("https://api-v2.soundcloud.com")
             ).filterNotNull().joinToString("; ")
-            val m = Regex("""oauth_token=([^;\s]+)""").find(allCookies) ?: return
-            val tok = m.groupValues[1].trim().trim('"', '\'')
-            if (tok.isBlank() || tok.equals("deleted", ignoreCase = true) || tok.length < 8) return
+            val tok = Regex("""oauth_token=([^;\s]+)""").findAll(allCookies)
+                .map { it.groupValues[1].trim().trim('"', '\'') }
+                .firstOrNull { cand ->
+                    cand.length >= 10 &&
+                        !cand.equals("deleted", ignoreCase = true) &&
+                        !failedTokens.contains(cand)
+                } ?: return
             tokenSubmitted = true
-            Toast.makeText(this, "Подключаем аккаунт SoundCloud...", Toast.LENGTH_SHORT).show()
-            dlgHolder[0]?.dismiss()
+            Toast.makeText(this, "Проверяем аккаунт SoundCloud...", Toast.LENGTH_SHORT).show()
             providerWorker.execute {
                 val errMsg = runCatching {
                     val conn = (URL("http://127.0.0.1:8080/api/music/soundcloud/auth").openConnection() as HttpURLConnection).apply {
                         requestMethod = "POST"
                         doOutput = true
                         connectTimeout = 4000
-                        readTimeout = 8000
+                        readTimeout = 10000
                         setRequestProperty("Content-Type", "application/json")
                     }
                     val body = JSONObject().put("oauthToken", tok).toString()
@@ -2179,10 +2217,23 @@ class YandexMusicActivity : Activity() {
                 handler.post {
                     if (errMsg == null) {
                         Toast.makeText(this, "Аккаунт SoundCloud подключён!", Toast.LENGTH_SHORT).show()
-                        soundcloudView?.evaluateJavascript("window.scRefresh && window.scRefresh()", null)
+                        dlgHolder[0]?.dismiss()
+                        StationAudioService.instance?.soundCloudPlayer?.refreshAccountAsync()
+                        soundcloudView?.evaluateJavascript("window.scRefresh && window.scRefresh(true)", null)
                     } else {
+                        failedTokens.add(tok)
+                        tokenSubmitted = false
                         Toast.makeText(this, errMsg, Toast.LENGTH_LONG).show()
                     }
+                }
+            }
+        }
+
+        val pollRunnable = object : Runnable {
+            override fun run() {
+                if (scLoginDialog?.isShowing == true) {
+                    tryExtractScCookie()
+                    handler.postDelayed(this, 1000L)
                 }
             }
         }
@@ -2255,6 +2306,7 @@ class YandexMusicActivity : Activity() {
         val dlg = AlertDialog.Builder(this, android.R.style.Theme_Black_NoTitleBar_Fullscreen)
             .setView(root)
             .setOnDismissListener {
+                handler.removeCallbacks(pollRunnable)
                 scLoginDialog = null
                 try {
                     wv.stopLoading()
@@ -2314,12 +2366,14 @@ class YandexMusicActivity : Activity() {
         dlgHolder[0] = dlg
         scLoginDialog = dlg
         dlg.show()
-        wv.loadUrl("https://soundcloud.com/signin")
+        handler.postDelayed(pollRunnable, 1000L)
+        wv.loadUrl("https://m.soundcloud.com/signin")
     }
 
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
         if (event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0) {
-            if (selectedProvider == "soundcloud") {
+            val scActive = StationAudioService.instance?.soundCloudPlayer?.isActiveOwner() == true
+            if (scActive || selectedProvider == "soundcloud") {
                 val scAct = when (event.keyCode) {
                     KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE -> "PLAY_PAUSE"
                     KeyEvent.KEYCODE_MEDIA_PLAY -> "RESUME"

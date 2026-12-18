@@ -1298,7 +1298,7 @@ bool OtaManager::fetch_and_parse_manifest(std::string& out_err) {
         return true;
     };
 
-    OtaArtifactInfo rd, rl, ri, rb;
+    OtaArtifactInfo rd, rl, ri, rb, rbl;
     if (!parse_art("daemon", "openstationd", rd) ||
         !parse_art("launcher", "OpenStationLauncher.apk", rl) ||
         !parse_art("ime", "OpenStationIME.apk", ri)) {
@@ -1319,6 +1319,23 @@ bool OtaManager::fetch_and_parse_manifest(std::string& out_err) {
             is_valid_sha256_hex(cand.sha256)) {
             rb = std::move(cand);
             has_remote_bootanim = true;
+        }
+    }
+
+    bool has_remote_bootlogod = false;
+    if (const json::Value* bld_obj = files->get("bootlogod"); bld_obj && bld_obj->is_obj()) {
+        OtaArtifactInfo cand;
+        cand.key = "bootlogod";
+        cand.file_name = bld_obj->get("fileName") ? bld_obj->get("fileName")->as_str("") : "bootlogod";
+        cand.size = bld_obj->get("size") ? bld_obj->get("size")->as_i64(0) : 0;
+        cand.sha256 = bld_obj->get("sha256") ? to_lower_hex(bld_obj->get("sha256")->as_str("")) : "";
+        cand.url = bld_obj->get("url") ? bld_obj->get("url")->as_str("") : "";
+        if (is_safe_filename(cand.file_name) &&
+            cand.size > 4096 &&
+            cand.size <= static_cast<int64_t>(kMaxBootAnimBytes) &&
+            is_valid_sha256_hex(cand.sha256)) {
+            rbl = std::move(cand);
+            has_remote_bootlogod = true;
         }
     }
 
@@ -1395,6 +1412,7 @@ bool OtaManager::fetch_and_parse_manifest(std::string& out_err) {
         remote_launcher_ = std::move(rl);
         remote_ime_ = std::move(ri);
         remote_bootanim_ = has_remote_bootanim ? std::move(rb) : OtaArtifactInfo{};
+        remote_bootlogod_ = has_remote_bootlogod ? std::move(rbl) : OtaArtifactInfo{};
         remote_manifest_raw_ = resp.body;
         changed_components_ = std::move(changed);
         update_available_ = avail;
@@ -1699,7 +1717,7 @@ void OtaManager::run_install_sync(bool force) {
     }
 
     OtaConfig c_snap;
-    OtaArtifactInfo rd, rl, ri, rb;
+    OtaArtifactInfo rd, rl, ri, rb, rbl;
     std::string target_ver, target_bt, raw_manifest, inst_ver;
     std::vector<std::string> to_update;
     bool avail = false;
@@ -1711,6 +1729,7 @@ void OtaManager::run_install_sync(bool force) {
         rl = remote_launcher_;
         ri = remote_ime_;
         rb = remote_bootanim_;
+        rbl = remote_bootlogod_;
         target_ver = latest_version_;
         target_bt = latest_build_time_;
         raw_manifest = remote_manifest_raw_;
@@ -1758,6 +1777,9 @@ void OtaManager::run_install_sync(bool force) {
     bool need_launcher = has_comp("launcher");
     bool need_daemon = has_comp("daemon");
     bool need_bootanim = has_comp("bootanimation") && !rb.sha256.empty();
+    struct stat bld_st{};
+    bool need_bootlogod = !rbl.sha256.empty() && stat("/sbin/bootlogod", &bld_st) == 0 &&
+                          compute_file_sha256("/sbin/bootlogod") != rbl.sha256;
 
     int dummy_rc = 0;
     std::string dummy_out;
@@ -1767,6 +1789,7 @@ void OtaManager::run_install_sync(bool force) {
     std::vector<OtaArtifactInfo> downloads;
     if (need_ime) downloads.push_back(ri);
     if (need_bootanim) downloads.push_back(rb);
+    if (need_bootlogod) downloads.push_back(rbl);
     if (need_launcher) downloads.push_back(rl);
     if (need_daemon) downloads.push_back(rd);
 
@@ -1878,6 +1901,36 @@ void OtaManager::run_install_sync(bool force) {
         write_file_atomic(kBootAnimOpenStationShaPath, rb.sha256.data(), rb.sha256.size(), 0644);
         unlink(kBootAnimCustomShaPath);
         LOGI("OTA", "Installed bootanimation.zip (%s)", rb.sha256.substr(0, 8).c_str());
+    }
+
+    // 1c. Refresh /sbin/bootlogod when already present on rootfs (fixes boot handoff freeze)
+    if (need_bootlogod) {
+        const std::string bsrc = std::string(kOtaTmpDir) + "/" + rbl.file_name;
+        int brc = -1;
+        std::string bout;
+        const std::string cmd =
+            "mount -o rw,remount / 2>/dev/null || mount -o remount,rw / 2>/dev/null || true; "
+            "if [ ! -s /data/local/openstation/backup/bootlogod.stock ] && [ -f /sbin/bootlogod ]; then "
+            "  mkdir -p /data/local/openstation/backup && cp -f /sbin/bootlogod /data/local/openstation/backup/bootlogod.stock && chmod 755 /data/local/openstation/backup/bootlogod.stock; "
+            "fi; "
+            "cp -f " + escape_sh_single(bsrc) + " /sbin/bootlogod.tmp && "
+            "chown 0:0 /sbin/bootlogod.tmp 2>/dev/null || true; "
+            "chmod 755 /sbin/bootlogod.tmp && "
+            "chcon u:object_r:rootfs:s0 /sbin/bootlogod.tmp 2>/dev/null || true; "
+            "mv -f /sbin/bootlogod.tmp /sbin/bootlogod && "
+            "chown 0:0 /sbin/bootlogod 2>/dev/null || true; "
+            "chmod 755 /sbin/bootlogod && "
+            "chcon u:object_r:rootfs:s0 /sbin/bootlogod 2>/dev/null || true; "
+            "restorecon /sbin/bootlogod 2>/dev/null || true";
+        run_shell_capture(cmd, 15, brc, bout);
+        if (compute_file_sha256("/sbin/bootlogod") == rbl.sha256) {
+            write_file_atomic("/data/local/openstation/bootlogod_openstation.sha256",
+                              rbl.sha256.data(), rbl.sha256.size(), 0644);
+            LOGI("OTA", "Updated /sbin/bootlogod (%s)", rbl.sha256.substr(0, 8).c_str());
+        } else {
+            run_shell_capture("rm -f /sbin/bootlogod.tmp 2>/dev/null || true", 5, dummy_rc, dummy_out);
+            LOGW("OTA", "Skipped /sbin/bootlogod update (rootfs not writable): %s", bout.c_str());
+        }
     }
 
     // 2. If daemon did NOT change, install launcher & update manifest without restarting openstationd

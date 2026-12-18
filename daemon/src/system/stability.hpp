@@ -119,8 +119,10 @@ inline bool restore(const Value& file, DaemonConfig& candidate, Hash hash) {
     const auto* alarms=data->get("alarms");
     auto& entries=expected["alarms"].arr_val;
     if (alarms && alarms->is_arr() && alarms->arr_val.size()==entries.size()) {
-        for (size_t i=0;i<entries.size();++i)
+        for (size_t i=0;i<entries.size();++i) {
             if (!alarms->arr_val[i].get("morning")) entries[i].obj_val.erase("morning");
+            if (!alarms->arr_val[i].get("musicQuery")) entries[i].obj_val.erase("musicQuery");
+        }
     }
     if (expected.dump(-1) != body) return false;
     candidate = std::move(next);

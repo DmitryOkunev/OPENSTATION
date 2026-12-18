@@ -48,6 +48,8 @@ public:
     void set_timer_countdown(int remaining_sec);
     void set_sleep_mode(bool asleep);
     bool is_sleep_mode() const { return sleep_mode_.load(); }
+    void set_new_year_mode(bool active, int duration_ms = 0);
+    bool is_new_year_mode() const;
     void trigger_volume_osd(int percent);
     void update_volume_osd_if_active(int percent);
     void trigger_flash(uint8_t r, uint8_t g, uint8_t b, int duration_ms = 600);
@@ -180,6 +182,9 @@ private:
     std::string led_scene_kind_;
     std::chrono::steady_clock::time_point led_scene_until_{};
     std::string led_indicator_kind_;
+    bool new_year_active_ = false;
+    std::chrono::steady_clock::time_point new_year_start_{};
+    std::chrono::steady_clock::time_point new_year_until_{};
     std::atomic<bool> force_recover_requested_{false};
     std::atomic<int> fb5_recoveries_{0};
     std::chrono::steady_clock::time_point last_fb5_ok_tp_{};

@@ -233,7 +233,8 @@ struct AlarmEntry {
     std::array<bool, 7> days{};        // Mon..Sun; all false = one-shot
     std::string label;
     bool enabled = true;
-    std::string sound = "chime";       // wave, calm, chime
+    std::string sound = "chime";       // wave, calm, chime, music
+    std::string music_query;           // optional query for music/radio alarm wake-up
     bool morning = false;
 };
 

@@ -467,7 +467,15 @@ void DaemonConfig::sanitize_and_validate() {
             snprintf(buf, sizeof(buf), "%02d:%02d", h, m);
             a.time = buf;
             utf8_truncate(a.label, 64);
-            if (!is_one_of(a.sound, {"wave", "calm", "chime"})) a.sound = "chime";
+            while (!a.music_query.empty() && std::isspace(static_cast<unsigned char>(a.music_query.front()))) {
+                a.music_query.erase(a.music_query.begin());
+            }
+            while (!a.music_query.empty() && std::isspace(static_cast<unsigned char>(a.music_query.back()))) {
+                a.music_query.pop_back();
+            }
+            utf8_truncate(a.music_query, 160);
+            if (!is_one_of(a.sound, {"wave", "calm", "chime", "music"})) a.sound = "chime";
+            if (!a.music_query.empty() && a.sound == "chime") a.sound = "music";
             bool dup = std::any_of(clean.begin(), clean.end(), [&](const AlarmEntry& c) { return c.id == a.id; });
             if (a.id <= 0 || dup) a.id = ++max_id;
             clean.push_back(std::move(a));
@@ -694,6 +702,7 @@ json::Value DaemonConfig::to_json() const {
         o["label"] = Value::make_str(a.label);
         o["enabled"] = Value::make_bool(a.enabled);
         o["sound"] = Value::make_str(a.sound);
+        if (!a.music_query.empty()) o["musicQuery"] = Value::make_str(a.music_query);
         o["morning"]=Value::make_bool(a.morning);
         al.push(std::move(o));
     }
@@ -971,6 +980,8 @@ void DaemonConfig::from_json(const json::Value& v) {
                 if (auto* x = item.get("enabled"); x && x->is_bool()) a.enabled = x->as_bool();
                 if(auto* x=item.get("morning");x&&x->is_bool())a.morning=x->as_bool();
                 if (auto* x = item.get("sound"); x && x->is_str()) a.sound = x->as_str();
+                if (auto* x = item.get("musicQuery"); x && x->is_str()) a.music_query = x->as_str();
+                else if (auto* x2 = item.get("music_query"); x2 && x2->is_str()) a.music_query = x2->as_str();
             }
             alarms.push_back(std::move(a));
         }

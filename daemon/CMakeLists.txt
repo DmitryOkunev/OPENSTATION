@@ -20,6 +20,14 @@ set(USE_STATIC_MBEDTLS_LIBRARY ON CACHE BOOL "" FORCE)
 set(USE_SHARED_MBEDTLS_LIBRARY OFF CACHE BOOL "" FORCE)
 add_subdirectory("${CMAKE_CURRENT_SOURCE_DIR}/third_party/mbedtls" "${CMAKE_CURRENT_BINARY_DIR}/mbedtls" EXCLUDE_FROM_ALL)
 
+# Abseil + WebRTC Audio Processing v1.3 (AEC3 + NS2 + HPF) for microphone capture
+set(BUILD_TESTING OFF CACHE BOOL "" FORCE)
+set(ABSL_BUILD_TESTING OFF CACHE BOOL "" FORCE)
+set(ABSL_PROPAGATE_CXX_STD ON CACHE BOOL "" FORCE)
+set(ABSL_ENABLE_INSTALL OFF CACHE BOOL "" FORCE)
+add_subdirectory("${CMAKE_CURRENT_SOURCE_DIR}/third_party/abseil-cpp" "${CMAKE_CURRENT_BINARY_DIR}/abseil-cpp" EXCLUDE_FROM_ALL)
+add_subdirectory("${CMAKE_CURRENT_SOURCE_DIR}/third_party/webrtc_apm" "${CMAKE_CURRENT_BINARY_DIR}/webrtc_apm" EXCLUDE_FROM_ALL)
+
 if(ANDROID)
     # Generate embedded Web UI C++ header from daemon/web_ui/
     set(WEB_UI_DIR "${CMAKE_CURRENT_SOURCE_DIR}/web_ui")
@@ -48,6 +56,7 @@ if(ANDROID)
         src/hw/hardvol_policy.cpp
         src/hw/uinput_keys.cpp
         src/hw/input_monitor.cpp
+        src/hw/webrtc_apm_filter.cpp
         src/hw/audio_engine.cpp
         src/assistant/tls_ws_client.cpp
         src/assistant/proxy_selector.cpp
@@ -105,6 +114,7 @@ if(ANDROID)
         mbedtls
         mbedx509
         mbedcrypto
+        webrtc_apm
         dl
         m
     )
@@ -285,6 +295,12 @@ if(OPENSTATION_BUILD_TESTS)
         openstation_add_test(misc_repair_test
             tests/misc_repair_test.cpp
         )
+
+        openstation_add_test(webrtc_apm_filter_test
+            tests/webrtc_apm_filter_test.cpp
+            src/hw/webrtc_apm_filter.cpp
+        )
+        target_link_libraries(webrtc_apm_filter_test PRIVATE webrtc_apm m)
 
         openstation_add_test(timer_manager_test
             tests/timer_manager_test.cpp

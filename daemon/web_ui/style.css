@@ -29,6 +29,7 @@
 }
 
 * { box-sizing: border-box; }
+[hidden] { display: none !important; }
 
 body {
   margin: 0;
@@ -377,8 +378,11 @@ body {
 }
 .grid-2-tight {
   display: grid;
-  grid-template-columns: 1fr 1fr;
+  grid-template-columns: repeat(auto-fit, minmax(175px, 1fr));
   gap: 12px;
+}
+.grid-2-tight > * {
+  min-width: 0;
 }
 .stack { display: flex; flex-direction: column; gap: 18px; }
 
@@ -488,9 +492,22 @@ body {
   display: flex;
   justify-content: space-between;
   align-items: center;
+  gap: 10px;
   padding: 8px 0;
 }
-.toggle-row label { margin-bottom: 0; font-size: 0.90rem; }
+.toggle-row label {
+  display: block;
+  justify-content: flex-start;
+  flex: 1 1 auto;
+  min-width: 0;
+  margin-bottom: 0;
+  font-size: 0.90rem;
+  line-height: 1.32;
+  cursor: pointer;
+}
+.toggle-row input[type="checkbox"] {
+  flex-shrink: 0;
+}
 
 /* Apple Liquid Range Sliders */
 input[type="range"] {
@@ -562,10 +579,21 @@ textarea { resize: vertical; line-height: 1.45; }
   display: inline-flex;
   flex-wrap: wrap;
   gap: 4px;
+  max-width: 100%;
   background: rgba(0, 0, 0, 0.38);
   border: 1px solid rgba(255, 255, 255, 0.10);
-  border-radius: 9999px;
+  border-radius: 16px;
   padding: 4px;
+}
+#astPromptPresets,
+#wizPromptPresets {
+  display: flex;
+}
+#astPromptPresets .seg,
+#wizPromptPresets .seg {
+  flex: 1 1 auto;
+  text-align: center;
+  border-radius: 12px;
 }
 .seg {
   background: transparent;
@@ -857,6 +885,10 @@ textarea { resize: vertical; line-height: 1.45; }
   min-height: 160px;
   overflow-y: auto;
   display: flex;
+}
+#searchSources {
+  min-height: 0;
+}
   flex-direction: column;
   gap: 10px;
   box-shadow: inset 0 2px 6px rgba(0, 0, 0, 0.4);
@@ -1242,6 +1274,21 @@ textarea { resize: vertical; line-height: 1.45; }
   border-color: #fbbf24;
   color: #ffffff;
   box-shadow: 0 0 20px rgba(245, 158, 11, 0.45);
+}
+.btn-newyear {
+  background: linear-gradient(135deg, rgba(16, 185, 129, 0.22), rgba(56, 189, 248, 0.24));
+  border-color: rgba(125, 211, 252, 0.42);
+  color: #e0f2fe;
+}
+.btn-newyear:hover {
+  border-color: rgba(125, 211, 252, 0.78);
+  box-shadow: 0 0 18px rgba(56, 189, 248, 0.35);
+}
+.btn-newyear.active {
+  background: linear-gradient(135deg, rgba(16, 185, 129, 0.65), rgba(56, 189, 248, 0.65));
+  border-color: #bae6fd;
+  color: #ffffff;
+  box-shadow: 0 0 22px rgba(56, 189, 248, 0.48), 0 0 12px rgba(16, 185, 129, 0.35);
 }
 .btn:disabled {
   opacity: 0.42;
