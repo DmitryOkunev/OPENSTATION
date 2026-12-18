@@ -23,6 +23,7 @@ prepare_previous() {
 if ! prepare_previous; then
   echo 'Не удалось сохранить предыдущую версию перед OTA' > "$D/ota_last_error.txt"
   mv -f "$D/ota_apply.sh" "$D/ota_apply.failed.sh"
+  rm -f "$D/pause_usb_guard" 2>/dev/null || true
   exit 1
 fi
 )SH";

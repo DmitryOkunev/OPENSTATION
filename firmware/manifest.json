@@ -3,13 +3,13 @@
   "device": "yandexstation_2",
   "version": "2.0.8",
   "autonomous": true,
-  "changelog": "OpenStation Max 2.0.8: WebRTC AEC3+NS2 шумодав, фикс SoundCloud (ТСПУ 16КБ + стриминг), фикс зависания при загрузке, поправка веб-панели и истории чата, тихие SILENT-ответы ассистента и продление окна речи до 5.5с, будильники с музыкой/радио, фикс времени/Zigbee, Новогоднее настроение.",
-  "buildTimeUtc": "2026-12-18T09:42:21Z",
+  "changelog": "OpenStation Max 2.0.8: WebRTC AEC3+NS2 шумодав, фикс SoundCloud (ТСПУ 16КБ + стриминг), фикс зависания при загрузке, поправка веб-панели и истории чата, тихие SILENT-ответы ассистента и продление окна речи до 5.5с, будильники с музыкой/радио, фикс времени/Zigbee, Новогоднее настроение, защита OTA от гонки с rc_block.",
+  "buildTimeUtc": "2026-12-18T09:54:02Z",
   "files": {
     "daemon": {
       "fileName": "openstationd",
-      "size": 7715688,
-      "sha256": "8c5a11d6446b4d921f311d2b65bac0ca0c4a9a381b3601dc5781e114a01be13f",
+      "size": 7717640,
+      "sha256": "1f6523c1e4a12c476d238db5cb3d2962f88db2708e4fb5f8a60efbe394fe6201",
       "url": "https://github.com/Olegu621/OPENSTATION/releases/download/v2.0.8/openstationd"
     },
     "bootlogod": {

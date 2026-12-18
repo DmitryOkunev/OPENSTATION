@@ -2041,6 +2041,7 @@ void OtaManager::run_install_sync(bool force) {
     script += "export DOWNLOAD_CACHE=${DOWNLOAD_CACHE:-/data/cache}\n";
     script += "TARGET_VER=" + sh_target + "\n";
     script += "echo " + escape_sh_single("=== OpenStation OTA Apply v" + norm_target_ver + " ===") + "\n";
+    script += "touch /data/local/openstation/pause_usb_guard 2>/dev/null || true\n";
     script += kTrialPrepare;
     script += "sleep 1\n";
     script += "killall openstationd 2>/dev/null || true\n";
@@ -2060,8 +2061,15 @@ if ! mv -f "$D/ota_trial.tmp" "$D/ota_trial" || ! sync ||
   mv -f "$D/openstationd.prev" "$D/openstationd" || exit 1
   rm -f "$D/ota_trial" "$D/ota_trial.tmp"
   mv -f "$D/ota_apply.sh" "$D/ota_apply.failed.sh"
+  rm -f "$D/pause_usb_guard" 2>/dev/null || true
   LD_LIBRARY_PATH=$D/lib:/vendor/lib64:/system/lib64 "$D/openstationd" --daemon
   exit 1
+fi
+if pidof openstationd >/dev/null 2>&1; then
+  killall openstationd 2>/dev/null || true
+  sleep 1
+  killall -9 openstationd 2>/dev/null || true
+  rm -f /data/local/openstation/openstationd.ready
 fi
 )SH";
     script += "sync\n";
@@ -2261,7 +2269,7 @@ fi
     script += "fi\n";
     script += "if [ \"$LAUNCH_OK\" = 1 ]; then\n";
     script += "  rm -rf /data/local/openstation/ota_tmp\n";
-    script += "  rm -f /data/local/openstation/ota_apply.sh /data/local/openstation/ota_apply.failed.sh /data/local/openstation/ota_last_error.txt\n";
+    script += "  rm -f /data/local/openstation/ota_apply.sh /data/local/openstation/ota_apply.failed.sh /data/local/openstation/ota_last_error.txt /data/local/openstation/pause_usb_guard\n";
     if (reboot_after_apply) {
         script += "  sync && sleep 2 && /system/bin/reboot || {\n";
         script += "    if [ -z \"$(getprop sys.powerctl)\" ]; then\n";
@@ -2273,6 +2281,7 @@ fi
     script += "else\n";
     script += "  echo 'Update incomplete or rolled back; preserving ota_tmp and ota_last_error.txt for diagnostics'\n";
     script += "  mv -f /data/local/openstation/ota_apply.sh /data/local/openstation/ota_apply.failed.sh 2>/dev/null || true\n";
+    script += "  rm -f /data/local/openstation/pause_usb_guard 2>/dev/null || true\n";
     script += "fi\n";
     script += "echo \"=== OpenStation OTA Completed ===\"\n";
 

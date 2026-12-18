@@ -346,6 +346,37 @@ bool ensure_daemon_watchdog() {
         }
         closedir(dir);
     }
+    // Patch legacy installer rc_block.sh once per process so its Phase-B loop respects active OTA scripts.
+    static bool rc_guard_checked = false;
+    if (!rc_guard_checked) {
+        rc_guard_checked = true;
+        const char* rc_path = "/data/local/openstation/rc_block.sh";
+        if (FILE* f = std::fopen(rc_path, "rb")) {
+            std::string body;
+            char buf[4096];
+            size_t n = 0;
+            while ((n = std::fread(buf, 1, sizeof(buf), f)) > 0) body.append(buf, n);
+            std::fclose(f);
+            const std::string needle = "ensure_openstationd() {\n    [ -f /data/local/openstation/pause_usb_guard ] && return 0";
+            const size_t pos = body.find(needle);
+            if (pos != std::string::npos && body.find("ota_apply.sh") == std::string::npos) {
+                std::string updated = body.substr(0, pos + needle.size()) +
+                    "\n    [ -e /data/local/openstation/ota_apply.sh ] && return 0" +
+                    body.substr(pos + needle.size());
+                const std::string tmp = std::string(rc_path) + ".tmp";
+                if (FILE* out = std::fopen(tmp.c_str(), "wb")) {
+                    std::fwrite(updated.data(), 1, updated.size(), out);
+                    std::fclose(out);
+                    ::chmod(tmp.c_str(), 0755);
+                    if (::rename(tmp.c_str(), rc_path) == 0) {
+                        LOGI("Main", "Patched rc_block.sh ensure_openstationd to pause during OTA");
+                    } else {
+                        ::unlink(tmp.c_str());
+                    }
+                }
+            }
+        }
+    }
     if (current_running) return true;
     const std::string script = std::string("# ") + kWatchdogVersion + "\n" + kWatchdogScript;
     const bool ok = spawn_detached({"/system/bin/sh", "-c", script});
