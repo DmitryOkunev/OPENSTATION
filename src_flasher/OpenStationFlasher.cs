@@ -498,8 +498,8 @@ namespace OpenStationFlasher
             centerStack.Children.Add(new TextBlock
             {
                 Text = "Прошивка OpenStation Max с автоматическим завершением установки.",
-                FontSize = 11.5,
-                Foreground = new SolidColorBrush(Color.FromRgb(100, 116, 139)),
+                FontSize = 12,
+                Foreground = new SolidColorBrush(Color.FromRgb(166, 182, 204)),
                 HorizontalAlignment = HorizontalAlignment.Center,
                 Margin = new Thickness(0, 12, 0, 0)
             });

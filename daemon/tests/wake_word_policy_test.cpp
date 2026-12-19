@@ -33,6 +33,46 @@ int main() {
     h.reset();
     assert(h.check(480, false) == Decision::NoSpeech);
 
+    h.reset();
+    frames(16, 40, false);
+    frames(13, 600, true);
+    assert(!h.isolated_music_word(false)); // still talking
+    frames(4, 40, false);
+    assert(h.isolated_music_word(false));
+    frames(27, 40, false);
+    assert(!h.isolated_music_word(false)); // stale
+    frames(30, 600, true);
+    frames(10, 40, false);
+    assert(h.isolated_music_word(true));
+    assert(!h.isolated_music_word(false)); // a sentence ending in "stop"
+    frames(40, 600, true);
+    frames(4, 40, false);
+    assert(!h.isolated_music_word(true)); // continuous speech
+    frames(10, 40, false);
+    frames(12, 900, false);
+    frames(4, 40, false);
+    assert(!h.isolated_music_word(false)); // loud unvoiced music
+    assert(!h.isolated_music_word(true));
+
+    h.reset();
+    frames(25, 1000, true); // loud playback
+    frames(6, 250, true);   // music still audible between words
+    frames(11, 5600, true);
+    frames(6, 300, true);
+    assert(h.isolated_music_word(false));
+    frames(21, 2600, true);
+    frames(5, 40, false);
+    assert(!h.isolated_music_word(false)); // longer utterance, e.g. «стоп-кран»
+
+    for (int prefix : {0, 3}) {
+        h.reset();
+        frames(10, 40, false);
+        frames(prefix, 600, true);
+        for (int i = 0; i < 3; ++i) h.push(600, 40, true, true);
+        frames(20, 600, true);
+        frames(6, 40, false);
+        assert(h.isolated_music_word(true) == (prefix == 0));
+    }
     assert(use_idle_calibration(true, .2f, 1.5f));
     assert(!use_idle_calibration(false, .2f, 1.5f));
     assert(!use_idle_calibration(true, .3f, 1.5f));

@@ -27,7 +27,7 @@ import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import android.widget.Button
-import android.widget.LinearLayout
+import android.widget.ScrollView
 import android.widget.ProgressBar
 import android.widget.TextView
 import android.widget.Toast
@@ -36,7 +36,7 @@ class MainActivity : Activity() {
 
     private lateinit var webView: WebView
     private lateinit var progress: ProgressBar
-    private lateinit var errorOverlay: LinearLayout
+    private lateinit var errorOverlay: ScrollView
     private lateinit var errorDetail: TextView
     private lateinit var errorUrl: TextView
     private lateinit var retryButton: Button
@@ -305,10 +305,10 @@ class MainActivity : Activity() {
                     .glass-content--inline{min-width:0!important;width:100%!important}
                     .player{min-width:0!important;max-width:100%!important;overflow:hidden!important}
                     .player__thumb,.player__legend{min-width:0!important;max-width:100%!important}
-                    .player__thumb{flex:1 1 0!important;justify-content:flex-start!important;overflow:hidden!important}
+                    .player__thumb{flex:1 1 16rem!important;justify-content:flex-start!important;overflow:hidden!important}
                     .player__legend{flex:1 1 0!important;overflow:hidden!important}
                     .player__img{flex:0 0 auto}
-                    .player__controls{flex:0 0 auto!important}
+                    .player__controls{flex:1 1 auto!important}
                     #playerTrackTitle::-webkit-scrollbar,#playerTrackArtist::-webkit-scrollbar,.mini-title::-webkit-scrollbar,.mini-artist::-webkit-scrollbar,.player__legend__title::-webkit-scrollbar,.player__legend__sub-title::-webkit-scrollbar{display:none}
                     @media (max-width:760px){
                       input,select,textarea{font-size:16px!important}
@@ -560,6 +560,7 @@ class MainActivity : Activity() {
     private fun showError(detail: String, url: String) {
         errorDetail.text = detail
         errorUrl.text = url
+        errorOverlay.scrollTo(0, 0)
         errorOverlay.visibility = View.VISIBLE
         progress.visibility = View.GONE
     }

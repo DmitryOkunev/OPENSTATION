@@ -10,7 +10,8 @@ inline VoiceStopTarget voice_stop_target(bool reply_pending, bool voice_playback
                                          bool session_active, bool interrupt_enabled,
                                          bool music_enabled, bool bare_stop,
                                          bool name_interrupted_reply = false,
-                                         bool initial_wake_command = false) {
+                                         bool initial_wake_command = false,
+                                         bool music_playing = false) {
     // The name has already cleared speech: its following stop still targets
     // that reply, not the music underneath the new listening window.
     // Connecting/Thinking also cover the first utterance after an idle wake.
@@ -21,6 +22,9 @@ inline VoiceStopTarget voice_stop_target(bool reply_pending, bool voice_playback
         (session_active && name_interrupted_reply))
         return interrupt_enabled ? VoiceStopTarget::Assistant : VoiceStopTarget::Ignore;
     if (bare_stop && music_enabled) return VoiceStopTarget::Music;
+    // Without legacy quick commands, the first named utterance belongs to
+    // the transcript router. Cancelling it here loses "Алиса, стоп".
+    if (bare_stop && initial_wake_command && music_playing) return VoiceStopTarget::Ignore;
     if (session_active && interrupt_enabled) return VoiceStopTarget::Assistant;
     return VoiceStopTarget::Ignore;
 }

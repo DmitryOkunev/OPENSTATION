@@ -77,6 +77,11 @@ struct ZigbeeDevice {
     std::vector<std::string> reported;
     std::string last_action;
     int64_t last_action_epoch = 0;
+    // Runtime only. A sleepy switch can retransmit a report until it gets an ACK.
+    uint8_t last_action_tsn = 0;
+    int64_t last_action_ms = -1;
+    int64_t button_setup_ms = -1;
+    bool button_event_mode = false;
 
     void set_target(double temp, bool report) {
         has_target_temp = true;
@@ -191,6 +196,8 @@ private:
     void handle_aps_command(ZigbeeDevice& dev, const zigbee::ApsFrame& aps);
     void handle_zdo_message(ZigbeeDevice& dev, uint16_t cluster_id, const std::vector<uint8_t>& zdo_pay);
     void handle_zcl_message(ZigbeeDevice& dev, uint16_t cluster_id, uint8_t src_ep, const std::vector<uint8_t>& zcl_pay);
+    void configure_button_locked(ZigbeeDevice& dev, bool force = false);
+    friend struct ZigbeeButtonTest;
 
     void send_nwk_aps_to_device(uint64_t ieee,
                                 const std::vector<uint8_t>& aps_payload,
@@ -212,13 +219,8 @@ private:
                         const std::vector<uint8_t>& cmd_payload,
                         zigbee::PendingWrite kind = zigbee::PendingWrite::Other);
     void queue_interview_steps(uint64_t ieee);
-    void queue_indirect(uint64_t dst_ieee,
-                        uint16_t dst_short,
-                        std::vector<uint8_t> psdu,
-                        bool csma,
-                        int ttl_ms = 600000,
-                        bool is_assoc_rsp = false,
-                        bool prioritize = false);
+    void queue_rejoin_response(uint64_t ieee, uint16_t destination,
+                               std::vector<uint8_t> psdu, bool secured_button);
     void purge_indirect_for_locked(uint64_t ieee, bool keep_assoc_rsp, int64_t min_age_ms = 0);
     void flush_indirect_for(uint64_t src_ext, uint16_t src_short);
     void sync_src_match_locked(uint64_t ieee, uint16_t short_addr, bool urgent_spinel = false);

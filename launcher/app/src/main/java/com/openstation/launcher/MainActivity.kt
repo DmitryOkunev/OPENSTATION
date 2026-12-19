@@ -1652,10 +1652,14 @@ class MainActivity : Activity() {
                 ),
                 12
             )
-            setTextColor(Color.parseColor("#94A3B8"))
+            setTextColor(Color.parseColor("#E2E8F0"))
             textSize = 10.5f
             letterSpacing = 0.04f
-            alpha = 0.46f
+            setPadding(dp(10), dp(4), dp(10), dp(4))
+            background = GradientDrawable().apply {
+                setColor(Color.parseColor("#B3080F1D"))
+                cornerRadius = dp(14).toFloat()
+            }
             gravity = Gravity.CENTER
             isFocusable = false
             isClickable = true
@@ -4530,6 +4534,8 @@ class MainActivity : Activity() {
             st == "error" -> sb.append(SpriteIcons.makeInlineText(this, listOf(R.drawable.ic_sp_cross to " Ошибка: ${effectiveErr.ifBlank { ptxt }}"), 14))
             busy -> sb.append(SpriteIcons.makeInlineText(this, listOf(R.drawable.ic_sp_hourglass to " $pct% — $ptxt"), 14))
             avail -> sb.append(SpriteIcons.makeInlineText(this, listOf(R.drawable.ic_sp_sparkle to " Доступно обновление! Ваши настройки, ключи и аккаунт сохранятся."), 14))
+            st == "up_to_date" && launcherDaemonMismatch ->
+                sb.append("Новой версии службы нет. Для восстановления нужен пакет с совместимым ТВ-лаунчером.")
             st == "up_to_date" -> sb.append(SpriteIcons.makeInlineText(this, listOf(R.drawable.ic_sp_check to " ${ptxt.ifBlank { "Установлена актуальная версия" }}"), 14))
             else -> sb.append("Нажмите «Проверить обновления» для поиска новой версии.")
         }
@@ -5776,6 +5782,8 @@ class MainActivity : Activity() {
                 Gravity.CENTER
             )
         }
+        // The host is centered. Centering a tall child would put its top above scrollY = 0.
+        (panel.layoutParams as? FrameLayout.LayoutParams)?.gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
         scrollHost.addView(panel)
         homeCustomOverlay.addView(scrollHost)
         homeCustomOpen = true

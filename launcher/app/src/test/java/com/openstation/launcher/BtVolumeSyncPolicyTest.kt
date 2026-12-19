@@ -6,6 +6,44 @@ import org.junit.Assert.assertNull
 import org.junit.Test
 
 class BtVolumeSyncPolicyTest {
+    @Test fun aLateStartupStepCannotUndoAManualMuteWaitingForUpload() {
+        assertEquals(false, BtVolumeSyncPolicy.ignoreRampStep(true, -1, 45))
+        assertEquals(true, BtVolumeSyncPolicy.ignoreRampStep(true, 30, 45))
+        assertEquals(true, BtVolumeSyncPolicy.ignoreRampStep(true, 30, 910))
+        assertEquals(false, BtVolumeSyncPolicy.ignoreRampStep(false, 30, 45))
+        assertEquals(false, BtVolumeSyncPolicy.ignoreRampStep(true, 30, 1600))
+    }
+
+    @Test fun rapidVolumeChangeIsNotAnAcknowledgementOfThePreviousLevel() {
+        assertEquals(true, BtVolumeSyncPolicy.acknowledgesChange(28, false, 28, 60))
+        assertEquals(false, BtVolumeSyncPolicy.acknowledgesChange(32, false, 28, 60))
+        assertEquals(false, BtVolumeSyncPolicy.acknowledgesChange(22, false, 32, 90))
+        assertEquals(false, BtVolumeSyncPolicy.acknowledgesChange(32, true, 32, 100))
+        assertEquals(true, BtVolumeSyncPolicy.acknowledgesChange(32, true, 0, 100))
+        assertEquals(false, BtVolumeSyncPolicy.acknowledgesChange(28, false, 28, 900))
+        assertNull(BtVolumeSyncPolicy.resolveIncomingAvrcpVolume(0, 32, 100, true, 5000, 4900, 0))
+    }
+
+    @Test fun phoneMuteAndFullScaleAreNeverLostToSystemRounding() {
+        for (maximum in listOf(15, 100)) {
+            for (index in 1 until maximum) {
+                val mirrored = BtVolumeSyncPolicy.exportedAvrcpForMusicIndex(index, maximum, 7)
+                assertEquals(true, mirrored in 1..126)
+                fun incoming(raw: Int) = BtVolumeSyncPolicy.resolveIncomingAvrcpVolume(
+                    raw, index, maximum, false, 5100L, 5000L, index, 7
+                )
+                assertNull(incoming(mirrored))
+                assertEquals(0, incoming(0)?.streamIndex)
+                assertEquals(maximum, incoming(127)?.streamIndex)
+            }
+            assertEquals(1, BtVolumeSyncPolicy.percentToStreamIndex(1, maximum))
+            assertEquals(1, BtVolumeSyncPolicy.resolveIncomingAvrcpVolume(
+                1, 0, maximum, true, 5100L, 5000L, 0, 7
+            )?.streamIndex)
+            assertEquals(0, BtVolumeSyncPolicy.exportedAvrcpForMusicIndex(5, maximum, 7, muted = true))
+        }
+    }
+
     @Test fun percentAndStreamIndexRoundTripOn100Steps() {
         for (pct in 0..100) {
             val idx = BtVolumeSyncPolicy.percentToStreamIndex(pct, 100)

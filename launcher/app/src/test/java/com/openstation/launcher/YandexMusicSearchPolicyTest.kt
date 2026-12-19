@@ -28,6 +28,24 @@ class YandexMusicSearchPolicyTest {
     }
 
     @Test
+    fun kidsMusicUsesOneCollectionUnlessASpecificRecordingWasRequested() {
+        val policy = YandexMusicSearchPolicy
+        for (request in listOf(
+            "Алиса, включи детскую музыку!", "детская музыка", "песни для детей",
+            "Поставь мне подборку детских песен", "музыку для детей"
+        )) assertTrue(request, policy.wantsKidsPlaylist(request))
+        for (request in listOf(
+            "песню Детская музыка", "альбом Детская музыка", "мой плейлист Детская музыка",
+            "детская музыка Моцарта", "детские песни на английском"
+        )) assertFalse(request, policy.wantsKidsPlaylist(request))
+        assertFalse(policy.wantsKidsPlaylist("Детская музыка", hintTitle = "Детская музыка"))
+        assertFalse(policy.wantsKidsPlaylist("Детская музыка", hintArtist = "Исполнитель"))
+        assertEquals(0, policy.kidsPlaylistScore("Недетская музыка", true))
+        assertTrue(policy.kidsPlaylistScore("Детские песни из мультфильмов", true) >
+            policy.kidsPlaylistScore("Детская музыка", false))
+    }
+
+    @Test
     fun ranksOriginalLubeHorseAboveCompilationAndCovers() {
         val sectorWrong = RankedTrackCandidate(
             track = tr("1", "Людмила", "Юрий Хой", "Сборник Русский Рок"),

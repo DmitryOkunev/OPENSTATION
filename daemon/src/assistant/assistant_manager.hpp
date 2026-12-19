@@ -42,6 +42,7 @@ struct AssistantCallbacks {
     std::function<std::string(const local_voice::Intent&)> local_command;
     std::function<bool(uint64_t, const std::string&, bool)> speak_local;
     std::function<void()> stop_remote_capture;
+    std::function<bool()> is_music_playing;
     std::function<bool()> is_playback_or_tail_active;
     std::function<bool()> speaker_fifo_active;
     // Frames of a response (play_pcm hold_id) already handed to the audio driver.
@@ -205,6 +206,8 @@ private:
     std::mutex quick_pcm_mu_;
     std::condition_variable quick_pcm_cv_;
     bool quick_stop_pending_ = false;
+    QuickCommand quick_music_pending_ = QuickCommand::None;
+    uint64_t quick_music_epoch_ = 0;
     std::atomic<uint64_t> quick_epoch_{0};
     std::atomic<uint64_t> recovered_wakes_{0};
 

@@ -182,6 +182,7 @@ if(OPENSTATION_BUILD_TESTS)
     endfunction()
 
     set(OPENSTATION_HEADER_ONLY_TESTS
+        log_export_test
         volume_command_test
         conversation_context_test
         wake_interrupt_policy_test
@@ -241,6 +242,7 @@ if(OPENSTATION_BUILD_TESTS)
         voice_gain_policy_test
         wake_word_policy_test
         wake_word_tokens_test
+        zigbee_mqtt_test
         zigbee_probe_policy_test
     )
     foreach(t IN LISTS OPENSTATION_HEADER_ONLY_TESTS)
@@ -295,6 +297,8 @@ if(OPENSTATION_BUILD_TESTS)
     endif()
 
     if(UNIX AND NOT APPLE)
+        openstation_add_test(zigbee_button_test tests/zigbee_button_test.cpp src/zigbee/zigbee_manager.cpp)
+        target_link_libraries(zigbee_button_test PRIVATE mbedcrypto m)
         openstation_add_test(mqtt_bridge_test
             tests/mqtt_bridge_test.cpp
             src/net/mqtt_client.cpp

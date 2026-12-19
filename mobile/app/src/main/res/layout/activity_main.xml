@@ -20,78 +20,84 @@
         android:progressTint="@color/accent"
         android:visibility="gone" />
 
-    <LinearLayout
+    <ScrollView
         android:id="@+id/errorOverlay"
         android:layout_width="match_parent"
         android:layout_height="match_parent"
         android:background="@color/scrim"
         android:clickable="true"
+        android:fillViewport="true"
         android:focusable="true"
-        android:gravity="center"
-        android:orientation="vertical"
-        android:padding="24dp"
         android:visibility="gone">
 
         <LinearLayout
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:background="@drawable/bg_card"
-            android:gravity="center_horizontal"
+            android:gravity="center"
             android:orientation="vertical"
-            android:padding="22dp">
+            android:padding="@dimen/error_outer_padding">
 
-            <ImageView
-                android:layout_width="54dp"
-                android:layout_height="54dp"
-                android:contentDescription="@null"
-                android:src="@drawable/ic_warning" />
-
-            <TextView
-                android:layout_width="wrap_content"
-                android:layout_height="wrap_content"
-                android:layout_marginTop="12dp"
-                android:fontFamily="sans-serif-medium"
-                android:gravity="center"
-                android:text="@string/no_connection_title"
-                android:textColor="@color/text"
-                android:textSize="21sp" />
-
-            <TextView
-                android:id="@+id/errorDetail"
+            <LinearLayout
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
-                android:layout_marginTop="8dp"
-                android:gravity="center"
-                android:lineSpacingExtra="2dp"
-                android:text="@string/no_connection_hint"
-                android:textColor="@color/text_dim"
-                android:textSize="13sp" />
+                android:background="@drawable/bg_card"
+                android:gravity="center_horizontal"
+                android:orientation="vertical"
+                android:padding="@dimen/error_card_padding">
 
-            <TextView
-                android:id="@+id/errorUrl"
-                android:layout_width="match_parent"
-                android:layout_height="wrap_content"
-                android:layout_marginTop="7dp"
-                android:fontFamily="monospace"
-                android:gravity="center"
-                android:textColor="@color/text_faint"
-                android:textSize="11sp" />
+                <ImageView
+                    android:layout_width="@dimen/error_icon_size"
+                    android:layout_height="@dimen/error_icon_size"
+                    android:contentDescription="@null"
+                    android:src="@drawable/ic_warning" />
 
-            <Button
-                android:id="@+id/retryButton"
-                style="@style/Widget.OpenStation.Button"
-                android:layout_width="match_parent"
-                android:layout_height="52dp"
-                android:layout_marginTop="18dp"
-                android:text="@string/retry" />
+                <TextView
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="12dp"
+                    android:fontFamily="sans-serif-medium"
+                    android:gravity="center"
+                    android:text="@string/no_connection_title"
+                    android:textColor="@color/text"
+                    android:textSize="21sp" />
 
-            <Button
-                android:id="@+id/changeButton"
-                style="@style/Widget.OpenStation.Button.Secondary"
-                android:layout_width="match_parent"
-                android:layout_height="52dp"
-                android:layout_marginTop="9dp"
-                android:text="@string/change_station" />
+                <TextView
+                    android:id="@+id/errorDetail"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="8dp"
+                    android:gravity="center"
+                    android:lineSpacingExtra="2dp"
+                    android:text="@string/no_connection_hint"
+                    android:textColor="@color/text_dim"
+                    android:textSize="13sp" />
+
+                <TextView
+                    android:id="@+id/errorUrl"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="7dp"
+                    android:fontFamily="monospace"
+                    android:gravity="center"
+                    android:textColor="@color/text_faint"
+                    android:textSize="11sp" />
+
+                <Button
+                    android:id="@+id/retryButton"
+                    style="@style/Widget.OpenStation.Button"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="@dimen/error_action_margin"
+                    android:text="@string/retry" />
+
+                <Button
+                    android:id="@+id/changeButton"
+                    style="@style/Widget.OpenStation.Button.Secondary"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="9dp"
+                    android:text="@string/change_station" />
+            </LinearLayout>
         </LinearLayout>
-    </LinearLayout>
+    </ScrollView>
 </FrameLayout>

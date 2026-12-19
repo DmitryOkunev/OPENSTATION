@@ -6,7 +6,6 @@
     <string name="connect_card_title">Подключение к станции</string>
     <string name="connect_card_hint">Введите IP-адрес станции. Имя вида station-max.local поддерживается не на всех телефонах — надёжнее IP.</string>
     <string name="label_host">АДРЕС СТАНЦИИ</string>
-    <string name="hint_host">192.168.0.72 или station-max.local</string>
     <string name="label_port">ПОРТ</string>
     <string name="hint_port">8080</string>
     <string name="port_help">Обычно 8080. Если не знаете — оставьте как есть.</string>

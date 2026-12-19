@@ -94,7 +94,7 @@ public:
   return out+"Общие музыкальные команды выполняй через music_control. Короткие команды «дальше», «пауза», «продолжить» обрабатываются отдельно по текущему состоянию проигрывателя. Если к тебе поступило «дальше» без играющего проигрывателя, продолжи тему только текущего открытого диалога; если темы нет, уточни «Что продолжить?». Явная просьба «продолжи сказку/рассказ» сохраняет смысл рассказа даже во время музыки. Наличие музыки не меняет смысл других запросов: на «который час» ответь временем, не вызывай музыкальные инструменты. Эти правила не меняют приоритет остановки ответа по «стоп». Явно названный сервис передавай в service. Иначе service не передавай: запуск пойдёт выбранному сервису, транспорт — текущему проигрывателю. Никогда не пробуй другой сервис после ошибки. Специальные инструменты плагинов сохраняются для функций вне music_control. Не произноси вступления перед музыкальной командой. Успех silent означает конец хода без речи; ошибку объясни кратко, при ambiguous_player уточни сервис.";
  }
  Value short_command(const std::string& action, bool dialogue_context, const std::atomic<bool>* abort) {
-  const auto command=action=="next"?ShortMusicCommand::Next:action=="pause"?ShortMusicCommand::Pause:action=="play"?ShortMusicCommand::Resume:ShortMusicCommand::None;
+  const auto command=action=="next"?ShortMusicCommand::Next:action=="stop"?ShortMusicCommand::Stop:action=="pause"?ShortMusicCommand::Pause:action=="play"?ShortMusicCommand::Resume:ShortMusicCommand::None;
   if(abort&&abort->load())return error("cancelled","Команда отменена");
   const auto decision=choose_short_music(command,catalog(true,abort,true),dialogue_context);
   Value result=Value::make_obj();

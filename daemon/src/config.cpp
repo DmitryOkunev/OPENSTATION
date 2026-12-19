@@ -622,6 +622,7 @@ json::Value DaemonConfig::to_json() const {
     ast["geminiApiKey"] = Value::make_str(assistant.gemini_api_key);
     ast["geminiModel"] = Value::make_str(assistant.gemini_model);
     ast["quickCommands"] = Value::make_bool(assistant.quick_commands);
+    ast["quickMusicCommands"] = Value::make_bool(assistant.quick_music_commands);
     ast["geminiProxyHost"] = Value::make_str(assistant.gemini_proxy_host);
     ast["voiceName"] = Value::make_str(assistant.voice_name);
     ast["systemPrompt"] = Value::make_str(assistant.system_prompt);
@@ -870,6 +871,7 @@ void DaemonConfig::from_json(const json::Value& v) {
         if (auto* x = ast->get("clearCloudKey"); x && x->as_bool()) assistant.cloud_api_key.clear();
         if (auto* x = ast->get("mode"); x && x->is_str()) assistant.mode = x->as_str();
         if (auto* x = ast->get("quickCommands"); x && x->is_bool()) assistant.quick_commands = x->as_bool();
+        if (auto* x = ast->get("quickMusicCommands"); x && x->is_bool()) assistant.quick_music_commands = x->as_bool();
         if (auto* x = ast->get("name"); x && x->is_str()) assistant.name = x->as_str();
         if (auto* x = ast->get("wakePhrase"); x && x->is_str()) assistant.wake_phrase = x->as_str();
         // Empty = preserve stored secret because status JSON masks secrets.

@@ -5,13 +5,14 @@
 #include <vector>
 
 namespace openstation {
-enum class ShortMusicCommand { None, Next, Pause, Resume };
+enum class ShortMusicCommand { None, Next, Pause, Resume, Stop };
 inline ShortMusicCommand short_music_command(const std::string& raw, const std::string& names) {
     SentencePieceTokenizer tokenizer;
     auto text = tokenizer.normalize_spoken_phrase(raw);
     const auto name = recovery_wake_prefix(text, names);
     if (!name.empty()) text = text.size() == name.size() ? "" : text.substr(name.size()+1);
-    if (text == "дальше") return ShortMusicCommand::Next;
+    if (text == "дальше" || text == "следующая" || text == "следующее" || text == "следующий" ||
+        text == "следующая песня" || text == "следующий трек") return ShortMusicCommand::Next;
     if (text == "пауза" || text == "на паузу" || text == "поставь на паузу") return ShortMusicCommand::Pause;
     if (text == "продолжить" || text == "продолжи" || text == "продолжай" ||
         text == "возобнови" || text == "сними с паузы") return ShortMusicCommand::Resume;
@@ -27,6 +28,7 @@ inline bool short_voice_stop(const std::string& raw,const std::string& names) {
 inline const char* short_music_action(ShortMusicCommand command) {
     switch(command) {
     case ShortMusicCommand::Next: return "next";
+    case ShortMusicCommand::Stop: return "stop";
     case ShortMusicCommand::Pause: return "pause";
     case ShortMusicCommand::Resume: return "play";
     default: return "";
@@ -60,6 +62,7 @@ inline ShortMusicDecision choose_short_music(ShortMusicCommand command,
     if(candidates.size()>1) return {true,{},"Есть несколько проигрывателей. Уточни сервис."};
     if(candidates.size()==1) return {true,candidates.front(),{}};
     if(command==ShortMusicCommand::Next) return dialogue_context?ShortMusicDecision{false,{},{}}:ShortMusicDecision{true,{},"Что продолжить?"};
+    if(command==ShortMusicCommand::Stop) return {true,{},"Сейчас ничего не играет."};
     if(command==ShortMusicCommand::Resume) return {true,{},"Нет музыки на паузе."};
     return {true,{},paused?"Музыка уже на паузе.":"Сейчас ничего не играет."};
 }

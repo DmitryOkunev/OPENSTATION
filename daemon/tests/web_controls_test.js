@@ -12,6 +12,49 @@ function fragment(file, start, end) {
   return src.slice(a, b);
 }
 
+test("system panel keeps the JSON report and offers a separate log attachment", () => {
+  const html = fs.readFileSync(path.join(__dirname, "../web_ui/index.html"), "utf8");
+  assert.match(html, /id="healthDownload"/);
+  assert.match(html, /id="logDownload"[^>]+href="\/api\/logs\/download"[^>]+download="OpenStation-Max\.log">[^<]*1 МБ/);
+});
+
+test("settings search ranks specific actions first and skips unavailable controls", () => {
+  const catalogue = fragment("settings.js", "const entries = [", "// Navigate without");
+  const search = fragment("settings.js", "function normalize(value)", "function render()");
+  const hidden = new Set();
+  const lookup = vm.runInNewContext(catalogue + search + "\nq => findSettings(normalize(q))", {
+    $: id => ({closest: selector => selector === "[hidden]" && hidden.has(id)})
+  });
+  assert.equal(lookup("").length, 8);
+  assert.equal(lookup("Где скачать лог?")[0].id, "logDownload");
+  assert.equal(lookup("добавить будильник")[0].kind, "alarm");
+  assert.equal(lookup("таймер")[0].kind, undefined);
+  assert.equal(lookup("подсветка")[0].id, "ringModes");
+  assert.equal(lookup("Wi-Fi")[0].id, "devHost");
+  assert.equal(lookup("шепот")[0].id, "astQuietWhisper");
+  hidden.add("logDownload");
+  assert.equal(lookup("скачать лог").some(x => x.id === "logDownload"), false);
+  assert.equal(lookup("несуществующий запрос").length, 0);
+});
+
+test("APK picker allows iOS files and filters unsupported and oversized files before upload", () => {
+  const html = fs.readFileSync(path.join(__dirname, "../web_ui/index.html"), "utf8");
+  const input = html.match(/<input[^>]*id="apkFileInput"[^>]*>/);
+  assert.ok(input);
+  assert.doesNotMatch(input[0], /\baccept=/);
+  const code = fragment("app.js", "let apkInstalling = false", 'if ($("btnChooseApk")');
+  const errors = [];
+  const upload = vm.runInNewContext(code + "\nuploadAndInstallApk", {
+    showToast: msg => errors.push(msg)
+  });
+  upload(null);
+  upload({ name: "test.apk.txt", size: 20 });
+  upload({ name: "TEST.APK", size: 160 * 1024 * 1024 + 1 });
+  assert.equal(errors.length, 2);
+  assert.match(errors[0], /\.apk/);
+  assert.match(errors[1], /160 МБ/);
+});
+
 test("wake protection displays separate counters only when running", () => {
   const block = fragment("app.js", "const wakeStats =", "const bww =");
   const hint = {};
@@ -180,6 +223,13 @@ test("Home history respects time range, gaps, energy reset and empty data", () =
   plot([[0,500],[90000,120],[90600,123],[99400,0],[now,2],[now+1,60]],24,"energy",now);
   assert.match(caption.textContent,/4 точек · прирост 5 кВт·ч/);
   assert.equal(nodes.find(n=>n.tag==="path").d.match(/M/g).length,2);
+  const smallLeft=nodes.find(n=>n.tag==="line").x1;
+  plot([[now-60,12345.678],[now,12346.678]],24,"energy",now);
+  const axis=nodes.find(n=>n.tag==="line");
+  const tick=nodes.find(n=>n.tag==="text");
+  assert.ok(axis.x1>smallLeft);
+  assert.ok(tick.x>=tick.textContent.length*7 && tick.x<axis.x1);
+  assert.equal(nodes.find(n=>n.tag==="path").d.split("L").pop().trim().split(/[ ,]/)[0],"350");
   plot([],24,"energy",now);
   assert.equal(svg.style.display,"none");
   assert.equal(nodes.length,0);

@@ -614,6 +614,9 @@ class TimersScreen(
                 applyPickerChrome()
             }
             layoutParams = LinearLayout.LayoutParams(dp(110), -2)
+        }
+
+        init {
             applyPickerChrome()
         }
 

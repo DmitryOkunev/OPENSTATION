@@ -503,18 +503,25 @@ class YandexMusicPlayer(private val context: Context) {
             playLikedTracks(openUiOnAuthNeeded)
             return
         }
+        val kids = YandexMusicSearchPolicy.wantsKidsPlaylist(q, trackTitle, artist)
         activatePlayer()
         submitWorker {
             synchronized(lock) {
                 lastError = ""
                 isBuffering = true
-                sourceType = "search"
-                sourceLabel = "Поиск: $q"
+                sourceType = if (kids) "playlist" else "search"
+                sourceLabel = if (kids) "Детская музыка" else "Поиск: $q"
                 rotorSessionId = ""
             }
             emitSnapshot(forceDaemon = true)
             try {
-                val tracks = api.searchTracks(q, limit = 25, trackTitle = trackTitle, artist = artist)
+                val tracks = if (kids) {
+                    val (title, items) = api.kidsPlaylist()
+                    synchronized(lock) { sourceLabel = title }
+                    items
+                } else {
+                    api.searchTracks(q, limit = 25, trackTitle = trackTitle, artist = artist)
+                }
                 if (tracks.isEmpty()) {
                     throw Exception("По запросу «$q» ничего не найдено")
                 }

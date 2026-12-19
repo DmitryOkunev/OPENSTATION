@@ -336,7 +336,8 @@ class MarketActivity : Activity() {
                 textSize = 11.5f
                 maxLines = 1
                 typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
-                setPadding(dp(11), dp(5), dp(11), dp(5))
+                val padding = dp(if (resources.configuration.fontScale > 1.1f) 7 else 11)
+                setPadding(padding, dp(5), padding, dp(5))
                 setBackgroundResource(R.drawable.bg_pill)
                 isFocusable = true
                 isClickable = true
@@ -349,7 +350,12 @@ class MarketActivity : Activity() {
             tabButtons[tab] = tv
             tabsBox.addView(tv)
         }
-        centerSlot.addView(tabsBox)
+        val tabScroll = HorizontalScrollView(this).apply {
+            isHorizontalScrollBarEnabled = false
+            layoutParams = tabsBox.layoutParams
+            addView(tabsBox, FrameLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+        }
+        centerSlot.addView(tabScroll)
 
         // Right: Refresh + Back to Launcher
         val rightCluster = LinearLayout(this).apply {
@@ -762,22 +768,28 @@ class MarketActivity : Activity() {
             }
         }
 
-        val bottomMeta = FrameLayout(this).apply {
+        val bottomMeta = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
             layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
         }
         bottomMeta.addView(TextView(this).apply {
             text = app.category
-            setTextColor(Color.parseColor("#64748B"))
-            textSize = 10.5f
-            layoutParams = FrameLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.START or Gravity.CENTER_VERTICAL)
-        })
-        bottomMeta.addView(TextView(this).apply {
-            text = if (isInstalled) "На станции: v$installedName" else app.packageName
-            setTextColor(Color.parseColor(if (hasUpdate) "#E8C686" else "#64748B"))
+            setTextColor(Color.parseColor("#94A3B8"))
             textSize = 10.5f
             maxLines = 1
             ellipsize = TextUtils.TruncateAt.END
-            layoutParams = FrameLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.END or Gravity.CENTER_VERTICAL)
+        })
+        bottomMeta.addView(TextView(this).apply {
+            text = if (isInstalled) "На станции: v$installedName" else app.packageName
+            setTextColor(Color.parseColor(if (hasUpdate) "#E8C686" else "#94A3B8"))
+            textSize = 10.5f
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+            gravity = Gravity.END
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                marginStart = dp(6)
+            }
         })
 
         card.addView(topRow)

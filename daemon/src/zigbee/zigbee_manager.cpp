@@ -629,6 +629,10 @@ void ZigbeeManager::worker_loop() {
                 std::lock_guard<std::mutex> lk(state_mu_);
                 for (auto& kv : devices_) {
                     auto& dev = kv.second;
+                    if (zigbee::is_aqara_t1_button(dev.model)) {
+                        if (!dev.button_event_mode) configure_button_locked(dev, true);
+                        continue;
+                    }
                     if (!dev.has_cluster(0x0201)) continue;
                     const uint8_t ep = dev.endpoints.empty() ? 1 : dev.endpoints.front();
                     send_zcl_frame(dev, ep, 0x0201, 0x00, 0x00, {0x00, 0x00, 0x12, 0x00, 0x1C, 0x00});
@@ -885,7 +889,7 @@ void ZigbeeManager::handle_nwk_frame(const zigbee::MacFrame& mac, uint8_t lqi, i
             uint64_t cie = 0;
             uint8_t mseq = 1, nseq = 1;
             uint32_t fc = 1;
-            bool ok = false;
+            bool ok = false, secured_button = false;
             {
                 std::lock_guard<std::mutex> lk(state_mu_);
                 auto it = devices_.find(src_ieee);
@@ -905,6 +909,7 @@ void ZigbeeManager::handle_nwk_frame(const zigbee::MacFrame& mac, uint8_t lqi, i
                         it->second.rx_on_when_idle = (nwk.payload[1] & 0x08) != 0;
                     }
                     saddr = it->second.short_addr;
+                    secured_button = nwk.security && zigbee::is_aqara_t1_button(it->second.model);
                     pid = pan_id_;
                     cie = coord_ieee_;
                     mseq = mac_seq_++;
@@ -918,10 +923,14 @@ void ZigbeeManager::handle_nwk_frame(const zigbee::MacFrame& mac, uint8_t lqi, i
                 std::vector<uint8_t> rsp_pay{0x07}; // Rejoin Response
                 zigbee::write_le16(rsp_pay, saddr);
                 rsp_pay.push_back(0x00); // Status = Success
+                // Reply at the address the button still polls with. The response
+                // payload tells it which assigned address to use afterwards.
+                const uint16_t dst = secured_button && zigbee::is_valid_device_short_addr(nwk.src_short)
+                    ? nwk.src_short : saddr;
                 auto nwk_pkt = zigbee::build_nwk_frame(
-                    1, saddr, 0x0000, nseq, rsp_pay, nwk.security, key_snap, fc, cie, true, src_ieee, true);
-                auto mac_psdu = zigbee::build_mac_data_short(mseq, pid, saddr, 0x0000, true, nwk_pkt);
-                queue_indirect(src_ieee, saddr, std::move(mac_psdu), true, 12000);
+                    1, dst, 0x0000, nseq, rsp_pay, nwk.security, key_snap, fc, cie, true, src_ieee, true);
+                auto mac_psdu = zigbee::build_mac_data_short(mseq, pid, dst, 0x0000, true, nwk_pkt);
+                queue_rejoin_response(src_ieee, dst, std::move(mac_psdu), secured_button);
                 LOGI("Zigbee", "Handled NWK Rejoin from %s -> 0x%04X (sec=%d)",
                      zigbee::ieee_to_hex(src_ieee).c_str(), saddr, nwk.security ? 1 : 0);
             }
@@ -1157,6 +1166,7 @@ void ZigbeeManager::handle_zdo_message(ZigbeeDevice& dev,
         db_dirty_ = true;
         LOGI("Zigbee", "Device_annce %s short=0x%04X (rx_on=%d)",
              zigbee::ieee_to_hex(dev.ieee).c_str(), dev.short_addr, dev.rx_on_when_idle ? 1 : 0);
+        configure_button_locked(dev);
         queue_interview_steps(dev.ieee);
     } else if (cluster_id == 0x8005 && zdo_pay.size() >= 6) { // Active_EP_rsp
         if (zdo_pay[1] == 0x00) {
@@ -1256,12 +1266,13 @@ void ZigbeeManager::handle_zcl_message(ZigbeeDevice& dev,
                                        const std::vector<uint8_t>& zcl_pay) {
     uint8_t cmd_id = 0, tsn = 0;
     bool cluster_spec = false;
-    auto updates = zigbee::decode_zcl_frame(cluster_id, src_ep, zcl_pay, cmd_id, tsn, cluster_spec);
+    const bool button = zigbee::is_aqara_t1_button(dev.model);
+    auto updates = zigbee::decode_zcl_frame(cluster_id, src_ep, zcl_pay, cmd_id, tsn, cluster_spec, button);
 
     if (std::find(dev.endpoints.begin(), dev.endpoints.end(), src_ep) == dev.endpoints.end() && src_ep > 0) {
         dev.endpoints.push_back(src_ep);
     }
-    if (!dev.has_cluster(cluster_id)) {
+    if (!dev.has_cluster(cluster_id) && !(button && cluster_id == 0x0006)) {
         dev.in_clusters.push_back(cluster_id);
     }
 
@@ -1371,7 +1382,7 @@ void ZigbeeManager::handle_zcl_message(ZigbeeDevice& dev,
     }
 
     for (const auto& u : updates) {
-        if (u.is_num || u.is_bool) dev.reported.push_back(u.key);
+        if ((u.is_num || u.is_bool) && !(button && u.key == "on")) dev.reported.push_back(u.key);
         if (u.key == "manufacturer") {
             dev.manufacturer = sanitize_ascii_str(u.str_val);
             if (!dev.manufacturer.empty() && dev.name.rfind("Zigbee ", 0) == 0 && !dev.model.empty()) {
@@ -1383,6 +1394,7 @@ void ZigbeeManager::handle_zcl_message(ZigbeeDevice& dev,
                 dev.name = dev.model;
             }
         } else if (u.key == "on") {
+            if (button) continue;
             dev.has_on = true;
             dev.on_state = u.bool_val;
         } else if (u.key == "brightness") {
@@ -1426,16 +1438,49 @@ void ZigbeeManager::handle_zcl_message(ZigbeeDevice& dev,
             dev.has_voltage = true;
             dev.voltage_v = u.num_val;
         } else if (u.key == "action") {
+            if (button) {
+                if (cluster_id == 0x0006) {
+                    // Toggle/off in command mode are ambiguous. Retry setup
+                    // without manufacturing a click from a command or rejoin.
+                    dev.button_event_mode = false;
+                    continue;
+                }
+                const auto now = steady_ms_now();
+                dev.button_event_mode = true;
+                if (dev.last_action_ms >= 0 && now - dev.last_action_ms < 3000 &&
+                    dev.last_action_tsn == tsn && u.str_val == dev.last_action) continue;
+                dev.last_action_ms = now;
+                dev.last_action_tsn = tsn;
+                LOGI("Zigbee", "Aqara T1 action=%s ep=%u tsn=%u", u.str_val.c_str(), src_ep, tsn);
+            }
+            dev.reported.push_back("action");
             dev.last_action = u.str_val;
             dev.last_action_epoch = epoch_sec_now();
         }
     }
     update_device_category_locked(dev);
+    configure_button_locked(dev);
     db_dirty_ = true;
 }
 
+void ZigbeeManager::configure_button_locked(ZigbeeDevice& dev, bool force) {
+    if (!zigbee::is_aqara_t1_button(dev.model) || !zigbee::is_valid_device_short_addr(dev.short_addr)) return;
+    if (tclk_pending_.count(dev.ieee) && tclk_pending_.at(dev.ieee)) return;
+    const auto now = steady_ms_now();
+    if (!force && (dev.button_event_mode ||
+                   (dev.button_setup_ms >= 0 && now - dev.button_setup_ms < 30000))) return;
+    dev.button_setup_ms = now;
+    zigbee::replace_pending_write(indirect_queue_, dev.ieee, zigbee::PendingWrite::AqaraEventMode);
+    auto write = zigbee::aqara_event_mode_write(zcl_tsn_++);
+    const auto aps = zigbee::build_aps_data(1, 0xFCC0, 0x0104, 1, aps_seq_++, true, write);
+    send_nwk_aps_to_device(dev.ieee, aps, true, !dev.rx_on_when_idle, false,
+                           0, false, false, false, zigbee::PendingWrite::AqaraEventMode);
+    LOGI("Zigbee", "Aqara T1 event mode requested ep=1 tsn=%u indirect=%d", write[3], !dev.rx_on_when_idle);
+}
+
 void ZigbeeManager::update_device_category_locked(ZigbeeDevice& d) {
-    if (d.has_cluster(0x0201) || d.has_target_temp || d.has_hvac_mode) d.category = "thermostat";
+    if (zigbee::is_aqara_t1_button(d.model)) d.category = "button";
+    else if (d.has_cluster(0x0201) || d.has_target_temp || d.has_hvac_mode) d.category = "thermostat";
     else if (d.has_cluster(0x0300) || d.has_cluster(0x0008)) d.category = "light";
     else if (d.has_cluster(0x0B04) || d.has_cluster(0x0702)) d.category = "plug";
     else if (d.has_cluster(0x0006) && d.rx_on_when_idle) d.category = "switch";
@@ -1606,20 +1651,30 @@ void ZigbeeManager::purge_indirect_for_locked(uint64_t ieee, bool keep_assoc_rsp
     }
 }
 
-void ZigbeeManager::queue_indirect(uint64_t dst_ieee,
-                                   uint16_t dst_short,
-                                   std::vector<uint8_t> psdu,
-                                   bool csma,
-                                   int ttl_ms,
-                                   bool is_assoc_rsp,
-                                   bool prioritize) {
+void ZigbeeManager::queue_rejoin_response(uint64_t ieee, uint16_t destination,
+                                             std::vector<uint8_t> psdu, bool secured_button) {
     std::lock_guard<std::mutex> lk(state_mu_);
-    const int64_t now_ms = steady_ms_now();
-    if (indirect_queue_.size() > 64) indirect_queue_.pop_front();
-    IndirectTxEntry entry{dst_ieee, dst_short, std::move(psdu), csma, now_ms + ttl_ms, is_assoc_rsp, now_ms};
-    if (prioritize) indirect_queue_.push_front(std::move(entry));
-    else indirect_queue_.push_back(std::move(entry));
-    sync_src_match_locked(dst_ieee, dst_short, prioritize);
+    auto it = devices_.find(ieee);
+    if (it == devices_.end()) return;
+    const int64_t now = steady_ms_now();
+    auto& dev = it->second;
+    if (secured_button) {
+        // Never deliver an old configuration request before a Rejoin Response.
+        // Keep source matching armed until the replacement frames are queued.
+        zigbee::replace_pending_write(indirect_queue_, ieee, zigbee::PendingWrite::RejoinResponse);
+        zigbee::replace_pending_write(indirect_queue_, ieee, zigbee::PendingWrite::AqaraEventMode);
+    }
+    if (secured_button && dev.rx_on_when_idle) {
+        send_raw_mac_frame(psdu, true, 3, 0, true);
+    } else {
+        if (indirect_queue_.size() > 64) indirect_queue_.pop_front();
+        IndirectTxEntry entry{ieee, destination, std::move(psdu), true, now + 12000,
+                              false, now, zigbee::PendingWrite::RejoinResponse};
+        if (secured_button) indirect_queue_.push_front(std::move(entry));
+        else indirect_queue_.push_back(std::move(entry));
+        sync_src_match_locked(ieee, destination);
+    }
+    if (secured_button && !dev.button_event_mode) configure_button_locked(dev, true);
 }
 
 void ZigbeeManager::flush_indirect_for(uint64_t src_ext, uint16_t src_short) {
@@ -1915,7 +1970,10 @@ bool ZigbeeManager::interview_device(const std::string& ieee_hex) {
     const auto parsed = zigbee::hex_to_ieee(ieee_hex);
     if (!parsed) return false;
     std::lock_guard<std::mutex> lk(state_mu_);
+    auto it = devices_.find(*parsed);
+    if (it == devices_.end()) return false;
     last_interview_ms_.erase(*parsed);
+    configure_button_locked(it->second, true);
     queue_interview_steps(*parsed);
     return true;
 }
@@ -2145,6 +2203,7 @@ bool ZigbeeManager::load_network_db() {
             if (auto* ocls = item.get("outClusters"); ocls && ocls->is_arr()) {
                 for (const auto& cv : ocls->arr_val) d.out_clusters.push_back(static_cast<uint16_t>(cv.as_int()));
             }
+            if (zigbee::is_aqara_t1_button(d.model)) update_device_category_locked(d);
             devices_[d.ieee] = std::move(d);
         }
     }

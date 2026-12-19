@@ -263,12 +263,13 @@ WakeWordSettings AssistantManager::to_ww_settings(const AssistantConfig& c,
     WakeWordSettings ww;
     const bool voice_enabled = c.enabled && is_voice_mode(c.mode);
     const bool command_barge = voice_enabled && c.voice_commands_enabled();
-    ww.kws_enabled = voice_enabled && ((c.wake_word_enabled && !stock_active) || command_barge);
+    ww.quick_music_commands = voice_enabled && c.wake_word_enabled && c.quick_music_commands;
+    ww.kws_enabled = voice_enabled && ((c.wake_word_enabled && !stock_active) || command_barge || ww.quick_music_commands);
     ww.quick_commands = voice_enabled && c.quick_commands;
     ww.enabled = ww.kws_enabled || ww.quick_commands;
     ww.idle_guard = c.kws_idle_guard;
     ww.keywords = c.wake_word_enabled ? c.kws_keywords : "";
-    if (command_barge) ww.stop_keywords = with_voice_stop_keywords("", mic_sensitivity);
+    if (command_barge || ww.quick_music_commands) ww.stop_keywords = with_voice_stop_keywords("", mic_sensitivity);
     ww.threshold = c.kws_threshold;
     ww.score = c.kws_score;
     ww.num_threads = c.kws_threads;
@@ -318,6 +319,8 @@ bool AssistantManager::start(const AssistantConfig& cfg, AssistantCallbacks cb) 
         if (steady_now_ms() < wake_suppress_until_ms_.load() && !reply_tail) return;
         const bool reply_pending = st == AssistantState::Speaking || st == AssistantState::Thinking ||
             st == AssistantState::Connecting || playback;
+        // While music plays, the local recognizer can run alongside stock wake.
+        if (idle && !reply_pending && is_stock_wake_active(c) && !is_voice_stop_keyword(kw)) return;
         const auto action = wake_keyword_action(is_voice_stop_keyword(kw), c.wake_word_enabled,
                                                 c.voice_commands_enabled(), idle, reply_pending);
         switch (action) {
@@ -336,7 +339,15 @@ bool AssistantManager::start(const AssistantConfig& cfg, AssistantCallbacks cb) 
             case WakeKeywordAction::Ignore:
                 break;
         }
-    }, {});
+    }, {}, [this](bool next) {
+        {
+            std::lock_guard<std::mutex> lock(quick_pcm_mu_);
+            if (!running_ || mic_muted_ || is_active()) return;
+            quick_music_pending_ = next ? QuickCommand::Next : QuickCommand::Stop;
+            quick_music_epoch_ = quick_epoch_.load();
+        }
+        quick_pcm_cv_.notify_one();
+    });
 
     if (cfg.enabled && is_voice_mode(cfg.mode)) start_voice_stop_worker();
     announce_stop_.store(false);
@@ -356,6 +367,7 @@ void AssistantManager::stop() {
         std::lock_guard<std::mutex> lock(quick_pcm_mu_);
         running_.store(false);
         quick_stop_pending_ = false;
+        quick_music_pending_ = QuickCommand::None;
     }
     quick_pcm_cv_.notify_one();
     stop_session("daemon_stop");
@@ -391,14 +403,35 @@ void AssistantManager::start_voice_stop_worker() {
     quick_worker_ = std::thread([this] {
         while (running_) {
             bool stop_music = false;
+            QuickCommand music = QuickCommand::None;
+            uint64_t epoch = 0;
             {
                 std::unique_lock<std::mutex> lock(quick_pcm_mu_);
-                quick_pcm_cv_.wait(lock, [this] { return !running_ || quick_stop_pending_; });
+                quick_pcm_cv_.wait(lock, [this] {
+                    return !running_ || quick_stop_pending_ || quick_music_pending_ != QuickCommand::None;
+                });
                 if (!running_) break;
                 stop_music = quick_stop_pending_;
                 quick_stop_pending_ = false;
+                music = quick_music_pending_;
+                epoch = quick_music_epoch_;
+                quick_music_pending_ = QuickCommand::None;
             }
-            if (stop_music) {
+            if (!stop_music && music != QuickCommand::None) {
+                // The router can block. Recheck the target off the microphone/KWS
+                // thread. Never fall back to a global key or a paused player.
+                AssistantConfig c;
+                { std::lock_guard<std::mutex> lock(cfg_mu_); c = cfg_; }
+                if (running_ && !mic_muted_ && !remote_turn_ && c.enabled && is_voice_mode(c.mode) &&
+                    c.wake_word_enabled && c.quick_music_commands && !is_active() &&
+                    steady_now_ms() >= wake_suppress_until_ms_.load() &&
+                    (!cb_.is_alarm_ringing || !cb_.is_alarm_ringing()) &&
+                    (!cb_.is_playback_or_tail_active || !cb_.is_playback_or_tail_active()) &&
+                    cb_.is_music_playing && cb_.is_music_playing() &&
+                    cb_.short_music_command && epoch == quick_epoch_.load()) {
+                    cb_.short_music_command(music == QuickCommand::Next ? "next" : "stop", false, nullptr);
+                }
+            } else if (stop_music) {
                 AssistantConfig c;
                 { std::lock_guard<std::mutex> lock(cfg_mu_); c = cfg_; }
                 if (!mic_muted_ && c.enabled && c.quick_commands && is_voice_mode(c.mode) && cb_.quick_command) {
@@ -454,6 +487,7 @@ void AssistantManager::update_config(const AssistantConfig& cfg) {
         reload_wake = (cfg.name != cfg_.name) || (cfg.wake_phrase != cfg_.wake_phrase) || (prev_stock != next_stock);
         if (reload_wake || cfg.kws_keywords != cfg_.kws_keywords ||
             cfg.wake_word_enabled != cfg_.wake_word_enabled ||
+            cfg.quick_music_commands != cfg_.quick_music_commands ||
             cfg.quick_commands != cfg_.quick_commands || cfg.enabled != cfg_.enabled ||
             cfg.mode != cfg_.mode) quick_epoch_.fetch_add(1);
         if (cfg.mode != cfg_.mode || cfg.enabled != cfg_.enabled ||
@@ -684,12 +718,14 @@ void AssistantManager::feed_audio_16k(const int16_t* samples, size_t count, floa
         }
 
         const bool stock_active = is_stock_wake_active(c);
-        if (command_listening || (command_barge && wake_during_reply) ||
+        const bool music = idle && !playback_active && !alarm_ringing &&
+            c.quick_music_commands && c.wake_word_enabled && cb_.is_music_playing && cb_.is_music_playing();
+        if (music || command_listening || (command_barge && wake_during_reply) ||
             ((idle || wake_during_reply) &&
              (!stock_active ? (c.wake_word_enabled || (idle && c.quick_commands)) : (idle && c.quick_commands)))) {
             wake_word_.set_paused(false);
-            wake_word_.feed_audio_16k(samples, count, noise_rms, wake_during_reply, capture_end_sample);
-        } else if (!idle && !wake_during_reply) {
+            wake_word_.feed_audio_16k(samples, count, noise_rms, wake_during_reply, capture_end_sample, music);
+        } else if ((!idle && !wake_during_reply) || stock_active) {
             wake_word_.set_paused(true);
         }
         if (idle) return;
@@ -954,9 +990,11 @@ void AssistantManager::handle_voice_stop(bool bare_stop, uint64_t expected_epoch
         cb_.quick_command({QuickCommand::AlarmStop, 0, {}});
         return;
     }
+    const bool initial = initial_wake_command_.load();
     const auto target = voice_stop_target(reply_pending, playback, is_active(),
         c.voice_commands_enabled(), c.quick_commands, bare_stop,
-        steady_now_ms() < named_reply_stop_until_ms_.load(), initial_wake_command_.load());
+        steady_now_ms() < named_reply_stop_until_ms_.load(), initial,
+        initial && bare_stop && cb_.is_music_playing && cb_.is_music_playing());
     if (target == VoiceStopTarget::Ignore) return;
     // Cancel cloud processing as well as local audio, including a follow-up
     // window. One recognized stop has exactly one target.

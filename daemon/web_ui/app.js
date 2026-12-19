@@ -307,6 +307,8 @@
     if (!$("tab-" + tabName)) tabName = "music";
     document.querySelectorAll(".tab").forEach((b) => {
       b.classList.toggle("active", b.dataset.tab === tabName);
+      if (b.dataset.tab === tabName) b.setAttribute("aria-current", "page");
+      else b.removeAttribute("aria-current");
     });
     document.querySelectorAll(".panel").forEach((p) => {
       p.classList.toggle("active", p.id === "tab-" + tabName);
@@ -590,6 +592,7 @@
         systemPrompt: $("astPrompt")?.value || "",
         kwsIdleGuard: $("astWakeGuard") ? $("astWakeGuard").checked : true,
         wakeWordEnabled: $("astWakeEn") ? $("astWakeEn").checked : true,
+        quickMusicCommands: $("astQuickMusic")?.checked ?? true,
         chimeEnabled: $("astChime") ? $("astChime").checked : true
       };
       if ($("astMode")) ast.mode = mode;
@@ -715,7 +718,7 @@
     if (!hist || !hist.length) {
       const h = document.createElement("div");
       h.className = "hint";
-      h.textContent = "Скажите «Алиса...» или нажмите «Разбудить Алису».";
+      h.textContent = "Здесь появятся ваши сообщения и ответы.";
       box.appendChild(h);
       return;
     }
@@ -803,8 +806,8 @@
         setSpriteText(ban, "hourglass", `Загрузка: ${trackStr}`);
         ban.className = "status-banner warn";
       } else if (m.playing) {
-        setSpriteText(ban, "play", `${m.sourceLabel || "Моя волна"}: ${trackStr} · ${acctStr}`);
-        ban.className = "status-banner ok";
+        setSpriteText(ban, "play", `${m.sourceLabel || "Моя волна"} · ${acctStr}`);
+        ban.className = "status-banner ok optional-playing-info";
       } else if (m.paused && m.title) {
         setSpriteText(ban, "pause", `Пауза: ${trackStr} · ${acctStr}`);
         ban.className = "status-banner";
@@ -1099,12 +1102,12 @@
     document.querySelectorAll(".js-ast-name").forEach((el) => { el.textContent = clean; });
     if ($("sideTabAlice")) $("sideTabAlice").dataset.title = clean;
     if ($("mobTabAlice")) $("mobTabAlice").dataset.title = clean;
-    if ($("aliceCardTitle")) $("aliceCardTitle").textContent = `Голосовой ассистент «${clean}»`;
-    if ($("astSettingsTitle")) $("astSettingsTitle").textContent = `Настройки ассистента «${clean}»`;
-    if ($("btnAliceTrigger")) $("btnAliceTrigger").textContent = `Разбудить (${clean})`;
+    if ($("aliceCardTitle")) $("aliceCardTitle").textContent = "Диалог";
+    if ($("astSettingsTitle")) $("astSettingsTitle").textContent = "Голос и обращение";
+    if ($("btnAliceTrigger")) $("btnAliceTrigger").textContent = "Начать диалог";
     if ($("btnWizTestSay")) setSpriteText($("btnWizTestSay"), "mic", `Разбудить (${clean})`);
-    if ($("aliceTextPrompt")) $("aliceTextPrompt").placeholder = `Написать «${clean}» текстом...`;
-    if ($("aliceEmptyHint")) $("aliceEmptyHint").textContent = `Скажите «${phraseName}...» или нажмите «Разбудить (${clean})».`;
+    if ($("aliceTextPrompt")) $("aliceTextPrompt").placeholder = "Введите сообщение";
+    if ($("aliceEmptyHint")) $("aliceEmptyHint").textContent = "Здесь появятся ваши сообщения и ответы.";
     if ($("wizWakeLabel")) {
       $("wizWakeLabel").textContent = stockActive
         ? `Откликаться на «${phraseName}» (штатный Yandex-споттер)`
@@ -1415,8 +1418,8 @@
     const bww = $("badgeWakeWord");
     if (bww) {
       bww.textContent = ww.ready
-        ? (ww.stockFallback ? "Голосовой запуск: ВКЛ (резерв KWS)" : "Голосовой запуск: ВКЛ")
-        : "Голосовой запуск: выкл";
+        ? (ww.stockFallback ? "Резервный отклик" : "Отклик на имя включён")
+        : "Отклик на имя выключен";
       bww.className = "badge " + (ww.ready ? (ww.stockFallback ? "warn" : "ok") : "warn");
     }
     const agentOn = (ast && typeof ast.agentMode === "boolean") ? ast.agentMode : !!cfgAst?.agentMode;
@@ -1450,19 +1453,23 @@
       const pid = providerOf(cfgAst);
       const prov = providerEntry(pid);
       const isVoiceMode = !!cfgAst && (cfgAst.mode === "gemini" || cfgAst.mode === "openai");
+      const needsKey = isVoiceMode && requiresVoiceKey(pid, cfgAst) && !providerKeySet(pid, cfgAst);
+      $("goToVoiceKey").hidden = !needsKey;
+      $("btnAliceTrigger").classList.toggle("btn-accent", !needsKey);
+      $("btnAliceStop").classList.toggle("inactive", !ast?.active);
       if (ast?.lastError) {
         ban.textContent = `Ошибка: ${ast.lastError}`;
         ban.className = "status-banner err";
-      } else if (isVoiceMode && requiresVoiceKey(pid, cfgAst) && !providerKeySet(pid, cfgAst)) {
-        ban.textContent = `Укажите ${prov.keyLabel || "API-ключ ассистента"} справа и нажмите «Применить и сохранить»`;
+      } else if (needsKey) {
+        ban.textContent = `Для голосового диалога нужен ${prov.keyLabel || "ключ API"}.`;
         ban.className = "status-banner warn";
       } else if (ast?.active) {
         ban.textContent = `${cleanName}: ${stRu}`;
         ban.className = "status-banner live";
       } else {
         ban.textContent = ww.ready
-          ? `Готова — скажите «${phraseName}» или нажмите кнопку ниже`
-          : `Готова к запуску кнопкой (отклик на фразу «${phraseName}» выключен)`;
+          ? `Скажите «${phraseName}» или нажмите «Начать диалог».`
+          : "Чтобы поговорить, нажмите «Начать диалог».";
         ban.className = "status-banner " + (ww.ready ? "ok" : "");
       }
     }
@@ -1516,7 +1523,7 @@
 
     const muted = cfg.audio?.micMuted;
     if ($("btnQuickMute")) {
-      $("btnQuickMute").textContent = muted ? "Микрофон: ВЫКЛ" : "Микрофон: ВКЛ";
+      $("btnQuickMute").textContent = muted ? "Включить микрофон" : "Выключить микрофон";
       $("btnQuickMute").className = "btn btn-sm btn-danger" + (muted ? " active" : "");
     }
 
@@ -1526,13 +1533,13 @@
       const btDisc = !!(bt.discoverable);
       if (btDisc) {
         const rem = bt.discoverableRemainingSec ?? 0;
-        setSpriteText($("btnQuickBt"), "bluetooth", rem > 0 ? `BT: Виден (${rem}с)` : "BT: Виден");
+        setSpriteText($("btnQuickBt"), "bluetooth", rem > 0 ? `Виден по Bluetooth · ${rem} с` : "Виден по Bluetooth");
         $("btnQuickBt").className = "btn btn-sm btn-accent active";
       } else if (btOn) {
-        setSpriteText($("btnQuickBt"), "bluetooth", "BT: ВКЛ");
+        setSpriteText($("btnQuickBt"), "bluetooth", "Выключить Bluetooth");
         $("btnQuickBt").className = "btn btn-sm btn-accent";
       } else {
-        setSpriteText($("btnQuickBt"), "bluetooth", "BT: ВЫКЛ");
+        setSpriteText($("btnQuickBt"), "bluetooth", "Включить Bluetooth");
         $("btnQuickBt").className = "btn btn-sm";
       }
     }
@@ -1873,6 +1880,7 @@
         syncPromptPresetButtons(cfgAst.systemPrompt || "");
         if ($("astWakeGuard")) $("astWakeGuard").checked = cfgAst.kwsIdleGuard !== false;
         if ($("astWakeEn")) $("astWakeEn").checked = cfgAst.wakeWordEnabled !== false;
+        if ($("astQuickMusic")) $("astQuickMusic").checked = cfgAst.quickMusicCommands !== false;
         syncWakePhraseUI(cfgAst.wakePhrase || "alisa");
         if ($("astChime")) $("astChime").checked = cfgAst.chimeEnabled !== false;
         if ($("astSearch")) $("astSearch").checked = cfgAst.googleSearch === true;
@@ -1956,7 +1964,7 @@
         if ($("lblHpVol")) $("lblHpVol").textContent = formatTrimLabel(hTrim);
       }
     }
-    panel.sync(d,populateInputs,desiredVolume !== null || volumeSending);
+    panel.sync(d,populateInputs);
     if (d && d.time && typeof d.time.epochMs === "number") {
       stationClockMeta.offsetMs = d.time.epochMs - Date.now();
       stationClockMeta.utcOffsetSec = (typeof d.time.utcOffsetSec === "number") ? d.time.utcOffsetSec : null;
@@ -2067,6 +2075,12 @@
     $("badgeVol").classList.toggle("btn-danger",muted);
     $("dashPercent").classList.toggle("is-muted",muted);
     $("dashPercent").setAttribute("aria-label","Изменить громкость, " + label);
+    $("dashVol").setAttribute("aria-valuetext",label);
+    $("dashVol").parentElement.style.setProperty("--volume",label);
+    $("dashMute").disabled = false;
+    $("dashMute").setAttribute("aria-pressed",String(muted));
+    $("dashMute").setAttribute("aria-label",muted ? "Вернуть звук на " + lastAudible + "%" : "Выключить звук");
+    $("dashMuteLabel").textContent = muted ? "Вернуть звук" : "Без звука";
     $("volQuick").setAttribute("aria-valuetext",label);
     $("volQuick").parentElement.style.setProperty("--level",pct / 100);
     $("volSilence").classList.toggle("btn-danger",muted);
@@ -2426,7 +2440,7 @@
     "rotaryInvert", "rotaryStep", "locCity",
     "wyoEn", "wyoAlways", "astEnabled", "astMode", "astRouting", "astPcAddress", "astPcModel", "astVoice", "astModel",
     "astOpenAiModel", "astOpenAiTranscription", "astOpenAiProxyHost",
-    "astPrompt", "astWakeEn", "astWakeGuard", "astChime", "astSearch", "astEchoGuard", "astQuietWhisper", "astSpeakerRecognition",
+    "astPrompt", "astWakeEn", "astQuickMusic", "astWakeGuard", "astChime", "astSearch", "astEchoGuard", "astQuietWhisper", "astSpeakerRecognition",
     "astFollowUp", "astMaxSess", "otaAutoCheck", "otaSyncBootanim", "otaRepo", "otaBranch"
   ].forEach((id) => {
     if ($(id)) $(id).addEventListener("change", () => scheduleConfigPush(sectionForControlId(id)));
@@ -2731,9 +2745,9 @@
       try {
         const res = await api("/api/bluetooth/toggle", "POST");
         if (res.enabled) {
-          showToast(res.discoverable ? "Режим Bluetooth (A2DP) включён, колонка видна для подключения" : "Bluetooth-колонка (A2DP) включена");
+          showToast(res.discoverable ? "Выберите станцию в настройках Bluetooth телефона" : "Bluetooth включён");
         } else {
-          showToast("Bluetooth-колонка (A2DP) отключена · BLE-пульт активен");
+          showToast("Bluetooth для музыки выключен. Пульт по-прежнему работает.");
         }
       } catch (e) {
         showToast("Ошибка Bluetooth: " + e.message, true);
@@ -3906,6 +3920,10 @@
       const s = parseInt(b.dataset.step, 10);
       b.classList.toggle("active", s === wizStep);
       b.classList.toggle("done", s < wizStep);
+      if (s === wizStep) {
+        const rail = b.parentElement;
+        rail.scrollLeft = b.offsetLeft - rail.offsetLeft - (rail.clientWidth - b.offsetWidth) / 2;
+      }
     });
     for (let i = 1; i <= WIZ_TOTAL_STEPS; i++) {
       const p = $("wizStep" + i);
@@ -3916,6 +3934,8 @@
         p.classList.add("active", enterCls);
       }
     }
+    const body = $("wizStep" + wizStep)?.closest(".wizard-body");
+    if (body) body.scrollTop = 0;
     if (wizStep === WIZ_TOTAL_STEPS) spawnWizConfetti();
     if ($("btnWizPrev")) $("btnWizPrev").style.visibility = wizStep > 1 ? "visible" : "hidden";
     if ($("btnWizNext")) $("btnWizNext").style.display = wizStep < WIZ_TOTAL_STEPS ? "inline-flex" : "none";
@@ -4679,6 +4699,7 @@
     connFails = ok ? 0 : connFails + 1;
     const off = !ok && connFails >= 2;
     if ($("connBanner")) $("connBanner").hidden = !off;
+    panel.connected(ok);
     if ($("connBannerSub")) $("connBannerSub").textContent = `Переподключаемся… попытка ${connFails} · ${location.host}`;
     document.body.classList.toggle("offline", off);
   }
@@ -4883,6 +4904,7 @@
     document.querySelectorAll("#tmKind .seg").forEach((x) => x.classList.toggle("active", x === b));
     if ($("tmTimerFields")) $("tmTimerFields").hidden = tmKind !== "timer";
     if ($("tmAlarmFields")) $("tmAlarmFields").hidden = tmKind !== "alarm";
+    $("btnTmAdd").textContent = tmKind === "alarm" ? "Добавить будильник" : "Запустить таймер";
   }));
   document.querySelectorAll("#alDays .seg").forEach((b) => b.addEventListener("click", () => b.classList.toggle("active")));
   if ($("alSound") && $("alMusicRow")) {
@@ -5284,7 +5306,12 @@
       if (typeof st.battery === "number") parts.push(`🔋${st.battery}%`);
       if (typeof st.contact === "boolean") parts.push(st.contact ? "Закрыто" : "Открыто");
       if (typeof st.occupancy === "boolean" && st.occupancy) parts.push("Движение");
-      if (st.action) parts.push(`Кнопка: ${st.action}`);
+      if (st.action) {
+        const labels = {single:"Одно нажатие", double:"Два нажатия", triple:"Три нажатия",
+          quadruple:"Четыре нажатия", quintuple:"Пять нажатий", many:"Несколько нажатий",
+          hold:"Удержание", release:"Отпускание"};
+        parts.push(labels[st.action] || st.action);
+      }
       if (typeof st.on === "boolean" && !st.hvacMode && parts.length <= 1) parts.push(st.on ? "Вкл" : "Выкл");
       sub.textContent = parts.join(" · ");
 
@@ -5419,6 +5446,24 @@
           .catch((e) => showToast("Zigbee: " + e.message, true));
       });
 
+      if (d.category === "button" && ["lumi.remote.b1acn02", "WXKG13LM"].includes(d.model)) {
+        const setup = document.createElement("button");
+        setup.type = "button";
+        setup.className = "btn btn-sm";
+        setup.textContent = "Настроить нажатия";
+        setup.addEventListener("click", async () => {
+          setup.disabled = true;
+          try {
+            await api("/api/zigbee/device/interview", "POST", {ieee: d.ieee});
+            showToast("Нажмите кнопку несколько раз, чтобы она приняла настройки");
+          } catch (e) {
+            showToast("Zigbee: " + e.message, true);
+          } finally {
+            setup.disabled = false;
+          }
+        });
+        act.appendChild(setup);
+      }
       act.append(ren, del);
       box.append(top, sub, act);
       grid.appendChild(box);

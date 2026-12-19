@@ -29,6 +29,7 @@ struct HttpResponse {
     std::string cache_control = "no-store";
     std::string etag;
     std::vector<uint8_t> body;
+    std::string attachment_name;
 
     static HttpResponse json(const std::string& s, int code = 200) {
         HttpResponse r;

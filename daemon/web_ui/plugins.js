@@ -1152,6 +1152,7 @@
     return card;
   }
 
+  let bannerObserver;
   function updateAlertsBanner(plist) {
     const pl = (plist || []).find((p) => p.id === "alerts");
     const alarm = pl && pl.runtime ? pl.runtime.alarm : null;
@@ -1159,7 +1160,11 @@
     document.body.classList.toggle("os-alert-visible", active);
     let el = document.getElementById("osAlertBanner");
     if (!active) {
-      if (el) el.remove();
+      if (el) {
+        bannerObserver?.disconnect();
+        el.remove();
+        document.body.style.removeProperty("--alert-height");
+      }
       return;
     }
     if (!el) {
@@ -1174,6 +1179,12 @@
           <button type="button" class="btn btn-sm js-ab-reset">Сбросить</button>
         </div>`;
       document.body.appendChild(el);
+      if (typeof ResizeObserver !== "undefined") {
+        bannerObserver = new ResizeObserver(() => {
+          if (el.isConnected) document.body.style.setProperty("--alert-height", el.offsetHeight + "px");
+        });
+        bannerObserver.observe(el);
+      }
       el.querySelector(".js-ab-ack").addEventListener("click", async () => {
         try { await reqJson("/api/plugins/action", "POST", { id: "alerts", actionId: "ack", args: {} }); await refresh(); } catch (e) { toast(e.message, true); }
       });
@@ -1184,6 +1195,7 @@
     el.querySelector(".js-ab-title").textContent = alarm.title || "ТРЕВОГА";
     el.querySelector(".js-ab-sub").textContent = [alarm.place, alarm.detail].filter(Boolean).join(" · ");
     el.classList.toggle("acked", Boolean(alarm.acked));
+    if (!bannerObserver) document.body.style.setProperty("--alert-height", el.offsetHeight + "px");
   }
 
   function render() {

@@ -6,8 +6,8 @@
 #>
 [CmdletBinding()]
 param(
-    [string]$Version = "2.0.9",
-    [string]$Changelog = "OpenStation Max 2.0.9 — голосовой диалог и звук. Станция лучше слышит быстрые ответы и тихие слова, сохраняет начало фразы и учитывает паузы. Меньше ложных пробуждений от похожих слов и упоминаний имени. Улучшены подавление эха и шума, перебивание по имени и команды остановки. Защиту от ложных пробуждений можно настроить в веб-панели.",
+    [string]$Version = "2.0.10",
+    [string]$Changelog = "OpenStation Max 2.0.10 — кнопка Aqara T1, исправление SoundCloud HLS, обновлённая веб-панель и исправления звука. События нажатий Aqara T1 доступны в MQTT и Home Assistant. SoundCloud fMP4/EXT-X-MAP теперь декодируется без ошибок -1007 и падения кэша. В панели появились поиск и избранное, в разделе «Система» можно скачать лог размером 1 МБ. Улучшены работа пульта, вывод звука по HDMI и отклик ассистента.",
     [switch]$Clean,
     [switch]$RebuildIme
 )
@@ -69,6 +69,11 @@ function Resolve-FirstTool {
 }
 
 Write-Host "=== Сборка прошивки OpenStation Max v$Version ===" -ForegroundColor Cyan
+
+$daemonVersion = [regex]::Match((Get-Content -Raw -Encoding UTF8 -LiteralPath "$RootDir\daemon\src\main.cpp"), 'kFirmwareVersion\s*=\s*"([^"]+)"').Groups[1].Value
+if (-not $daemonVersion -or $daemonVersion -ne $Version) {
+    throw "Версия службы '$daemonVersion' не совпадает с версией прошивки '$Version'."
+}
 
 $sdkRoot = Resolve-AndroidSdkRoot
 $javaHome = Resolve-Java17Home
@@ -155,6 +160,13 @@ try {
     }
     if ($LASTEXITCODE -ne 0) { throw "OpenStationLauncher Gradle build failed" }
 } finally { Pop-Location }
+
+# Validate the actual Gradle output before copying any part of the firmware package.
+$launcherMetadata = Get-Content -Raw -Encoding UTF8 -LiteralPath "$RootDir\launcher\app\build\outputs\apk\release\output-metadata.json" | ConvertFrom-Json
+$launcherRelease = $launcherMetadata.elements | Where-Object { $_.outputFile -eq "app-release.apk" }
+if ($launcherRelease.versionName -ne $Version) {
+    throw "Версия ТВ-лаунчера '$($launcherRelease.versionName)' не совпадает с версией прошивки '$Version'."
+}
 
 # Home Assistant installer: a separate release asset pinned by SHA-256 inside the daemon.
 $haInstaller = Join-Path $RootDir "firmware\openstation-ha-installer"

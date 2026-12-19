@@ -18,6 +18,16 @@ object BtVolumeSyncPolicy {
     const val AVRCP_MAX_VOLUME = 127
     const val ECHO_SUPPRESS_WINDOW_MS = 1200L
 
+    // A stream callback only acknowledges our command if the actual level matches.
+    // A different index, including a manual mute, belongs to the new input.
+    fun acknowledgesChange(index: Int, muted: Boolean, target: Int, ageMs: Long): Boolean =
+        target >= 0 && ageMs in 0L until 900L && (if (muted) 0 else index) == target
+
+    // A ramp runs for about 900 ms. Ignore its queued UDP packets while a
+    // manual change is travelling back to the daemon, including the 25 ms delay.
+    fun ignoreRampStep(rampStep: Boolean, lastManualMs: Long, nowMs: Long): Boolean =
+        rampStep && lastManualMs >= 0L && nowMs - lastManualMs in 0L until 1500L
+
     data class IncomingDecision(
         val streamIndex: Int,
         val percent: Int
@@ -26,7 +36,7 @@ object BtVolumeSyncPolicy {
     fun percentToStreamIndex(percent: Int, maxVol: Int): Int {
         val m = maxVol.coerceAtLeast(1)
         val p = percent.coerceIn(0, 100)
-        return ((p / 100.0) * m).roundToInt().coerceIn(0, m)
+        return if (p == 0) 0 else ((p / 100.0) * m).roundToInt().coerceIn(1, m)
     }
 
     fun streamIndexToPercent(index: Int, maxVol: Int, muted: Boolean = false): Int {
@@ -51,7 +61,10 @@ object BtVolumeSyncPolicy {
         val dm = dstMax.coerceAtLeast(1)
         val clamped = srcIndex.coerceIn(0, sm)
         if (sm == dm) return clamped
-        return ((clamped * dm.toDouble()) / sm).roundToInt().coerceIn(0, dm)
+        val scaled = ((clamped * dm.toDouble()) / sm).roundToInt()
+        // Reserve both endpoints for actual mute and full scale. Otherwise the
+        // phone's next mute at e.g. MUSIC=5/100, SYSTEM=0/7 looks like an echo.
+        return if (dm > 1 && clamped in 1 until sm) scaled.coerceIn(1, dm - 1) else scaled
     }
 
     /**
@@ -86,11 +99,15 @@ object BtVolumeSyncPolicy {
         val m = maxVol.coerceAtLeast(1)
         val cur = currentIdx.coerceIn(0, m)
 
+        val current = if (muted) 0 else cur
+        if (rawVol == 0 && current != 0) return IncomingDecision(0, 0)
+        if (rawVol == AVRCP_MAX_VOLUME && current != m) return IncomingDecision(m, 100)
+
         val ageMs = nowMs - lastStationChangeMs
         val inEchoWindow = lastStationChangeMs > 0L && ageMs in 0L until ECHO_SUPPRESS_WINDOW_MS
         if (inEchoWindow && lastStationIdx >= 0) {
             val expectedFromStation = exportedAvrcpForMusicIndex(lastStationIdx, m, systemMax)
-            if (cur == lastStationIdx.coerceIn(0, m) && !muted && rawVol == expectedFromStation) {
+            if (current == lastStationIdx.coerceIn(0, m) && rawVol == expectedFromStation) {
                 return null
             }
         }
@@ -101,7 +118,7 @@ object BtVolumeSyncPolicy {
         val targetIdx = if (!muted && rawVol == exportedAvrcpForMusicIndex(cur, m, systemMax)) {
             cur
         } else {
-            ((rawVol * m.toDouble()) / AVRCP_MAX_VOLUME).roundToInt().coerceIn(0, m)
+            if (rawVol == 0) 0 else ((rawVol * m.toDouble()) / AVRCP_MAX_VOLUME).roundToInt().coerceIn(1, m)
         }
         val targetPct = if (targetIdx <= 0) 0 else streamIndexToPercent(targetIdx, m, muted = false)
         return IncomingDecision(streamIndex = targetIdx, percent = targetPct)

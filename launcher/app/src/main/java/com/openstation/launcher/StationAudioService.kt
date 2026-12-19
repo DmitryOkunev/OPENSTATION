@@ -80,9 +80,17 @@ class StationAudioService : Service() {
         var isLauncherForeground: Boolean = false
             private set
 
+        @Volatile
+        private var wizardVisible = false
+
+        fun setWizardVisible(visible: Boolean) {
+            wizardVisible = visible
+            instance?.overlayManager?.setLauncherForeground(isLauncherForeground || wizardVisible)
+        }
+
         fun setLauncherForegroundState(fg: Boolean) {
             isLauncherForeground = fg
-            instance?.overlayManager?.setLauncherForeground(fg)
+            instance?.overlayManager?.setLauncherForeground(fg || wizardVisible)
         }
 
         fun ensureStarted(context: Context) {
@@ -147,30 +155,43 @@ class StationAudioService : Service() {
     private var lastStationVolChangeMs = 0L
     @Volatile
     private var lastStationVolIdx = -1
-    @Volatile
-    private var lastBtPhoneVolMs = 0L
-    @Volatile
-    private var lastBtPhoneTargetIdx = -1
-    @Volatile
-    private var pendingPhoneVolPercent = -1
-    @Volatile
-    private var pendingPhoneVolMax = 100
     private val volPushLock = Any()
     private var volPushThread: HandlerThread? = null
     private var volPushHandler: Handler? = null
+
+    // There is only one volume. Replace a queued phone or Android callback when
+    // a newer command arrives instead of replaying the previous level after it.
     private val pendingVolPush = Runnable {
         if (running) pushVolumeStateToDaemon(showOsd = true)
     }
-    private val pendingPhoneVolPush = Runnable {
-        if (running) {
-            val pct = pendingPhoneVolPercent
-            val maxV = pendingPhoneVolMax
-            if (pct >= 0) {
-                synchronized(volPushLock) {
-                    postVolumeStateLocked(pct = pct, maxVol = maxV, showOsd = true, source = "bt_phone")
-                }
+
+    private var lastManualVolumeMs = -1L
+
+    private fun scheduleVolumePush() {
+        lastManualVolumeMs = SystemClock.elapsedRealtime()
+        val handler = volPushHandler ?: return
+        handler.removeCallbacks(pendingVolPush)
+        handler.postDelayed(pendingVolPush, 25L)
+    }
+
+    // Serialize UDP volume writes with Android and AVRCP broadcasts.
+    private fun queueVolumeCommand(command: JSONObject, apply: () -> Unit) {
+        handler.post {
+            if (!running || BtVolumeSyncPolicy.ignoreRampStep(
+                    command.optBoolean("rampStep", false), lastManualVolumeMs, SystemClock.elapsedRealtime()
+                )) return@post
+            try {
+                apply()
+            } catch (e: Exception) {
+                Log.w(TAG, "Failed to apply volume command", e)
             }
         }
+    }
+
+    private fun recordRemoteVolumeCommand(index: Int) {
+        volPushHandler?.removeCallbacks(pendingVolPush)
+        lastRemoteVolCmdMs = SystemClock.elapsedRealtime()
+        recordStationVolumeChange(index)
     }
 
     private fun recordStationVolumeChange(idx: Int) {
@@ -179,10 +200,9 @@ class StationAudioService : Service() {
     }
 
     private fun ensureSystemStreamMatchesMusic(musicIdx: Int, musicMax: Int, muted: Boolean) {
-        if (muted) return
         try {
             val sysMax = max(1, audioManager.getStreamMaxVolume(AudioManager.STREAM_SYSTEM))
-            val targetSys = BtVolumeSyncPolicy.scaleStreamIndex(musicIdx, musicMax, sysMax)
+            val targetSys = if (muted) 0 else BtVolumeSyncPolicy.scaleStreamIndex(musicIdx, musicMax, sysMax)
             if (audioManager.getStreamVolume(AudioManager.STREAM_SYSTEM) != targetSys) {
                 audioManager.setStreamVolume(AudioManager.STREAM_SYSTEM, targetSys, 0)
             }
@@ -228,25 +248,16 @@ class StationAudioService : Service() {
                     systemMax = max(1, audioManager.getStreamMaxVolume(AudioManager.STREAM_SYSTEM))
                 ) ?: return
 
-                lastBtPhoneTargetIdx = decision.streamIndex
-                lastBtPhoneVolMs = nowMs
+                // Remember the byte mirrored to STREAM_SYSTEM as well as native
+                // station changes. The phone can echo the rounded value back.
+                recordStationVolumeChange(decision.streamIndex)
                 if (cur != decision.streamIndex || (decision.streamIndex > 0 && muted)) {
                     applyStreamVolumeUniform(decision.streamIndex, maxV, 0, unmuteIfPositive = true)
                 } else {
                     ensureSystemStreamMatchesMusic(decision.streamIndex, maxV, muted = false)
                 }
                 volumeOverlayManager?.showVolume(decision.percent, decision.percent <= 0)
-                pendingPhoneVolPercent = decision.percent
-                pendingPhoneVolMax = maxV
-                val h = volPushHandler
-                if (h != null) {
-                    h.removeCallbacks(pendingPhoneVolPush)
-                    h.post(pendingPhoneVolPush)
-                } else {
-                    thread(name = "BtPhoneVolPush", isDaemon = true) {
-                        pendingPhoneVolPush.run()
-                    }
-                }
+                scheduleVolumePush()
                 Log.d(TAG, "BT phone AVRCP vol=$rawVol/127 -> idx=${decision.streamIndex}/$maxV (${decision.percent}%)")
             } catch (t: Throwable) {
                 Log.w(TAG, "BT volume sync error: ${t.message}")
@@ -385,24 +396,14 @@ class StationAudioService : Service() {
             val stream = intent?.getIntExtra(EXTRA_VOLUME_STREAM_TYPE, -1) ?: -1
             if (stream == AudioManager.STREAM_MUSIC || stream == -1) {
                 val nowMs = SystemClock.elapsedRealtime()
-                val fromDaemon = (nowMs - lastRemoteVolCmdMs) < 900L
-                if (fromDaemon) return
                 val cur = audioManager.getStreamVolume(AudioManager.STREAM_MUSIC)
                 val maxV = max(1, audioManager.getStreamMaxVolume(AudioManager.STREAM_MUSIC))
                 val muted = audioManager.isStreamMute(AudioManager.STREAM_MUSIC)
-                if ((nowMs - lastBtPhoneVolMs) < 900L && cur == lastBtPhoneTargetIdx) return
-                recordStationVolumeChange(cur)
+                if (BtVolumeSyncPolicy.acknowledgesChange(cur, muted, lastStationVolIdx, nowMs - lastStationVolChangeMs)) return
+                recordStationVolumeChange(if (muted) 0 else cur)
                 ensureSystemStreamMatchesMusic(cur, maxV, muted)
                 showCurrentVolumeOverlay()
-                val h = volPushHandler
-                if (h != null) {
-                    h.removeCallbacks(pendingVolPush)
-                    h.postDelayed(pendingVolPush, 25L)
-                } else {
-                    thread(isDaemon = true) {
-                        pushVolumeStateToDaemon(showOsd = true)
-                    }
-                }
+                scheduleVolumePush()
             }
         }
     }
@@ -430,7 +431,7 @@ class StationAudioService : Service() {
         }
         AliceOrbFrames.preloadAsync(this)
         overlayManager = AliceOverlayManager(this).apply {
-            setLauncherForeground(isLauncherForeground)
+            setLauncherForeground(isLauncherForeground || wizardVisible)
             start()
         }
         volumeOverlayManager = VolumeOverlayManager(this).apply { start() }
@@ -541,7 +542,6 @@ class StationAudioService : Service() {
         try { unregisterReceiver(btVolumeReceiver) } catch (_: Throwable) {}
         try { unregisterReceiver(screenStateReceiver) } catch (_: Throwable) {}
         try { volPushHandler?.removeCallbacks(pendingVolPush) } catch (_: Throwable) {}
-        try { volPushHandler?.removeCallbacks(pendingPhoneVolPush) } catch (_: Throwable) {}
         try { volPushThread?.quitSafely() } catch (_: Throwable) {}
         volPushHandler = null
         volPushThread = null
@@ -814,12 +814,11 @@ class StationAudioService : Service() {
                         wakeScreen()
                     }
                 }
-                "volume_step" -> {
+                "volume_step" -> queueVolumeCommand(obj) {
                     val dir = obj.optInt("dir", 1)
                     val steps = obj.optInt("steps", 1).coerceIn(1, 5)
                     val showUi = obj.optBoolean("showUi", false)
                     val showOsd = obj.optBoolean("showOsd", true)
-                    lastRemoteVolCmdMs = SystemClock.elapsedRealtime()
                     val flags = if (showUi) AudioManager.FLAG_SHOW_UI else 0
                     val maxV = max(1, audioManager.getStreamMaxVolume(AudioManager.STREAM_MUSIC))
                     val cur = audioManager.getStreamVolume(AudioManager.STREAM_MUSIC)
@@ -829,34 +828,31 @@ class StationAudioService : Service() {
                         val delta = if (dir >= 0) steps else -steps
                         (cur + delta).coerceIn(0, maxV)
                     }
-                    recordStationVolumeChange(targetIdx)
+                    recordRemoteVolumeCommand(targetIdx)
                     applyStreamVolumeUniform(targetIdx, maxV, flags, unmuteIfPositive = targetIdx > 0)
                     lastRemoteVolCmdMs = SystemClock.elapsedRealtime()
                     if (showOsd) showCurrentVolumeOverlay()
                 }
                 "audio_route" -> {
                     val route = obj.optString("route", "auto")
-                    val params = when (route) {
-                        "hdmi" -> "Audio hdmi-out mute=0;speaker_mute=1"
-                        "headphones" -> "Audio hdmi-out mute=1;speaker_mute=1"
-                        else -> "Audio hdmi-out mute=1;speaker_mute=0"
-                    }
+                    val params = AudioRoutePolicy.halParameters(
+                        route, obj.optBoolean("hdmiActive", route == "hdmi"), obj.optInt("percent", 100)
+                    )
                     try {
                         audioManager.setParameters(params)
+                        Log.i(TAG, "Synced Android audio HAL route=$route, $params")
                     } catch (t: Throwable) {
                         Log.w(TAG, "Audio route parameters failed: ${t.message}")
                     }
-                    Log.i(TAG, "Synced Android audio HAL parameters for route=$route")
                 }
-                "volume_set" -> {
+                "volume_set" -> queueVolumeCommand(obj) {
                     val pct = obj.optInt("percent", 50).coerceIn(0, 100)
                     val showUi = obj.optBoolean("showUi", false)
                     val showOsd = obj.optBoolean("showOsd", true)
-                    lastRemoteVolCmdMs = SystemClock.elapsedRealtime()
                     val maxV = max(1, audioManager.getStreamMaxVolume(AudioManager.STREAM_MUSIC))
                     val idx = BtVolumeSyncPolicy.percentToStreamIndex(pct, maxV)
                     val flags = if (showUi) AudioManager.FLAG_SHOW_UI else 0
-                    recordStationVolumeChange(idx)
+                    recordRemoteVolumeCommand(idx)
                     applyStreamVolumeUniform(idx, maxV, flags, unmuteIfPositive = pct > 0)
                     lastRemoteVolCmdMs = SystemClock.elapsedRealtime()
                     if (showOsd) {
@@ -1391,7 +1387,7 @@ class StationAudioService : Service() {
     }
 
     fun setLauncherForeground(fg: Boolean) {
-        overlayManager?.setLauncherForeground(fg)
+        overlayManager?.setLauncherForeground(fg || wizardVisible)
     }
 
     private fun startVolumeSyncLoop() {
@@ -1659,13 +1655,13 @@ class StationAudioService : Service() {
         synchronized(volPushLock) {
             return try {
                 val t0 = lastRemoteVolCmdMs
-                if ((SystemClock.elapsedRealtime() - t0) < 900L) return true
+                if (!showOsd && SystemClock.elapsedRealtime() - t0 < 900L) return true
                 val cur = audioManager.getStreamVolume(AudioManager.STREAM_MUSIC)
                 val maxV = max(1, audioManager.getStreamMaxVolume(AudioManager.STREAM_MUSIC))
                 val muted = audioManager.isStreamMute(AudioManager.STREAM_MUSIC)
-                if (lastRemoteVolCmdMs != t0 || (SystemClock.elapsedRealtime() - t0) < 900L) return true
+                if (lastRemoteVolCmdMs != t0) return true
                 val pct = BtVolumeSyncPolicy.streamIndexToPercent(cur, maxV, muted)
-                postVolumeStateLocked(pct = pct, maxVol = maxV, showOsd = showOsd, source = null)
+                postVolumeStateLocked(pct, maxV, showOsd, source = if (showOsd) "user_volume" else null)
             } catch (_: Throwable) {
                 false
             }
@@ -1726,14 +1722,16 @@ class StationAudioService : Service() {
 
             var lastMixReport = -1000L
             var lastReportedPlaying: Boolean? = null
-            fun sendUdpMusicState(playing: Boolean) {
-                if (lastReportedPlaying == playing) return
-                lastReportedPlaying = playing
+            var lastMusicReportMs = 0L
+            fun sendUdpMusicState(playing: Boolean, nowMs: Long) {
+                if (lastReportedPlaying == playing && nowMs - lastMusicReportMs < 1500L) return
                 try {
                     val payload = JSONObject().put("cmd", "music_active").put("playing", playing).toString().toByteArray(Charsets.UTF_8)
                     val sock = specUdpSocket?.takeUnless { it.isClosed } ?: DatagramSocket().also { specUdpSocket = it }
                     val pkt = DatagramPacket(payload, payload.size, InetAddress.getByName("127.0.0.1"), 8087)
                     sock.send(pkt)
+                    lastReportedPlaying = playing
+                    lastMusicReportMs = nowMs
                 } catch (_: Throwable) {}
             }
 
@@ -1753,6 +1751,10 @@ class StationAudioService : Service() {
                 while (running) {
                     // Report every app, including HDMI players and radio, even if FFT capture fails.
                     val nowMs = SystemClock.elapsedRealtime()
+                    // Pausing and resuming must still reach the matrix if FFT fails
+                    // or the daemon has restarted since the last state change.
+                    val isPlaying = isAnyMusicPlayingFast()
+                    sendUdpMusicState(isPlaying, nowMs)
                     if (nowMs - lastMixReport >= 500) {
                         lastMixReport = nowMs
                         try {
@@ -1817,7 +1819,7 @@ class StationAudioService : Service() {
                     val v = curVis
                     val fft = fftBuf
                     if (v != null && fft != null && running) {
-                        val audioLikelyActive = isAnyMusicPlayingFast() ||
+                        val audioLikelyActive = isPlaying ||
                             audioManager.isMusicActive ||
                             LiveOrbState.assistantState != "idle"
 
@@ -1876,8 +1878,6 @@ class StationAudioService : Service() {
                                     if (sm > peak) peak = sm
                                 }
 
-                                val isPlaying = isAnyMusicPlayingFast()
-                                sendUdpMusicState(isPlaying)
                                 if (peak > 0.025f) {
                                     silentTicks = 0
                                     zeroSpectrumSent = false

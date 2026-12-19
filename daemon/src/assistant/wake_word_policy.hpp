@@ -119,20 +119,67 @@ inline size_t wake_vad_reset_windows(bool quick_commands, size_t window_samples)
 // A rolling history of 32 ms energy/VAD decisions. No additional PCM.
 struct WakeAddressHistory {
     enum class Decision { Accept, NoSpeech, Mention };
-    struct Frame { float level; bool audible, voiced; };
+    struct Frame { float level; bool audible, voiced, sibilant; };
     static constexpr int capacity = 96;
     std::array<Frame,capacity> frames{};
     int head = 0, count = 0;
 
     void reset() { head = count = 0; }
-    void push(float rms, float floor, bool voiced) {
-        frames[head] = {rms, rms >= std::max(32.f, floor * 1.65f), voiced};
+    static bool has_sibilance(const float* pcm, size_t count) {
+        size_t crossings = 0;
+        for (size_t i = 1; i < count; ++i)
+            crossings += (pcm[i] < 0.f) != (pcm[i-1] < 0.f);
+        return crossings * 3 > count;
+    }
+    void push(float rms, float floor, bool voiced, bool sibilant = false) {
+        frames[head] = {rms, rms >= std::max(32.f, floor * 1.65f), voiced, sibilant};
         head = (head + 1) % capacity;
         count = std::min(capacity, count + 1);
     }
     const Frame& ago(int index) const {
         return frames[(head + capacity - 1 - index) % capacity];
     }
+    // Transport commands have no wake name. Require a short isolated speech
+    // burst even over music. Each frame is 32 ms, and one encoder chunk can
+    // defer the hit by ~640 ms. Do not treat continuous vocals as commands.
+    bool isolated_music_word(bool next) const {
+        // The music bed can remain well above the room noise floor in a
+        // pause. Require foreground energy within 23 dB of the voice peak.
+        float peak = 0;
+        for (int i = 0; i < std::min(count, 40); ++i) peak = std::max(peak, ago(i).level);
+        const auto foreground = [peak](const Frame& f) {
+            return f.audible && f.level >= .07f * peak;
+        };
+        int begin = 0;
+        while (begin < count && !foreground(ago(begin))) ++begin;
+        if (begin < 3 || begin > 30 || begin == count) return false;
+        int voiced = 0, gap = 0;
+        const int max_frames = next ? 35 : 17;
+        for (int i = begin; i < count; ++i) {
+            const auto& f = ago(i);
+            if (!foreground(f)) {
+                if (++gap < 5) continue;
+                if (voiced < 3) return false;
+                // Both forms of "следующая" start with /s/. A vowel lasting
+                // >=96 ms before that consonant suggests a connected phrase.
+                // A band-limited microphone may miss /s/ altogether.
+                const int onset = i - gap;
+                if (next && onset - begin >= 6) {
+                    for (int j = 0; j < 6; ++j) {
+                        const auto& frame = ago(onset - j);
+                        if (foreground(frame) && frame.sibilant) return j < 3;
+                    }
+                }
+                return true;
+            } else {
+                if (i - begin >= max_frames) return false;
+                gap = 0;
+                voiced += f.voiced;
+            }
+        }
+        return false;
+    }
+
     Decision check(int start_ago_ms, bool playback) const {
         int audible = 0, voiced = 0;
         const int span = std::clamp(start_ago_ms / 32 + 3, 38, capacity);

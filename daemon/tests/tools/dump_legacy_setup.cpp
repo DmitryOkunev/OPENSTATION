@@ -280,6 +280,8 @@ void assert_catalog_contract(const json::Value& decls, bool agent,
     expect_enum(music_props, "mode", {"absolute", "relative"});
     assert(music_props.get("query")->get("description")->as_str() ==
            "Catalog search terms in their original spelling or the full Spotify URI. "
+           "For a generic request like «включи детскую музыку», use play_query with query "
+           "«детская музыка» and omit trackTitle and artist so the service can choose a playlist. "
            "Keep the words «мой плейлист» when the user asks for one of their own "
            "playlists (e.g. «мой плейлист Дорога»)");
     const auto& voice_props = catalog_properties(catalog_function(decls, "set_assistant_voice"));

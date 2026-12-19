@@ -92,6 +92,15 @@ int main() {
     assert(openstation::is_remote_power_key(KEY_SLEEP));
     assert(openstation::is_remote_power_key(152));
     assert(!openstation::is_remote_power_key(KEY_HOMEPAGE));
+    // Power-only input nodes must also get opened when their names are unfamiliar.
+    for (int code : {KEY_POWER, KEY_SLEEP, KEY_POWER2, KEY_SUSPEND, 152}) {
+        assert(openstation::is_remote_power_key(code));
+        assert(openstation::has_remote_keys([code](int key) { return key == code; }));
+    }
+    assert(!openstation::has_remote_keys([](int key) { return key == KEY_A || key == 152; }));
+    assert(openstation::is_cec_input("HDMI-CEC"));
+    assert(openstation::is_cec_input("aml_cec"));
+    assert(!openstation::is_cec_input("Yandex Remote"));
 
     using PowerTracker = openstation::RemotePowerStateTracker;
     PowerTracker pwr(true);

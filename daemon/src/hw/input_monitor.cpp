@@ -22,11 +22,12 @@ constexpr int kRotaryUp = 104;      // KEY_PAGEUP on rotary-volume
 constexpr int kRotaryDown = 109;    // KEY_PAGEDOWN on rotary-volume
 constexpr int kSwHeadphone = 2;     // SW_HEADPHONE_INSERT
 
-inline bool has_evdev_key(int fd, int key_code) {
-    unsigned char bits[(KEY_MAX + 7) / 8] = {};
+inline bool has_remote_capabilities(int fd) {
+    unsigned char bits[KEY_MAX / 8 + 1] = {};
     if (ioctl(fd, EVIOCGBIT(EV_KEY, sizeof(bits)), bits) < 0) return false;
-    if (key_code < 0 || key_code >= KEY_MAX) return false;
-    return (bits[key_code / 8] & (1 << (key_code % 8))) != 0;
+    return has_remote_keys([&](int code) {
+        return code >= 0 && code <= KEY_MAX && (bits[code / 8] & (1 << (code % 8))) != 0;
+    });
 }
 } // namespace
 
@@ -102,13 +103,12 @@ void InputMonitor::scan_devices() {
         } else if (sname.find("Remote") != std::string::npos ||
                    sname.find("remote") != std::string::npos ||
                    sname.find("YNDX") != std::string::npos ||
-                   sname.find("cec") != std::string::npos ||
+                   is_cec_input(sname) ||
                    sname.find("meson-ir") != std::string::npos ||
                    sname.find("amlogic_ir") != std::string::npos ||
                    sname.find("Bluetooth") != std::string::npos ||
                    sname.find("keypad") != std::string::npos ||
-                   has_evdev_key(fd, KEY_POWER) ||
-                   has_evdev_key(fd, KEY_HOMEPAGE)) {
+                   has_remote_capabilities(fd)) {
             role = DevRole::RemoteControl;
             match = true;
         }
@@ -234,7 +234,18 @@ void InputMonitor::poll_loop() {
                     break;
                 }
                 if (nr != sizeof(ev)) break;
-                if (fds_[i].role == DevRole::Rotary && ev.type == EV_KEY && ev.value == 1) {
+                // Some boards expose remote Power through gpio_keypad, not the BLE input node.
+                if (ev.type == EV_KEY && ev.value == 1 && is_remote_power_key(ev.code) &&
+                    (fds_[i].role == DevRole::RemoteControl || fds_[i].role == DevRole::Keypad)) {
+                    const auto pressed = clock::now();
+                    if (pressed - last_power_press_tp >= std::chrono::milliseconds(350)) {
+                        last_power_press_tp = pressed;
+                        const bool from_cec = is_cec_input(fds_[i].name);
+                        LOGI("InputMonitor", "Remote Power key detected (%d on %s, cec=%d)",
+                             ev.code, fds_[i].name.c_str(), from_cec ? 1 : 0);
+                        if (cb_) cb_(from_cec ? HwEventType::RemoteCecPower : HwEventType::RemotePower);
+                    }
+                } else if (fds_[i].role == DevRole::Rotary && ev.type == EV_KEY && ev.value == 1) {
                     if (ev.code == kRotaryUp) {
                         if (cb_) cb_(HwEventType::RotaryUp);
                     } else if (ev.code == kRotaryDown) {
@@ -317,15 +328,6 @@ void InputMonitor::poll_loop() {
                             last_home_press_tp = hnow;
                             LOGI("InputMonitor", "Remote Home/Exit key detected (%d on %s) -> HomePress", ev.code, fds_[i].name.c_str());
                             if (cb_) cb_(HwEventType::HomePress);
-                        }
-                    } else if (ev.value == 1 && is_remote_power_key(ev.code)) {
-                        auto pnow = clock::now();
-                        if (pnow - last_power_press_tp >= std::chrono::milliseconds(350)) {
-                            last_power_press_tp = pnow;
-                            const bool from_cec = (fds_[i].name.find("cec") != std::string::npos);
-                            LOGI("InputMonitor", "Remote Power key detected (%d on %s, cec=%d)",
-                                 ev.code, fds_[i].name.c_str(), from_cec ? 1 : 0);
-                            if (cb_) cb_(from_cec ? HwEventType::RemoteCecPower : HwEventType::RemotePower);
                         }
                     }
                 }

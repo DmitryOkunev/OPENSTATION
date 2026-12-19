@@ -27,6 +27,11 @@ int main() {
         assert(json::Parser::parse(text, value));
         return value;
     };
+    assert(defaults.assistant.quick_music_commands);
+    defaults.from_json(parse_patch(R"({"assistant":{"quickMusicCommands":false}})"));
+    DaemonConfig music_settings;
+    music_settings.from_json(defaults.to_json());
+    assert(!music_settings.assistant.quick_music_commands);
     // Modes survive save/load for both backends; unrelated patches preserve them.
     for (const char* provider : {"openai", "gemini"}) {
         for (const char* mode : {"full", "commands", "off"}) {

@@ -141,7 +141,8 @@ struct AssistantConfig {
     std::string cloud_model;
     std::string cloud_api_key;
     std::string listener = "Общий";
-    bool quick_commands = false;
+    bool quick_commands = false; // legacy offline ASR
+    bool quick_music_commands = true; // local stop/next during active music only
     std::string gemini_proxy_host = "smart-auto"; // Automatic SNI route fallback on geo-block (1007)
     std::string voice_name = "Aoede";
     std::string system_prompt =

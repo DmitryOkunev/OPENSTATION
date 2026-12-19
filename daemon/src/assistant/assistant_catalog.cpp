@@ -612,6 +612,8 @@ json::Value build_tool_decls(const AssistantConfig& c, const char* provider, con
         p["kind"] = make_enum_prop("Spotify search result type, defaults to track", {"track", "album", "playlist"});
         p["query"] = make_prop("STRING",
                                "Catalog search terms in their original spelling or the full Spotify URI. "
+                               "For a generic request like «включи детскую музыку», use play_query with query "
+                               "«детская музыка» and omit trackTitle and artist so the service can choose a playlist. "
                                "Keep the words «мой плейлист» when the user asks for one of their own "
                                "playlists (e.g. «мой плейлист Дорога»)");
         p["podcast"] = make_prop("BOOLEAN",

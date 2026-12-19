@@ -40,6 +40,7 @@ import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ListView
 import android.widget.ProgressBar
+import android.widget.HorizontalScrollView
 import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
@@ -521,7 +522,7 @@ class YandexMusicActivity : Activity() {
         val brandCol = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
         }
         yandexProvider = makeTextPill("Яндекс Музыка") { selectProvider("yandex", persist = true) }.apply {
             isSelected = true
@@ -540,13 +541,13 @@ class YandexMusicActivity : Activity() {
             textSize = 11.5f
             setPadding(dp(10), dp(4), dp(10), dp(4))
             layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
-                marginStart = dp(12)
+                marginEnd = dp(6)
             }
         }
-        brandCol.addView(yandexProvider)
-        brandCol.addView(soundcloudProvider)
-        brandCol.addView(spotifyProvider)
-        brandCol.addView(radioProvider)
+        listOf(yandexProvider, soundcloudProvider, spotifyProvider, radioProvider).forEach {
+            it.setPadding(dp(7), dp(7), dp(7), dp(7))
+            brandCol.addView(it)
+        }
         brandCol.addView(tvAcctBadge)
 
         val tabsRow = LinearLayout(this).apply {
@@ -561,11 +562,14 @@ class YandexMusicActivity : Activity() {
             (layoutParams as LinearLayout.LayoutParams).marginEnd = 0
         }
 
-        listOf(tabWave, tabSearch, tabCollection, tabAuth, btnBackHome).forEach { tabsRow.addView(it) }
+        listOf(tabWave, tabSearch, tabCollection, tabAuth, btnBackHome).forEach {
+            it.setPadding(dp(7), dp(6), dp(7), dp(6))
+            tabsRow.addView(it)
+        }
 
         topBar.addView(brandCol)
         topBar.addView(tabsRow)
-        root.addView(topBar)
+        root.addView(scrollableTabs(topBar))
 
         // ===== 2. MAIN TWO-COLUMN CONTENT =====
         val bodyRow = LinearLayout(this).apply {
@@ -626,12 +630,16 @@ class YandexMusicActivity : Activity() {
         val badgesRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER
-            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
                 bottomMargin = dp(12)
             }
         }
         tvSourceBadge = TextView(this).apply {
             text = "МОЯ ВОЛНА"
+            gravity = Gravity.CENTER
+            maxLines = 2
+            ellipsize = TextUtils.TruncateAt.END
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
             setTextColor(Color.parseColor("#38BDF8"))
             textSize = 10.5f
             typeface = Typeface.DEFAULT_BOLD
@@ -1014,6 +1022,14 @@ class YandexMusicActivity : Activity() {
         return panel
     }
 
+    private fun scrollableTabs(row: LinearLayout) = HorizontalScrollView(this).apply {
+        isHorizontalScrollBarEnabled = false
+        isFillViewport = true
+        clipToPadding = false
+        setPadding(dp(3), dp(2), dp(3), 0)
+        addView(row, FrameLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+    }
+
     private fun buildCollectionTab(): LinearLayout {
         val panel = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -1046,10 +1062,10 @@ class YandexMusicActivity : Activity() {
         }.apply {
             (layoutParams as LinearLayout.LayoutParams).marginEnd = 0
         }
-        topRow.addView(btnColLikes)
-        topRow.addView(btnColPlaylists)
-        topRow.addView(btnColChart)
-        topRow.addView(btnColPlayAll)
+        listOf(btnColLikes, btnColPlaylists, btnColChart, btnColPlayAll).forEach {
+            it.setPadding(dp(8), dp(6), dp(8), dp(6))
+            topRow.addView(it)
+        }
 
         tvColStatus = TextView(this).apply {
             text = "Загрузка..."
@@ -1065,7 +1081,7 @@ class YandexMusicActivity : Activity() {
             layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f)
         }
 
-        panel.addView(topRow)
+        panel.addView(scrollableTabs(topRow))
         panel.addView(tvColStatus)
         panel.addView(collectionList)
         return panel

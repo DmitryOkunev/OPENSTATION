@@ -8,10 +8,10 @@ using namespace openstation;
 using namespace openstation::music;
 int main(){
  using C=ShortMusicCommand;using K=live::LiveEvent::Kind;
- for(const auto& text:{"дальше","Алиса, дальше!","алиса дальше"})assert(short_music_command(text,"алиса")==C::Next);
+ for(const auto& text:{"дальше","Алиса, дальше!","алиса дальше","следующая","Алиса, следующее","Алиса, следующая песня","следующий трек"})assert(short_music_command(text,"алиса")==C::Next);
  assert(short_music_command("Джарвис пауза","джарвис")==C::Pause);
  assert(short_music_command("Макс продолжить","макс")==C::Resume);
- for(const auto& text:{"продолжи сказку","Алиса продолжи сказку","что значит дальше","не ставь на паузу","Алиса который час","дальше расскажи","включи музыку","Алиса стоп"})assert(short_music_command(text,"алиса")==C::None);
+ for(const auto& text:{"следующая серия","следующее слово","следующий вопрос","продолжи сказку","Алиса продолжи сказку","что значит дальше","не ставь на паузу","Алиса который час","дальше расскажи","включи музыку","Алиса стоп"})assert(short_music_command(text,"алиса")==C::None);
  assert(short_music_command("Алиса пауза","макс")==C::None);
  assert(short_voice_stop("Алиса, стоп.","алиса"));
  assert(short_voice_stop("Джарвис стоп","джарвис"));
@@ -19,7 +19,7 @@ int main(){
  for(const auto& text:{"не стоп","скажи слово стоп","Алиса стоп музыку","Алиса"})assert(!short_voice_stop(text,"алиса"));
  std::vector<std::string> states={"idle","idle"};std::vector<int> calls(2);int stale=-1;
  std::vector<Service> services(2);
- for(int i=0;i<2;++i){auto& s=services[i];s.id=std::to_string(i);s.actions={"next","pause","play"};
+ for(int i=0;i<2;++i){auto& s=services[i];s.id=std::to_string(i);s.actions={"next","pause","play","stop"};
   s.status=[&,i](auto){auto v=Value::make_obj();v["ok"]=Value::make_bool(states[i]!="unknown");v["state"]=Value::make_str(states[i]);
     if(stale==i){states[i]="idle";stale=-1;}return v;};
   s.execute=[&,i](const std::string& action,const Value&,auto){++calls[i];states[i]=action=="pause"?"paused":"playing";auto v=Value::make_obj();v["ok"]=Value::make_bool(true);v["confirmed"]=Value::make_bool(true);return v;};
@@ -36,6 +36,9 @@ int main(){
  states[1]="unknown";result=r.short_command("pause",false,nullptr);assert(!success(result)&&calls[0]==3);
  states[1]="idle";stale=0;result=r.short_command("pause",false,nullptr);assert(!success(result)&&calls[0]==3&&str(result,"code")=="player_state_changed");
  std::atomic<bool> abort{true};result=r.short_command("play",false,&abort);assert(!success(result)&&calls[0]==3);
+ states={"paused","idle"};result=r.short_command("stop",false,nullptr);assert(!success(result)&&calls[0]==3);
+ states={"playing","playing"};result=r.short_command("stop",false,nullptr);assert(!success(result)&&calls[0]==3);
+ states={"playing","idle"};result=r.short_command("stop",false,nullptr);assert(success(result)&&calls[0]==4);
  CommandTranscriptGate g;live::LiveEvent ev;ev.kind=K::ToolCalls;
  assert(g.stash(ev,100));assert(!g.ready(true,200));
  ev.kind=K::UserTextDelta;ev.text="продолжи";g.input(ev,200);assert(!g.ready(true,300)&&!g.ready(false,300));

@@ -28,30 +28,40 @@ window.createStationPanel = function({api, switchTab, showToast, pushSystemVolum
   document.querySelectorAll("[data-fire]").forEach(b=>b.onclick=()=>{
     $(b.dataset.fire==="btnMusicPlayPause"&&!hasTrack?"btnQuickMusic":b.dataset.fire).click();
   });
-  document.querySelectorAll("[data-step]").forEach(b=>b.onclick=()=>volume(+$("dashVol").value+Number(b.dataset.step)));
-  function volume(p) {
-    $("dashVol").value=Math.min(100,Math.max(0,p));
-    $("dashPercent").textContent=$("dashVol").value+"%";
-    pushSystemVolume(+$("dashVol").value);
-  }
-  $("dashVol").oninput=e=>volume(+e.target.value);
+  document.querySelectorAll(".dash-fader [data-step]").forEach(b=>b.onclick=()=>
+    pushSystemVolume(+$("dashVol").value+Number(b.dataset.step)));
+  $("dashVol").oninput=e=>pushSystemVolume(+e.target.value);
   const go=(tab,target)=>{
     switchTab(tab);
-    if(target) requestAnimationFrame(()=>$(target).scrollIntoView({block:"center"}));
-    else window.scrollTo(0,0);
+    if(!target || !$(target))return;
+    if(window.revealSetting)return window.revealSetting(target);
+    for(let n=$(target).parentElement;n;n=n.parentElement)if(n.tagName==="DETAILS")n.open=true;
+    requestAnimationFrame(()=>$(target).scrollIntoView({block:"center"}));
   };
   document.querySelectorAll("[data-goto]").forEach(b=>b.onclick=()=>go(b.dataset.goto,b.dataset.target));
+  const sections={
+    sound:"Громкость, подсветка и экран станции",
+    home:"Устройства, датчики и сценарии",
+    system:"Обновления, сеть и диагностика",
+    plugins:"Дополнительные возможности"
+  };
   $("dashMore").onclick=()=>{
     $("moreButtons").replaceChildren();
-    for(const tab of ["sound","home","plugins","system"]) {
+    for(const [tab,description] of Object.entries(sections)) {
       const t=document.querySelector('#tabNav [data-tab="'+tab+'"]');
       const b=button(t.dataset.title,()=>{$("morePanel").close();go(tab);});
-      b.prepend(t.querySelector("svg").cloneNode(true));
+      b.removeAttribute("aria-label");
+      if(t.classList.contains("active"))b.setAttribute("aria-current","page");
+      const text=el("span",t.dataset.title);
+      text.append(el("small",description));
+      b.replaceChildren(t.querySelector("svg").cloneNode(true),text);
       $("moreButtons").append(b);
     }
     $("morePanel").showModal();
   };
-  const labels={music:"Музыка",volume:"Громкость",quick:"Быстрые действия",tv:"Телевизор",screen:"Матрица"};
+  const labels={music:"Музыка",volume:"Громкость",quick:"Быстрые действия",tv:"Телевизор",screen:"Экран станции"};
+  const actionsHeading=el("h2",labels.quick,"dash-heading");
+  const screensHeading=el("h2","Станция и ТВ","dash-heading");
   function orderList(root,items,refresh) {
     root.replaceChildren();
     items.forEach((item,i)=>{
@@ -79,6 +89,8 @@ window.createStationPanel = function({api, switchTab, showToast, pushSystemVolum
       .concat(widgets.filter(w=>!ids.includes(w.id)));
   }
   function arrange(){
+    actionsHeading.remove();
+    screensHeading.remove();
     for(const w of widgets) {
       const box=document.querySelector('[data-widget="'+w.id+'"]');
       box.hidden=w.hidden;
@@ -92,7 +104,11 @@ window.createStationPanel = function({api, switchTab, showToast, pushSystemVolum
       const tile=grid.querySelector('[data-widget="'+w.id+'"]');
       tile.style.removeProperty("--span");
       if(w.hidden)continue;
-      if(w.id==="quick"){ row=[]; continue; }
+      if(w.id==="quick"){
+        tile.before(actionsHeading);
+        row=[];
+        continue;
+      }
       row.push(tile);
       if(row.length===1)tile.style.setProperty("--span","12");
       else{
@@ -101,6 +117,14 @@ window.createStationPanel = function({api, switchTab, showToast, pushSystemVolum
         tile.style.setProperty("--span",12-n);
         row=[];
       }
+    }
+    // Custom layouts can split screen and TV or pair them with a player.
+    // Keep headings out of mixed rows, including when a tile is hidden.
+    const visible=widgets.filter(w=>!w.hidden);
+    const first=visible.findIndex(w=>w.id==="tv"||w.id==="screen");
+    if(first!==-1 && visible.slice(first).every(w=>w.id==="tv"||w.id==="screen")){
+      const start=visible.slice(0,first).map(w=>w.id).lastIndexOf("quick")+1;
+      if((first-start)%2===0)grid.querySelector('[data-widget="'+visible[first].id+'"]').before(screensHeading);
     }
     save("widgets",widgets);
     if(document.body.classList.contains("tab-overview")) preview();
@@ -278,7 +302,7 @@ window.createStationPanel = function({api, switchTab, showToast, pushSystemVolum
       const offset=1200*(i%60)+3*n;
       const rgb=mode==="face"?(pixels?pixels.slice(offset,offset+3):[0,0,0]):
         [0,1,2].map(j=>Math.round(data[4*n+j]*data[4*n+3]/255));
-      c.fillStyle=rgb.some(v=>v>4)?"rgb("+rgb.join(",")+")":"#182131";
+      c.fillStyle=rgb.some(v=>v>4)?"rgb("+rgb.join(",")+")":"#21282a";
       c.beginPath();c.arc(n%25*12+6,Math.floor(n/25)*12+6,4.35,0,2*Math.PI);c.fill();
     }
   }
@@ -321,14 +345,27 @@ window.createStationPanel = function({api, switchTab, showToast, pushSystemVolum
   document.addEventListener("visibilitychange",preview);
   arrange();
   $("dashArt").onerror=()=>{$("dashArt").hidden=true;};
+  const dashboardPlay=document.querySelector(".dash-controls [data-mini=play]");
+  const updateToggle=(id,active,text)=>{
+    const label=$(id);
+    label.closest("button").setAttribute("aria-pressed",String(active));
+    label.textContent=text;
+  };
   return {
+    connected(ok){
+      const device=$("dashDevice");
+      const status=ok?"online":"offline";
+      if(device.dataset.status===status)return;
+      device.dataset.status=status;
+      device.textContent=ok?"Станция на связи":"Нет связи";
+    },
     tab(name){
-      $("dashMore").classList.toggle("active",["system","home","sound","plugins"].includes(name));
+      $("dashMore").classList.toggle("active",Object.keys(sections).includes(name));
       if(name==="sound")lastKey="";
       preview();
     },
-    sync(d,populate,pending){
-      const cfg=d.config||{},m=d.music||{},au=d.audio||{},s=cfg.ledScreen||{};
+    sync(d,populate){
+      const cfg=d.config||{},m=d.music||{},s=cfg.ledScreen||{};
       if(d.time&&typeof d.time.epochMs==="number"){
         clockOffsetMs=d.time.epochMs-Date.now();
         if(typeof d.time.utcOffsetSec==="number")clockUtcOffsetSec=d.time.utcOffsetSec;
@@ -336,21 +373,20 @@ window.createStationPanel = function({api, switchTab, showToast, pushSystemVolum
       const mockClock=document.querySelector("#tvMock strong");
       if(mockClock)mockClock.textContent=stationHHMM();
       hasTrack=!!(m.playing||m.paused||m.title);
-      $("dashDevice").textContent="OpenStation Max"+(d.firmwareVersion?"   ·   v"+d.firmwareVersion:"");
       $("dashSource").textContent=m.buffering?"Загрузка":m.playing?"Сейчас играет":m.paused?"На паузе":"Музыка";
+      $("dashSource").classList.toggle("playing",!!m.playing&&!m.buffering);
+      dashboardPlay.setAttribute("aria-label",m.playing?"Пауза":m.paused?"Продолжить":"Включить музыку");
+      $("dashCover").title=[m.title,m.artist].filter(Boolean).join(" — ")||"Открыть музыку";
       const src=safeMediaUrl(m.coverUrl);
       if($("dashArt").getAttribute("src")!==src){
         $("dashArt").hidden=!src;
         if(src)$("dashArt").src=src;else $("dashArt").removeAttribute("src");
       }
-      $("dashMic").textContent=cfg.audio?.micMuted?"Выключен":"Включён";
-      $("dashBt").textContent=d.bluetooth?.discoverable?"Поиск пары":d.bluetooth?.enabled?"Включён":"Выключен";
-      $("dashTalk").textContent=d.assistant?.active?"Остановить":"Спросить";
-      if(!pending&&typeof au.volumePercent==="number"){
-        $("dashVol").value=au.volumePercent;
-        $("dashPercent").textContent=au.volumePercent+"%";
-      }
-      $("dashScreenMode").textContent=({clock:"Часы",off:"Выключена",text:"Строка",face:"Лицо",snake:"Змейка",spectrum:"Спектр"})[s.mode]||"Экран";
+      updateToggle("dashMic",!cfg.audio?.micMuted,cfg.audio?.micMuted?"Выключен":"Включён");
+      updateToggle("dashBt",!!(d.bluetooth?.discoverable||d.bluetooth?.enabled),
+        d.bluetooth?.discoverable?"Поиск пары":d.bluetooth?.enabled?"Включён":"Выключен");
+      updateToggle("dashTalk",!!d.assistant?.active,d.assistant?.active?"Остановить":"Спросить");
+      $("dashScreenMode").textContent=({clock:"Часы",off:"Выключен",text:"Строка",face:"Лицо",snake:"Змейка",spectrum:"Спектр"})[s.mode]||"Часы";
       if(populate||!loaded){
         loaded=true;
         $("scrFace").value=s.faceStyle||"auto";

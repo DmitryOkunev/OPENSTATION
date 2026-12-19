@@ -207,7 +207,7 @@ bool MqttClient::connect_broker(const MqttConfig& c) {
     }
 
     // Use short SO_RCVTIMEO after handshake so stop() / config reload stay responsive
-    struct timeval rtv {0, 500000};
+    struct timeval rtv {0, 100000};
     setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &rtv, sizeof(rtv));
 
     connected_.store(true);
@@ -487,7 +487,7 @@ void MqttClient::worker_loop() {
         if (!connected_.load()) continue;
 
         // Reconcile on this worker only. Radio callbacks never block on a socket.
-        if (sync_cb_ && (reconnected || std::chrono::steady_clock::now() >= next_sync)) {
+        if (sync_cb_ && (sync_requested_.exchange(false) || reconnected || std::chrono::steady_clock::now() >= next_sync)) {
             sync_cb_(c, reconnected);
             next_sync = std::chrono::steady_clock::now() + std::chrono::seconds(1);
         }

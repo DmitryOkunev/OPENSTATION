@@ -6,7 +6,6 @@
     <string name="connect_card_title">Connect to station</string>
     <string name="connect_card_hint">Enter the station IP address. Names like station-max.local are not resolvable on every phone, so IP is more reliable.</string>
     <string name="label_host">STATION ADDRESS</string>
-    <string name="hint_host">192.168.0.72 or station-max.local</string>
     <string name="label_port">PORT</string>
     <string name="hint_port">8080</string>
     <string name="port_help">Usually 8080. Leave it as is if you are not sure.</string>

@@ -29,6 +29,7 @@ import android.view.animation.OvershootInterpolator
 import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.HorizontalScrollView
+import android.widget.ScrollView
 import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.TextView
@@ -250,6 +251,16 @@ class SetupWizardActivity : Activity() {
         }
     }
 
+    override fun onStart() {
+        super.onStart()
+        StationAudioService.setWizardVisible(true)
+    }
+
+    override fun onStop() {
+        StationAudioService.setWizardVisible(false)
+        super.onStop()
+    }
+
     override fun onResume() {
         super.onResume()
         StationAudioService.ensureStarted(this)
@@ -437,7 +448,9 @@ class SetupWizardActivity : Activity() {
         brandRow.addView(headerOtaBadge)
 
         val railWrap =
-            FrameLayout(this).apply {
+            HorizontalScrollView(this).apply {
+                isHorizontalScrollBarEnabled = false
+                isFillViewport = true
                 clipChildren = false
                 layoutParams =
                     LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
@@ -458,7 +471,7 @@ class SetupWizardActivity : Activity() {
             }
         railWrap.addView(
             stepRail,
-            FrameLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.CENTER),
+            FrameLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT),
         )
 
         val btnSkip =
@@ -500,6 +513,7 @@ class SetupWizardActivity : Activity() {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
                 clipChildren = false
+                clipToPadding = false
                 setPadding(0, dp(10), 0, 0)
             }
 
@@ -658,6 +672,7 @@ class SetupWizardActivity : Activity() {
             }
         tvRemoteStatus =
             makeStatusBadge("Автопоиск пульта BLE...").apply {
+                maxLines = 3
                 SpriteIcons.setStart(this, R.drawable.ic_sp_antenna, 15, 6)
             }
         heroCol.addView(remoteHeroView)
@@ -684,14 +699,14 @@ class SetupWizardActivity : Activity() {
                 gravity = Gravity.CENTER_VERTICAL
                 clipChildren = false
                 layoutParams =
-                    LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                    LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
                         topMargin = dp(14)
                         bottomMargin = dp(16)
                     }
             }
         tvRemoteAutoPill =
             TextView(this).apply {
-                SpriteIcons.setBadge(this, R.drawable.ic_sp_antenna, "Идёт автопоиск BLE-пульта...", 15, 6)
+                SpriteIcons.setBadge(this, R.drawable.ic_sp_antenna, "Ищем пульт…", 15, 6)
                 setTextColor(Color.parseColor("#7DD3FC"))
                 textSize = 12.5f
                 typeface = Typeface.DEFAULT_BOLD
@@ -703,7 +718,7 @@ class SetupWizardActivity : Activity() {
                         cornerRadius = dp(999).toFloat()
                     }
                 layoutParams =
-                    LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                    LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
                         marginEnd = dp(10)
                     }
             }
@@ -1029,12 +1044,6 @@ class SetupWizardActivity : Activity() {
 
         tvPersonalityLabel = makeSubLabel("Характер общения")
         rightCol.addView(tvPersonalityLabel)
-        val promptScroll =
-            HorizontalScrollView(this).apply {
-                isHorizontalScrollBarEnabled = false
-                clipChildren = false
-                clipToPadding = false
-            }
         val promptRow = makeChoiceRow()
         AssistantPersonalities.presets.forEach { (key, label, fullPrompt) ->
             val p =
@@ -1046,8 +1055,7 @@ class SetupWizardActivity : Activity() {
             promptPills[key] = p
             promptRow.addView(p)
         }
-        promptScroll.addView(promptRow)
-        rightCol.addView(promptScroll)
+        rightCol.addView(scrollableRow(promptRow))
 
         val actRow =
             LinearLayout(this).apply {
@@ -1097,10 +1105,18 @@ class SetupWizardActivity : Activity() {
 
         actRow.addView(btnStep4WakeToggle)
         actRow.addView(btnStep4AgentToggle)
-        rightCol.addView(actRow)
+        rightCol.addView(scrollableRow(actRow))
 
         root.addView(heroCol)
-        root.addView(rightCol)
+        val choices = ScrollView(this).apply {
+            isFillViewport = true
+            // Clip the scrolled content inside the stage while allowing focus zoom within the column.
+            setPadding(dp(1), dp(1), dp(1), dp(1))
+            rightCol.setPadding(dp(6), dp(4), dp(6), dp(4))
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f)
+            addView(rightCol, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+        }
+        root.addView(choices)
         return root
     }
 
@@ -1187,12 +1203,6 @@ class SetupWizardActivity : Activity() {
         rightCard.addView(makeScreenTitle("Звучание и Выход"))
 
         rightCard.addView(makeSubLabel("Куда выводить звук"))
-        val rScroll =
-            HorizontalScrollView(this).apply {
-                isHorizontalScrollBarEnabled = false
-                clipChildren = false
-                clipToPadding = false
-            }
         val rRow = makeChoiceRow()
         StationCapabilities.audioRoutes.forEach { id ->
             val lbl = StationCapabilities.routeLabel(id)
@@ -1206,16 +1216,9 @@ class SetupWizardActivity : Activity() {
             routePills[id] = p
             rRow.addView(p)
         }
-        rScroll.addView(rRow)
-        rightCard.addView(rScroll)
+        rightCard.addView(scrollableRow(rRow))
 
         rightCard.addView(makeSubLabel("Профиль эквалайзера"))
-        val eqScroll =
-            HorizontalScrollView(this).apply {
-                isHorizontalScrollBarEnabled = false
-                clipChildren = false
-                clipToPadding = false
-            }
         val eqRow = makeChoiceRow()
         StationCapabilities.eqPresets.forEach { id ->
             val lbl = StationCapabilities.eqLabel(id)
@@ -1237,8 +1240,7 @@ class SetupWizardActivity : Activity() {
             eqPills[id] = p
             eqRow.addView(p)
         }
-        eqScroll.addView(eqRow)
-        rightCard.addView(eqScroll)
+        rightCard.addView(scrollableRow(eqRow))
 
         root.addView(leftCard)
         root.addView(rightCard)
@@ -1371,10 +1373,11 @@ class SetupWizardActivity : Activity() {
                     pushConfigPatch(JSONObject().put("ledRing", JSONObject().put("mode", id)), "Кольцо: $lbl")
                     syncChoicesHighlight()
                 }
+            if (resources.configuration.fontScale > 1f) p.setPadding(dp(6), dp(6), dp(6), dp(6))
             ringPills[id] = p
             ringRow.addView(p)
         }
-        rightCol.addView(ringRow)
+        rightCol.addView(scrollableRow(ringRow))
 
         rightCol.addView(makeSubLabel("Нажатие верхней кнопки корпуса"))
         val actRow = makeChoiceRow()
@@ -1423,10 +1426,13 @@ class SetupWizardActivity : Activity() {
             }.apply {
                 SpriteIcons.setStart(this, R.drawable.ic_sp_sparkle, 15, 6)
             }
+        if (resources.configuration.fontScale > 1f) {
+            listOf(btnAutoBri, btnCec, btnShow).forEach { it.setPadding(dp(11), dp(8), dp(11), dp(8)) }
+        }
         extraRow.addView(btnAutoBri)
         extraRow.addView(btnCec)
         extraRow.addView(btnShow)
-        rightCol.addView(extraRow)
+        rightCol.addView(scrollableRow(extraRow))
 
         root.addView(heroCol)
         root.addView(rightCol)
@@ -1855,10 +1861,12 @@ class SetupWizardActivity : Activity() {
         renderVoicePills()
     }
 
+    private fun voiceRowWidth() = with(llStep4RightCol) { width - paddingLeft - paddingRight }
+
     private fun addWrappedPills(container: LinearLayout, pills: List<TextView>, availablePx: Int = 0) {
         val limit = when {
             availablePx > 0 -> availablePx
-            llStep4RightCol.width > 0 -> llStep4RightCol.width
+            llStep4RightCol.width > 0 -> voiceRowWidth()
             else -> resources.displayMetrics.widthPixels - dp(290) - dp(24) - dp(72)
         }
         voicePillsWrapLimit = limit
@@ -2320,7 +2328,7 @@ class SetupWizardActivity : Activity() {
         btnOtaCheck.alpha = if (curOtaBusy) 0.5f else 1f
 
         // Screen 4 Alice
-        if (currentStep == 4 && llStep4RightCol.width > 0 && llStep4RightCol.width != voicePillsWrapLimit) {
+        if (currentStep == 4 && llStep4RightCol.width > 0 && voiceRowWidth() != voicePillsWrapLimit) {
             renderVoicePills()
         }
         renderAliceStatus()
@@ -2418,6 +2426,13 @@ class SetupWizardActivity : Activity() {
             typeface = Typeface.DEFAULT_BOLD
             setPadding(0, dp(9), 0, dp(5))
         }
+
+    private fun scrollableRow(row: LinearLayout) = HorizontalScrollView(this).apply {
+        isHorizontalScrollBarEnabled = false
+        setPadding(dp(1), 0, dp(1), 0)
+        row.setPadding(dp(5), dp(2), dp(5), dp(2))
+        addView(row)
+    }
 
     private fun makeChoiceRow(): LinearLayout =
         LinearLayout(this).apply {
@@ -2665,7 +2680,7 @@ class SetupWizardActivity : Activity() {
         remoteSearchDetail = "Ищем пульт по Bluetooth LE..."
         SpriteIcons.setBadge(tvRemoteStatus, R.drawable.ic_sp_antenna, remoteSearchDetail, 15, 6)
         tvRemoteStatus.setTextColor(Color.parseColor("#38BDF8"))
-        SpriteIcons.setBadge(tvRemoteAutoPill, R.drawable.ic_sp_antenna, "Автопоиск BLE-пульта активен...", 15, 6)
+        SpriteIcons.setBadge(tvRemoteAutoPill, R.drawable.ic_sp_antenna, "Ищем пульт…", 15, 6)
         tvRemoteAutoPill.setTextColor(Color.parseColor("#7DD3FC"))
 
         mgr.startAutoScanAndPair(30000L, forceScan = forceScan) { st, detail ->
@@ -2687,7 +2702,7 @@ class SetupWizardActivity : Activity() {
                 } else if (st == "not_found" || st == "error") {
                     remoteAutoSearching = false
                     if (!isFinishing && !isDestroyed && currentStep == 1) {
-                        SpriteIcons.setBadge(tvRemoteAutoPill, R.drawable.ic_sp_antenna, "Повторяю поиск BLE-пульта...", 15, 6)
+                        SpriteIcons.setBadge(tvRemoteAutoPill, R.drawable.ic_sp_antenna, "Повторяем поиск…", 15, 6)
                         tvRemoteAutoPill.setTextColor(Color.parseColor("#FDE68A"))
                         handler.removeCallbacks(remoteRetryRunnable)
                         handler.postDelayed(remoteRetryRunnable, 1800L)

@@ -1126,12 +1126,32 @@ inline bool skip_or_read_zcl_value(const uint8_t* p,
     return false;
 }
 
+// Aqara Wireless Mini Switch T1 omits both FCC0 and Multistate Input from
+// its simple descriptor. Only opt in by model, never by its editable name.
+inline bool is_aqara_t1_button(const std::string& model) {
+    return model == "lumi.remote.b1acn02" || model == "WXKG13LM";
+}
+
+inline std::vector<uint8_t> aqara_event_mode_write(uint8_t tsn) {
+    // EP1, FCC0, manufacturer 0x115F, Write Attributes, mode (0x0009) uint8 = 1.
+    return {0x14, 0x5F, 0x11, tsn, 0x02, 0x09, 0x00, 0x20, 0x01};
+}
+
+inline const char* aqara_button_action(uint64_t value) {
+    static constexpr const char* presses[] = {
+        "hold", "single", "double", "triple", "quadruple", "quintuple", "many"
+    };
+    if (value < 7) return presses[value];
+    return value == 255 ? "release" : nullptr;
+}
+
 inline std::vector<ZclAttrUpdate> decode_zcl_frame(uint16_t cluster_id,
                                                    uint8_t src_ep,
                                                    const std::vector<uint8_t>& payload,
                                                    uint8_t& out_cmd_id,
                                                    uint8_t& out_tsn,
-                                                   bool& out_cluster_specific) {
+                                                   bool& out_cluster_specific,
+                                                   bool aqara_t1 = false) {
     std::vector<ZclAttrUpdate> updates;
     if (payload.size() < 3) return updates;
     const uint8_t fc = payload[0];
@@ -1244,6 +1264,12 @@ inline std::vector<ZclAttrUpdate> decode_zcl_frame(uint16_t cluster_id,
         } else if (cluster_id == 0x0001) {
             if (attr_id == 0x0021) updates.push_back({cluster_id, src_ep, "battery", false, true, false, false, static_cast<double>(uv) * 0.5, ""});
             if (attr_id == 0x0020) updates.push_back({cluster_id, src_ep, "battery_voltage", false, true, false, false, static_cast<double>(uv) * 0.1, ""});
+        } else if (aqara_t1 && cluster_id == 0x0012 && src_ep == 1 && attr_id == 0x0055 &&
+                   (fc & 0x03) == 0 && out_cmd_id == 0x0A &&
+                   (dtype == 0x20 || dtype == 0x21 || dtype == 0x30 || dtype == 0x31)) {
+            // Only live PresentValue reports. A Read Attributes response may be stale.
+            if (const char* action = aqara_button_action(uv))
+                updates.push_back({cluster_id, src_ep, "action", false, false, true, false, 0.0, action});
         } else if (cluster_id == 0x0006 && attr_id == 0x0000) {
             updates.push_back({cluster_id, src_ep, "on", true, false, false, bv, 0.0, ""});
         } else if (cluster_id == 0x0008 && attr_id == 0x0000) {
@@ -1316,7 +1342,7 @@ inline bool is_yndx_00518_device(std::string_view model,
 
 // Only supersede earlier writes for the same property. A sleeping valve
 // may still be waiting for its mode change when a new setpoint arrives.
-enum class PendingWrite : uint8_t { Other, Setpoint, Mode };
+enum class PendingWrite : uint8_t { Other, Setpoint, Mode, AqaraEventMode, RejoinResponse };
 
 template <typename Queue>
 void replace_pending_write(Queue& queue, uint64_t ieee, PendingWrite kind) {

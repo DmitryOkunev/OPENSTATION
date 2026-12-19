@@ -1,6 +1,8 @@
 #pragma once
 #include <linux/input.h>
 #include <chrono>
+#include <algorithm>
+#include <cctype>
 #include <cstdint>
 #include <string>
 
@@ -23,8 +25,24 @@ inline bool is_remote_assistant_key(const std::string& name, int code) {
     return yandex_remote && (code == KEY_SEARCH || code == KEY_VOICECOMMAND || code == KEY_ASSISTANT);
 }
 
+inline constexpr int kRemotePowerAlt = 152;  // Also KEY_SCREENLOCK on full keyboards.
+
 inline bool is_remote_power_key(int code) {
-    return code == KEY_POWER || code == KEY_POWER2 || code == KEY_SLEEP || code == KEY_SUSPEND || code == 152;
+    return code == KEY_POWER || code == KEY_POWER2 || code == KEY_SLEEP ||
+           code == KEY_SUSPEND || code == kRemotePowerAlt;
+}
+
+template <typename HasKey>
+bool has_remote_keys(HasKey has_key) {
+    return has_key(KEY_HOMEPAGE) || has_key(KEY_POWER) || has_key(KEY_POWER2) ||
+           has_key(KEY_SLEEP) || has_key(KEY_SUSPEND) ||
+           (has_key(kRemotePowerAlt) && !has_key(KEY_A));
+}
+
+inline bool is_cec_input(const std::string& name) {
+    constexpr char tag[] = "cec";
+    return std::search(name.begin(), name.end(), tag, tag + 3,
+                       [](unsigned char c, char expected) { return std::tolower(c) == expected; }) != name.end();
 }
 
 enum class RemoteAssistantGesture { None, Short, Long };

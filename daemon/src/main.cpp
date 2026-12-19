@@ -93,7 +93,7 @@
 
 namespace {
 
-constexpr const char* kFirmwareVersion = "2.0.9";
+constexpr const char* kFirmwareVersion = "2.0.10";
 constexpr const char* kPostOtaWizardPath = "/data/local/openstation/post_ota_wizard.ver";
 constexpr const char* kLastBootedFwPath = "/data/local/openstation/.last_booted_fw_ver";
 constexpr const char* kVolumeTargetPath = "/data/local/openstation/volume_target";
@@ -958,6 +958,18 @@ int main(int argc, char** argv) {
     openstation::RemotePowerStateTracker power_tracker(true);
     std::function<void()> pause_sleep_media_cb;
 
+    auto send_screen_key = [&](bool asleep) {
+        if (uinput.send_android_action(asleep ? "sleep" : "wake")) return;
+        // A discrete key stays safe if Android already handled the physical Power press.
+        const char* key = asleep ? "KEYCODE_SLEEP" : "KEYCODE_WAKEUP";
+        LOGW("Power", "uinput failed, retrying %s via Android input", key);
+        const auto result = run_argv_with_timeout({"/system/bin/input", "keyevent", key}, 2, 256);
+        if (result.timed_out || result.exit_code != 0) {
+            LOGE("Power", "Android %s failed (exit=%d, timeout=%d)", key,
+                 result.exit_code, result.timed_out ? 1 : 0);
+        }
+    };
+
     auto apply_power_sleep_mode = [&](bool asleep, bool send_cec, bool update_tracker) {
         const int64_t now_ms = steady_ms_now();
         {
@@ -981,7 +993,7 @@ int main(int argc, char** argv) {
                 // Send HDMI-CEC Standby / PowerOff before KEY_SLEEP suspends Amlogic HDMI/CEC.
                 exec_hdmi_cec_action("standby");
             }
-            uinput.send_key(142); // KEY_SLEEP
+            send_screen_key(true);
         } else {
             LOGI("Power", "Waking from sleep mode (send_cec=%d)", send_cec ? 1 : 0);
             leds.set_sleep_mode(false);
@@ -992,7 +1004,7 @@ int main(int argc, char** argv) {
                 cmd["asleep"] = json::Value::make_bool(false);
                 send_udp_json(8086, cmd.dump(-1));
             }
-            uinput.send_key(143); // KEY_WAKEUP
+            send_screen_key(false);
             if (send_cec) {
                 std::thread([] { exec_hdmi_cec_action("wake"); }).detach();
             }
@@ -1061,9 +1073,8 @@ int main(int argc, char** argv) {
         // The target is the last user volume: what the daemon persisted, or what
         // Android still holds when there is no record yet.
         int target_pct = init_pct;
-        if (int saved_pct = std::atoi(read_first_line(kVolumeTargetPath).c_str());
-            saved_pct >= 1 && saved_pct <= 100) {
-            target_pct = saved_pct;
+        if (auto saved_pct = openstation::saved_volume_percent(read_first_line(kVolumeTargetPath))) {
+            target_pct = *saved_pct;
         } else if (init_pct >= 1) {
             write_text_file_atomic(kVolumeTargetPath, std::to_string(init_pct) + "\n");
         }
@@ -1098,10 +1109,11 @@ int main(int argc, char** argv) {
 
     auto push_hdmi_route_to_launcher = [&](const std::string& route, int pct, bool sync_vol = true) {
         if (!is_udp_port_bound(8086)) return;
-        const int clamped = std::clamp(pct, 0, 100);
+        const int clamped = std::clamp(pct, 0, night_cap.load());
         json::Value rcmd = json::Value::make_obj();
         rcmd["cmd"] = json::Value::make_str("audio_route");
         rcmd["route"] = json::Value::make_str(route);
+        rcmd["hdmiActive"] = json::Value::make_bool(uses_hdmi(route));
         rcmd["percent"] = json::Value::make_int(clamped);
         send_udp_json(8086, rcmd.dump(-1));
 
@@ -1173,6 +1185,8 @@ int main(int argc, char** argv) {
                 std::this_thread::sleep_for(std::chrono::milliseconds(20));
             }
             if (g_stop.load()) return;
+            // Serialize the route and volume datagrams with wheel and API changes.
+            std::lock_guard<std::mutex> vol_lk(vol_apply_mu);
             std::string route_now;
             {
                 std::lock_guard<std::mutex> lk(cfg_mu);
@@ -1221,6 +1235,7 @@ int main(int argc, char** argv) {
         request_hdmi_route(uses_hdmi(route_snap));
         bool hp_plugged = inputs.headphone_plugged();
         bool want_muted = (p <= 0);
+        const bool mute_changed = has_last_mute_state && last_applied_muted != want_muted;
         auto set_amp_vols = [&](int w, int t, int h, bool force_w, bool force_t, bool force_h) {
             if (ti_codec) {
                 if (force_w || force_t) {
@@ -1306,25 +1321,28 @@ int main(int argc, char** argv) {
                 has_last_mute_state = true;
             }
         }
+        // Some boards only expose HDMI mute through the Android HAL. Keep it
+        // in step with ALSA without issuing a new volume command on every tick.
+        if (mute_changed && manage_route_switches && !force_route_apply &&
+            uses_hdmi(route_snap) && hdmi_policy_state.load() == 1) {
+            push_hdmi_route_to_launcher(route_snap, p, false);
+        }
         if (out_woo) *out_woo = woo;
         if (out_twe) *out_twe = twe;
         if (out_hp) *out_hp = hp;
     };
 
     auto reapply_current_volume_and_route = [&](bool force_vol = true, bool apply_route_now = true) {
-        int cur_pct = 0;
-        {
-            std::lock_guard<std::mutex> lk(vol_apply_mu);
-            cur_pct = volume_osd_pct.load();
-            apply_curve_unlocked(cur_pct, force_vol, apply_route_now, apply_route_now);
-        }
+        std::lock_guard<std::mutex> vol_lk(vol_apply_mu);
+        const int cur_pct = volume_osd_pct.load();
+        apply_curve_unlocked(cur_pct, force_vol, apply_route_now, apply_route_now);
         if (apply_route_now) {
             std::string route_now;
             {
                 std::lock_guard<std::mutex> lk(cfg_mu);
                 route_now = cfg.audio.effective_route();
             }
-            if (route_now != "hdmi" || hdmi_policy_state.load() == 1) {
+            if (!uses_hdmi(route_now) || hdmi_policy_state.load() == 1) {
                 push_hdmi_route_to_launcher(route_now, cur_pct, false);
             }
         }
@@ -1602,8 +1620,8 @@ int main(int argc, char** argv) {
     };
 
     // A real user change (ring, UI, API, remote) updates the persisted startup target; ramp steps do not.
-    auto note_user_volume = [&](int pct, bool from_ramp) {
-        if (from_ramp) return;
+    // Called under vol_apply_mu so a delayed write cannot overwrite a newer choice.
+    auto note_user_volume = [&](int pct) {
         const int clamped = std::clamp(pct, 0, 100);
         startup_ramp_cancel.store(true);
         startup_ramp_pending.store(false);
@@ -1624,19 +1642,25 @@ int main(int argc, char** argv) {
                                       int* out_woo = nullptr,
                                       int* out_twe = nullptr,
                                       int* out_hp = nullptr,
-                                      bool from_ramp = false) {
+                                      AndroidVolumeWrite source = AndroidVolumeWrite::User) {
         int clamped = std::clamp(pct, 0, night_cap.load());
         int prev = clamped;
         bool sent_udp = false;
-        note_user_volume(clamped, from_ramp);
         {
             std::lock_guard<std::mutex> lk(vol_apply_mu);
+            const auto plan = plan_android_volume_write(source, volume_osd_pct.load(), pct, night_cap.load(),
+                                                        startup_ramp_cancel.load() || g_stop.load());
+            if (!plan) return volume_osd_pct.load();
+            prev = plan->previous_pct;
+            clamped = plan->target_pct;
+            if (source == AndroidVolumeWrite::User) note_user_volume(clamped);
             last_daemon_vol_cmd_ms.store(steady_ms_now());
-            prev = volume_osd_pct.exchange(clamped);
+            volume_osd_pct.store(clamped);
             apply_curve_unlocked(clamped, true, true, false, out_woo, out_twe, out_hp);
             if (is_udp_port_bound(8086)) {
                 json::Value vcmd = json::Value::make_obj();
                 vcmd["cmd"] = json::Value::make_str("volume_set");
+                if (source == AndroidVolumeWrite::RampStep) vcmd["rampStep"] = json::Value::make_bool(true);
                 vcmd["percent"] = json::Value::make_int(clamped);
                 vcmd["showUi"] = json::Value::make_bool(false);
                 vcmd["showOsd"] = json::Value::make_bool(show_osd);
@@ -1659,6 +1683,10 @@ int main(int argc, char** argv) {
                 int tgt_step = (clamped * max_s + 50) / 100;
                 int diff = tgt_step - cur_step;
                 for (int s = 0; s < std::abs(diff); ++s) {
+                    // A long boot sync must yield between keys to a newer volume.
+                    std::lock_guard<std::mutex> lk(vol_apply_mu);
+                    if (volume_osd_pct.load() != clamped || g_stop.load() ||
+                        (source == AndroidVolumeWrite::RampStep && startup_ramp_cancel.load())) break;
                     uinput.send_key(diff > 0 ? 115 : 114);
                 }
             }
@@ -1678,7 +1706,7 @@ int main(int argc, char** argv) {
         const int cap=active?n.volume:100;
         night_cap.store(cap);
         leds.night_light_limit.store(active?n.light:100);
-        if(volume_osd_pct.load()>cap)set_android_volume_pct(cap,false,nullptr,nullptr,nullptr,true);
+        if(volume_osd_pct.load()>cap)set_android_volume_pct(cap,false,nullptr,nullptr,nullptr,AndroidVolumeWrite::Internal);
         if(active!=night_was_active){
             night_was_active=active;
             DaemonConfig c;
@@ -1692,16 +1720,14 @@ int main(int argc, char** argv) {
                                        int* out_twe = nullptr,
                                        int* out_hp = nullptr) {
         int clamped = 0;
-        int prev = volume_osd_pct.load();
-        startup_ramp_cancel.store(true);
-        startup_ramp_pending.store(false);
+        int prev = 0;
         bool sent_udp = false;
-        note_user_volume(std::clamp(prev + delta_pct, 0, 100), false);
         {
             std::lock_guard<std::mutex> lk(vol_apply_mu);
             last_daemon_vol_cmd_ms.store(steady_ms_now());
             prev = volume_osd_pct.load();
             clamped = std::clamp(prev + delta_pct, 0, night_cap.load());
+            note_user_volume(clamped);
             volume_osd_pct.store(clamped);
             apply_curve_unlocked(clamped, true, true, false, out_woo, out_twe, out_hp);
             if (is_udp_port_bound(8086)) {
@@ -1714,7 +1740,6 @@ int main(int argc, char** argv) {
                 last_daemon_vol_cmd_ms.store(steady_ms_now());
             }
         }
-        note_user_volume(clamped, false);
         if (show_osd) {
             leds.trigger_volume_osd(clamped);
         }
@@ -1746,22 +1771,19 @@ int main(int argc, char** argv) {
         const int from = volume_osd_pct.load();
         if (target <= from) return;
         std::lock_guard<std::mutex> rlk(startup_ramp_mu);
-        if (startup_ramp_thread.joinable()) {
-            startup_ramp_cancel.store(true);
-            startup_ramp_thread.join();
-        }
-        startup_ramp_cancel.store(false);
+        // The ramp is armed once. Never clear a concurrent user cancellation.
+        if (startup_ramp_cancel.load() || g_stop.load() || startup_ramp_thread.joinable()) return;
         LOGI("Audio", "Startup ramp %d%% -> %d%%", from, target);
         startup_ramp_thread = std::thread([&, target, from]() {
             const int span = target - from;
             const int step = std::max(1, (span + 19) / 20); // ~20 steps over ~0.9 s
             for (int v = from + step; v < target && !g_stop.load(); v += step) {
                 if (startup_ramp_cancel.load()) break;
-                set_android_volume_pct(v, false, nullptr, nullptr, nullptr, /*from_ramp=*/true);
+                set_android_volume_pct(v, false, nullptr, nullptr, nullptr, AndroidVolumeWrite::RampStep);
                 std::this_thread::sleep_for(std::chrono::milliseconds(45));
             }
             if (!startup_ramp_cancel.load() && !g_stop.load()) {
-                set_android_volume_pct(target, false, nullptr, nullptr, nullptr, /*from_ramp=*/true);
+                set_android_volume_pct(target, false, nullptr, nullptr, nullptr, AndroidVolumeWrite::RampStep);
             }
             LOGI("Audio", "Startup ramp %s at %d%%", startup_ramp_cancel.load() ? "cancelled" : "done",
                  volume_osd_pct.load());
@@ -1782,12 +1804,12 @@ int main(int argc, char** argv) {
         const int start = std::clamp(cfg.audio.startup_volume, 0, 100);
         if (start < target) {
             startup_ramp_pending.store(true);
-            set_android_volume_pct(start, false, nullptr, nullptr, nullptr, /*from_ramp=*/true);
+            set_android_volume_pct(start, false, nullptr, nullptr, nullptr, AndroidVolumeWrite::Internal);
             LOGI("Audio", "Startup volume %d%%, will ramp to %d%% on first sound (last %d%%, power-on cap %d%%, uptime %.0fs)",
                  start, target, last, startup_max_pct.load(), uptime_s);
         } else if (target != volume_osd_pct.load()) {
             // No ramp needed: still pin the volume explicitly so Android's restored value is not kept.
-            set_android_volume_pct(target, false, nullptr, nullptr, nullptr, /*from_ramp=*/true);
+            set_android_volume_pct(target, false, nullptr, nullptr, nullptr, AndroidVolumeWrite::Internal);
             LOGI("Audio", "Startup volume %d%% (last %d%%, power-on cap %d%%)", target, last, startup_max_pct.load());
         }
     }
@@ -1813,12 +1835,8 @@ int main(int argc, char** argv) {
         int android_pct = volume_osd_pct.load();
         int android_max = android_vol_max.load();
         probe_android_stream_music(route, hp, android_pct, android_max);
-        const int want = volume_osd_pct.load();
-        {
-            std::lock_guard<std::mutex> lk(vol_apply_mu);
-            volume_osd_pct.store(android_pct);  // key steps are counted from Android's real index
-        }
-        set_android_volume_pct(want, false, nullptr, nullptr, nullptr, /*from_ramp=*/true);
+        const int want = set_android_volume_pct(android_pct, false, nullptr, nullptr, nullptr,
+                                                AndroidVolumeWrite::SyncAndroid);
         LOGI("Audio", "Post-boot Android volume sync: %d%% -> %d%%", android_pct, want);
     });
 
@@ -2015,6 +2033,7 @@ int main(int argc, char** argv) {
                     std::lock_guard<std::mutex> lk(vol_apply_mu);
                     last_daemon_vol_cmd_ms.store(steady_ms_now());
                     v = std::clamp(volume_osd_pct.load() + (up ? delta_pct : -delta_pct), 0, night_cap.load());
+                    note_user_volume(v);
                     volume_osd_pct.store(v);
                     apply_curve_unlocked(v, false, true, false);
                     if (is_udp_port_bound(8086)) {
@@ -2029,7 +2048,6 @@ int main(int argc, char** argv) {
                         last_daemon_vol_cmd_ms.store(steady_ms_now());
                     }
                 }
-                note_user_volume(v, false);
                 leds.trigger_volume_osd(v);
                 if (!sent_udp) {
                     if (!android_boot_done()) {
@@ -2881,9 +2899,8 @@ int main(int argc, char** argv) {
             int probe_pct = volume_osd_pct.load();
             int probe_max = android_vol_max.load();
             probe_android_stream_music(route_snap, inputs.headphone_plugged(), probe_pct, probe_max);
-            // While a startup ramp is pending the daemon must stay at the startup
-            // volume; the probed value is already preserved in startup_volume_target.
-            if (!startup_ramp_pending.load()) volume_osd_pct.store(std::min(probe_pct, startup_max_pct.load()));
+            // A late Android probe may be stale. Only refresh the scale here.
+            // The chosen startup volume or a more recent user level stays authoritative.
             android_vol_max.store(probe_max);
         }
         reapply_current_volume_and_route(true, true);
@@ -3101,6 +3118,12 @@ int main(int argc, char** argv) {
         audio.clear_playback_queue();
     };
     acb.speaker_fifo_active = [&]() { return audio.is_playing(); };
+    acb.is_music_playing = [&]() {
+        // The capture thread must not poll services or run network commands.
+        std::lock_guard<std::mutex> lk(music_mu);
+        return music_state.playing && !music_state.paused && !music_state.buffering &&
+               steady_ms_now() - music_state.updated_ms <= 5000;
+    };
     acb.is_playback_or_tail_active = [&]() -> bool {
         return audio.is_playback_or_tail_active();
     };
@@ -5090,7 +5113,7 @@ int main(int argc, char** argv) {
                 return res;
             }
             exec_hdmi_cec_action(act);
-            if (act == "wake") uinput.send_key(143); // KEY_WAKEUP
+            if (act == "wake") send_screen_key(false);
             leds.trigger_task_icon("tv", 110, 210, 255, 4500);
             json::Value payload = json::Value::make_obj();
             payload["cmd"] = Value::make_str("cec");
@@ -6147,6 +6170,7 @@ fi
         mdns.update_adb_port(adb_port);
     });
 
+    zigbee::ButtonEvents zb_events;
     ZigbeeCallbacks zcb;
     zcb.broadcast_event = [&](const json::Value& evt) {
         if (http.ws_client_count() > 0) {
@@ -6154,6 +6178,7 @@ fi
         }
     };
     zcb.on_device_updated = [&](const std::string& id,const ZigbeeDevice& dev) {
+        if (mqtt.is_connected() && zb_events.push(dev)) mqtt.request_sync();
         const auto now=time(nullptr);
         auto sample=[&](const std::string& metric,double value) {
             house.ingest({"zb:"+id+"/"+metric,dev.name,value,now});
@@ -6251,9 +6276,12 @@ fi
             save_cfg(next_c);
         }
     }, [&](const MqttConfig& mc, bool reconnected) {
-        const auto desired = zigbee::make_topics(mc, zigbee.list_devices(), zigbee.is_permit_join_active());
+        const auto devices = zigbee.list_devices();
+        const auto desired = zigbee::make_topics(mc, devices, zigbee.is_permit_join_active());
         zb_topics.sync(mc.host, mc.port, desired, reconnected,
                        [&](const auto& topic, const auto& data) { return mqtt.publish(topic, data, true); });
+        zb_events.flush(mc, devices, reconnected,
+                        [&](const auto& topic, const auto& data) { return mqtt.publish(topic, data, false); });
     });
 
     auto build_status_json = [&]() -> json::Value {
@@ -8192,18 +8220,16 @@ fi
                     android_vol_max.store(std::clamp(m->as_int(15), 1, 200));
                 }
                 bool show_osd = v.get("showOsd") ? v.get("showOsd")->as_bool(true) : true;
-                bool is_bt_phone = false;
-                if (const auto* src = v.get("source"); src && src->is_str() && src->as_str() == "bt_phone") {
-                    is_bt_phone = true;
-                }
+                const auto* source = v.get("source");
+                const bool user_event = source && source->is_str() &&
+                    (source->as_str() == "bt_phone" || (show_osd && source->as_str() == "user_volume"));
                 int applied_pct = 0;
                 bool suppressed = false;
-                bool should_note_user_vol = false;
                 int resync_android_pct = -1;
                 {
                     std::lock_guard<std::mutex> lk(vol_apply_mu);
                     int64_t age_ms = steady_ms_now() - last_daemon_vol_cmd_ms.load();
-                    if (!is_bt_phone && age_ms >= 0 && age_ms < 900) {
+                    if (!user_event && age_ms >= 0 && age_ms < 900) {
                         suppressed = true;
                     } else {
                         int pct = volume_osd_pct.load();
@@ -8214,18 +8240,18 @@ fi
                         } else if (const auto* p = v.get("percent"); p && p->is_num()) {
                             const int android_pct = std::clamp(p->as_int(pct), 0, 100);
                             if (openstation::reject_android_boot_volume(first_sync, show_osd, android_pct,
-                                                                        startup_max_pct.load())) {
+                                                                        startup_max_pct.load(), startup_volume_target.load() == 0)) {
                                 // Power-on: Android restored a louder stream volume than the station may
                                 // start at. Keep the daemon's volume and push it back to Android.
                                 pct = volume_osd_pct.load();
-                                resync_android_pct = pct;
+                                resync_android_pct = android_pct;
                                 LOGI("Audio", "Ignoring Android's restored %d%% at power-on (cap %d%%); keeping %d%%",
                                      android_pct, startup_max_pct.load(), pct);
                             } else {
                                 pct = std::min(android_pct,night_cap.load());
-                                if(pct!=android_pct)resync_android_pct=pct;
+                                if (pct != android_pct) resync_android_pct = android_pct;
+                                if (show_osd) note_user_volume(pct);
                                 volume_osd_pct.store(pct);
-                                if (!first_sync || show_osd) should_note_user_vol = true;
                             }
                         }
                         apply_curve_unlocked(pct, first_sync, true, false);
@@ -8237,10 +8263,7 @@ fi
                     return HttpResponse::json("{\"ok\":true,\"suppressed\":true}");
                 }
                 if (resync_android_pct >= 0) {
-                    set_android_volume_pct(resync_android_pct, false, nullptr, nullptr, nullptr, /*from_ramp=*/true);
-                }
-                if (should_note_user_vol) {
-                    note_user_volume(applied_pct, false);
+                    set_android_volume_pct(resync_android_pct, false, nullptr, nullptr, nullptr, AndroidVolumeWrite::SyncAndroid);
                 }
                 if (show_osd) {
                     leds.trigger_volume_osd(applied_pct);
@@ -8434,7 +8457,7 @@ fi
                 }
                 if (act == "wake") {
                     leds.set_sleep_mode(false);
-                    uinput.send_key(143); // KEY_WAKEUP
+                    send_screen_key(false);
                 }
                 exec_hdmi_cec_action(act);
                 json::Value payload = json::Value::make_obj();
@@ -8875,6 +8898,12 @@ fi
                 }
                 return HttpResponse::json("{\"ok\":true}");
             }
+            if (req.method == "GET" && req.path == "/api/logs/download") {
+                auto response = HttpResponse::bytes(Logger::instance().download(kFirmwareVersion),
+                                                    "text/plain; charset=utf-8");
+                response.attachment_name = "OpenStation-Max.log";
+                return response;
+            }
             if (req.method == "GET" && req.path == "/api/logs") {
                 json::Value arr = json::Value::make_arr();
                 for (const auto& l : Logger::instance().recent(150)) {
@@ -9101,15 +9130,17 @@ fi
             push_eq_to_launcher(c_init);
             push_style_sync_to_launcher(c_init);
             plugins.sync_runtime_all();
-            const bool first_push = !first_route_push_seen.exchange(true);
-            push_hdmi_route_to_launcher(c_init.audio.effective_route(), volume_osd_pct.load(), !first_push && (c_init.audio.effective_route() == "hdmi"));
-            if (startup_ramp_pending.load()) {
-                json::Value vcmd = json::Value::make_obj();
-                vcmd["cmd"] = json::Value::make_str("volume_set");
-                vcmd["percent"] = json::Value::make_int(volume_osd_pct.load());
-                vcmd["showUi"] = json::Value::make_bool(false);
-                vcmd["showOsd"] = json::Value::make_bool(false);
-                send_udp_json(8086, vcmd.dump(-1));
+            {
+                std::lock_guard<std::mutex> vol_lk(vol_apply_mu);
+                std::string route_now;
+                {
+                    std::lock_guard<std::mutex> lk(cfg_mu);
+                    route_now = cfg.audio.effective_route();
+                }
+                const bool first_push = !first_route_push_seen.exchange(true);
+                const bool sync_volume = startup_ramp_pending.load() || startup_volume_target.load() == 0 ||
+                                         (!first_push && uses_hdmi(route_now));
+                push_hdmi_route_to_launcher(route_now, volume_osd_pct.load(), sync_volume);
             }
             if (!c_init.setup_completed && !initial_startup_show_played && !is_startup_shown_flag()) {
                 initial_startup_show_played = true;
@@ -9149,8 +9180,13 @@ fi
                         if (cmd_v && cmd_v->as_str() == "mix_active") {
                             if (v.get("say") && v.get("say")->as_bool(false))
                                 speech_ready_until.store(steady_ms_now() + 3500);
-                            if (v.get("playing") && v.get("playing")->as_bool(false))
+                            const bool playing = v.get("playing") && v.get("playing")->as_bool(false);
+                            if (playing)
                                 mix_busy_until.store(steady_ms_now() + 1800);
+                            if (startup_ramp_pending.load() && openstation::hdmi_startup_playback(
+                                    playing, hdmi_requested_state.load(), hdmi_policy_state.load())) {
+                                maybe_start_startup_ramp();
+                            }
                             if (v.get("dp") && v.get("cut")) {
                                 dsp_stages.store(std::clamp(v.get("dp")->as_int(-1), -1, 2));
                                 mix_cut.store(std::clamp(v.get("cut")->as_int(-1), -1, 24));
@@ -9158,9 +9194,8 @@ fi
                             }
                         }
                         if (cmd_v && cmd_v->is_str() && cmd_v->as_str() == "music_active") {
-                            bool pl = v.get("playing") ? v.get("playing")->as_bool(false) : false;
-                            ext_music_playing.store(pl);
-                            update_led_music_playing();
+                            const bool pl = v.get("playing") && v.get("playing")->as_bool(false);
+                            if (ext_music_playing.exchange(pl) != pl) update_led_music_playing();
                         }
                         const json::Value* arr = v.get("bands");
                         if (arr && arr->is_arr()) {

@@ -38,7 +38,10 @@
 #spBegin { margin-top: 10px; }
 #spFinish { margin-top: 10px; }
 #spSetupQr { display: block; background: white; padding: 6px; border-radius: 12px; }
-.sp-results { display: grid; gap: 6px; }
+#spCatalog, #scCatalog, .sp-results, .sp-header .seg-group { min-width: 0; }
+#spSearch, #scSearchForm { display: grid; grid-template-columns: minmax(0, 1fr) auto; }
+#spQuery, #scQuery { width: 100%; }
+.sp-results { display: grid; grid-template-columns: minmax(0,1fr); gap: 6px; }
 .sp-result { display: flex; align-items: stretch; gap: 5px; min-width: 0; }
 .sp-item { display: flex; flex: 1; align-items: center; gap: 10px; text-align: left; min-width: 0; border: 1px solid rgba(199,221,245,.17); padding: 5px 10px 5px 5px; border-radius: 12px; color: #eaf2fd; font: inherit; cursor: pointer; background: rgba(133,168,220,.08); }
 .sp-item img, .sp-art-placeholder { width: 42px; height: 42px; flex: none; object-fit: cover; border-radius: 7px; background: rgba(188,216,254,.11); }

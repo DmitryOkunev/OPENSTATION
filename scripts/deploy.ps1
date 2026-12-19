@@ -449,7 +449,7 @@ bc=$(getprop sys.boot_completed | tr -d '\r')
     throw "Таймаут ожидания готовности Android (sys.boot_completed=1, system_server, settings, pm) ($TimeoutSec сек)"
 }
 
-Write-Host "=== OpenStation Max v2.0.5 Deploy ===" -ForegroundColor Cyan
+Write-Host "=== OpenStation Max Deploy ===" -ForegroundColor Cyan
 $pureDirectSsh = ($Transport -eq "ssh") -and (-not [string]::IsNullOrWhiteSpace($SshHost)) -and ($SshHost -notin @("127.0.0.1", "localhost")) -and (-not $DeviceSerial)
 try {
     $AdbPath = Resolve-AdbExecutable -Requested $AdbPath
@@ -677,6 +677,30 @@ if (-not $SkipBuild) {
 foreach ($f in @($DaemonBin, $ImeApk, $LauncherApk)) {
     if (-not (Test-Path $f)) { throw "Отсутствует артефакт сборки: $f (запустите без -SkipBuild или используйте -UsePrebuilt)" }
 }
+
+# Use the version belonging to the selected artifacts, including downloaded and offline bundles.
+$deployedVersion = if ($UseFirmware) {
+    $manifest.version
+} elseif ($UsePrebuilt) {
+    $remoteManifest.version
+} else {
+    $metadataPath = Join-Path (Split-Path -Parent $LauncherApk) "output-metadata.json"
+    $daemonVersion = if (Test-Path -LiteralPath "$RootDir\daemon\src\main.cpp") {
+        [regex]::Match((Get-Content -Raw -Encoding UTF8 -LiteralPath "$RootDir\daemon\src\main.cpp"), 'kFirmwareVersion\s*=\s*"([^"]+)"').Groups[1].Value
+    }
+    if (Test-Path -LiteralPath $metadataPath) {
+        $apkName = Split-Path -Leaf $LauncherApk
+        $metadata = Get-Content -Raw -Encoding UTF8 -LiteralPath $metadataPath | ConvertFrom-Json
+        $launcherVersion = ($metadata.elements | Where-Object { $_.outputFile -eq $apkName }).versionName
+        if (-not $SkipBuild -and $launcherVersion -ne $daemonVersion) {
+            throw "Версия ТВ-лаунчера '$launcherVersion' не совпадает с версией службы '$daemonVersion'."
+        }
+        $launcherVersion
+    } else {
+        $daemonVersion
+    }
+}
+if (-not $deployedVersion) { throw "Не удалось определить версию прошивки для OTA." }
 
 Write-Host "[2/7] Проверка подключения и привилегированного доступа (uid=0)..." -ForegroundColor Yellow
 if ($Transport -eq "ssh") {
@@ -1905,6 +1929,7 @@ if ($UseFirmware -and (Test-Path $localFwManifest)) {
             $mfObj.files.launcher.sha256 -eq $launcherHash -and
             $mfObj.files.ime.sha256 -eq $imeHash) {
             Push-DeviceFile $localFwManifest "/data/local/openstation/firmware_manifest.json" "644"
+            $deployedVersion = $mfObj.version
             $manifestPushed = $true
         }
     } catch {}
@@ -1930,7 +1955,7 @@ if (-not $manifestPushed) {
     $genMf = [ordered]@{
         name         = "OpenStation Max"
         device       = "yandexstation_2"
-        version      = "2.0.5"
+        version      = $deployedVersion
         autonomous   = $true
         buildTimeUtc = [DateTime]::UtcNow.ToString("yyyy-MM-ddTHH:mm:ssZ")
         files        = $genFiles
@@ -2033,7 +2058,7 @@ if ($checkText -match 'inet\s+(\d+\.\d+\.\d+\.\d+)/') {
 
 Write-Host ""
 Write-Host "========================================================================" -ForegroundColor Green
-Write-Host "  OpenStation Max v2.0.5 УСПЕШНО ПРОШИТА!" -ForegroundColor Green
+Write-Host "  OpenStation Max v$deployedVersion УСПЕШНО ПРОШИТА!" -ForegroundColor Green
 Write-Host "  Веб-пульт и Мастер: http://${stationIp}:8080/#wizard" -ForegroundColor Cyan
 Write-Host "  mDNS в локальной сети: http://station-max.local:8080" -ForegroundColor Cyan
 Write-Host "  Wi-Fi ADB: adb connect ${stationIp}:5555" -ForegroundColor Cyan

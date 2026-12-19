@@ -33,22 +33,148 @@ window.createHouse = function({api,showToast,haCall,loadHome}) {
   let home={rules:[],sensors:[],haDevices:[],rev:0},devices=[],timer,token=0,chartToken=0,active=false;
   const post=(op,fields={})=>api("/api/home","POST",{op,rev:home.rev,...fields});
   function warn(e){$("houseError").textContent=e.message;showToast(e.message,true);}
+  // Favorites belong to this browser. Only store identifiers, never readings or actions.
+  const favoriteKey="panel.favorites";
+  const maxFavorites=4;
+  function readFavorites(){
+    try{
+      const saved=JSON.parse(localStorage.getItem(favoriteKey));
+      if(Array.isArray(saved))return [...new Set(saved.filter(k=>typeof k==="string"&&/^(rule|sensor):.+/.test(k)))].slice(0,maxFavorites);
+    }catch{}
+    return [];
+  }
+  let favorites=readFavorites(),overview=false,selectedSensor="",tabVersion=0;
+  const pendingRuns=new Set();
+  const favoriteBox=el("section");
+  favoriteBox.id="houseFavorites";
+  favoriteBox.hidden=true;
+  favoriteBox.setAttribute("aria-label","Избранное");
+  const favoriteGrid=el("div",null,"favorite-grid");
+  favoriteBox.append(el("h2","Избранное"),favoriteGrid);
+  $("dashGrid").before(favoriteBox);
+  function isAvailable(key,data){
+    return key.startsWith("rule:")?data.rules.some(r=>r.trigger==="manual"&&"rule:"+r.id===key):
+      data.sensors.some(s=>"sensor:"+s.key===key);
+  }
+  function saveFavorites(next){
+    favorites=next;
+    try{localStorage.setItem(favoriteKey,JSON.stringify(next));return true;}catch{return false;}
+  }
+  function pinState(b,key,name){
+    const pinned=favorites.includes(key);
+    b.setAttribute("aria-pressed",String(pinned));
+    b.title=pinned?"Убрать с главной":"На главную";
+    b.setAttribute("aria-label",b.title+" · "+name);
+    b.onclick=()=>{
+      if(!active)return;
+      const add=!favorites.includes(key);
+      let next=favorites.filter(k=>k!==key);
+      // Disappeared devices should not permanently occupy all four slots.
+      if(add&&next.length>=maxFavorites)next=next.filter(k=>isAvailable(k,home));
+      if(add&&next.length>=maxFavorites){
+        showToast("На главной уже четыре избранных. Снимите звезду с одного из них.");
+        return;
+      }
+      if(add)next.push(key);
+      const saved=saveFavorites(next);
+      pinState(b,key,name);
+      showToast((add?"Добавлено на главную":"Убрано с главной")+(saved?"":" · до закрытия страницы"));
+    };
+  }
+  function star(){
+    const b=button("",null,"house-pin");
+    const icon=document.createElementNS("http://www.w3.org/2000/svg","svg");
+    icon.setAttribute("viewBox","0 0 24 24");
+    icon.setAttribute("aria-hidden","true");
+    const path=document.createElementNS(icon.namespaceURI,"path");
+    path.setAttribute("d","M12 2.4 15 8.6 22 9.5 17 14.4 18.2 21.3 12 18 5.8 21.3 7 14.4 2 9.5 9 8.6Z");
+    icon.append(path);b.append(icon);
+    return b;
+  }
+  const sensorPin=star();
+  sensorPin.id="sensorFavorite";
+  const picker=el("div",null,"house-selector");
+  $("houseSensor").before(picker);
+  picker.append($("houseSensor"),sensorPin);
+
+  function renderFavorites(data){
+    const focus=document.activeElement?.dataset.favorite;
+    const tiles=[];
+    for(const key of favorites){
+      const rule=data.rules.find(r=>r.trigger==="manual"&&"rule:"+r.id===key);
+      const sensor=data.sensors.find(s=>"sensor:"+s.key===key);
+      let tile;
+      if(rule){
+        tile=button("",()=>run(rule.id,data.rev,tile),"favorite-tile favorite-rule");
+        tile.dataset.runRule=rule.id;
+        tile.disabled=!rule.enabled||pendingRuns.has(rule.id);
+        tile.append(el("strong",rule.name),el("small",!rule.enabled?"Выключено":pendingRuns.has(rule.id)?"Запуск…":"Запустить"));
+      }else if(sensor){
+        tile=button("",()=>{
+          selectedSensor=sensor.key;
+          document.querySelector('#tabNav [data-tab="home"]').click();
+        },"favorite-tile favorite-sensor");
+        tile.dataset.sensorKey=sensor.key;
+        tile.append(el("strong",sensor.fresh?reading(sensor):"Нет данных"),
+          el("small",sensor.label||metrics[kind(sensor.key)][0]));
+        tile.title=title(sensor);
+      }else continue;
+      tile.dataset.favorite=key;
+      tiles.push(tile);
+    }
+    favoriteGrid.replaceChildren(...tiles);
+    favoriteBox.hidden=!tiles.length;
+    if(focus)tiles.find(t=>t.dataset.favorite===focus)?.focus({preventScroll:true});
+  }
   async function refresh(){
-    if(!active||document.hidden)return;
+    if(document.hidden||!(active||(overview&&favorites.length)))return;
     const seq=++token;
     try{
       const data=await api("/api/home");
-      if(seq===token&&active&&data.rules)render(data);
-    }catch(e){if(seq===token)$("houseError").textContent=e.message;}
+      if(seq!==token||!data.rules)return;
+      if(active)render(data);
+      else if(overview)renderFavorites(data);
+    }catch(e){
+      if(seq!==token)return;
+      if(active)$("houseError").textContent=e.message;
+      if(overview)favoriteBox.hidden=true;
+    }
   }
   async function change(op,args){
     ++token;
     const response=await post(op,args);
-    ++token;render(response);
+    if(op==="delete"&&favorites.includes("rule:"+args.id))saveFavorites(favorites.filter(k=>k!=="rule:"+args.id));
+    ++token;
+    if(active)render(response);
+    else if(overview)renderFavorites(response);
   }
-  async function run(id){
-    try{await post("run",{id});showToast("Сценарий в очереди");setTimeout(refresh,1100);}
-    catch(e){warn(e);}
+  async function run(id,rev=home.rev,tile=null){
+    if(pendingRuns.has(id))return;
+    pendingRuns.add(id);
+    const view=tabVersion;
+    try{
+      if(tile){
+        tile.disabled=true;
+        tile.querySelector("small").textContent="Запуск…";
+        // The run endpoint accepts an id. Recheck the version before dispatch
+        // so an edited scenario cannot be launched from a stale favorite.
+        const fresh=await api("/api/home");
+        if(view!==tabVersion||document.hidden||!overview||!favorites.includes("rule:"+id))return;
+        if(!Number.isInteger(rev)||fresh.rev!==rev||
+           !fresh.rules.some(r=>r.id===id&&r.trigger==="manual"&&r.enabled)){
+          showToast("Сценарий изменился. Проверьте его перед запуском.");
+          return;
+        }
+      }
+      await post("run",{id,rev});
+      showToast("Сценарий в очереди");
+    }catch(e){warn(e);}
+    finally{
+      setTimeout(()=>{
+        pendingRuns.delete(id);
+        if(overview||active&&!$("ruleDialog").open)refresh();
+      },1100);
+    }
   }
   function render(data){
     home=data;
@@ -78,7 +204,15 @@ window.createHouse = function({api,showToast,haCall,loadHome}) {
       const t=el("div",null,"row-between");
       const enabled=button(r.enabled?"Вкл":"Выкл",()=>change("toggle",{id:r.id}).catch(warn),r.enabled?"house-on":"");
       enabled.setAttribute("aria-pressed",r.enabled);enabled.setAttribute("aria-label",r.name+" • "+enabled.textContent);
-      t.append(el("strong",r.name),enabled);
+      t.classList.add("house-rule-head");
+      t.append(el("strong",r.name));
+      if(r.trigger==="manual"){
+        const pin=star();
+        pin.dataset.pinRule=r.id;
+        pinState(pin,"rule:"+r.id,r.name);
+        t.append(pin);
+      }
+      t.append(enabled);
       const controls=el("div",null,"house-buttons");
       if(r.enabled)controls.append(button("Запустить",()=>run(r.id)));
       controls.append(button("Изменить",()=>edit(r)),button("Удалить",()=>{
@@ -89,9 +223,19 @@ window.createHouse = function({api,showToast,haCall,loadHome}) {
     $("houseLog").replaceChildren(...home.log.map(item=>el("p",stamp(item.at)+" · "+item.name+" · "+item.status)));
     if(!home.log.length)$("houseLog").textContent="После запуска станции записей пока нет";
     const sel=$("houseSensor");
-    options(sel,home.sensors.map(s=>[s.key,title(s)]),sel.value);
+    options(sel,home.sensors.map(s=>[s.key,title(s)]),selectedSensor||sel.value);
     $("sensorBox").hidden=!home.sensors.length;$("houseEmpty").hidden=!!home.sensors.length;
     renderXiaomi();sensorChanged();
+    if(selectedSensor){
+      const target=sel.value===selectedSensor?sel:$("sensorBox").closest(".house-block");
+      selectedSensor="";
+      window.revealSetting?.(target);
+    }else{
+      // Rules and charts can push the requested section below the viewport
+      // after the initial tab switch. Respect any subsequent focus change.
+      const target=document.activeElement?.closest("#tab-home .setting-match");
+      if(target)target.scrollIntoView({block:"center"});
+    }
   }
   function renderXiaomi(){
     const match=s=>/xiaomi|aqara|lumi[._ ]|mi[_ ]home|yeelight|mijia|сяоми|акара/i.test(s);
@@ -138,15 +282,18 @@ window.createHouse = function({api,showToast,haCall,loadHome}) {
       svg.append(n);return n;
     };
     const values=samples.map(p=>p[1]),min=Math.min(...values),max=Math.max(...values);
-    const x=t=>62+288*(t-start)/(hours*3600);
+    const ticks=min===max?[min]:[max,(min+max)/2,min];
+    const labels=ticks.map(v=>fmt(v,metric==="energy"?3:1));
+    const left=Math.max(62,16+7*Math.max(...labels.map(s=>s.length)));
+    const x=t=>left+(350-left)*(t-start)/(hours*3600);
     const y=v=>max===min?72:120-100*(v-min)/(max-min);
-    for(const v of (min===max?[min]:[max,(min+max)/2,min])){
-      node("line",{x1:62,x2:350,y1:y(v),y2:y(v),stroke:"#2a3c55"});
-      node("text",{x:55,y:y(v)+4,"text-anchor":"end"},fmt(v,metric==="energy"?3:1));
+    for(const [i,v] of ticks.entries()){
+      node("line",{x1:left,x2:350,y1:y(v),y2:y(v),stroke:"#2a3c55"});
+      node("text",{x:left-7,y:y(v)+4,"text-anchor":"end"},labels[i]);
     }
     for(let i=0;i<3;i++){
       const label=stamp(start+hours*1800*i);
-      node("text",{x:62+144*i,y:148,"text-anchor":["start","middle","end"][i]},hours===24?label.slice(-5):label.slice(0,5));
+      node("text",{x:left+(350-left)*i/2,y:148,"text-anchor":["start","middle","end"][i]},hours===24?label.slice(-5):label.slice(0,5));
     }
     let previous=null,path="";
     for(const [t,v] of samples){
@@ -164,12 +311,19 @@ window.createHouse = function({api,showToast,haCall,loadHome}) {
       caption.textContent+=" · прирост "+fmt(sum,3)+" кВт·ч";
     }
   }
+  function fitSensorName(){
+    const select=$("houseSensor");
+    $("sensorName").hidden=select.clientWidth>0&&select.scrollWidth<=select.clientWidth+1;
+  }
   async function sensorChanged(){
     const seq=++chartToken;
     const sensor=home.sensors.find(s=>s.key===$("houseSensor").value);
     if(!sensor)return;
+    pinState(sensorPin,"sensor:"+sensor.key,title(sensor));
     const m=kind(sensor.key);
     $("sensorValue").textContent=reading(sensor);
+    $("sensorName").textContent=title(sensor);
+    fitSensorName();
     $("sensorAge").textContent=(sensor.fresh?"":"Устарело · ")+stamp(sensor.at);
     $("sensorDisplay").disabled=!sensor.fresh;
     const hasGraph=["temperature","humidity","power","energy"].includes(m);
@@ -321,6 +475,8 @@ window.createHouse = function({api,showToast,haCall,loadHome}) {
   $("sensorDisplay").onclick=()=>post("show",{key:$("houseSensor").value}).then(()=>showToast("Отправлено на матрицу")).catch(warn);
   $("houseRange").onchange=sensorChanged;
   $("houseSensor").onchange=sensorChanged;
+  if(typeof ResizeObserver!=="undefined")new ResizeObserver(fitSensorName).observe($("houseSensor"));
+  else window.addEventListener("resize",fitSensorName);
   $("houseHA").onchange=async e=>{
     const box=e.target;box.disabled=true;
     try{await change("ha",{enabled:box.checked});setTimeout(refresh,2000);}
@@ -328,11 +484,29 @@ window.createHouse = function({api,showToast,haCall,loadHome}) {
     finally{box.disabled=false;}
   };
   $("houseRefresh").onclick=()=>{refresh();loadHome();};
-  document.addEventListener("visibilitychange",()=>{if(!document.hidden&&active)refresh();});
+  document.addEventListener("visibilitychange",()=>{
+    if(document.hidden){++token;++tabVersion;if(overview)favoriteBox.hidden=true;}
+    else refresh();
+  });
+  function watchHome(){
+    clearInterval(timer);
+    if(!active&&!(overview&&favorites.length))return;
+    refresh();
+    timer=setInterval(()=>{if(!$("ruleDialog").open)refresh();},15000);
+  }
+  window.addEventListener("storage",event=>{
+    if(event.key!==favoriteKey&&event.key!==null)return;
+    favorites=readFavorites();
+    ++token;favoriteBox.hidden=true;
+    watchHome();
+  });
   return {
     tab(name){
-      active=name==="home";clearInterval(timer);token++;chartToken++;
-      if(active){refresh();timer=setInterval(()=>{if(!$("ruleDialog").open)refresh();},15000);}
+      active=name==="home";overview=name==="overview";
+      if(!active)selectedSensor="";
+      ++tabVersion;++token;++chartToken;
+      favoriteBox.hidden=true;
+      watchHome();
     },
     zigbee(zb){
       devices=zb.devices||[];

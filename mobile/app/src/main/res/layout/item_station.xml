@@ -26,9 +26,7 @@
             android:id="@+id/stationName"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:ellipsize="end"
             android:fontFamily="sans-serif-medium"
-            android:maxLines="1"
             android:textColor="@color/text"
             android:textSize="14.5sp" />
 
@@ -37,8 +35,6 @@
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:layout_marginTop="1dp"
-            android:ellipsize="end"
-            android:maxLines="1"
             android:textColor="@color/text_dim"
             android:textSize="11.5sp" />
 
@@ -47,8 +43,6 @@
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:layout_marginTop="1dp"
-            android:ellipsize="end"
-            android:maxLines="1"
             android:textColor="@color/text_faint"
             android:textSize="11sp" />
     </LinearLayout>

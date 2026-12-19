@@ -68,6 +68,32 @@ internal object YandexMusicSearchPolicy {
         return stripped.isNotEmpty() && stripped in LIKED_PHRASES
     }
 
+    // Only the generic request implies a collection. Preserve an explicitly
+    // requested artist, song, album or personal playlist, even with a similar name.
+    fun wantsKidsPlaylist(rawQuery: String, hintTitle: String = "", hintArtist: String = ""): Boolean {
+        if (hintTitle.isNotBlank() || hintArtist.isNotBlank()) return false
+        val words = tokenize(rawQuery).filterNot {
+            it in setOf("включи", "поставь", "запусти", "сыграй", "алиса", "мне", "пожалуйста", "подборку", "плейлист")
+        }
+        return words.joinToString(" ") in setOf(
+            "детская музыка", "детскую музыку", "музыка для детей", "музыку для детей",
+            "детские песни", "детские песенки", "песни для детей", "песенки для детей",
+            "детской музыки", "детских песен"
+        )
+    }
+
+    fun kidsPlaylistScore(title: String, editorial: Boolean): Int {
+        val name = normalize(title)
+        val match = when {
+            name in setOf("детская музыка", "детские песни", "музыка для детей", "песни для детей") -> 3
+            name.startsWith("детские песни ") || name.startsWith("детские песенки ") ||
+                name.startsWith("детская музыка ") || name.startsWith("музыка для детей ") -> 2
+            name.endsWith(" для детей") || name.endsWith(" для малышей") -> 1
+            else -> return 0
+        }
+        return match + if (editorial) 4 else 0
+    }
+
     private fun stripVersionSuffix(rawTitle: String): Pair<String, String> {
         val m = Regex("""^(.*?)(?:\s*[\(\[]([^\)\]]+)[\)\]]|\s+-\s+(.+))$""").find(rawTitle.trim())
         if (m == null) return rawTitle.trim() to ""

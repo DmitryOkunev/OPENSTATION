@@ -508,6 +508,10 @@ void HttpWsServer::handle_connection(std::shared_ptr<ConnSlot> slot) {
             "Content-Type: " + r.content_type + "\r\n" +
             "Content-Length: " + std::to_string(r.body.size()) + "\r\n" +
             "Cache-Control: " + (r.cache_control.empty() ? std::string("no-store") : r.cache_control) + "\r\n";
+        if (!r.attachment_name.empty()) {
+            hdr += "Content-Disposition: attachment; filename=\"" + r.attachment_name + "\"\r\n";
+            hdr += "X-Content-Type-Options: nosniff\r\n";
+        }
         if (!r.etag.empty()) {
             hdr += "ETag: " + r.etag + "\r\n";
         }

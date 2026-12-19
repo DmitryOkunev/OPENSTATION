@@ -29,6 +29,7 @@ public:
                        int woofer_vol, const std::string& route,
                        double lux, double temp_c, bool jack_plugged);
 
+    void request_sync() { sync_requested_.store(true); }
     bool is_connected() const { return connected_.load(); }
     bool publish(const std::string& topic, const std::string& payload, bool retain = false);
     json::Value get_status_json() const;
@@ -58,6 +59,7 @@ private:
 
     CommandCallback cmd_cb_;
     SyncCallback sync_cb_;
+    std::atomic<bool> sync_requested_{false};
     std::atomic<bool> running_{false};
     std::atomic<bool> connected_{false};
     int sock_fd_ = -1;

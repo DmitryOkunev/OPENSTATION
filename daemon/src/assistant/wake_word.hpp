@@ -28,6 +28,7 @@ struct WakeWordSettings {
     int num_threads = 1;
     int mic_sensitivity = 85;
     bool quick_commands = false;
+    bool quick_music_commands = false;
 };
 
 class WakeWordEngine {
@@ -35,10 +36,12 @@ public:
     using WakeCallback = std::function<void(const std::string& keyword, uint64_t end_sample)>;
     using QuickCallback = std::function<void(const std::vector<int16_t>&, uint64_t end_sample)>;
 
+    using MusicCallback = std::function<void(bool next)>;
+
     WakeWordEngine() = default;
     ~WakeWordEngine();
 
-    bool start(const WakeWordSettings& settings, WakeCallback cb, QuickCallback quick_cb = {});
+    bool start(const WakeWordSettings& settings, WakeCallback cb, QuickCallback quick_cb = {}, MusicCallback music_cb = {});
     void stop();
     void restart(const WakeWordSettings& settings);
 
@@ -47,7 +50,7 @@ public:
     bool is_paused() const { return paused_.load(); }
     bool is_ready() const { return ready_.load(); }
 
-    void feed_audio_16k(const int16_t* samples, size_t count, float noise_rms, bool during_reply, uint64_t end_sample = 0);
+    void feed_audio_16k(const int16_t* samples, size_t count, float noise_rms, bool during_reply, uint64_t end_sample = 0, bool music = false);
 
     void feed_playback_16k(const int16_t* samples, size_t count);
     json::Value get_status_json();
@@ -75,6 +78,7 @@ private:
 
     WakeCallback cb_;
     QuickCallback quick_cb_;
+    MusicCallback music_cb_;
 
     std::atomic<bool> running_{false};
     std::atomic<bool> paused_{false};
@@ -95,6 +99,7 @@ private:
     int64_t playback_received_ms_ = 0;
     bool playback_gap_ = false;
     bool reset_req_ = false;
+    bool music_active_ = false; // guarded by q_mu_
     uint64_t queued_end_sample_ = 0;
     int64_t queued_received_ms_ = 0;
     std::atomic<uint64_t> queue_generation_{0};

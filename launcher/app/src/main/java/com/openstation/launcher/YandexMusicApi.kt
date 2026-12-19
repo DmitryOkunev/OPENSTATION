@@ -583,6 +583,38 @@ class YandexMusicApi(private val context: Context) {
         }
     }
 
+    /** Select one children's collection; never append unrelated tracks from mixed search. */
+    fun kidsPlaylist(): Pair<String, List<YmTrack>> {
+        val query = URLEncoder.encode("детская музыка", "UTF-8")
+        val response = request("/search?text=$query&type=playlist&page=0&pageSize=20", "GET")
+        if (response.code == 401 || response.code == 403)
+            throw AuthException(response.code, "Требуется вход в Яндекс Музыку")
+        if (response.code !in 200..299) throw Exception("Яндекс Музыка ответила HTTP " + response.code)
+        val results = unwrapObject(response.body)?.optJSONObject("playlists")?.optJSONArray("results")
+            ?: throw Exception("Яндекс Музыка не вернула детские подборки")
+        val candidates = (0 until results.length()).mapNotNull { i ->
+            val playlist = results.optJSONObject(i) ?: return@mapNotNull null
+            val owner = playlist.optJSONObject("owner")
+            val uid = owner?.optLong("uid", 0L)?.takeIf { it > 0 } ?: playlist.optLong("uid", 0L)
+            val kind = playlist.optLong("kind", 0L)
+            if (uid <= 0 || kind <= 0 || playlist.optBoolean("explicit")) return@mapNotNull null
+            val title = playlist.optString("title").trim()
+            val score = YandexMusicSearchPolicy.kidsPlaylistScore(title, owner?.optString("login") == "yamusic")
+            if (score == 0) null else score to YmPlaylistInfo(uid.toString(), kind.toString(), title, 0)
+        }.sortedByDescending { it.first }
+        for ((_, playlist) in candidates.take(2)) {
+            val tracks = linkedMapOf<String, YmTrack>()
+            fetchPlaylistTracks(playlist.uid, playlist.kind) { item ->
+                if (item == null || item.optBoolean("explicit") ||
+                    item.optString("contentWarning").equals("explicit", ignoreCase = true)) return@fetchPlaylistTracks
+                val track = YmTrack.fromApiJson(item) ?: return@fetchPlaylistTracks
+                if (track.available) tracks.putIfAbsent(track.id, track)
+            }
+            if (tracks.isNotEmpty()) return playlist.title to tracks.values.toList()
+        }
+        throw Exception("Не удалось загрузить детскую подборку Яндекс Музыки")
+    }
+
     fun searchTracks(
         query: String,
         limit: Int = 30,

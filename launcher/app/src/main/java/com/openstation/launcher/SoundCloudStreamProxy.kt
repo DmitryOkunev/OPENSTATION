@@ -30,6 +30,8 @@ class SoundCloudStreamProxy {
         private const val TAG = "SoundCloudProxy"
         private const val TSPU_CHUNK_SIZE = 12288L // Stay comfortably under ~16KB ISP flow throttles
         private const val MAX_MEDIA_BYTES = 24 * 1024 * 1024
+        private const val MAX_CACHE_BYTES = 8 * 1024 * 1024
+        private val CONTENT_RANGE = Regex("""bytes ([0-9]+)-([0-9]+)/([0-9]+|\*)""", RegexOption.IGNORE_CASE)
         private const val USER_AGENT =
             "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 " +
                 "(KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
@@ -72,6 +74,16 @@ class SoundCloudStreamProxy {
             return null
         }
 
+        // RFC 8216 §4.3.2.2. An omitted offset continues the preceding
+        // sub-range of the same resource. Never wrap signed offsets.
+        private fun byteSpan(raw: String, impliedOffset: Long? = null): LongRange {
+            val parts = raw.split('@', limit = 2)
+            val length = parts[0].trim().toLong()
+            val offset = if (parts.size == 2) parts[1].trim().toLong() else requireNotNull(impliedOffset)
+            require(length in 1..MAX_MEDIA_BYTES.toLong() && offset >= 0L && offset <= Long.MAX_VALUE - length)
+            return offset until offset + length
+        }
+
         fun parseM3u8(playlistUrl: String, body: String): HlsPlaylist {
             var targetDuration = 10
             var mediaSequence = 0L
@@ -86,7 +98,7 @@ class SoundCloudStreamProxy {
 
             var pendingDuration = 0.0
             var pendingByteRange: String? = null
-            var lastByteRangeEnd = 0L
+            var lastByteRangeEnd: Long? = null
             var pendingVariantBandwidth = -1
             var pendingVariantCodec = ""
             var bestVariantUrl: String? = null
@@ -134,32 +146,23 @@ class SoundCloudStreamProxy {
                             }
                         }
                         line.startsWith("#EXT-X-MAP:") -> {
-                            val rawUri = extractQuotedAttr(line, "URI")
-                            if (!rawUri.isNullOrBlank()) {
-                                mapUri = resolveUrl(playlistUrl, rawUri)
-                            }
-                            mapByteRange = extractQuotedAttr(line, "BYTERANGE")
+                            val rawUri = requireNotNull(extractQuotedAttr(line, "URI"))
+                            val nextMap = resolveUrl(playlistUrl, rawUri)
+                            val nextRange = extractQuotedAttr(line, "BYTERANGE")
+                            if (nextRange != null) byteSpan(nextRange, 0)
+                            // One initialization section per SoundCloud rendition.
+                            // Never decode preceding fragments with a different map.
+                            require(segments.isEmpty() || (mapUri == nextMap && mapByteRange == nextRange))
+                            mapUri = nextMap
+                            mapByteRange = nextRange
                         }
                         line.startsWith("#EXT-X-BYTERANGE:") -> {
-                            val rawRange = line.substringAfter(':').trim()
-                            if (rawRange.isNotEmpty()) {
-                                val parts = rawRange.split('@')
-                                val len = parts.getOrNull(0)?.trim()?.toLongOrNull()
-                                val explicitOff = parts.getOrNull(1)?.trim()?.toLongOrNull()
-                                if (len != null && len > 0L) {
-                                    val off = explicitOff ?: lastByteRangeEnd
-                                    lastByteRangeEnd = off + len
-                                    pendingByteRange = "$len@$off"
-                                } else {
-                                    pendingByteRange = rawRange
-                                }
-                            } else {
-                                pendingByteRange = null
-                            }
+                            pendingByteRange = line.substringAfter(':').trim()
                         }
                         line.startsWith("#EXTINF:") -> {
                             val durStr = line.substringAfter(':').substringBefore(',').trim()
-                            pendingDuration = durStr.toDoubleOrNull()?.coerceAtLeast(0.1) ?: targetDuration.toDouble()
+                            pendingDuration = durStr.toDoubleOrNull()?.takeIf { it.isFinite() && it > 0 }
+                                ?: targetDuration.toDouble()
                         }
                         line.startsWith("#EXT-X-STREAM-INF:") -> {
                             isMaster = true
@@ -188,11 +191,15 @@ class SoundCloudStreamProxy {
                 }
 
                 val dur = if (pendingDuration > 0.0) pendingDuration else targetDuration.toDouble()
+                val span = pendingByteRange?.let { raw ->
+                    byteSpan(raw, lastByteRangeEnd?.takeIf { segments.lastOrNull()?.uri == resolved })
+                }
+                lastByteRangeEnd = span?.last?.plus(1L)
                 segments.add(
                     HlsSegment(
                         durationSec = dur,
                         uri = resolved,
-                        byteRange = pendingByteRange,
+                        byteRange = span?.let { "${it.last - it.first + 1}@${it.first}" },
                         keyMethod = curKeyMethod,
                         keyUri = curKeyUri,
                         keyIv = curKeyIv
@@ -449,7 +456,7 @@ class SoundCloudStreamProxy {
     data class PreparedStream(
         val token: String,
         val playableUrl: String,
-        val fallbackConcatUrl: String?,
+        val isHls: Boolean,
         val contentType: String
     )
 
@@ -529,17 +536,41 @@ class SoundCloudStreamProxy {
             PreparedStream(
                 token = token,
                 playableUrl = "http://127.0.0.1:$localPort/hls/$token.m3u8",
-                fallbackConcatUrl = "http://127.0.0.1:$localPort/concat/$token.mp4",
+                isHls = true,
                 contentType = "application/vnd.apple.mpegurl"
             )
         } else {
             PreparedStream(
                 token = token,
                 playableUrl = "http://127.0.0.1:$localPort/prog/$token.mp3",
-                fallbackConcatUrl = null,
+                isHls = false,
                 contentType = mimeType.ifBlank { "audio/mpeg" }
             )
         }
+    }
+
+    // Blocking API for the fMP4 decoder. Keep the init section and each media
+    // fragment separate: Android's HTTP extractor cannot seek an unbounded
+    // concatenation. Call only from the playback worker.
+    internal fun playlist(token: String): HlsPlaylist? {
+        val entry = entries[token]?.takeIf { it.protocol == "hls" } ?: return null
+        return ensurePlaylist(entry)?.takeIf { entries[token] === entry }
+    }
+
+    internal fun segment(token: String, index: Int): ByteArray? {
+        val entry = entries[token] ?: return null
+        val parsed = playlist(token) ?: return null
+        val key = when (index) {
+            -1 -> if (parsed.mapUri != null) "map" else return null
+            in parsed.segments.indices -> index.toString()
+            else -> return null
+        }
+        val data = fetchOrCachedSegment(entry, parsed, key) ?: return null
+        if (entries[token] !== entry) return null
+        if (index + 1 in parsed.segments.indices) {
+            prefetchSegmentAsync(entry, parsed, (index + 1).toString())
+        }
+        return data
     }
 
     fun invalidateStreams() {
@@ -561,6 +592,7 @@ class SoundCloudStreamProxy {
         }
         clientPool.shutdownNow()
         prefetchPool.shutdownNow()
+        chunkPool.shutdownNow()
     }
 
     private fun handleClient(sock: Socket) {
@@ -603,7 +635,6 @@ class SoundCloudStreamProxy {
                 "prog" -> serveProgressive(entry, rangeHeader, headOnly, out)
                 "hls" -> serveRewrittenPlaylist(entry, headOnly, out)
                 "seg" -> serveHlsSegment(entry, segments.getOrNull(2).orEmpty(), rangeHeader, headOnly, out)
-                "concat" -> serveConcatMp4(entry, headOnly, out)
                 else -> sendSimple(out, 404, "Not Found", "text/plain", ByteArray(0), true)
             }
         } catch (_: EOFException) {
@@ -630,6 +661,7 @@ class SoundCloudStreamProxy {
                 readTimeout = readTimeoutMs
                 instanceFollowRedirects = false
                 setRequestProperty("User-Agent", USER_AGENT)
+                setRequestProperty("Accept-Encoding", "identity")
                 if (forceClose) setRequestProperty("Connection", "close")
                 if (!rangeHeader.isNullOrBlank()) setRequestProperty("Range", rangeHeader)
             }
@@ -792,8 +824,13 @@ class SoundCloudStreamProxy {
                 }
                 val rawBytes = res.bytes ?: return null
                 val body = String(rawBytes, Charsets.UTF_8)
-                val parsed = parseM3u8(currentUrl, body)
-                if (parsed.hasUnsupportedKey) return null
+                if (!body.startsWith("#EXTM3U")) return null
+                val parsed = try {
+                    parseM3u8(res.finalUrl ?: currentUrl, body)
+                } catch (_: IllegalArgumentException) {
+                    return null
+                }
+                if (parsed.hasUnsupportedKey || (!parsed.isMaster && parsed.segments.isEmpty())) return null
                 if (parsed.isMaster && !parsed.variantUrl.isNullOrBlank()) {
                     currentUrl = parsed.variantUrl
                 } else {
@@ -903,49 +940,6 @@ class SoundCloudStreamProxy {
         sendSimple(out, 200, "OK", ct, data, headOnly)
     }
 
-    private fun serveConcatMp4(entry: StreamEntry, headOnly: Boolean, out: BufferedOutputStream) {
-        val parsed = ensurePlaylist(entry)
-        if (parsed == null || parsed.segments.isEmpty()) {
-            sendSimple(out, 404, "Not Found", "text/plain", ByteArray(0), true)
-            return
-        }
-        val hasMap = !parsed.mapUri.isNullOrBlank()
-        val mapBytes = if (hasMap) {
-            fetchOrCachedSegment(entry, parsed, "map") ?: run {
-                sendSimple(out, 502, "Bad Gateway", "text/plain", ByteArray(0), true)
-                return
-            }
-        } else null
-        val ct = if (hasMap || entry.mimeType.contains("mp4", ignoreCase = true)) "audio/mp4" else "audio/mpeg"
-        val hdr = "HTTP/1.1 200 OK\r\n" +
-            "Content-Type: $ct\r\n" +
-            "Accept-Ranges: none\r\n" +
-            "Connection: close\r\n\r\n"
-        out.write(hdr.toByteArray(Charsets.US_ASCII))
-        out.flush()
-        if (headOnly) return
-
-        if (mapBytes != null) {
-            out.write(mapBytes)
-            out.flush()
-        }
-        for (i in parsed.segments.indices) {
-            if (!running.get() || !entries.containsKey(entry.token)) break
-            val curPl = entry.playlist ?: parsed
-            val segBytes = fetchOrCachedSegment(entry, curPl, i.toString())
-                ?: fetchOrCachedSegment(entry, entry.playlist ?: curPl, i.toString())
-                ?: break
-            out.write(segBytes)
-            out.flush()
-            if (i + 1 < curPl.segments.size) {
-                prefetchSegmentAsync(entry, curPl, (i + 1).toString())
-            }
-            if (i + 2 < curPl.segments.size) {
-                prefetchSegmentAsync(entry, curPl, (i + 2).toString())
-            }
-        }
-    }
-
     private fun detectSegmentContentType(segKey: String, data: ByteArray, hintMime: String): String {
         if (segKey == "map" || hintMime.contains("mp4", ignoreCase = true) || hintMime.contains("mp4a", ignoreCase = true)) {
             return "audio/mp4"
@@ -1032,14 +1026,25 @@ class SoundCloudStreamProxy {
                 targetUrl = segObj.uri
                 byteRange = segObj.byteRange
             }
-            val rangeHdr = byteRange?.let { parseExtByteRangeToHttpRange(it) }
+            val span = byteRange?.let { byteSpan(it, 0) }
+            val rangeHdr = span?.let { "bytes=${it.first}-${it.last}" }
             val res = downloadUrlBytesWithStatus(targetUrl, rangeHdr, entry.token)
             if ((res.status == 401 || res.status == 403) && !didRefresh && refreshEntryUrl(entry)) {
                 didRefresh = true
                 curPl = ensurePlaylist(entry) ?: return null
                 continue
             }
-            var bytes = res.bytes ?: return null
+            var bytes = res.bytes?.takeIf { it.isNotEmpty() } ?: return null
+            if (span != null) {
+                val expected = span.last - span.first + 1L
+                if (res.status == 200) {
+                    // A CDN may ignore Range and send the whole object. Do not
+                    // pass that object to the decoder as a map or fragment.
+                    if (span.last >= bytes.size) return null
+                    bytes = bytes.copyOfRange(span.first.toInt(), span.last.toInt() + 1)
+                }
+                if (bytes.size.toLong() != expected) return null
+            }
             if (segObj != null && segObj.keyMethod == "AES-128" && !segObj.keyUri.isNullOrBlank()) {
                 val seqNum = curPl.mediaSequence + (segKey.toIntOrNull() ?: 0).toLong()
                 bytes = decryptAes128(entry, segObj.keyUri, segObj.keyIv, seqNum, bytes) ?: return null
@@ -1048,21 +1053,20 @@ class SoundCloudStreamProxy {
                 entry.mapBytes = bytes
             } else {
                 synchronized(segCacheLock) {
-                    if (entries.containsKey(entry.token)) segCache[cacheKey] = bytes
+                    if (entries.containsKey(entry.token) && bytes.size <= MAX_CACHE_BYTES) {
+                        segCache[cacheKey] = bytes
+                        var size = segCache.values.sumOf { it.size }
+                        val iter = segCache.values.iterator()
+                        while (size > MAX_CACHE_BYTES && iter.hasNext()) {
+                            size -= iter.next().size
+                            iter.remove()
+                        }
+                    }
                 }
             }
             return bytes
         }
         return null
-    }
-
-    private fun parseExtByteRangeToHttpRange(extRange: String): String? {
-        val parts = extRange.split('@')
-        val len = parts.getOrNull(0)?.trim()?.toLongOrNull() ?: return null
-        val offset = parts.getOrNull(1)?.trim()?.toLongOrNull() ?: 0L
-        if (len <= 0L) return null
-        val end = offset + len - 1L
-        return "bytes=$offset-$end"
     }
 
     private fun decryptAes128(
@@ -1109,7 +1113,8 @@ class SoundCloudStreamProxy {
         val status: Int,
         val bytes: ByteArray?,
         val contentRange: String? = null,
-        val stalled: Boolean = false
+        val stalled: Boolean = false,
+        val finalUrl: String? = null
     )
 
     private fun urlHostLower(urlStr: String): String? = try {
@@ -1135,6 +1140,17 @@ class SoundCloudStreamProxy {
         val slash = contentRange.lastIndexOf('/')
         if (slash < 0) return null
         return contentRange.substring(slash + 1).trim().toLongOrNull()
+    }
+
+    private fun validPartial(request: String?, contentRange: String?, length: Int): Boolean {
+        val span = parseByteRangeSpan(request) ?: return false
+        val match = contentRange?.let { CONTENT_RANGE.matchEntire(it.trim()) } ?: return false
+        val start = match.groupValues[1].toLongOrNull() ?: return false
+        val end = match.groupValues[2].toLongOrNull() ?: return false
+        val total = match.groupValues[3]
+        if (total != "*" && (total.toLongOrNull() ?: return false) <= end) return false
+        return start == span.first && end >= start && end <= (span.second ?: Long.MAX_VALUE) &&
+            length > 0 && end - start == length - 1L
     }
 
     private fun downloadUrlBytes(urlStr: String, rangeHeader: String?, token: String? = null): ByteArray? {
@@ -1190,7 +1206,7 @@ class SoundCloudStreamProxy {
                     if (n < 0) break
                     receivedAny = true
                     if (baos.size() + n > MAX_MEDIA_BYTES) {
-                        Log.w(TAG, "downloadUrlBytes exceeded 24MB cap for $urlStr")
+                        Log.w(TAG, "Download exceeded 24MB limit")
                         return DownloadResult(502, null)
                     }
                     baos.write(buf, 0, n)
@@ -1200,18 +1216,19 @@ class SoundCloudStreamProxy {
                 }
                 val arr = baos.toByteArray()
                 if (expectedLen > 0 && arr.size.toLong() < expectedLen) {
-                    Log.w(TAG, "Truncated body (${arr.size}/$expectedLen) for $urlStr")
+                    Log.w(TAG, "Truncated body (${arr.size}/$expectedLen)")
                     didStall = true
                     return DownloadResult(code, null, cr, stalled = true)
                 }
-                DownloadResult(code, arr, cr, false)
+                if (code == 206 && !validPartial(rangeHeader, cr, arr.size)) return DownloadResult(502, null)
+                DownloadResult(code, arr, cr, finalUrl = conn.url.toExternalForm())
             }
         } catch (t: SocketTimeoutException) {
-            Log.w(TAG, "downloadUrlBytes timeout (receivedAny=$receivedAny) for $urlStr: ${t.message}")
+            Log.w(TAG, "Stream timeout (receivedAny=$receivedAny)")
             didStall = true
             DownloadResult(if (statusSeen > 0) statusSeen else 502, null, stalled = true)
         } catch (t: Throwable) {
-            Log.w(TAG, "downloadUrlBytes error for $urlStr: ${t.message}")
+            Log.w(TAG, "Stream download failed: ${t.javaClass.simpleName}")
             didStall = receivedAny
             DownloadResult(502, null, stalled = receivedAny)
         } finally {
@@ -1230,15 +1247,18 @@ class SoundCloudStreamProxy {
         val span = parseByteRangeSpan(rangeHeader)
         val reqStart = span?.first ?: 0L
         val reqEnd = span?.second
-        val firstEnd = reqEnd?.let { minOf(it, reqStart + TSPU_CHUNK_SIZE - 1L) } ?: (reqStart + TSPU_CHUNK_SIZE - 1L)
+        fun endOfChunk(start: Long, end: Long) = start + minOf(TSPU_CHUNK_SIZE - 1, end - start)
+        val firstEnd = endOfChunk(reqStart, reqEnd ?: Long.MAX_VALUE)
         var probe = downloadSingleAttempt(urlStr, "bytes=$reqStart-$firstEnd", token, readTimeoutMs = 5500, forceClose = true)
         if (probe.bytes == null && probe.status == 502) {
             probe = downloadSingleAttempt(urlStr, "bytes=$reqStart-$firstEnd", token, readTimeoutMs = 6500, forceClose = true)
         }
         val firstBytes = probe.bytes ?: return DownloadResult(probe.status, null)
         if (probe.status == 200) {
-            return DownloadResult(200, firstBytes)
+            return probe
         }
+        // Keep ranged responses distinct from HTTP 200 on an ignored Range.
+        fun assembled(data: ByteArray) = DownloadResult(if (span != null) 206 else 200, data, finalUrl = probe.finalUrl)
         val totalSize = parseContentRangeTotal(probe.contentRange)
         val targetEnd = when {
             reqEnd != null && totalSize != null -> minOf(reqEnd, totalSize - 1L)
@@ -1248,10 +1268,10 @@ class SoundCloudStreamProxy {
         }
         val firstCoveredEnd = reqStart + firstBytes.size.toLong() - 1L
         if (targetEnd != null && firstCoveredEnd >= targetEnd) {
-            return DownloadResult(200, firstBytes)
+            return assembled(firstBytes)
         }
         if (firstBytes.size.toLong() < (firstEnd - reqStart + 1L)) {
-            return DownloadResult(200, firstBytes)
+            return if (targetEnd == null) assembled(firstBytes) else DownloadResult(502, null)
         }
         if (targetEnd == null) {
             // Rare server omitting total length in Content-Range: step sequentially until short/416.
@@ -1264,12 +1284,15 @@ class SoundCloudStreamProxy {
                 )
                 if (part.status == 416) break
                 val pb = part.bytes ?: return DownloadResult(502, null)
+                if (part.status != 206 || pb.size > MAX_MEDIA_BYTES - baos.size()) return DownloadResult(502, null)
                 if (pb.isEmpty()) break
                 baos.write(pb)
                 nextPos += pb.size
                 if (pb.size.toLong() < TSPU_CHUNK_SIZE) break
             }
-            return DownloadResult(200, baos.toByteArray())
+            if (baos.size() >= MAX_MEDIA_BYTES || !running.get() ||
+                (token != null && !entries.containsKey(token))) return DownloadResult(502, null)
+            return assembled(baos.toByteArray())
         }
 
         val spanTotal = targetEnd - reqStart + 1L
@@ -1281,11 +1304,11 @@ class SoundCloudStreamProxy {
         val chunks = ArrayList<Pair<Long, Long>>()
         var cur = firstCoveredEnd + 1L
         while (cur <= targetEnd) {
-            val end = minOf(targetEnd, cur + TSPU_CHUNK_SIZE - 1L)
+            val end = endOfChunk(cur, targetEnd)
             chunks.add(cur to end)
             cur = end + 1L
         }
-        if (chunks.isEmpty()) return DownloadResult(200, firstBytes)
+        if (chunks.isEmpty()) return assembled(firstBytes)
 
         val futures = ArrayList<Future<ByteArray?>>(chunks.size)
         for ((s, e) in chunks) {
@@ -1295,7 +1318,7 @@ class SoundCloudStreamProxy {
                 if (res.bytes == null && running.get() && (token == null || entries.containsKey(token))) {
                     res = downloadSingleAttempt(urlStr, "bytes=$s-$e", token, readTimeoutMs = 6500, forceClose = true)
                 }
-                res.bytes
+                res.bytes?.takeIf { res.status == 206 && it.size.toLong() == e - s + 1L }
             }))
         }
 
@@ -1315,7 +1338,7 @@ class SoundCloudStreamProxy {
             System.arraycopy(part, 0, out, offset, part.size)
             offset += part.size
         }
-        return if (offset == out.size) DownloadResult(200, out) else DownloadResult(502, null)
+        return if (offset == out.size) assembled(out) else DownloadResult(502, null)
     }
 
     private fun sendSimple(

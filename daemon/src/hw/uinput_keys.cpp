@@ -110,10 +110,10 @@ bool UinputKeys::send_key(int linux_keycode) {
     std::lock_guard<std::mutex> lk(mu_);
     if (fd_ < 0) return false;
     bool ok = emit(EV_KEY, static_cast<unsigned short>(linux_keycode), 1);
-    emit(EV_SYN, SYN_REPORT, 0);
+    ok &= emit(EV_SYN, SYN_REPORT, 0);
     usleep(12000);
     ok &= emit(EV_KEY, static_cast<unsigned short>(linux_keycode), 0);
-    emit(EV_SYN, SYN_REPORT, 0);
+    ok &= emit(EV_SYN, SYN_REPORT, 0);
     return ok;
 }
 

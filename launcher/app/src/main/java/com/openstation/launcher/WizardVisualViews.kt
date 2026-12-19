@@ -324,7 +324,7 @@ class WizardStepRailView(
 
     init {
         orientation = HORIZONTAL
-        gravity = Gravity.CENTER_VERTICAL
+        gravity = Gravity.CENTER
         setWillNotDraw(false)
         val padH = dp(6f).toInt()
         val padV = dp(4f).toInt()
@@ -336,7 +336,8 @@ class WizardStepRailView(
                 textSize = 11f
                 typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
                 gravity = Gravity.CENTER
-                setPadding(dp(11f).toInt(), dp(5f).toInt(), dp(11f).toInt(), dp(5f).toInt())
+                val padding = dp(if (resources.configuration.fontScale > 1.1f) 6f else 11f).toInt()
+                setPadding(padding, dp(5f).toInt(), padding, dp(5f).toInt())
                 isFocusable = true
                 isClickable = true
                 setOnFocusChangeListener { v, hasFocus ->

@@ -514,7 +514,7 @@ class OpenStationImeService : InputMethodService() {
 
     private fun makeKeyBg(): StateListDrawable {
         val focused = GradientDrawable().apply {
-            setColor(Color.parseColor("#00A8CC"))
+            setColor(Color.parseColor("#006F8B"))
             setStroke(dp(2), Color.parseColor("#E0F2FE"))
             cornerRadius = dp(8).toFloat()
         }
