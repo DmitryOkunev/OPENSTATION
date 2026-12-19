@@ -141,6 +141,11 @@ internal class SoundCloudFmp4Player(
             extractor.selectTrack(track)
             val format = extractor.getTrackFormat(track)
             val decoder = codec ?: MediaCodec.createDecoderByType(MediaFormat.MIMETYPE_AUDIO_AAC).also {
+                // Android 9's MPEG4Extractor misreads gapless edit lists in SoundCloud's
+                // iso5 init.mp4 and reports encoder-padding equal to the whole segment,
+                // causing OMX.google.aac.decoder to trim every output buffer to 0 bytes.
+                format.setInteger(MediaFormat.KEY_ENCODER_DELAY, 0)
+                format.setInteger(MediaFormat.KEY_ENCODER_PADDING, 0)
                 codec = it
                 it.configure(format, null, null, 0)
                 it.start()
@@ -149,17 +154,33 @@ internal class SoundCloudFmp4Player(
             // others honour tfdt. Keep the stream monotonic in both cases.
             val first = extractor.sampleTime
             check(first >= 0) { "No samples at $baseUs" }
-            do {
-                if (stopped) return
+            var queuedAny = false
+            while (!stopped) {
+                // Android 9 may return true from advance() once past the last sample,
+                // after which sampleTime/sampleSize/readSampleData report -1.
+                val sampleTime = extractor.sampleTime
+                val sampleSize = extractor.sampleSize
+                if (sampleTime < 0L || sampleSize < 0L) break
+                if (sampleSize == 0L) {
+                    if (!extractor.advance()) break
+                    continue
+                }
                 val index = inputIndex(decoder)
                 val input = checkNotNull(decoder.getInputBuffer(index))
                 input.clear()
                 val size = extractor.readSampleData(input, 0)
-                check(size in 1..input.capacity()) { "Invalid AAC sample" }
-                val time = baseUs + (extractor.sampleTime - first).coerceAtLeast(0)
+                if (size <= 0) {
+                    decoder.queueInputBuffer(index, 0, 0, baseUs, 0)
+                    break
+                }
+                check(size <= input.capacity()) { "Invalid AAC sample ($size > ${input.capacity()})" }
+                val time = baseUs + (sampleTime - first).coerceAtLeast(0)
                 decoder.queueInputBuffer(index, 0, size, time, 0)
+                queuedAny = true
                 drain(decoder, 0)
-            } while (extractor.advance())
+                if (!extractor.advance()) break
+            }
+            check(queuedAny) { "No AAC samples queued at $baseUs" }
         } finally {
             extractor.release()
             source.close()

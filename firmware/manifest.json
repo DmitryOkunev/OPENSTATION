@@ -4,7 +4,7 @@
   "version": "2.0.10",
   "autonomous": true,
   "changelog": "OpenStation Max 2.0.10 — кнопка Aqara T1, исправление SoundCloud HLS, обновлённая веб-панель и исправления звука. События нажатий Aqara T1 доступны в MQTT и Home Assistant. SoundCloud fMP4/EXT-X-MAP теперь декодируется без ошибок -1007 и падения кэша. В панели появились поиск и избранное, в разделе «Система» можно скачать лог размером 1 МБ. Улучшены работа пульта, вывод звука по HDMI и отклик ассистента.",
-  "buildTimeUtc": "2026-12-19T00:00:43Z",
+  "buildTimeUtc": "2026-12-19T00:11:49Z",
   "files": {
     "daemon": {
       "fileName": "openstationd",
@@ -20,8 +20,8 @@
     },
     "launcher": {
       "fileName": "OpenStationLauncher.apk",
-      "size": 31738492,
-      "sha256": "fabf3f1d502b45588f5380a2f13490f0529532c7104b48703529b9ea6e62a485",
+      "size": 31738596,
+      "sha256": "90de08c2a42b55d7ffd7fec4bd220eb77562ac828077586606eb4ba0eb3e78d9",
       "url": "https://github.com/Olegu621/OPENSTATION/releases/download/v2.0.10/OpenStationLauncher.apk"
     },
     "ime": {
