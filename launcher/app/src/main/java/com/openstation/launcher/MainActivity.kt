@@ -2060,7 +2060,7 @@ class MainActivity : Activity() {
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f - STATION_APPS_WEIGHT)
         }
         pluginsCol.addView(makeSectionTitle("Плагины", R.drawable.ic_sp_bolt).apply {
-            setPadding(dp(2), dp(18), 0, dp(6))
+            setPadding(dp(2), dp(12), 0, dp(4))
         })
         pluginsList = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -2515,8 +2515,8 @@ class MainActivity : Activity() {
         }
         for ((idx, p) in items.withIndex()) {
             val row = makePluginRow(p)
-            row.layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(62)).apply {
-                bottomMargin = dp(8)
+            row.layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(50)).apply {
+                bottomMargin = dp(6)
             }
             if (idx == 0) {
                 row.nextFocusUpId = when {
@@ -2536,7 +2536,7 @@ class MainActivity : Activity() {
             setTextColor(UiTokens.TEXT_MUTED)
             textSize = 10.5f
             setLineSpacing(dp(2).toFloat(), 1f)
-            setPadding(dp(4), dp(4), 0, 0)
+            setPadding(dp(4), dp(2), 0, dp(12))
         })
     }
 

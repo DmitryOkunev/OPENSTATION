@@ -279,11 +279,16 @@ input { accent-color: var(--accent); }
   color: #cbd5e1;
   margin-bottom: 6px;
 }
+#mediaReceivers .glass-content {
+  width: 100%;
+  flex: 1 1 auto;
+}
 #mediaReceivers .form-row {
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 12px;
+  width: 100%;
 }
 #mediaReceivers .form-row:last-child { margin-bottom: 0; }
 #mediaReceivers .btn { flex: none; }
@@ -291,6 +296,10 @@ input { accent-color: var(--accent); }
 #haLocalCard[hidden], #haLocalCard [hidden] { display: none; }
 .ha-warn { margin: 8px 0; padding: 10px 12px; border-radius: 10px; background: rgba(245, 158, 11, 0.14); border: 1px solid rgba(245, 158, 11, 0.45); color: #fcd34d; font-size: 13px; line-height: 1.4; }
 .music-provider-switch { width: fit-content; max-width: 100%; margin-bottom: 14px; flex-wrap: wrap; }
+@media (max-width: 520px) {
+  .music-provider-switch { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); width: 100%; }
+  .music-provider-switch .seg { width: 100%; text-align: center; }
+}
 #musicPlugin { padding: 18px; margin-bottom: 18px; }
 #musicPlugin .input-send-row { margin-top: 14px; }
 #musicYandexLogin[hidden], #musicSpotify[hidden], #musicSoundCloud[hidden], #musicRadio[hidden], #musicYandexGrid #musicMain[hidden] { display: none; }
@@ -396,6 +405,16 @@ input[type="text"], input[type="number"], input[type="password"], select, textar
   transition: border-color .15s;
 }
 input:focus, select:focus, textarea:focus { border-color: var(--accent); }
+select {
+  -webkit-appearance: none;
+  appearance: none;
+  padding-right: 28px;
+  background-color: #19191e;
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='8' viewBox='0 0 12 8'%3E%3Cpath d='M1.5 1.75L6 6.25l4.5-4.5' fill='none' stroke='%23cbd5e1' stroke-width='1.7' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E");
+  background-repeat: no-repeat;
+  background-position: right 10px center;
+  background-size: 12px 8px;
+}
 textarea { resize: vertical; line-height: 1.45; }
 .seg-group {
   display: inline-flex;
@@ -477,7 +496,9 @@ textarea { resize: vertical; line-height: 1.45; }
 
 .btn-row { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 10px; }
 .center-row { justify-content: center; }
-.row-between { display: flex; justify-content: space-between; align-items: center; margin-bottom: 12px; }
+.row-between { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 8px 12px; margin-bottom: 12px; }
+.card > .row-between > h2 { margin-bottom: 0; }
+#tab-alice .row-between > h2 { flex: 0 0 auto; white-space: nowrap; }
 
 .status-banner {
   background: rgba(255, 255, 255, 0.05);
@@ -822,10 +843,12 @@ textarea { resize: vertical; line-height: 1.45; }
   box-shadow: 0 6px 18px rgba(232, 198, 134, 0.30);
 }
 .wizard-body {
-  padding: 18px 22px;
+  padding: 18px 22px 28px;
   overflow-y: auto;
   min-height: 0;
   flex: 1 1 auto;
+  -webkit-mask-image: linear-gradient(to bottom, #000 calc(100% - 22px), transparent 100%);
+  mask-image: linear-gradient(to bottom, #000 calc(100% - 22px), transparent 100%);
 }
 .wiz-ota-banner {
   margin-bottom: 12px;
@@ -911,6 +934,9 @@ textarea { resize: vertical; line-height: 1.45; }
   grid-template-columns: 1fr 1fr;
   gap: 9px;
 }
+.wiz-checklist > :last-child:nth-child(odd) {
+  grid-column: 1 / -1;
+}
 .wiz-check-item {
   background: rgba(255, 255, 255, 0.05);
   border: 1px solid var(--border);
@@ -964,7 +990,7 @@ textarea { resize: vertical; line-height: 1.45; }
   #wizardModal .wizard-header-actions { gap: 4px; }
   #wizardModal .wizard-steps { padding: 6px 10px; flex-wrap: nowrap; overflow-x: auto; }
   .wiz-step-pill { flex: none; padding: 7px 10px; }
-  #wizardModal .wizard-body { padding: 12px; min-height: 76px; }
+  #wizardModal .wizard-body { padding: 12px 12px 26px; min-height: 76px; }
   #wizardModal .wizard-footer { gap: 6px; padding: 8px 10px; }
   #wizardModal .wizard-footer .btn-row { gap: 5px; }
   #wizardModal .wizard-footer .btn { padding: 9px 10px; font-size: .83rem; }
@@ -1640,8 +1666,20 @@ body.offline .content { opacity: 0.45; pointer-events: none; }
 .timer-item .t-sub { font-size: 0.80rem; color: var(--muted); }
 .timer-item.off .t-time { color: var(--faint); }
 .create-box { display: flex; flex-direction: column; gap: 10px; padding-top: 14px; margin-top: 14px; border-top: 1px solid var(--border); }
-.days { display: grid; grid-template-columns: repeat(7, minmax(0, 1fr)); gap: 4px; margin: 8px 0; }
-.days .seg { padding: 8px 0; border-radius: 10px; font-size: 0.80rem; }
+.days { display: grid; grid-template-columns: repeat(7, minmax(0, 1fr)); gap: 6px; margin: 10px 0 12px; }
+.days .seg {
+  padding: 8px 0;
+  border-radius: 10px;
+  font-size: 0.80rem;
+  background: rgba(255, 255, 255, 0.06);
+  border: 1px solid var(--border);
+  color: #cbd5e1;
+}
+.days .seg.active {
+  background: rgba(var(--accent-rgb), 0.24);
+  border-color: rgba(var(--accent-rgb), 0.6);
+  color: #fff;
+}
 
 /* Home Assistant Smart Home */
 .chips { display: flex; flex-wrap: wrap; gap: 8px; }
@@ -1936,7 +1974,7 @@ body.offline .content { opacity: 0.45; pointer-events: none; }
   font-size: 0.8rem; color: #cbd5e1;
 }
 .persona-grid {
-  display: grid; grid-template-columns: repeat(auto-fill, minmax(158px, 1fr));
+  display: grid; grid-template-columns: repeat(auto-fill, minmax(215px, 1fr));
   gap: 10px; margin: 12px 0;
 }
 /* Studio panels are full-width: the persona gallery and alert settings need room. */
@@ -1976,9 +2014,9 @@ body.offline .content { opacity: 0.45; pointer-events: none; }
   background: rgba(3, 7, 18, 0.72); backdrop-filter: blur(3px);
 }
 .pl-persona-sheet {
-  width: 100%; max-width: 660px; max-height: 90vh; overflow: auto;
-  background: #0d1526; border: 1px solid rgba(255, 255, 255, 0.12);
-  border-radius: 16px; padding: 16px; box-shadow: 0 24px 60px rgba(0, 0, 0, 0.5);
+  width: 100%; max-width: 660px; max-height: 88vh; max-height: 88dvh; overflow: auto;
+  background: var(--card); border: 1px solid var(--border);
+  border-radius: 16px; padding: 16px 18px 24px; box-shadow: 0 24px 60px rgba(0, 0, 0, 0.5);
 }
 .pl-persona-sheet-head { display: flex; align-items: center; justify-content: space-between; margin-bottom: 10px; }
 .pl-persona-form .form-row { margin-bottom: 8px; }

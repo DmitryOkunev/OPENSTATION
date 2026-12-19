@@ -1110,9 +1110,14 @@ class SetupWizardActivity : Activity() {
         root.addView(heroCol)
         val choices = ScrollView(this).apply {
             isFillViewport = true
+            isVerticalScrollBarEnabled = true
+            scrollBarStyle = View.SCROLLBARS_INSIDE_OVERLAY
+            isVerticalFadingEdgeEnabled = true
+            setFadingEdgeLength(dp(34))
+            overScrollMode = View.OVER_SCROLL_NEVER
             // Clip the scrolled content inside the stage while allowing focus zoom within the column.
-            setPadding(dp(1), dp(1), dp(1), dp(1))
-            rightCol.setPadding(dp(6), dp(4), dp(6), dp(4))
+            setPadding(dp(1), dp(1), dp(4), dp(1))
+            rightCol.setPadding(dp(6), dp(4), dp(8), dp(24))
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f)
             addView(rightCol, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
         }
@@ -1219,28 +1224,36 @@ class SetupWizardActivity : Activity() {
         rightCard.addView(scrollableRow(rRow))
 
         rightCard.addView(makeSubLabel("Профиль эквалайзера"))
-        val eqRow = makeChoiceRow()
-        StationCapabilities.eqPresets.forEach { id ->
-            val lbl = StationCapabilities.eqLabel(id)
-            val p =
-                makeChoicePill(lbl) {
-                    curEq = id
-                    try {
-                        startForegroundService(
-                            Intent(this, StationAudioService::class.java).apply {
-                                action = StationAudioService.ACTION_SET_EQ
-                                putExtra(StationAudioService.EXTRA_PRESET, id)
-                            },
-                        )
-                    } catch (_: Throwable) {
-                    }
-                    pushConfigPatch(JSONObject().put("audio", JSONObject().put("eqPreset", id)), "Эквалайзер: $lbl")
-                    syncChoicesHighlight()
-                }
-            eqPills[id] = p
-            eqRow.addView(p)
+        val eqWrap = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            clipChildren = false
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
         }
-        rightCard.addView(scrollableRow(eqRow))
+        StationCapabilities.eqPresets.chunked(4).forEach { chunk ->
+            val eqRow = makeChoiceRow()
+            chunk.forEach { id ->
+                val lbl = StationCapabilities.eqLabel(id)
+                val p =
+                    makeChoicePill(lbl) {
+                        curEq = id
+                        try {
+                            startForegroundService(
+                                Intent(this, StationAudioService::class.java).apply {
+                                    action = StationAudioService.ACTION_SET_EQ
+                                    putExtra(StationAudioService.EXTRA_PRESET, id)
+                                },
+                            )
+                        } catch (_: Throwable) {
+                        }
+                        pushConfigPatch(JSONObject().put("audio", JSONObject().put("eqPreset", id)), "Эквалайзер: $lbl")
+                        syncChoicesHighlight()
+                    }
+                eqPills[id] = p
+                eqRow.addView(p)
+            }
+            eqWrap.addView(eqRow)
+        }
+        rightCard.addView(eqWrap)
 
         root.addView(leftCard)
         root.addView(rightCard)
@@ -1285,11 +1298,6 @@ class SetupWizardActivity : Activity() {
                         bottomMargin = dp(10)
                     }
             }
-        capRow.addView(
-            makeSpriteView(R.drawable.sprite_sys_eq, 22, floatDp = 2f).apply {
-                (layoutParams as LinearLayout.LayoutParams).marginEnd = dp(6)
-            },
-        )
         tvLedCaption =
             TextView(this).apply {
                 text = "24 RGB LED · Светомузыка"
@@ -1299,11 +1307,6 @@ class SetupWizardActivity : Activity() {
                 gravity = Gravity.CENTER
             }
         capRow.addView(tvLedCaption)
-        capRow.addView(
-            makeSpriteView(R.drawable.sprite_sys_display, 22, floatDp = 2f).apply {
-                (layoutParams as LinearLayout.LayoutParams).marginStart = dp(6)
-            },
-        )
         val swatchRow =
             LinearLayout(this).apply {
                 orientation = LinearLayout.HORIZONTAL
@@ -1463,7 +1466,7 @@ class SetupWizardActivity : Activity() {
         )
         val orbWrap7 =
             FrameLayout(this).apply {
-                layoutParams = LinearLayout.LayoutParams(dp(88), dp(88)).apply { marginEnd = dp(16) }
+                layoutParams = LinearLayout.LayoutParams(dp(88), dp(88))
             }
         wizardOrbFinish =
             AliceOrbView(this).apply {
@@ -1471,7 +1474,6 @@ class SetupWizardActivity : Activity() {
             }
         orbWrap7.addView(wizardOrbFinish)
         heroTrio.addView(orbWrap7)
-        heroTrio.addView(makeSpriteView(R.drawable.sprite_ota_cloud, 76, floatDp = 3f))
         root.addView(heroTrio)
 
         root.addView(
@@ -2371,7 +2373,7 @@ class SetupWizardActivity : Activity() {
             tvFinBadgeMedia,
             ok = curMusicLoggedIn || curRingMode != "off",
             title = "Музыка и Свет",
-            sub = (if (curMusicLoggedIn) "@$curMusicUser" else curRoute) + " · $curRingMode",
+            sub = (if (curMusicLoggedIn) "@$curMusicUser" else curRoute) + " · ${StationCapabilities.ringModeLabel(curRingMode)}",
             iconRes = R.drawable.ic_sp_note,
         )
 

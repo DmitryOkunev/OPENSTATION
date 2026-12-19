@@ -234,7 +234,7 @@ class MarketActivity : Activity() {
 
         modalScrim = FrameLayout(this).apply {
             visibility = View.GONE
-            setBackgroundColor(Color.parseColor("#BA04070F"))
+            setBackgroundColor(Color.parseColor("#DE04070F"))
             isClickable = true
             isFocusable = false
             layoutParams = FrameLayout.LayoutParams(
@@ -1192,7 +1192,7 @@ class MarketActivity : Activity() {
             inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI
             imeOptions = EditorInfo.IME_ACTION_DONE
             isSingleLine = true
-            setPadding(dp(14), dp(10), dp(14), dp(10))
+            setPadding(dp(14), dp(10), dp(18), dp(10))
             background = GradientDrawable().apply {
                 setColor(Color.parseColor("#D9080F1E"))
                 setStroke(dp(1), Color.parseColor("#4438BDF8"))
@@ -1356,7 +1356,13 @@ class MarketActivity : Activity() {
         modalScrim.descendantFocusability = ViewGroup.FOCUS_AFTER_DESCENDANTS
         modalScrim.removeAllViews()
         val card = FrameLayout(this).apply {
-            setBackgroundResource(R.drawable.bg_card_bork_hero)
+            background = GradientDrawable(
+                GradientDrawable.Orientation.TOP_BOTTOM,
+                intArrayOf(Color.parseColor("#F50C1424"), Color.parseColor("#F2070C17"))
+            ).apply {
+                cornerRadius = dp(20).toFloat()
+                setStroke(dp(1), Color.parseColor("#40FFFFFF"))
+            }
             setPadding(dp(24), dp(22), dp(24), dp(22))
             isClickable = true
             isFocusable = false

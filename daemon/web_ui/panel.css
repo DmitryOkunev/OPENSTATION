@@ -227,6 +227,8 @@
 #marketFilter .seg {min-height:40px}
 .panel-box,.market-card {background:var(--surface-2);padding:16px;border-radius:16px;border:1px solid var(--border);margin:12px 0}
 #faceStudio {scroll-margin:130px}
+#faceStudio .btn {display:inline-flex;margin:10px 0 12px}
+#faceStudio label[for="scrFace"] {display:block;margin-top:2px}
 #faceStudio select,#tvTheme {width:100%;margin:8px 0}
 .face-checks,#tvWidgets {display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:4px 12px}
 .face-checks label,#tvWidgets label,.order-line label {display:flex;align-items:center;gap:8px;cursor:pointer;min-height:48px;line-height:1.25;font-size:.9rem}
@@ -241,15 +243,15 @@
 #tvLayout #layoutMsg {margin:0 0 10px;font-size:.86rem;color:var(--muted)}
 #tvForm {min-height:0;display:flex;flex-direction:column}
 #tvForm>.sheet-save {flex:none}
-.tv-scroll {overflow:auto;min-height:0;overscroll-behavior:contain}
+.tv-scroll {overflow:auto;min-height:0;overscroll-behavior:contain;padding-bottom:28px;-webkit-mask-image:linear-gradient(to bottom,#000 calc(100% - 22px),transparent 100%);mask-image:linear-gradient(to bottom,#000 calc(100% - 22px),transparent 100%)}
 @media(max-height:460px){
   #tvLayout[open],#tvForm {display:block}
-  .tv-scroll {overflow:visible}
+  .tv-scroll {overflow:visible;padding-bottom:0;-webkit-mask-image:none;mask-image:none}
 }
 .order-line {display:flex;align-items:center;gap:8px;padding:5px 0;border-bottom:1px solid var(--line);overflow-wrap:anywhere}
 .order-line label {flex:1}
 .order-line .btn {font-size:19px;min-width:44px}
-.order-line .btn:disabled {opacity:.32}
+.order-line .btn:disabled {opacity:.45}
 #resetWidgets {margin-top:20px}
 #tvMock {aspect-ratio:16/7;display:flex;justify-content:space-between;align-items:center;margin:10px 0;border-radius:14px;padding:4%;gap:2px}
 #tvMock strong {font-size:clamp(1.3rem,5vw,2.3rem)}

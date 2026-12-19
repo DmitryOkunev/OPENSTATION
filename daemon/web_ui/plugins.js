@@ -770,7 +770,7 @@
               <optgroup label="Женские">${female.map(opt).join("")}</optgroup>
               <optgroup label="Мужские">${male.map(opt).join("")}</optgroup>
             </select>
-            <div class="hint">Голоса ${esc(editorProvider || "ассистента")}.${selectedVoice !== base.voiceName ? " Вместо " + esc(base.voiceName) + " выбран совместимый " + esc(selectedVoice) + "." : ""}</div>
+            <div class="hint">Голоса ${esc(editorProvider === "gemini" ? "Gemini" : (editorProvider === "openai" ? "OpenAI" : (editorProvider || "ассистента")))}.${selectedVoice !== base.voiceName ? " Вместо " + esc(base.voiceName) + " выбран совместимый " + esc(selectedVoice) + "." : ""}</div>
           </div>
           <div class="form-row"><label>LED-лицо</label>
             <select class="js-pb-face">${FACES.map((f) => `<option value="${f.id}" ${f.id === base.faceStyle ? "selected" : ""}>${f.label}</option>`).join("")}</select>
@@ -1374,6 +1374,23 @@
   $("btnPlImportCloseFoot")?.addEventListener("click", () => { $("pluginImportModal").style.display = "none"; });
   $("btnPlDetailClose")?.addEventListener("click", () => { $("pluginDetailModal").style.display = "none"; });
   $("btnPlDetailCloseFoot")?.addEventListener("click", () => { $("pluginDetailModal").style.display = "none"; });
+  document.addEventListener("keydown", (e) => {
+    if (e.key !== "Escape") return;
+    const personaModal = document.querySelector(".pl-persona-modal");
+    if (personaModal) {
+      personaModal.remove();
+      return;
+    }
+    const importModal = $("pluginImportModal");
+    if (importModal && importModal.style.display !== "none") {
+      importModal.style.display = "none";
+      return;
+    }
+    const detailModal = $("pluginDetailModal");
+    if (detailModal && detailModal.style.display !== "none") {
+      detailModal.style.display = "none";
+    }
+  });
 
   let pluginInstallBusy = false;
   async function installPluginRequest(body) {

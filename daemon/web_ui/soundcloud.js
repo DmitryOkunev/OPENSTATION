@@ -24,10 +24,24 @@
   let playDurMs = 0;
   let playIsActive = false;
 
+  const pluralTracks = (n) => {
+    const a = Math.abs(Number(n) || 0) % 100;
+    const m = a % 10;
+    const w = (a >= 11 && a <= 14) ? "треков" : (m === 1 ? "трек" : (m >= 2 && m <= 4 ? "трека" : "треков"));
+    return n + " " + w;
+  };
   const safeHttpUrl = (u) => {
     if (typeof u !== "string") return "";
     const t = u.trim();
     return /^https?:\/\//i.test(t) ? t : "";
+  };
+  const thumbUrl = (u) => {
+    const clean = safeHttpUrl(u);
+    if (!clean) return "";
+    const qIdx = clean.indexOf("?");
+    const base = qIdx >= 0 ? clean.slice(0, qIdx) : clean;
+    const qs = qIdx >= 0 ? clean.slice(qIdx) : "";
+    return base.replace(/-t500x500\.(jpg|jpeg|png|webp)$/i, "-t120x120.$1") + qs;
   };
 
   async function api(path, body) {
@@ -179,12 +193,19 @@
       btn.type = "button";
       btn.className = "sp-item";
       const art = safeHttpUrl(item.artworkUrl);
-      if (art) {
+      const thumb = thumbUrl(art);
+      if (thumb) {
         const im = document.createElement("img");
-        im.src = art;
+        let triedFull = (thumb === art);
+        im.src = thumb;
         im.alt = "";
         im.loading = "lazy";
         im.onerror = () => {
+          if (!triedFull) {
+            triedFull = true;
+            im.src = art;
+            return;
+          }
           const ph = document.createElement("span");
           ph.className = "sp-art-placeholder";
           im.replaceWith(ph);
@@ -202,7 +223,7 @@
       const sEl = document.createElement("span");
       sEl.className = "hint";
       if (item.kind === "playlist") {
-        sEl.textContent = (item.artist || "SoundCloud") + (item.trackCount ? ` · ${item.trackCount} треков` : "");
+        sEl.textContent = (item.artist || "SoundCloud") + (item.trackCount ? " · " + pluralTracks(item.trackCount) : "");
       } else {
         const tag = item.drmProtected ? " · Go+ DRM" : (item.snip ? " · фрагмент" : "");
         sEl.textContent = (item.artist || "SoundCloud") + (item.durationMs ? ` · ${fmtTime(item.durationMs)}` : "") + tag;

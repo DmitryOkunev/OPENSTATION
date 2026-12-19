@@ -47,8 +47,8 @@ object StationCapabilities {
         "bass_boost" -> "Глубокий бас"
         "vocal" -> "Кино / Голос"
         "night" -> "Ночной"
-        "rock" -> "Rock"
-        "electronic" -> "Electronic"
+        "rock" -> "Рок"
+        "electronic" -> "Электро"
         else -> id
     }
 

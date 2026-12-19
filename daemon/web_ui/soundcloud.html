@@ -12,8 +12,9 @@
     .sc-art { background: radial-gradient(at 75% 0, #5c2a12, #251722 65%, #121520); color: #ff7a3c; }
     .sc-seek { width: 100%; accent-color: #ff6a2b; }
     .sc-wave-btn { background: linear-gradient(135deg, #ff5500, #ff8833); color: #fff; border: none; }
-    .sc-user-pill { display: flex; align-items: center; gap: 10px; padding: 8px 12px; border-radius: 12px; background: rgba(255,106,43,.10); border: 1px solid rgba(255,122,60,.25); }
-    .sc-user-pill img { width: 34px; height: 34px; border-radius: 50%; object-fit: cover; }
+    .sc-user-pill { display: flex; align-items: center; padding: 8px 12px; border-radius: 12px; background: rgba(255,106,43,.10); border: 1px solid rgba(255,122,60,.25); }
+    .sc-user-pill img { width: 34px; height: 34px; border-radius: 50%; object-fit: cover; margin-right: 10px; flex: none; }
+    .sc-user-pill > div { margin-right: 10px; }
   </style>
   <script defer src="/soundcloud.js"></script>
   <title>SoundCloud · OpenStation</title>
@@ -90,7 +91,7 @@
         </div>
       </div>
 
-      <div id="scCatalog" style="display:grid;gap:12px;margin-top:14px;">
+      <div id="scCatalog" style="display:grid;grid-gap:12px;gap:12px;margin-top:14px;">
         <form id="scSearchForm" class="input-send-row">
           <input id="scQuery" type="search" placeholder="Трек, артист или ссылка https://soundcloud.com/..." autocomplete="off">
           <button type="submit" class="btn btn-sm btn-accent">Найти</button>

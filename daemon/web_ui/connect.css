@@ -23,8 +23,8 @@ h1{font-size:clamp(25px,3vw,38px);letter-spacing:-1px;margin:12px 0}h2{font-size
 button,input,select{font:inherit;font-size:14px;border:1px solid #354460;color:inherit;background:#1a293f;padding:11px 16px;min-height:43px;max-width:100%;border-radius:14px;min-width:0}
 button{cursor:pointer;font-weight:650}button:hover{border-color:var(--a)}button:disabled{opacity:.55;cursor:default}
 .accent{background:var(--a);color:#082628;border:0}.accent:hover{background:#8fffee}
-input,select{display:block;width:100%;background:#0b1423;margin-top:6px}label{display:block;font-size:14px;color:#c3d6e8;margin:14px 0}
-.line label:not(.check),.line>input,.line>select{flex:1;margin:0}.check{display:flex;gap:8px;margin:0;cursor:pointer}
+input,select{display:block;width:100%;background:#0b1423;margin-top:6px}select{-webkit-appearance:none;appearance:none;padding-right:34px;background-color:#0b1423;background-image:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='8' viewBox='0 0 12 8'%3E%3Cpath d='M1.5 1.75L6 6.25l4.5-4.5' fill='none' stroke='%23cbd5e1' stroke-width='1.7' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E");background-repeat:no-repeat;background-position:right 12px center;background-size:12px 8px}label{display:block;font-size:14px;color:#c3d6e8;margin:14px 0}
+.line label:not(.check),.line>input,.line>select{flex:1;margin:0}.check{display:flex;gap:8px;margin:0;cursor:pointer}.check+.line{margin-top:14px}
 input[type=checkbox]{width:19px;height:19px;min-height:0;margin:0;accent-color:var(--a)}
 input[type=range]{accent-color:var(--a);margin:0;padding:0;min-height:29px;cursor:pointer}
 #alert{position:fixed;bottom:15px;left:50%;transform:translateX(-50%);z-index:5;max-width:90%;width:max-content;padding:14px 22px;background:#1c3e46;border:1px solid #428780;border-radius:20px;color:white}

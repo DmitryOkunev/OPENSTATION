@@ -93,7 +93,7 @@
 
 namespace {
 
-constexpr const char* kFirmwareVersion = "2.0.11";
+constexpr const char* kFirmwareVersion = "2.0.12";
 constexpr const char* kPostOtaWizardPath = "/data/local/openstation/post_ota_wizard.ver";
 constexpr const char* kLastBootedFwPath = "/data/local/openstation/.last_booted_fw_ver";
 constexpr const char* kVolumeTargetPath = "/data/local/openstation/volume_target";
@@ -8272,7 +8272,7 @@ fi
                                 volume_osd_pct.store(pct);
                             }
                         }
-                        apply_curve_unlocked(pct, first_sync, true, false);
+                        apply_curve_unlocked(pct, show_osd || first_sync, true, false);
                         reconcile_unlocked();
                         applied_pct = pct;
                     }

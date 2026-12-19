@@ -396,8 +396,8 @@
                   <div class="days" id="alDays">
                     <button class="seg active" data-day="0" type="button">Пн</button><button class="seg active" data-day="1" type="button">Вт</button><button class="seg active" data-day="2" type="button">Ср</button><button class="seg active" data-day="3" type="button">Чт</button><button class="seg active" data-day="4" type="button">Пт</button><button class="seg" data-day="5" type="button">Сб</button><button class="seg" data-day="6" type="button">Вс</button>
                   </div>
-                  <label class="form-row">Плавное пробуждение<input type="checkbox" id="alMorning"></label>
-                  <p class="hint">Тёплый свет нарастает 45 секунд. На экране станции появятся планы из названия и погода, если она обновлялась за последние два часа.</p>
+                  <div class="form-row toggle-row"><label for="alMorning">Плавное пробуждение</label><input type="checkbox" id="alMorning" /></div>
+                  <p class="hint" style="margin-top:-4px; margin-bottom:12px;">Тёплый свет нарастает 45 секунд. На экране станции появятся планы из названия и погода, если она обновлялась за последние два часа.</p>
                   <div class="form-row"><label for="alLabel">Название</label><input type="text" id="alLabel" placeholder="Подъём" /></div>
                 </div>
                 <button class="btn btn-accent" id="btnTmAdd" type="button">Запустить таймер</button>
@@ -1613,30 +1613,28 @@
                       <select id="remotePlayDouble" class="js-input-act"></select>
                     </div>
                   </div>
-                  <div class="grid-3-tight">
+                  <div class="grid-2-tight">
                     <div class="form-row">
-                      <label for="remoteLeftLong">Пульт: <img class="sp-ico" src="/sprites/arrow_left.svg" alt="Влево" /> (удержание)</label>
+                      <label for="remoteLeftLong" style="justify-content:flex-start; align-items:center; gap:5px;">Пульт: <img class="sp-ico" src="/sprites/arrow_left.svg" alt="Влево" /> (удержание)</label>
                       <select id="remoteLeftLong" class="js-input-act"></select>
                     </div>
                     <div class="form-row">
-                      <label for="remoteRightLong">Пульт: <img class="sp-ico" src="/sprites/arrow_right.svg" alt="Вправо" /> (удержание)</label>
+                      <label for="remoteRightLong" style="justify-content:flex-start; align-items:center; gap:5px;">Пульт: <img class="sp-ico" src="/sprites/arrow_right.svg" alt="Вправо" /> (удержание)</label>
                       <select id="remoteRightLong" class="js-input-act"></select>
                     </div>
-                    <div class="form-row">
-                      <label for="remoteBackLong">Пульт: Назад (удержание)</label>
-                      <select id="remoteBackLong" class="js-input-act"></select>
-                    </div>
+                  </div>
+                  <div class="form-row">
+                    <label for="remoteBackLong">Пульт: Назад (удержание)</label>
+                    <select id="remoteBackLong" class="js-input-act"></select>
                   </div>
                   <p class="hint">Удержания и двойные клики срабатывают в фоне даже при выключенном ТВ; любое нажатие также глушит звонящий таймер/будильник.</p>
-                  <div class="grid-2-tight">
-                    <div class="form-row toggle-row">
-                      <label>Инвертировать кольцо громкости</label>
-                      <input type="checkbox" id="rotaryInvert" />
-                    </div>
-                    <div class="form-row">
-                      <label>Шаг громкости (1..5)</label>
-                      <input type="number" id="rotaryStep" min="1" max="5" value="1" />
-                    </div>
+                  <div class="form-row toggle-row">
+                    <label for="rotaryInvert">Инвертировать кольцо громкости</label>
+                    <input type="checkbox" id="rotaryInvert" />
+                  </div>
+                  <div class="form-row">
+                    <label for="rotaryStep">Шаг громкости (1..5)</label>
+                    <input type="number" id="rotaryStep" min="1" max="5" value="1" />
                   </div>
                   <hr class="adv-divider" />
                   <div class="row-between" style="margin-bottom:8px;">
@@ -1719,12 +1717,12 @@
                     <label>Базовый топик</label>
                     <input type="text" id="mqttTopic" value="openstation/station_max" />
                   </div>
-                  <div class="form-row">
+                  <div class="form-row toggle-row">
                     <label for="mqttZbMirror">Зеркало Zigbee в zigbee2mqtt/&lt;имя&gt;</label>
                     <input type="checkbox" id="mqttZbMirror" />
                   </div>
                   <p class="hint">Включайте только при свободном префиксе zigbee2mqtt. Устройствам нужны уникальные имена без /, + и #.</p>
-                  <div class="form-row">
+                  <div class="form-row toggle-row">
                     <label for="mqttZbPairing">Разрешить поиск устройств Zigbee через MQTT и Home Assistant</label>
                     <input type="checkbox" id="mqttZbPairing" />
                   </div>
@@ -2302,7 +2300,7 @@
             <label for="plManifestUrlInput">Ссылка на плагин</label>
             <input id="plManifestUrlInput" type="url" inputmode="url" autocomplete="off" placeholder="https://example.org/music-assistant/plugin.json" style="width:100%;" />
             <div class="hint">Адрес файла plugin.json. Файлы плагина загрузятся вместе с ним; настройки сохранятся при обновлении.</div>
-            <button class="btn btn-accent" id="btnPlInstallUrl" type="button">Установить по ссылке</button>
+            <button class="btn btn-accent" id="btnPlInstallUrl" type="button" style="margin-top:12px;">Установить по ссылке</button>
           </div>
           <details>
             <summary>Локальный JSON без дополнительных файлов</summary>

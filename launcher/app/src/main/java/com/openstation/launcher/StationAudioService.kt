@@ -200,9 +200,13 @@ class StationAudioService : Service() {
     }
 
     private fun ensureSystemStreamMatchesMusic(musicIdx: Int, musicMax: Int, muted: Boolean) {
+        // On YAOSX, STREAM_SYSTEM (0..100) is aliased directly to STREAM_MUSIC (0..100).
+        // Calling setStreamVolume(STREAM_SYSTEM, 0, 0) while muted=true during an
+        // ADJUST_RAISE unmute broadcast immediately slams STREAM_MUSIC back to 0.
+        if (muted) return
         try {
             val sysMax = max(1, audioManager.getStreamMaxVolume(AudioManager.STREAM_SYSTEM))
-            val targetSys = if (muted) 0 else BtVolumeSyncPolicy.scaleStreamIndex(musicIdx, musicMax, sysMax)
+            val targetSys = BtVolumeSyncPolicy.scaleStreamIndex(musicIdx, musicMax, sysMax)
             if (audioManager.getStreamVolume(AudioManager.STREAM_SYSTEM) != targetSys) {
                 audioManager.setStreamVolume(AudioManager.STREAM_SYSTEM, targetSys, 0)
             }
@@ -224,7 +228,16 @@ class StationAudioService : Service() {
             audioManager.adjustStreamVolume(AudioManager.STREAM_MUSIC, AudioManager.ADJUST_UNMUTE, 0)
         }
         val mutedNow = targetIdx <= 0 && audioManager.isStreamMute(AudioManager.STREAM_MUSIC)
-        ensureSystemStreamMatchesMusic(targetIdx, maxV, mutedNow)
+        if (!mutedNow) {
+            ensureSystemStreamMatchesMusic(targetIdx, maxV, muted = false)
+        } else {
+            try {
+                val sysMax = max(1, audioManager.getStreamMaxVolume(AudioManager.STREAM_SYSTEM))
+                if (sysMax != maxV && audioManager.getStreamVolume(AudioManager.STREAM_SYSTEM) != 0) {
+                    audioManager.setStreamVolume(AudioManager.STREAM_SYSTEM, 0, 0)
+                }
+            } catch (_: Throwable) {}
+        }
     }
 
     private val btVolumeReceiver = object : BroadcastReceiver() {
@@ -1631,8 +1644,8 @@ class StationAudioService : Service() {
             val conn = (url.openConnection() as HttpURLConnection).apply {
                 requestMethod = "POST"
                 doOutput = true
-                connectTimeout = 500
-                readTimeout = 500
+                connectTimeout = 1000
+                readTimeout = 1000
                 setRequestProperty("Content-Type", "application/json")
             }
             if (source == null) {
@@ -1645,8 +1658,12 @@ class StationAudioService : Service() {
             conn.outputStream.use { it.write(payload) }
             val code = conn.responseCode
             conn.disconnect()
+            if (code != 200) {
+                Log.w(TAG, "POST /api/audio/volume_state failed: HTTP $code (pct=$pct, source=$source)")
+            }
             code == 200
-        } catch (_: Throwable) {
+        } catch (t: Throwable) {
+            Log.w(TAG, "POST /api/audio/volume_state error (pct=$pct, source=$source): ${t.message}")
             false
         }
     }

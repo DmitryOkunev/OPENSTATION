@@ -14,6 +14,7 @@ import android.graphics.Paint
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.net.ConnectivityManager
+import android.net.http.SslError
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
@@ -22,15 +23,21 @@ import android.text.InputType
 import android.text.TextUtils
 import android.util.TypedValue
 import android.util.Base64
+import android.util.Log
 import android.view.Gravity
 import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
 import android.view.inputmethod.EditorInfo
+import android.view.inputmethod.InputMethodManager
+import android.webkit.ConsoleMessage
 import android.webkit.CookieManager
+import android.webkit.SslErrorHandler
 import android.webkit.WebChromeClient
+import android.webkit.WebResourceError
 import android.webkit.WebResourceRequest
+import android.webkit.WebResourceResponse
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import android.widget.EditText
@@ -443,7 +450,30 @@ class YandexMusicActivity : Activity() {
         settings.allowContentAccess = false
         isFocusable = true
         addJavascriptInterface(OpenStationScBridge(), "OpenStationScBridge")
+        webChromeClient = object : WebChromeClient() {
+            override fun onConsoleMessage(cm: ConsoleMessage): Boolean {
+                if (cm.messageLevel() == ConsoleMessage.MessageLevel.ERROR || cm.messageLevel() == ConsoleMessage.MessageLevel.WARNING) {
+                    Log.w("SCWebView", "console ${cm.messageLevel()}: ${cm.message()} (${cm.sourceId()}:${cm.lineNumber()})")
+                }
+                return super.onConsoleMessage(cm)
+            }
+        }
         webViewClient = object : WebViewClient() {
+            override fun onReceivedError(view: WebView, request: WebResourceRequest, error: WebResourceError) {
+                Log.w("SCWebView", "err ${error.errorCode} ${error.description} url=${request.url}")
+                super.onReceivedError(view, request, error)
+            }
+
+            override fun onReceivedHttpError(view: WebView, request: WebResourceRequest, errorResponse: WebResourceResponse) {
+                Log.w("SCWebView", "http ${errorResponse.statusCode} ${errorResponse.reasonPhrase} url=${request.url}")
+                super.onReceivedHttpError(view, request, errorResponse)
+            }
+
+            override fun onReceivedSslError(view: WebView, handler: SslErrorHandler, error: SslError) {
+                Log.w("SCWebView", "ssl err=${error.primaryError} url=${error.url} cert=${error.certificate}")
+                super.onReceivedSslError(view, handler, error)
+            }
+
             override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
                 val uri = request.url
                 if (uri.scheme == "http" && uri.host == "127.0.0.1" && uri.port == 8080) return false
@@ -1197,8 +1227,28 @@ class YandexMusicActivity : Activity() {
         return scroll
     }
 
+    private fun hideKeyboard() {
+        val target = currentFocus ?: etSearch
+        etSearch.clearFocus()
+        val imm = getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
+        imm?.hideSoftInputFromWindow(target.windowToken, 0)
+    }
+
+    private fun pluralTracks(count: Int): String {
+        val mod100 = kotlin.math.abs(count) % 100
+        val mod10 = mod100 % 10
+        val word = when {
+            mod100 in 11..14 -> "треков"
+            mod10 == 1 -> "трек"
+            mod10 in 2..4 -> "трека"
+            else -> "треков"
+        }
+        return "$count $word"
+    }
+
     private fun switchTab(tab: String) {
         activeTab = tab
+        if (tab != "search") hideKeyboard()
         viewWave.visibility = if (tab == "wave") View.VISIBLE else View.GONE
         viewSearch.visibility = if (tab == "search") View.VISIBLE else View.GONE
         viewCollection.visibility = if (tab == "collection") View.VISIBLE else View.GONE
@@ -1295,7 +1345,7 @@ class YandexMusicActivity : Activity() {
                 val title: String
                 if (requestedMode == "chart") {
                     val pair = api.getChartTracks()
-                    title = "${pair.first} (${pair.second.size} треков)"
+                    title = "${pair.first} (${pluralTracks(pair.second.size)})"
                     tracks = pair.second
                 } else {
                     if (!api.hasToken()) {
@@ -1313,7 +1363,7 @@ class YandexMusicActivity : Activity() {
                     title = when {
                         collection.total == 0 -> "Список «Мне нравится» пуст"
                         collection.total == null -> "Загружено треков: ${tracks.size}"
-                        collection.total == tracks.size -> "Мне нравится · ${collection.total} треков"
+                        collection.total == tracks.size -> "Мне нравится · ${pluralTracks(collection.total)}"
                         else -> "Всего: ${collection.total} · загружено: ${tracks.size}"
                     }
                 }
@@ -1405,7 +1455,7 @@ class YandexMusicActivity : Activity() {
                             }
                             val pl = lists[position]
                             (row.getChildAt(0) as TextView).text = pl.title
-                            (row.getChildAt(1) as TextView).text = "${pl.trackCount} треков"
+                            (row.getChildAt(1) as TextView).text = pluralTracks(pl.trackCount)
                             return row
                         }
                     }
@@ -1549,7 +1599,7 @@ class YandexMusicActivity : Activity() {
             tvWaveStatus.text = if (s.queuePreview.isEmpty()) {
                 "Очередь пуста — нажмите «Моя волна»"
             } else {
-                "${s.sourceLabel} · в очереди ${s.queueSize} треков"
+                "${s.sourceLabel} · в очереди ${pluralTracks(s.queueSize)}"
             }
             renderTrackList(waveQueueList, s.queuePreview, activeTrackId = tr?.id) { idx ->
                 val globalIdx = max(0, s.currentIndex) + idx
