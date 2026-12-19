@@ -4,12 +4,12 @@
   "version": "2.0.10",
   "autonomous": true,
   "changelog": "OpenStation Max 2.0.10 — кнопка Aqara T1, исправление SoundCloud HLS, обновлённая веб-панель и исправления звука. События нажатий Aqara T1 доступны в MQTT и Home Assistant. SoundCloud fMP4/EXT-X-MAP теперь декодируется без ошибок -1007 и падения кэша. В панели появились поиск и избранное, в разделе «Система» можно скачать лог размером 1 МБ. Улучшены работа пульта, вывод звука по HDMI и отклик ассистента.",
-  "buildTimeUtc": "2026-12-19T00:11:49Z",
+  "buildTimeUtc": "2026-12-19T00:44:29Z",
   "files": {
     "daemon": {
       "fileName": "openstationd",
-      "size": 12892808,
-      "sha256": "ebb4883ef11fde4aba55affc0e9fac3e8e0a866ccee7c7f92b9358574651d9f1",
+      "size": 12878888,
+      "sha256": "9ada7a3cf6f89829019c3d4d6183bc894e75a88eed3464bb2030a3ed037cb4a1",
       "url": "https://github.com/Olegu621/OPENSTATION/releases/download/v2.0.10/openstationd"
     },
     "bootlogod": {
@@ -20,14 +20,14 @@
     },
     "launcher": {
       "fileName": "OpenStationLauncher.apk",
-      "size": 31738596,
-      "sha256": "90de08c2a42b55d7ffd7fec4bd220eb77562ac828077586606eb4ba0eb3e78d9",
+      "size": 31791860,
+      "sha256": "f30f0018bed99f982d90f8c07cac1bfce53ce381c02433902fbc9928b3ac00fe",
       "url": "https://github.com/Olegu621/OPENSTATION/releases/download/v2.0.10/OpenStationLauncher.apk"
     },
     "ime": {
       "fileName": "OpenStationIME.apk",
-      "size": 819119,
-      "sha256": "ce48a9de327ec01414930d1ca7b0822f8cb94c232f398fa300f50e853f9472f1",
+      "size": 875963,
+      "sha256": "1613abe6b89d068c7b124dd3d2742c509417845ee54cf56fd287e72a68a608b0",
       "url": "https://github.com/Olegu621/OPENSTATION/releases/download/v2.0.10/OpenStationIME.apk"
     },
     "bootanimation": {

@@ -139,6 +139,8 @@ namespace OpenStationFlasher
             WindowStartupLocation = WindowStartupLocation.CenterScreen;
             ResizeMode = ResizeMode.CanMinimize;
             Background = CreateWindowBackground();
+            var brandImg = LoadBrandAvatar();
+            if (brandImg != null) Icon = brandImg;
 
             ResolvePaths();
             BuildUi();
@@ -170,6 +172,28 @@ namespace OpenStationFlasher
             using (var fs = File.Create(outPath))
             {
                 enc.Save(fs);
+            }
+        }
+
+        private static System.Windows.Media.Imaging.BitmapImage LoadBrandAvatar()
+        {
+            try
+            {
+                using (var s = typeof(MainWindow).Assembly.GetManifestResourceStream("BrandAvatar"))
+                {
+                    if (s == null) return null;
+                    var bmp = new System.Windows.Media.Imaging.BitmapImage();
+                    bmp.BeginInit();
+                    bmp.CacheOption = System.Windows.Media.Imaging.BitmapCacheOption.OnLoad;
+                    bmp.StreamSource = s;
+                    bmp.EndInit();
+                    bmp.Freeze();
+                    return bmp;
+                }
+            }
+            catch
+            {
+                return null;
             }
         }
 
@@ -268,6 +292,19 @@ namespace OpenStationFlasher
             topGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
 
             var titleStack = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+            var headerBrand = LoadBrandAvatar();
+            if (headerBrand != null)
+            {
+                titleStack.Children.Add(new Border
+                {
+                    Width = 28,
+                    Height = 28,
+                    CornerRadius = new CornerRadius(8),
+                    Margin = new Thickness(0, 0, 10, 0),
+                    VerticalAlignment = VerticalAlignment.Center,
+                    Background = new ImageBrush(headerBrand) { Stretch = Stretch.UniformToFill }
+                });
+            }
             titleStack.Children.Add(new TextBlock
             {
                 Text = "OPENSTATION USB",
