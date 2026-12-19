@@ -77,6 +77,7 @@
   fold("Предпросмотр и персонажи", $("faceStudio"));
   fold("Часы, музыка и таймер", $("clockStyle").closest(".grid-2-tight"),
     row("autoMusicVisualizer"), row("scrSleepClock"), row("scrTimerCountdown"));
+  if ($("nightScheduleBox")) fold("Ночной режим (не беспокоить)", $("nightScheduleBox"));
   fold("Бегущая строка", row("scrText"));
   $("scrMode").closest(".form-row").after($("scrColor").closest(".grid-2-tight"));
   $("houseXiaomi").before(fold("Устройства Zigbee", $("zigbeeCard")));

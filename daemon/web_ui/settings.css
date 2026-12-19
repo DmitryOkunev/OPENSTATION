@@ -8,15 +8,21 @@ body:not(.simple-panel) .settings-fold > summary,
 .simple-panel #healthCard .settings-fold .settings-copy > h3,
 .simple-panel #stationTimeCard h3 {display:none!important}
 
-#tab-alice > .grid-2, #tab-remote > .grid-2 {align-items:start}
+#tab-alice > .grid-2, #tab-remote > .grid-2, #tab-sound > .grid-2 {align-items:start}
 #tab-remote .stack > .tv-tools {margin:0}
 .simple-panel .settings-chat {display:contents}
-.simple-panel #assistantRoute {grid-column:1/-1}
+.simple-panel #tab-alice > .grid-2 > .card {order:2}
+.simple-panel #assistantRoute {grid-column:1/-1;order:3}
 .simple-panel #assistantRoute .settings-fold:first-child {border-top:0}
 .simple-panel #assistantRoute .settings-fold:first-child > summary {padding-top:2px}
 .simple-panel #assistantRoute .settings-fold:last-child:not([open]) > summary {padding-bottom:2px}
 .simple-panel #astSettingsTitle {margin-bottom:20px}
-.simple-panel #astNamePresets {flex-wrap:wrap}
+.simple-panel #astNamePresets {display:grid;grid-template-columns:repeat(4,minmax(0,1fr));width:100%}
+.simple-panel #ringModes {display:grid;grid-template-columns:repeat(3,minmax(0,1fr));width:100%}
+@media (max-width:480px) {
+  .simple-panel #astNamePresets {grid-template-columns:repeat(2,minmax(0,1fr))}
+  .simple-panel #ringModes {grid-template-columns:repeat(2,minmax(0,1fr))}
+}
 .simple-panel .settings-fold {
   min-width:0;
   border-top:1px solid var(--border);

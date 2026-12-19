@@ -196,8 +196,8 @@ class RadioActivity : Activity() {
             layoutParams = LinearLayout.LayoutParams(0, -2, 1f)
         }
         brandRow.addView(makeNavPill("Яндекс Музыка", selected = false) { openMusicProvider("yandex") })
-        brandRow.addView(makeNavPill("Spotify", selected = false) { openMusicProvider("spotify") })
         brandRow.addView(makeNavPill("SoundCloud", selected = false) { openMusicProvider("soundcloud") })
+        brandRow.addView(makeNavPill("Spotify", selected = false) { openMusicProvider("spotify") })
         brandRow.addView(makeNavPill("Радио", selected = true) { loadRadioState() })
 
         val btnHome = makeNavPill("Домой", selected = false) { finish() }.apply {
@@ -341,11 +341,15 @@ class RadioActivity : Activity() {
 
         val filterScroll = HorizontalScrollView(this).apply {
             isHorizontalScrollBarEnabled = false
+            isHorizontalFadingEdgeEnabled = true
+            setFadingEdgeLength(dp(24))
+            clipToPadding = false
             layoutParams = LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(10) }
         }
         val filterRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, 0, dp(16), 0)
         }
         for (f in filters) {
             val pill = makeFilterPill(f.label, selected = (f.key == activeFilter)) {
@@ -441,8 +445,8 @@ class RadioActivity : Activity() {
     private fun makeFilterPill(title: String, selected: Boolean, onClick: () -> Unit): TextView =
         TextView(this).apply {
             text = title
-            textSize = 12.5f
-            setPadding(dp(12), dp(6), dp(12), dp(6))
+            textSize = 12f
+            setPadding(dp(10), dp(6), dp(10), dp(6))
             isFocusable = true
             isClickable = true
             isSelected = selected

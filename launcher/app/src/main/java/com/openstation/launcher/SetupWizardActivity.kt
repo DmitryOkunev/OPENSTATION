@@ -450,7 +450,7 @@ class SetupWizardActivity : Activity() {
         val railWrap =
             HorizontalScrollView(this).apply {
                 isHorizontalScrollBarEnabled = false
-                isFillViewport = true
+                isFillViewport = false
                 clipChildren = false
                 layoutParams =
                     LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
@@ -471,7 +471,7 @@ class SetupWizardActivity : Activity() {
             }
         railWrap.addView(
             stepRail,
-            FrameLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT),
+            FrameLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.CENTER),
         )
 
         val btnSkip =

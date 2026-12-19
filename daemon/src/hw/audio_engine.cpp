@@ -1319,9 +1319,19 @@ void AudioEngine::capture_loop() {
     bool prev_alsa_was_live = false;
     int vqe_silence_streak = 0;
     int alsa_short_retries = 0;
+    int dead_capture_streak = 0;
     bool boot_race_hal_recovered = false;
     std::string last_vqe_silence_err;
     AudioRecoveryTracker recovery_tracker;
+
+    auto wait_retry_ms = [&](int total_ms) {
+        int left = total_ms;
+        while (left > 0 && running_.load() && capture_enabled_.load() && !mic_muted_.load() && !reopen_capture_.load()) {
+            const int step = std::min(left, 100);
+            std::this_thread::sleep_for(std::chrono::milliseconds(step));
+            left -= step;
+        }
+    };
 
     auto trigger_hal_recovery_if_needed = [&](CaptureFailureKind kind) {
         const bool triggered = recovery_tracker.record_failure(
@@ -1351,6 +1361,7 @@ void AudioEngine::capture_loop() {
             prev_alsa_was_live = false;
             vqe_silence_streak = 0;
             alsa_short_retries = 0;
+            dead_capture_streak = 0;
             last_vqe_silence_err.clear();
         }
         if (!capture_enabled_.load() || mic_muted_.load()) {
@@ -1396,6 +1407,7 @@ void AudioEngine::capture_loop() {
             const bool alsa_ok = run_alsa_capture_session(kVqeRetrySeconds, &alsa_err, last_vqe_silence_err, mode, &alsa_live);
             prev_alsa_was_live = alsa_ok && alsa_live;
             if (prev_alsa_was_live) {
+                dead_capture_streak = 0;
                 recovery_tracker.on_healthy_audio();
                 hal_recovery_exhausted_.store(false);
                 hal_recovery_gave_up_.store(false);
@@ -1407,8 +1419,12 @@ void AudioEngine::capture_loop() {
                 alsa_short_retries = 0;
                 continue;
             }
+            if (!alsa_live) {
+                dead_capture_streak = std::min(dead_capture_streak + 1, 10);
+            }
             if (++alsa_short_retries < 3) {
-                std::this_thread::sleep_for(std::chrono::milliseconds(250));
+                const int backoff_ms = alsa_live ? 250 : std::min(15000, 500 * (1 << std::min(dead_capture_streak, 5)));
+                wait_retry_ms(backoff_ms);
                 continue;
             }
             prefer_alsa_after_silence = false;
@@ -1418,6 +1434,9 @@ void AudioEngine::capture_loop() {
                                                   ? CaptureFailureKind::DigitalSilenceBusy
                                                   : classify_capture_errno(alsa_err);
                 trigger_hal_recovery_if_needed(fk);
+            }
+            if (!alsa_live) {
+                wait_retry_ms(std::min(30000, 1000 * (1 << std::min(dead_capture_streak, 5))));
             }
         }
 
@@ -1541,6 +1560,7 @@ void AudioEngine::capture_loop() {
                 const CaptureChunkStats st = inspect_capture_chunk(buf.data(), nsamples);
                 if (aa_mon.feed(st, mic_muted_.load())) {
                     vqe_silence_streak = 0;
+                    dead_capture_streak = 0;
                     last_vqe_silence_err.clear();
                     recovery_tracker.on_healthy_audio();
                     hal_recovery_exhausted_.store(false);
@@ -1583,7 +1603,9 @@ void AudioEngine::capture_loop() {
         g_aa.stream_close(stream);
         active_channels_.store(0);
         if (try_alsa_on_silence && running_.load() && capture_enabled_.load() && !mic_muted_.load() && !reopen_capture_.load()) {
-            std::this_thread::sleep_for(std::chrono::milliseconds(220));
+            dead_capture_streak = std::min(dead_capture_streak + 1, 10);
+            const int stall_wait_ms = (dead_capture_streak <= 1) ? 220 : std::min(15000, 500 * (1 << std::min(dead_capture_streak, 5)));
+            wait_retry_ms(stall_wait_ms);
             ++vqe_silence_streak;
             last_vqe_silence_err = stall_reason;
             if (prev_alsa_was_live && vqe_silence_streak >= 2) {

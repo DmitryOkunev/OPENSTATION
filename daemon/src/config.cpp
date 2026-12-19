@@ -209,7 +209,7 @@ void DaemonConfig::sanitize_and_validate() {
     night.start=std::clamp(night.start,0,1439);
     night.end=std::clamp(night.end,0,1439);
     night.volume=std::clamp(night.volume,1,100);
-    night.light=std::clamp(night.light,1,100);
+    night.light=std::clamp(night.light,0,100);
     if(led_screen.pixel_frames.size()!=3200||led_screen.pixel_frames.find_first_not_of("0123")!=std::string::npos)
         led_screen.pixel_frames.clear();
     if(led_screen.face_style=="pixels"&&led_screen.pixel_frames.empty())led_screen.face_style="auto";

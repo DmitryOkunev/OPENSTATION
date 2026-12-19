@@ -279,8 +279,8 @@ function minutes(id){const [h,m]=$(id).value.split(":").map(Number);return h*60+
 $("saveNight").onclick=async()=>{
   if(!configLoaded)return alertUser("Сначала обновите страницу");
   const start=minutes("from"),end=minutes("to"),volume=+$("volume").value,light=+$("light").value;
-  if(!Number.isFinite(start+end)||start===end||![volume,light].every(n=>Number.isInteger(n)&&n>=1&&n<=100))
-    return alertUser("Укажите разное время начала и конца и пределы от 1 до 100%");
+  if(!Number.isFinite(start+end)||start===end||!Number.isInteger(volume)||volume<1||volume>100||!Number.isInteger(light)||light<0||light>100)
+    return alertUser("Укажите разное время начала и конца, громкость 1–100% и яркость 0–100%");
   try{
     await api({night:{enabled:$("night").checked,start,end,volume,light}},"/api/config");
     alertUser("Расписание сохранено");

@@ -219,6 +219,16 @@ class MarketActivity : Activity() {
         }
         mainCol.addView(tabStage)
 
+        mainCol.addView(View(this).apply {
+            background = GradientDrawable(
+                GradientDrawable.Orientation.TOP_BOTTOM,
+                intArrayOf(Color.TRANSPARENT, Color.parseColor("#CC04070F"))
+            )
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(18)).apply {
+                topMargin = -dp(18)
+            }
+        })
+
         mainCol.addView(buildBottomHintBar())
         rootFrame.addView(mainCol)
 
@@ -544,7 +554,8 @@ class MarketActivity : Activity() {
         val scroll = ScrollView(this).apply {
             isFillViewport = true
             isVerticalScrollBarEnabled = false
-            setPadding(dp(26), dp(4), dp(26), dp(8))
+            clipToPadding = false
+            setPadding(dp(26), dp(4), dp(26), dp(22))
         }
         val col = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -577,17 +588,17 @@ class MarketActivity : Activity() {
         val catScroll = HorizontalScrollView(this).apply {
             isHorizontalScrollBarEnabled = false
             isHorizontalFadingEdgeEnabled = true
-            setFadingEdgeLength(dp(24))
+            setFadingEdgeLength(dp(32))
             isFillViewport = false
             clipToPadding = false
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
-                marginEnd = dp(10)
+                marginEnd = dp(14)
             }
         }
         val catPills = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(2), dp(2), dp(8), dp(2))
+            setPadding(dp(2), dp(2), dp(14), dp(2))
             layoutParams = ViewGroup.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT
@@ -597,11 +608,11 @@ class MarketActivity : Activity() {
             val selected = (categoryName == selectedCategory)
             val pill = TextView(this).apply {
                 text = categoryName
-                textSize = 11f
+                textSize = 10.5f
                 isSelected = selected
                 setTextColor(Color.parseColor(if (selected) "#E8C686" else "#CBD5E1"))
                 typeface = if (selected) Typeface.DEFAULT_BOLD else Typeface.create("sans-serif-medium", Typeface.NORMAL)
-                setPadding(dp(11), dp(5), dp(11), dp(5))
+                setPadding(dp(9), dp(5), dp(9), dp(5))
                 setBackgroundResource(R.drawable.bg_pill)
                 isFocusable = true
                 isClickable = true
@@ -685,7 +696,7 @@ class MarketActivity : Activity() {
         val card = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(16), dp(14), dp(16), dp(14))
-            setBackgroundResource(R.drawable.bg_tile)
+            setBackgroundResource(R.drawable.bg_market_card)
             isFocusable = true
             isClickable = true
             layoutParams = GridLayout.LayoutParams().apply {
@@ -750,6 +761,9 @@ class MarketActivity : Activity() {
             hasUpdate -> MarketUiKit.createBadgeChip(this, "Обновить", "#0B0F17", "#E8C686", "#FFF1B8")
             isInstalled -> MarketUiKit.createBadgeChip(this, "Установлено", "#34D399", "#28059669", "#6634D399")
             else -> MarketUiKit.createBadgeChip(this, "Доступно", "#38BDF8", "#260284C7", "#6638BDF8")
+        }.apply {
+            textSize = 9.5f
+            setPadding(dp(7), dp(3), dp(7), dp(3))
         }
 
         topRow.addView(ivIcon)
@@ -864,7 +878,8 @@ class MarketActivity : Activity() {
         val scroll = ScrollView(this).apply {
             isFillViewport = true
             isVerticalScrollBarEnabled = false
-            setPadding(dp(26), dp(4), dp(26), dp(8))
+            clipToPadding = false
+            setPadding(dp(26), dp(4), dp(26), dp(22))
         }
         val col = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -959,7 +974,8 @@ class MarketActivity : Activity() {
         val scroll = ScrollView(this).apply {
             isFillViewport = true
             isVerticalScrollBarEnabled = false
-            setPadding(dp(26), dp(4), dp(26), dp(8))
+            clipToPadding = false
+            setPadding(dp(26), dp(4), dp(26), dp(22))
         }
         val col = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -1137,7 +1153,8 @@ class MarketActivity : Activity() {
         val scroll = ScrollView(this).apply {
             isFillViewport = true
             isVerticalScrollBarEnabled = false
-            setPadding(dp(26), dp(4), dp(26), dp(8))
+            clipToPadding = false
+            setPadding(dp(26), dp(4), dp(26), dp(22))
         }
         val columns = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL

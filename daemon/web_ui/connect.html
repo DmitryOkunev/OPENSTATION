@@ -39,8 +39,8 @@
 <article><h2>Ночной режим</h2><label class="check"><input type="checkbox" id="night">Каждый день</label>
 <div class="line"><label>С<input type="time" id="from"></label><label>До<input type="time" id="to"></label></div>
 <label>Предел громкости, %<input type="number" id="volume" min="1" max="100"></label>
-<label>Предел яркости, %<input type="number" id="light" min="1" max="100"></label>
-<p>По часам станции. Усиление басов отключается, низкие частоты приглушаются. Утром громкость сама не повышается.</p><button class="accent" id="saveNight">Сохранить</button></article></div></section>
+<label>Предел яркости, %<input type="number" id="light" min="0" max="100"></label>
+<p>По часам станции. 0% — полностью выключать часы и подсветку в эти часы (при активации Алисы и таймерах экран ненадолго включится). Усиление басов отключается, низкие частоты приглушаются. Утром громкость сама не повышается.</p><button class="accent" id="saveNight">Сохранить</button></article></div></section>
 <section id="editor" hidden><div class="grid"><article><h2>Редактор лица</h2>
 <div class="line"><select id="emotion" aria-label="Состояние"><option>Покой</option><option>Слушает</option><option>Думает</option><option>Говорит</option></select><button id="frame">Кадр 1 / 2</button></div>
 <canvas id="pixels" width="500" height="320" aria-label="Полотно матрицы"></canvas><div class="line" id="palette"></div>

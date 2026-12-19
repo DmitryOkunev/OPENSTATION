@@ -29,8 +29,8 @@
   let lastSavedId = "";
 
   async function request(path, payload) {
-    const options = payload === undefined ? {} : {
-      method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(payload),
+    const options = payload === undefined ? { credentials: "same-origin" } : {
+      method: "POST", credentials: "same-origin", headers: { "Content-Type": "application/json" }, body: JSON.stringify(payload),
     };
     const result = await fetch(path, options);
     let data = {};
@@ -75,29 +75,36 @@
   let tvPlayer = false;
 
   function renderPlayback(track) {
-    if (playing?.id !== track?.id || playing?.positionMs !== track?.positionMs ||
-        playing?.playing !== track?.playing) playbackReadAt = Date.now();
+    const pId = playing ? playing.id : undefined;
+    const tId = track ? track.id : undefined;
+    const pPos = playing ? playing.positionMs : undefined;
+    const tPos = track ? track.positionMs : undefined;
+    const pPlay = playing ? playing.playing : undefined;
+    const tPlay = track ? track.playing : undefined;
+    if (pId !== tId || pPos !== tPos || pPlay !== tPlay) playbackReadAt = Date.now();
     playing = track;
-    byId("spTitle").textContent = track?.title || "Музыка на станции";
-    byId("spArtist").textContent = track?.detail || (tvPlayer ? "Выберите трек из каталога Spotify." : "Выберите трек из каталога или включите музыку через Spotify Connect.");
-    const coverUrl = safeHttpUrl(track?.cover);
+    byId("spTitle").textContent = (track && track.title) || "Музыка на станции";
+    byId("spArtist").textContent = (track && track.detail) || (tvPlayer ? "Выберите трек из каталога Spotify." : "Выберите трек из каталога или включите музыку через Spotify Connect.");
+    const coverUrl = safeHttpUrl(track && track.cover);
     const image = byId("spCover");
     if (coverUrl && image.getAttribute("src") !== coverUrl) image.src = coverUrl;
     image.hidden = !coverUrl;
-    const linkUrl = safeHttpUrl(track?.link);
+    const linkUrl = safeHttpUrl(track && track.link);
     const link = byId("spTrackLink");
     if (linkUrl) link.href = linkUrl;
     link.hidden = !linkUrl;
     byId("spTransport").hidden = !track && !tvPlayer;
     byId("spTimeline").hidden = tvPlayer;
-    byId("spSave").hidden = track?.kind !== "track";
+    byId("spSave").hidden = !track || track.kind !== "track";
     const saveImg = document.createElement("img");
     saveImg.className = "sp-ico sp-ico-btn";
     saveImg.alt = "";
     saveImg.setAttribute("aria-hidden", "true");
-    saveImg.src = lastSavedId && lastSavedId === track?.id ? "/sprites/heart_fill.svg" : "/sprites/heart.svg";
-    byId("spSave").replaceChildren(saveImg);
-    byId("spPlayPause").textContent = tvPlayer ? "Играть / пауза" : track?.playing ? "Пауза" : "Играть";
+    saveImg.src = lastSavedId && track && lastSavedId === track.id ? "/sprites/heart_fill.svg" : "/sprites/heart.svg";
+    const saveBtn = byId("spSave");
+    while (saveBtn.firstChild) saveBtn.removeChild(saveBtn.firstChild);
+    saveBtn.appendChild(saveImg);
+    byId("spPlayPause").textContent = tvPlayer ? "Играть / пауза" : (track && track.playing) ? "Пауза" : "Играть";
     renderClock();
   }
 
@@ -135,12 +142,12 @@
         clearCatalog();
       }
     }
-    if (typeof status.playback?.saved === "boolean") lastSavedId = status.playback.saved ? status.playback.id : "";
+    if (status.playback && typeof status.playback.saved === "boolean") lastSavedId = status.playback.saved ? status.playback.id : "";
     renderPlayback(isTvPlayer ? null : status.playback);
   }
 
   function renderReceiver(receiver) {
-    const state = receiver?.state;
+    const state = receiver ? receiver.state : undefined;
     const descriptions = {
       missing: "Установите приёмник для воспроизведения на станции.",
       installing: "Скачивание и установка…",
@@ -148,11 +155,11 @@
       running: "На телефоне выберите «OpenStation Max» в списке устройств Spotify.",
       error: "Приёмник не отвечает.",
     };
-    byId("spReceiverState").textContent = receiver?.message || descriptions[state] || "Статус подключения недоступен.";
+    byId("spReceiverState").textContent = (receiver && receiver.message) || descriptions[state] || "Статус подключения недоступен.";
     const button = byId("spReceiver");
     button.hidden = !receiver || state === "unsupported" || state === "installing";
     button.disabled = receiverActionPending;
-    button.dataset.action = state === "running" ? "stop" : receiver?.installed ? "start" : "install";
+    button.dataset.action = state === "running" ? "stop" : (receiver && receiver.installed) ? "start" : "install";
     button.textContent = { install: "Установить", start: "Включить", stop: "Выключить" }[button.dataset.action];
   }
 
@@ -162,12 +169,17 @@
     refreshPending = true;
     let delay = 9000;
     try {
-      const [account, receiver] = await Promise.allSettled([spotify("status"), request("/api/music/receivers")]);
+      const settled = await Promise.all([
+        spotify("status").then((v) => ({ status: "fulfilled", value: v }), (e) => ({ status: "rejected", reason: e })),
+        request("/api/music/receivers").then((v) => ({ status: "fulfilled", value: v }), (e) => ({ status: "rejected", reason: e })),
+      ]);
+      const account = settled[0];
+      const receiver = settled[1];
       if (account.status === "fulfilled") renderAccount(account.value);
       else notice(account.reason.message);
       if (receiver.status === "fulfilled") {
         renderReceiver(receiver.value.spotify);
-        if (receiver.value.spotify?.state === "installing") delay = 1800;
+        if (receiver.value.spotify && receiver.value.spotify.state === "installing") delay = 1800;
       }
     } finally {
       refreshPending = false;
@@ -192,7 +204,7 @@
   if (window.parent !== window) {
     window.addEventListener("message", (event) => {
       if (event.source === window.parent && event.origin === location.origin &&
-          event.data?.type === "openstation-spotify-visibility") window.spotifyVisible(event.data.active);
+          event.data && event.data.type === "openstation-spotify-visibility") window.spotifyVisible(event.data.active);
     });
     const sendHeight = () => window.parent.postMessage({
       type: "openstation-spotify-height", height: document.querySelector("main").scrollHeight + 4,
@@ -215,7 +227,8 @@
     browseGeneration++;
     rows = [];
     nextOffset = null;
-    byId("spResults").replaceChildren();
+    const resultsEl = byId("spResults");
+    while (resultsEl.firstChild) resultsEl.removeChild(resultsEl.firstChild);
     byId("spResultsStatus").textContent = "";
     byId("spMore").hidden = true;
   }
@@ -288,7 +301,8 @@
       extImg.alt = "";
       extImg.setAttribute("aria-hidden", "true");
       extImg.src = "/sprites/ext.svg";
-      link.replaceChildren(extImg);
+      while (link.firstChild) link.removeChild(link.firstChild);
+      link.appendChild(extImg);
       link.title = "Открыть в Spotify";
       link.setAttribute("aria-label", "Открыть в Spotify: " + item.title);
       row.append(button, link);
@@ -305,7 +319,7 @@
     status.textContent = "Загрузка…";
     try {
       const page = await spotify("browse", {
-        section: context?.kind || section, id: context?.id || "", kind, query: term, offset,
+        section: (context && context.kind) || section, id: (context && context.id) || "", kind, query: term, offset,
       });
       if (generation !== browseGeneration) return;
       const loaded = Array.isArray(page.items) ? page.items : [];
@@ -331,7 +345,7 @@
     });
   }
   window.spotifyTransport = (verb) => playbackCommand({
-    action: verb === "toggle" && !tvPlayer ? (playing?.playing ? "pause" : "resume") : verb,
+    action: verb === "toggle" && !tvPlayer ? (playing && playing.playing ? "pause" : "resume") : verb,
   });
 
   function play(item) {
@@ -341,8 +355,8 @@
       ? rows.slice(index + 1).filter((row) => row.kind === "track" && row.playable !== false).map((row) => row.id)
       : [];
     playbackCommand({
-      action: "play", kind: item.kind, id: item.id, contextKind: isTrack ? context?.kind : undefined,
-      contextId: isTrack ? context?.id : undefined, nextTracks,
+      action: "play", kind: item.kind, id: item.id, contextKind: isTrack && context ? context.kind : undefined,
+      contextId: isTrack && context ? context.id : undefined, nextTracks,
     });
   }
 

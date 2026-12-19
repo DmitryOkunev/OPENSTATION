@@ -1031,9 +1031,10 @@ void AssistantManager::stop_session(const std::string& reason) {
     }
 }
 
-bool AssistantManager::send_text_prompt(const std::string& text) {
+bool AssistantManager::send_text_prompt(const std::string& text, const std::string& display_text) {
     std::string clean = trim_str(text);
     if (clean.empty()) return false;
+    const std::string shown = trim_str(display_text).empty() ? clean : trim_str(display_text);
 
     AssistantConfig c;
     {
@@ -1050,7 +1051,7 @@ bool AssistantManager::send_text_prompt(const std::string& text) {
     }
     if (!uses_openai(c) && is_active() && (c.routing != "live" || c.gemini_api_key.empty())) {
         stop_session("new_text");
-        return start_session_internal(TriggerSource::Text, clean, "text");
+        return start_session_internal(TriggerSource::Text, clean, "text", 0, nullptr, SessionStyle::Normal, 0, shown);
     }
     if (is_active()) {
         invalidate_full_barge();
@@ -1061,12 +1062,12 @@ bool AssistantManager::send_text_prompt(const std::string& text) {
             tx_pcm_.clear();
         }
         tx_cv_.notify_one();
-        append_history("user", clean, false); // memory records it when actually sent
-        emit_event("message", "user", clean);
+        append_history("user", shown, false); // memory records it when actually sent
+        emit_event("message", "user", shown);
         return true;
     }
 
-    return start_session_internal(TriggerSource::Text, clean, "text");
+    return start_session_internal(TriggerSource::Text, clean, "text", 0, nullptr, SessionStyle::Normal, 0, shown);
 }
 
 void AssistantManager::abort_active_session_locked() {
@@ -1263,7 +1264,8 @@ bool AssistantManager::start_session_internal(TriggerSource src,
                                               uint64_t interrupted_session,
                                               const RecoveredWake* recovered,
                                               SessionStyle style,
-                                              uint64_t detected_end) {
+                                              uint64_t detected_end,
+                                              const std::string& display_text) {
     if (!running_.load()) return false;
     const bool announcement =
         src == TriggerSource::Text &&
@@ -1477,8 +1479,9 @@ bool AssistantManager::start_session_internal(TriggerSource src,
     // Service prompts are not user messages; remember ordinary text only after it is sent.
     if (src == TriggerSource::Text && !initial_text.empty() &&
         !announcement && style == SessionStyle::Normal) {
-        append_history("user", initial_text, false);
-        emit_event("message", "user", initial_text);
+        const std::string shown = trim_str(display_text).empty() ? initial_text : trim_str(display_text);
+        append_history("user", shown, false);
+        emit_event("message", "user", shown);
     }
 
     session_thread_ = std::thread(&AssistantManager::session_worker, this, sid, src, initial_text, c, announcement, replay_context, style);

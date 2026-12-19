@@ -1098,6 +1098,7 @@
                   <button class="seg" data-mode="music">Музыка</button>
                   <button class="seg" data-mode="off">Выкл</button>
                 </div>
+                <p class="hint" id="ringOffHint" style="margin-top:8px;">В режиме «Выкл» кольцо не светится в покое, но загорается при активации Алисы, громкости, Bluetooth и уведомлениях.</p>
               </div>
 
               <div class="grid-2-tight">
@@ -1230,6 +1231,34 @@
               <div class="form-row toggle-row">
                 <label>Показывать таймер на экране</label>
                 <input type="checkbox" id="scrTimerCountdown" checked />
+              </div>
+
+              <div id="nightScheduleBox">
+                <div class="form-row toggle-row">
+                  <label for="nightEnabled">Не беспокоить по расписанию</label>
+                  <input type="checkbox" id="nightEnabled" />
+                </div>
+                <div class="grid-2-tight">
+                  <div class="form-row">
+                    <label for="nightStart">Начало</label>
+                    <input type="time" id="nightStart" value="23:00" />
+                  </div>
+                  <div class="form-row">
+                    <label for="nightEnd">Окончание</label>
+                    <input type="time" id="nightEnd" value="06:00" />
+                  </div>
+                </div>
+                <div class="grid-2-tight">
+                  <div class="form-row">
+                    <label for="nightLight">Яркость часов и кольца (%)</label>
+                    <input type="number" id="nightLight" min="0" max="100" value="0" />
+                  </div>
+                  <div class="form-row">
+                    <label for="nightVolume">Предел громкости (%)</label>
+                    <input type="number" id="nightVolume" min="1" max="100" value="25" />
+                  </div>
+                </div>
+                <p class="hint">По часам станции. 0% полностью выключает часы и подсветку в выбранное время; при обращении к Алисе и таймерах экран ненадолго загорается.</p>
               </div>
 
               <div class="form-row">

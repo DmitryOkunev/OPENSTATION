@@ -93,7 +93,7 @@
 
 namespace {
 
-constexpr const char* kFirmwareVersion = "2.0.10";
+constexpr const char* kFirmwareVersion = "2.0.11";
 constexpr const char* kPostOtaWizardPath = "/data/local/openstation/post_ota_wizard.ver";
 constexpr const char* kLastBootedFwPath = "/data/local/openstation/.last_booted_fw_ver";
 constexpr const char* kVolumeTargetPath = "/data/local/openstation/volume_target";
@@ -856,6 +856,7 @@ int main(int argc, char** argv) {
     AlsaMixer mixer;
     FramebufferHw leds;
     auto is_night=[](const NightSchedule& n){
+        openstation::refresh_process_timezone(false);
         time_t now=time(nullptr);
         tm local{};
         return localtime_r(&now,&local)&&n.active(local.tm_hour*60+local.tm_min);
@@ -2287,8 +2288,12 @@ int main(int argc, char** argv) {
     std::string time_sync_source = "system";
     int64_t time_sync_epoch = 0;
 
-    auto apply_system_timezone = [&](const std::string& zone) -> bool {
-        if (zone.empty() || !timezone_available(zone)) return false;
+    auto apply_system_timezone = [&](const std::string& raw_zone) -> bool {
+        if (raw_zone.empty() || !timezone_available(raw_zone)) return false;
+        const std::string zone = openstation::canonical_system_timezone(raw_zone);
+        if (zone != raw_zone) {
+            LOGI("Timezone", "Remapped stale OS tzdata zone '%s' -> '%s'", raw_zone.c_str(), zone.c_str());
+        }
         ShellResult applied = run_argv_with_timeout(
             {"/system/bin/cmd", "alarm", "set-timezone", zone}, 5, 256);
         char current[PROP_VALUE_MAX]{};
@@ -2385,11 +2390,12 @@ int main(int argc, char** argv) {
             if (manual_override) {
                 run_argv_with_timeout({"/system/bin/settings", "put", "global", "auto_time_zone", "0"}, 4, 64);
             }
+            const std::string eff_tz = openstation::canonical_system_timezone(browser_tz);
             char current[PROP_VALUE_MAX]{};
             __system_property_get("persist.sys.timezone", current);
-            if (browser_tz != current) {
+            if (eff_tz != current) {
                 apply_system_timezone(browser_tz);
-                LOGI("Timezone", "Updated timezone to %s (via Web UI)", browser_tz.c_str());
+                LOGI("Timezone", "Updated timezone to %s (via Web UI, effective=%s)", browser_tz.c_str(), eff_tz.c_str());
             } else {
                 openstation::refresh_process_timezone(false);
             }
@@ -2449,6 +2455,17 @@ int main(int argc, char** argv) {
         bool auto_time_enabled = true;
         int retry_seconds = 30;
         while (!g_stop.load()) {
+            {
+                char cur_tz[PROP_VALUE_MAX]{};
+                __system_property_get("persist.sys.timezone", cur_tz);
+                const std::string raw_cur(cur_tz);
+                if (!raw_cur.empty()) {
+                    const std::string healed = openstation::canonical_system_timezone(raw_cur);
+                    if (healed != raw_cur) {
+                        apply_system_timezone(raw_cur);
+                    }
+                }
+            }
             openstation::refresh_process_timezone(false);
             if (Clock::now() >= next_setting_poll) {
                 ShellResult setting = run_argv_with_timeout(
@@ -2482,7 +2499,8 @@ int main(int argc, char** argv) {
                     if (setting.exit_code == 0 && trim_ws_copy(setting.output) == "1") {
                         char current[PROP_VALUE_MAX]{};
                         __system_property_get("persist.sys.timezone", current);
-                        if (zone == current) {
+                        const std::string eff_zone = openstation::canonical_system_timezone(zone);
+                        if (eff_zone == current) {
                             openstation::refresh_process_timezone(false);
                             retry_seconds = 30;
                             next_check = Clock::now() + std::chrono::hours(6);
@@ -7692,7 +7710,7 @@ fi
                         "праздничный снег и зажглась гирлянда. Создай тёплое новогоднее настроение: коротко и душевно "
                         "поздравь, расскажи одну уютную зимнюю или новогоднюю историю, традицию или интересный факт, "
                         "а потом включи подходящую праздничную новогоднюю музыку через music_control (если музыка сейчас не играет).";
-                    assistant_prompted = assistant.send_text_prompt(ny_prompt);
+                    assistant_prompted = assistant.send_text_prompt(ny_prompt, "Новогоднее настроение");
                     if (!assistant_prompted) {
                         bool playing_now = false;
                         {
@@ -8287,7 +8305,7 @@ fi
             }
             if (req.method == "POST" && req.path == "/api/music/state") {
                 json::Value v;
-                if (!json::Parser::parse(req.body, v)) {
+                if (!json::Parser::parse(req.body, v) || !v.is_obj()) {
                     return HttpResponse::json("{\"error\":\"invalid json\"}", 400);
                 }
                 int64_t now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -8780,10 +8798,11 @@ fi
             }
             if (req.method == "POST" && req.path == "/api/zigbee/permit_join") {
                 json::Value v;
-                int sec = 120;
-                if (json::Parser::parse(req.body, v) && v.is_obj()) {
-                    if (auto* s = v.get("seconds"); s && s->is_num()) sec = s->as_int(120);
+                if (!json::Parser::parse(req.body, v) || !v.is_obj()) {
+                    return HttpResponse::json("{\"error\":\"invalid json\"}", 400);
                 }
+                int sec = 120;
+                if (auto* s = v.get("seconds"); s && s->is_num()) sec = s->as_int(120);
                 bool ok = zigbee.set_permit_join(sec);
                 json::Value out = zigbee.get_status_json();
                 out["ok"] = json::Value::make_bool(ok);

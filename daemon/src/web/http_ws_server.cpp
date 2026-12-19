@@ -765,6 +765,8 @@ void HttpWsServer::handle_connection(std::shared_ptr<ConnSlot> slot) {
     } else if (req.path.rfind("/api/", 0) == 0 && api_cb_) {
         const bool is_mutating = (req.method != "GET" && req.method != "HEAD");
         if (is_mutating && !is_allowed_same_origin(req.origin, req.host)) {
+            LOGW("HttpServer", "Rejected %s %s: origin='%s' host='%s'",
+                 req.method.c_str(), req.path.c_str(), req.origin.c_str(), req.host.c_str());
             resp = HttpResponse::json("{\"error\":\"forbidden origin\"}", 403);
         } else {
             resp = api_cb_(req);

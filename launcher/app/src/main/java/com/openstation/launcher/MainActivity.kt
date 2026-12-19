@@ -1822,8 +1822,9 @@ class MainActivity : Activity() {
         }
         tvHomeTrackTime = TextView(this).apply {
             text = "00:00 / 00:00"
-            setTextColor(UiTokens.TEXT_MUTED)
+            setTextColor(Color.parseColor("#E2E8F0"))
             textSize = 11f
+            setShadowLayer(dp(4).toFloat(), 0f, dp(1).toFloat(), Color.parseColor("#CC000000"))
             setPadding(0, dp(5), 0, 0)
         }
         metaCol.addView(tvHomeTrackTitle)
@@ -2012,7 +2013,7 @@ class MainActivity : Activity() {
             orientation = LinearLayout.VERTICAL
             clipChildren = false
             clipToPadding = false
-            setPadding(dp(26), dp(4), dp(26), dp(22))
+            setPadding(dp(26), dp(4), dp(26), dp(48))
         }
 
         stationCardTop = buildStationCard()

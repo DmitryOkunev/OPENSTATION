@@ -649,6 +649,7 @@ HttpResponse SoundCloudMusic::post_browse(const Value& input) {
     Value items = Value::make_arr();
     std::string next_cursor;
 
+    if (cursor.size() > 2048) return error_json("Некорректный курсор пагинации.", 400);
     const bool use_cursor = (cursor.rfind("https://api-v2.soundcloud.com/", 0) == 0);
     auto set_next_cursor = [&](const Value& doc) {
         const std::string nh = str_field(doc, "next_href");
@@ -682,6 +683,7 @@ HttpResponse SoundCloudMusic::post_browse(const Value& input) {
 
     if (section == "search") {
         if (q.empty()) return error_json("Введите запрос для поиска.", 400);
+        if (q.size() > 256) return error_json("Слишком длинный поисковый запрос (максимум 256 байт).", 400);
         if (is_sc_url(q) && !use_cursor) {
             const std::string clean_url = resolve_share_url_if_needed(normalize_sc_url(q), shutdown_);
             Value resolved;

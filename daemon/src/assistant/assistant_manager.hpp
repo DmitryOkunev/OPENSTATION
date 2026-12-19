@@ -102,7 +102,7 @@ public:
     // Push-to-talk released before any remote audio arrived (a quick tap): close quietly.
     bool cancel_empty_remote_turn();
     void stop_session(const std::string& reason = "stop");
-    bool send_text_prompt(const std::string& text);
+    bool send_text_prompt(const std::string& text, const std::string& display_text = "");
     void local_speech_done(uint64_t id) { speech_done_.store(id); tx_cv_.notify_all(); }
     void clear_dialog();
     bool announce_update(const std::string& text);
@@ -157,7 +157,8 @@ private:
                                 uint64_t interrupted_session = 0,
                                 const RecoveredWake* recovered = nullptr,
                                 SessionStyle style = SessionStyle::Normal,
-                                uint64_t detected_end = 0);
+                                uint64_t detected_end = 0,
+                                const std::string& display_text = "");
     void session_worker(uint64_t sid,
                         TriggerSource src,
                         std::string initial_text,

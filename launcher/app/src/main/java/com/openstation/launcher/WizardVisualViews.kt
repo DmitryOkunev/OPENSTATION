@@ -410,10 +410,11 @@ class WizardStepRailView(
             val top = b0.top.toFloat()
             val bot = b0.bottom.toFloat()
 
-            // Subtle progress fill trace behind completed steps
-            if (left > dp(6f)) {
-                progressGlowPaint.color = Color.parseColor("#2410B981")
-                rectF.set(dp(4f), top + dp(2f), left + dp(8f), bot - dp(2f))
+            // Subtle progress fill trace behind completed steps (starts at first step button, never empty track left edge)
+            val trackStart = buttons.first().left.toFloat()
+            if (activeIndex > 0 && left > trackStart + dp(2f)) {
+                progressGlowPaint.color = Color.parseColor("#2E10B981")
+                rectF.set(trackStart, top + dp(2f), left + dp(8f), bot - dp(2f))
                 canvas.drawRoundRect(rectF, (bot - top) * 0.5f, (bot - top) * 0.5f, progressGlowPaint)
             }
 

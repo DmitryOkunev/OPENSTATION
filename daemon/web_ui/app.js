@@ -564,6 +564,27 @@
       };
     }
 
+    if (want("night") && $("nightEnabled")) {
+      const parseHHMM = (val, fallback) => {
+        const m = /^(\d{1,2}):(\d{2})$/.exec((val || "").trim());
+        if (!m) return fallback;
+        const hh = Math.max(0, Math.min(23, parseInt(m[1], 10)));
+        const mm = Math.max(0, Math.min(59, parseInt(m[2], 10)));
+        return hh * 60 + mm;
+      };
+      const start = parseHHMM($("nightStart")?.value, 23 * 60);
+      const end = parseHHMM($("nightEnd")?.value, 6 * 60);
+      const lightVal = parseInt($("nightLight")?.value ?? "0", 10);
+      const volVal = parseInt($("nightVolume")?.value ?? "25", 10);
+      payload.night = {
+        enabled: $("nightEnabled").checked,
+        start,
+        end: (end === start) ? ((start + 60) % 1440) : end,
+        light: Number.isFinite(lightVal) ? Math.max(0, Math.min(100, lightVal)) : 0,
+        volume: Number.isFinite(volVal) ? Math.max(1, Math.min(100, volVal)) : 25
+      };
+    }
+
     if (want("input") && ($("actShort") || $("rotaryInvert"))) {
       const inp = {};
       if ($("rotaryInvert")) inp.rotaryInvert = $("rotaryInvert").checked;
@@ -1791,6 +1812,14 @@
       if ($("autoMusicVisualizer")) $("autoMusicVisualizer").checked = cfg.ledScreen?.autoMusicVisualizer !== false;
       if ($("scrSleepClock")) $("scrSleepClock").checked = cfg.ledScreen?.sleepShowClock !== false;
       if ($("scrTimerCountdown")) $("scrTimerCountdown").checked = cfg.ledScreen?.timerCountdown !== false;
+      if (cfg.night && $("nightEnabled")) {
+        const fmtMin = (m) => `${String(Math.floor((m || 0) / 60)).padStart(2, "0")}:${String((m || 0) % 60).padStart(2, "0")}`;
+        $("nightEnabled").checked = cfg.night.enabled === true;
+        if ($("nightStart")) $("nightStart").value = fmtMin(cfg.night.start ?? 23 * 60);
+        if ($("nightEnd")) $("nightEnd").value = fmtMin(cfg.night.end ?? 6 * 60);
+        if ($("nightLight")) $("nightLight").value = String(cfg.night.light ?? 0);
+        if ($("nightVolume")) $("nightVolume").value = String(cfg.night.volume ?? 25);
+      }
       if ($("scrBri")) {
         $("scrBri").value = cfg.ledScreen?.brightness ?? 100;
         if ($("lblScrBri")) $("lblScrBri").textContent = $("scrBri").value;
@@ -1990,6 +2019,7 @@
   function sectionForControlId(id) {
     if (id.startsWith("ring")) return "ledRing";
     if (id.startsWith("scr") || id === "clockStyle" || id === "visualizerStyle" || id === "autoMusicVisualizer") return "ledScreen";
+    if (id.startsWith("night")) return "night";
     if (id === "eqPreset" || id === "bassBoost" || id === "micSensitivity" || id === "captureMode" || id === "aecEnable" || id === "nsEnable" || id === "pdmGain" || id === "pdmFilter" || id === "startupVolume" || id === "startupMaxVolume") return "audio";
     if (id === "locCity") return "location";
     if (id.startsWith("act") || id.startsWith("remote") || id.startsWith("rotary")) return "input";
@@ -2435,6 +2465,7 @@
     "ringColor", "ringSecColor", "ringAutoBrightness",
     "scrFace", "scrBackground", "scrGlitches", "scrEmotions", "scrEffects",
     "scrMode", "scrText", "scrColor", "scrAutoBri", "scrSleepClock", "scrTimerCountdown", "clockStyle", "visualizerStyle", "autoMusicVisualizer",
+    "nightEnabled", "nightStart", "nightEnd", "nightLight", "nightVolume",
     "captureMode", "aecEnable", "nsEnable", "pdmGain", "pdmFilter", "startupVolume", "startupMaxVolume", "actShort", "actLong", "remoteShort", "remoteLong", "remoteDouble",
     "remoteLeftLong", "remoteRightLong", "remoteBackLong", "remotePlayDouble",
     "rotaryInvert", "rotaryStep", "locCity",

@@ -2,7 +2,7 @@
 .spotify-pane [hidden] { display: none !important; }
 .sp-layout { display: grid; grid-template-columns: minmax(210px, .8fr) minmax(0, 1.4fr); gap: 14px; align-items: start; }
 .sp-layout .card { margin: 0; min-width: 0; }
-.sp-player { display: grid; gap: 14px; align-content: start; }
+.sp-player { display: grid; gap: 14px; align-content: start; position: sticky; top: 14px; }
 .sp-art { position: relative; aspect-ratio: 1; width: min(100%, 280px); margin: 0 auto; display: grid; place-items: center; border-radius: 22px; overflow: hidden; color: #6ee7ad; background: radial-gradient(at 75% 0, #225844, #142a35 65%, #102027); }
 .sp-art img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; background: #101722; }
 .sp-caption { color: #a4e4c4; font-weight: 700; margin: 0 0 5px; }
@@ -24,11 +24,11 @@
 .sp-account code { overflow-wrap: anywhere; }
 #spQuery, #spAuthUrl, #spClient, #scQuery, #scTokenInput {
   min-width: 0;
-  border: 1px solid rgba(193, 217, 247, .24);
+  border: 1px solid rgba(255, 255, 255, .14);
   border-radius: 12px;
   padding: 9px 12px;
   color: #eef4fc;
-  background: #0e1727;
+  background: rgba(255, 255, 255, .05);
   font: inherit;
 }
 #spQuery, #spAuthUrl, #scQuery, #scTokenInput { flex: 1; }

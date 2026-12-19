@@ -971,8 +971,11 @@ void FramebufferHw::render_ring(double t_sec, const LedRingConfig& cfg) {
         startup_active || cal_active || osd_active || bt_active || flash_active || led_ind_active ||
         (vstate != VoiceVisualState::Idle) || (ny_active && !asleep);
     const std::string eff_ring_mode = asleep ? std::string("off") : (ny_active ? std::string("rainbow") : cfg.mode);
-    const int hw_bl = std::min(night_light_limit.load()*255/100,
-                               effective_ring_backlight(eff_ring_mode, ring_override, muted, peak_spec, bl));
+    const int nlim_ring = std::clamp(night_light_limit.load(), 0, 100);
+    const int eff_ring_bl = effective_ring_backlight(eff_ring_mode, ring_override, muted, peak_spec, bl);
+    const int hw_bl = (nlim_ring == 0)
+        ? (ring_override ? std::min(eff_ring_bl, 64) : 0)
+        : std::min(nlim_ring * 255 / 100, eff_ring_bl);
     eff_brightness_.store(hw_bl);
     if (should_write_ring_backlight(last_fb4_bl_, hw_bl) && fb4_.fd >= 0 &&
         write_backlight(fb4_.bl_path, hw_bl, fb4_max_bl_)) {
@@ -1397,7 +1400,12 @@ void FramebufferHw::render_screen(double t_sec, const LedScreenConfig& cfg) {
     } else if ((scr_has_override || (music_vis_active && !asleep)) && bl < std::max(1, max_bl / 3)) {
         bl = std::max(1, max_bl / 3);
     }
-    bl=std::min(bl,std::max(1,night_light_limit.load()*max_bl/100));
+    const int nlim_scr = std::clamp(night_light_limit.load(), 0, 100);
+    if (nlim_scr == 0) {
+        bl = scr_has_override ? std::min(bl, std::max(1, max_bl / 4)) : 0;
+    } else {
+        bl = std::min(bl, std::max(1, nlim_scr * max_bl / 100));
+    }
     // Ease the backlight instead of jumping: notifications raising the floor, auto-brightness steps
     // (lux is polled every 2 s) and sleep fades all glide. A freshly (re)opened screen snaps.
     if (last_fb5_bl_ < 0) scr_bl_smooth_ = -1.0f;

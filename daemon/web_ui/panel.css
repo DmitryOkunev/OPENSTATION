@@ -228,7 +228,7 @@
 .panel-box,.market-card {background:var(--surface-2);padding:16px;border-radius:16px;border:1px solid var(--border);margin:12px 0}
 #faceStudio {scroll-margin:130px}
 #faceStudio select,#tvTheme {width:100%;margin:8px 0}
-.face-checks,#tvWidgets {display:grid;grid-template-columns:repeat(auto-fit,minmax(min(150px,100%),1fr));gap:4px 10px}
+.face-checks,#tvWidgets {display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:4px 12px}
 .face-checks label,#tvWidgets label,.order-line label {display:flex;align-items:center;gap:8px;cursor:pointer;min-height:48px;line-height:1.25;font-size:.9rem}
 .face-checks input,#tvWidgets input,.order-line input {flex:none}
 .panel-sheet {color:var(--text);background:var(--card);width:min(560px,100%);border:1px solid var(--border);padding:0 22px 22px;border-radius:24px;max-height:86vh;max-height:86dvh;overscroll-behavior:contain}

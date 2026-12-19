@@ -31,8 +31,9 @@
   };
 
   async function api(path, body) {
-    const opts = body === undefined ? {} : {
+    const opts = body === undefined ? { credentials: "same-origin" } : {
       method: "POST",
+      credentials: "same-origin",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(body),
     };
@@ -113,7 +114,7 @@
       img.hidden = true;
       img.removeAttribute("src");
     }
-    const perm = safeHttpUrl(music.permalinkUrl || music.currentTrack?.permalinkUrl);
+    const perm = safeHttpUrl(music.permalinkUrl || (music.currentTrack && music.currentTrack.permalinkUrl));
     const linkEl = byId("scTrackLink");
     if (perm) {
       linkEl.href = perm;
@@ -167,7 +168,7 @@
     if (moreRow) moreRow.hidden = !nextCursor;
 
     const list = byId("scList");
-    if (!append) list.replaceChildren();
+    if (!append) while (list.firstChild) list.removeChild(list.firstChild);
     byId("scEmpty").hidden = currentItems.length > 0;
     const baseIdx = append ? (currentItems.length - incoming.length) : 0;
     incoming.forEach((item, localIdx) => {

@@ -43,12 +43,16 @@ std::mutex cache_mu;
 std::string cache_host, cache_address;
 std::chrono::steady_clock::time_point cache_until;
 std::map<std::string, std::chrono::steady_clock::time_point> failed_ips;
+std::map<std::string, int> failed_ip_strikes;
 std::atomic<bool> g_proxy_preferred{false};
 
-void mark_ip_failed(const std::string& ip, int ttl_sec = 180) {
+void mark_ip_failed(const std::string& ip, int base_ttl_sec = 180) {
     if (ip.empty()) return;
     std::lock_guard<std::mutex> lock(cache_mu);
     const auto now = std::chrono::steady_clock::now();
+    const int strikes = std::min(failed_ip_strikes[ip] + 1, 6);
+    failed_ip_strikes[ip] = strikes;
+    const int ttl_sec = std::min(3600, std::max(base_ttl_sec, base_ttl_sec * (1 << (strikes - 1))));
     failed_ips[ip] = now + std::chrono::seconds(ttl_sec);
     if (cache_address == ip) {
         cache_address.clear();
@@ -58,6 +62,13 @@ void mark_ip_failed(const std::string& ip, int ttl_sec = 180) {
         if (it->second <= now) it = failed_ips.erase(it);
         else ++it;
     }
+}
+
+void clear_ip_failed(const std::string& ip) {
+    if (ip.empty()) return;
+    std::lock_guard<std::mutex> lock(cache_mu);
+    failed_ips.erase(ip);
+    failed_ip_strikes.erase(ip);
 }
 
 bool is_ip_recently_failed(const std::string& ip) {
@@ -553,9 +564,10 @@ std::vector<std::pair<std::string, int>> probe_ranked_tls_candidates(const std::
     std::vector<std::pair<std::string, int>> ranked;
     for (size_t i = 0; i < addresses.size(); ++i) {
         if (latency[i] >= 0) {
+            clear_ip_failed(addresses[i]);
             ranked.emplace_back(addresses[i], static_cast<int>(latency[i]));
         } else {
-            mark_ip_failed(addresses[i], 60);
+            mark_ip_failed(addresses[i], 300);
         }
     }
     std::sort(ranked.begin(), ranked.end(),
