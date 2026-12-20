@@ -346,15 +346,16 @@ std::string scrub_secrets(const std::string& text) {
     out.reserve(text.size());
     size_t i = 0;
     while (i < text.size()) {
-        if (text.compare(i, 3, "sk-") == 0) {
+        if (text.compare(i, 3, "sk-") == 0 || text.compare(i, 3, "ek_") == 0) {
+            const bool is_ek = (text[i] == 'e');
             size_t j = i + 3;
             while (j < text.size()) {
                 const unsigned char c = static_cast<unsigned char>(text[j]);
                 if (is_alnum_ascii(c) || c == '_' || c == '-') ++j;
                 else break;
             }
-            if (j - (i + 3) >= 8) {  // sk-<at least 8 key characters>
-                out += "sk-***";
+            if (j - (i + 3) >= 8) {  // sk-/ek_ + at least 8 key characters
+                out += is_ek ? "ek_***" : "sk-***";
                 i = j;
                 continue;
             }

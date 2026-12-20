@@ -702,15 +702,18 @@
   function setPersonaVoiceContext(status) {
     const ast = status?.assistant || {};
     const cfg = status?.config?.assistant || {};
-    const provider = ["gemini", "openai"].includes(ast.provider) ? ast.provider : cfg.mode;
+    const isOauthRoute = cfg.mode !== "openai" && cfg.routing === "chatgpt_oauth";
+    const provider = ["gemini", "openai"].includes(ast.voiceProvider)
+      ? ast.voiceProvider
+      : (isOauthRoute ? "openai" : (["gemini", "openai"].includes(ast.provider) ? ast.provider : cfg.mode));
     const entry = (ast.providers || []).find((p) => p.id === provider);
-    const voices = (Array.isArray(ast.voices) && ast.provider === provider ? ast.voices : entry?.voices || [])
+    const voices = (Array.isArray(ast.voices) && (ast.voiceProvider || ast.provider) === provider ? ast.voices : entry?.voices || [])
       .filter((v) => v && typeof v.id === "string" && v.id);
     personaVoiceContext = {
       ready: ["gemini", "openai"].includes(provider) && voices.length > 0,
       provider: provider || "", voices,
       profile: ast.profileOverride || {},
-      voiceName: ast.voiceName || (provider === "openai" ? cfg.openaiVoice : cfg.voiceName) || ""
+      voiceName: ast.voiceName || (isOauthRoute ? cfg.openaiOauthVoice : (provider === "openai" ? cfg.openaiVoice : cfg.voiceName)) || ""
     };
   }
 

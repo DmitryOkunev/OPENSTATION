@@ -57,6 +57,8 @@ class VolumeOverlayManager(private val context: Context) {
     private var tvPercent: TextView? = null
     private var progressBarView: LiquidProgressView? = null
 
+    @Volatile
+    private var stopped = false
     private var attached = false
     private var hiding = false
     private var currentAnimPct = 0f
@@ -69,21 +71,31 @@ class VolumeOverlayManager(private val context: Context) {
     }
 
     fun start() {
+        stopped = false
         // Overlay attaches lazily on first volume/status event
     }
 
     fun stop() {
-        mainHandler.post {
-            mainHandler.removeCallbacks(hideRunnable)
+        stopped = true
+        val cleanup = Runnable {
+            mainHandler.removeCallbacksAndMessages(null)
             barAnimator?.cancel()
             barAnimator = null
             removeWindowNow()
         }
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            cleanup.run()
+        } else {
+            mainHandler.removeCallbacksAndMessages(null)
+            mainHandler.post(cleanup)
+        }
     }
 
     fun showVolume(percent: Int, muted: Boolean) {
+        if (stopped) return
         val clamped = percent.coerceIn(0, 100)
         mainHandler.post {
+            if (stopped) return@post
             ensureViews()
             currentMuted = muted || clamped <= 0
             targetPct = if (muted) 0f else clamped.toFloat()
@@ -111,7 +123,9 @@ class VolumeOverlayManager(private val context: Context) {
     }
 
     fun showToastPill(title: String, subtitle: String, accentHex: String = "#00D4FF", durationMs: Long = 2800L) {
+        if (stopped) return
         mainHandler.post {
+            if (stopped) return@post
             ensureViews()
             val accent = try {
                 Color.parseColor(accentHex)

@@ -48,13 +48,16 @@ int main() {
     compute_amp_curve_regs(1, -100, 100, -100, woo, twe, hp);
     assert(woo == 84 && twe == 164 && hp == 46);
 
-    // Flat Android device_volume_tables.xml marker and curves
+    // Flat Android device_volume_tables.xml marker and curves (including native HDMI TV curve)
     const std::string flat_xml = openstation_flat_volume_tables_xml();
     assert(is_openstation_flat_volume_tables(flat_xml));
+    assert(is_openstation_hdmi_volume_table_defined(flat_xml));
     assert(flat_xml.find("SPEAKER_VOLUME_CURVE_DEFAULT") != std::string::npos);
     assert(flat_xml.find("SPEAKER_VOLUME_CURVE_WITH_EQ_HEADROOM") != std::string::npos);
     assert(flat_xml.find("HEADSET_VOLUME_CURVE_DEFAULT") != std::string::npos);
     assert(flat_xml.find("HEADSET_VOLUME_CURVE_WITH_EQ_HEADROOM") != std::string::npos);
+    assert(flat_xml.find("OPENSTATION_HDMI_MEDIA_VOLUME_CURVE") != std::string::npos);
+    assert(flat_xml.find("<point>20,-1800</point>") != std::string::npos);
     assert(flat_xml.find("<point>1,0</point>") != std::string::npos);
     assert(flat_xml.find("<point>100,0</point>") != std::string::npos);
 
@@ -62,6 +65,34 @@ int main() {
         "<volumes><reference name=\"SPEAKER_VOLUME_CURVE_DEFAULT\">"
         "<point>20,-4125</point><point>100,-425</point></reference></volumes>";
     assert(!is_openstation_flat_volume_tables(stock_xml));
+    assert(!is_openstation_hdmi_volume_table_defined(stock_xml));
+
+    // Patching stock multi-line /vendor/etc/audio_policy_volumes.xml rewrites only
+    // AUDIO_STREAM_MUSIC / DEVICE_CATEGORY_EXT_MEDIA -> OPENSTATION_HDMI_MEDIA_VOLUME_CURVE.
+    const std::string stock_policy =
+        "<volumes>\n"
+        "    <volume stream=\"AUDIO_STREAM_MUSIC\" deviceCategory=\"DEVICE_CATEGORY_EARPIECE\"\n"
+        "                                        ref=\"DEFAULT_MEDIA_VOLUME_CURVE\"/>\n"
+        "    <volume stream=\"AUDIO_STREAM_MUSIC\" deviceCategory=\"DEVICE_CATEGORY_EXT_MEDIA\"\n"
+        "                                        ref=\"DEFAULT_MEDIA_VOLUME_CURVE\"/>\n"
+        "</volumes>\n";
+    assert(!is_openstation_hdmi_policy_patched(stock_policy));
+    std::string patched_policy;
+    assert(patch_audio_policy_volumes_for_hdmi(stock_policy, patched_policy));
+    assert(is_openstation_hdmi_policy_patched(patched_policy));
+    // Earpiece entry stays untouched; only EXT_MEDIA switches to OPENSTATION_HDMI_MEDIA_VOLUME_CURVE.
+    assert(patched_policy.find("DEVICE_CATEGORY_EARPIECE\"\n                                        ref=\"DEFAULT_MEDIA_VOLUME_CURVE\"") != std::string::npos);
+    // Patching is idempotent.
+    std::string patched_again;
+    assert(!patch_audio_policy_volumes_for_hdmi(patched_policy, patched_again));
+    // extras/hdmi-max FULL_SCALE_VOLUME_CURVE must never be overwritten.
+    const std::string hdmi_max_policy =
+        "<volumes>\n"
+        "    <volume stream=\"AUDIO_STREAM_MUSIC\" deviceCategory=\"DEVICE_CATEGORY_EXT_MEDIA\"\n"
+        "                                        ref=\"FULL_SCALE_VOLUME_CURVE\"/>\n"
+        "</volumes>\n";
+    assert(!is_openstation_hdmi_policy_patched(hdmi_max_policy));
+    assert(!patch_audio_policy_volumes_for_hdmi(hdmi_max_policy, patched_again));
 
     // HDMI AudioPolicy volume curve: aligned for TV level when compensating, pass-through otherwise.
     assert(hdmi_volume_index_for_pct(0, true) == 0);

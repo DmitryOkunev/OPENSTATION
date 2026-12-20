@@ -752,6 +752,7 @@ class MainActivity : Activity() {
             }
             if (homeCustomOpen) {
                 if (event.keyCode == KeyEvent.KEYCODE_BACK) {
+                    if (super.dispatchKeyEvent(event)) return true
                     closeHomeCustomizationMenu()
                     return true
                 }
@@ -785,6 +786,9 @@ class MainActivity : Activity() {
             }
 
             // 2. Main 3-screen ergonomic navigation
+            if (currentPage == 0 && ::eqWidgetController.isInitialized && eqWidgetController.handleKeyEvent(event, currentFocus)) {
+                return true
+            }
             when (event.keyCode) {
                 KeyEvent.KEYCODE_BACK -> {
                     if (currentPage != 0) {
@@ -800,9 +804,6 @@ class MainActivity : Activity() {
                 }
                 else -> {
                     val cur = currentFocus
-                    if (currentPage == 0 && ::eqWidgetController.isInitialized && eqWidgetController.handleKeyEvent(event, cur)) {
-                        return true
-                    }
                     if (currentPage != 0 && (cur === bottomDockBar || cur === btnDockHome) &&
                         (event.keyCode == KeyEvent.KEYCODE_DPAD_LEFT || event.keyCode == KeyEvent.KEYCODE_DPAD_RIGHT)) {
                         when (HomePageOrder.dockTarget(currentPage, cur === btnDockHome, event.keyCode == KeyEvent.KEYCODE_DPAD_RIGHT)) {

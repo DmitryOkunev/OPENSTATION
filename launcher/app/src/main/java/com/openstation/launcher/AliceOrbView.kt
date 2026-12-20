@@ -443,6 +443,11 @@ class AliceOrbView @JvmOverloads constructor(
         }
     }
 
+    private var previewBass = 0f
+    private var previewMid = 0f
+    private var previewHigh = 0f
+    private var previewOverall = 0f
+
     private fun stepPhysics(dt: Float) {
         totalTime += dt
         val st = LiveOrbState.assistantState
@@ -451,16 +456,22 @@ class AliceOrbView @JvmOverloads constructor(
         val musicOn = LiveOrbState.musicPlaying || LiveOrbState.musicOverall > 0.045f
         val nowMs = System.currentTimeMillis()
         val isPreview = (nowMs < LiveOrbState.previewUntilMs)
+        val bass: Float
+        val mTot: Float
         if (isPreview && !musicOn) {
+            // Compute preview spectrum locally so we never corrupt the global LiveOrbState singleton
+            // (mutating LiveOrbState.musicOverall would break frame 2 and pin all orbs at 60fps).
             val phase = (nowMs % 2800L) / 2800f * (2f * PI.toFloat())
-            LiveOrbState.musicBass = (0.55f + 0.35f * sin(phase)).coerceIn(0f, 1f)
-            LiveOrbState.musicMid = (0.40f + 0.30f * cos(phase * 1.4f)).coerceIn(0f, 1f)
-            LiveOrbState.musicHigh = (0.30f + 0.25f * sin(phase * 2.2f)).coerceIn(0f, 1f)
-            LiveOrbState.musicOverall = (LiveOrbState.musicBass + LiveOrbState.musicMid) * 0.5f
+            previewBass = (0.55f + 0.35f * sin(phase)).coerceIn(0f, 1f)
+            previewMid = (0.40f + 0.30f * cos(phase * 1.4f)).coerceIn(0f, 1f)
+            previewHigh = (0.30f + 0.25f * sin(phase * 2.2f)).coerceIn(0f, 1f)
+            previewOverall = (previewBass + previewMid) * 0.5f
+            bass = previewBass
+            mTot = previewOverall
+        } else {
+            bass = LiveOrbState.musicBass
+            mTot = LiveOrbState.musicOverall
         }
-
-        val bass = LiveOrbState.musicBass
-        val mTot = LiveOrbState.musicOverall
 
         // Smooth 24-band FFT spectrum for liquid silver acoustic ripples
         if (musicOn || isPreview) {
@@ -724,14 +735,16 @@ class AliceOrbView @JvmOverloads constructor(
 
     private fun drawHalftoneDots(canvas: Canvas, cx: Float, cy: Float, sphereR: Float, boost: Float) {
         val isMini = (sphereR < 68f || boost > 0.48f)
-        val musicOn = LiveOrbState.musicPlaying || LiveOrbState.musicOverall > 0.045f ||
-            System.currentTimeMillis() < LiveOrbState.previewUntilMs
+        val realMusicOn = LiveOrbState.musicPlaying || LiveOrbState.musicOverall > 0.045f
+        val isPreview = System.currentTimeMillis() < LiveOrbState.previewUntilMs
+        val musicOn = realMusicOn || isPreview
         val st = LiveOrbState.assistantState
         val assistantActive = (st != "idle")
-        val bass = LiveOrbState.musicBass
-        val mid = LiveOrbState.musicMid
-        val high = LiveOrbState.musicHigh
-        val mTot = LiveOrbState.musicOverall
+        val useSynth = isPreview && !realMusicOn
+        val bass = if (useSynth) previewBass else LiveOrbState.musicBass
+        val mid = if (useSynth) previewMid else LiveOrbState.musicMid
+        val high = if (useSynth) previewHigh else LiveOrbState.musicHigh
+        val mTot = if (useSynth) previewOverall else LiveOrbState.musicOverall
 
         // Lattice pitch at center is sphereR * (0.88f / 17f) = sphereR * 0.05176f
         // Base max dot radius = ~0.43 * pitch (~0.86x spacing diameter -> lush plump dots, crisp dark channels)

@@ -65,6 +65,28 @@ struct AssistantCallbacks {
     std::function<void(const std::string& text)> on_final_user_text;
     // Cloud STT helper used when non-Live text routing (pc / cloud) receives voice audio.
     std::function<bool(const std::vector<int16_t>& pcm, std::string& out_text, std::string& out_err)> transcribe_audio;
+    // Experimental ChatGPT Plus/Pro OAuth callbacks (primary: native OpenAI Realtime voice via
+    // ephemeral client_secrets; fallback: Codex Responses + Russian TTS).
+    std::function<bool()> is_chatgpt_oauth_logged_in;
+    std::function<bool(const AssistantConfig& cfg,
+                       std::string& out_key,
+                       std::string& out_model,
+                       std::vector<std::string>& out_connect_hosts,
+                       std::string& out_err,
+                       const std::atomic<bool>* abort_req)> mint_chatgpt_realtime_key;
+    std::function<void(const std::string& reason)> mark_chatgpt_realtime_unavailable;
+    std::function<bool(const std::vector<int16_t>& pcm,
+                       std::string& out_text,
+                       std::string& out_err,
+                       const std::atomic<bool>* abort_req)> transcribe_oauth_audio;
+    std::function<bool(const AssistantConfig& cfg,
+                       const std::string& instructions,
+                       const std::vector<ContextTurn>& history,
+                       const std::string& user_text,
+                       const json::Value& tools,
+                       std::string& out_answer,
+                       std::string& out_err,
+                       const std::atomic<bool>* abort_req)> chatgpt_oauth_turn;
     // Triggered when Gemini closes due to location/region or proxy failure.
     std::function<void()> on_geo_blocked;
 };
@@ -174,7 +196,10 @@ private:
                   std::vector<ContextTurn> replay_context, SessionStyle style);
     bool route_turn(uint64_t sid, TriggerSource& src, std::string& text,
                     AssistantConfig& cfg, bool announcement, SessionStyle style);
-    std::vector<int16_t> capture_voice_for_chat(TriggerSource src);
+    std::vector<int16_t> capture_voice_for_chat(TriggerSource src,
+                                                bool is_followup = false,
+                                                int followup_wait_ms = 0,
+                                                int vad_silence_ms = 900);
     std::string chat_completion(const AssistantConfig&, const std::string&);
     void abort_active_session_locked();
     void start_voice_stop_worker();

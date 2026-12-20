@@ -55,6 +55,8 @@ class AliceOverlayManager(private val context: Context) {
 
     @Volatile
     private var launcherForeground = false
+    @Volatile
+    private var stopped = false
     private var attached = false
     private var hiding = false
     private var lastLingerReplyKey = ""
@@ -70,24 +72,35 @@ class AliceOverlayManager(private val context: Context) {
     }
 
     fun start() {
+        stopped = false
         mainHandler.post {
+            if (stopped) return@post
             LiveOrbState.addListener(stateListener)
             evaluateVisibility()
         }
     }
 
     fun stop() {
-        mainHandler.post {
-            LiveOrbState.removeListener(stateListener)
-            mainHandler.removeCallbacks(dismissRunnable)
+        stopped = true
+        LiveOrbState.removeListener(stateListener)
+        val cleanup = Runnable {
+            mainHandler.removeCallbacksAndMessages(null)
             dismissScheduled = false
             removeWindowNow()
+        }
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            cleanup.run()
+        } else {
+            mainHandler.removeCallbacksAndMessages(null)
+            mainHandler.post(cleanup)
         }
     }
 
     fun setLauncherForeground(fg: Boolean) {
         launcherForeground = fg
+        if (stopped) return
         mainHandler.post {
+            if (stopped) return@post
             if (fg) {
                 // Immediately yield to MainActivity's integrated morphing sphere & dock
                 mainHandler.removeCallbacks(dismissRunnable)
@@ -100,10 +113,12 @@ class AliceOverlayManager(private val context: Context) {
     }
 
     fun evaluateVisibility() {
+        if (stopped) return
         if (Looper.myLooper() != Looper.getMainLooper()) {
             mainHandler.post { evaluateVisibility() }
             return
         }
+        if (stopped) return
 
         if (launcherForeground) {
             if (attached) hideOverlay(immediate = true)

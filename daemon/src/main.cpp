@@ -6,6 +6,7 @@
 #include "assistant/assistant_manager.hpp"
 #include "assistant/assistant_voices.hpp"
 #include "assistant/openai_realtime.hpp"
+#include "assistant/chatgpt_oauth.hpp"
 #include "assistant/dictation_manager.hpp"
 #include "assistant/focus_helper_dex.hpp"
 #include "assistant/timer_manager.hpp"
@@ -98,7 +99,7 @@
 
 namespace {
 
-constexpr const char* kFirmwareVersion = "2.0.16";
+constexpr const char* kFirmwareVersion = "2.0.17";
 constexpr const char* kPostOtaWizardPath = "/data/local/openstation/post_ota_wizard.ver";
 constexpr const char* kLastBootedFwPath = "/data/local/openstation/.last_booted_fw_ver";
 constexpr const char* kVolumeTargetPath = "/data/local/openstation/volume_target";
@@ -891,6 +892,8 @@ int main(int argc, char** argv) {
     UinputKeys uinput;
     InputMonitor inputs;
     AudioEngine audio;
+    openstation::chatgpt_oauth::ChatGptOAuthManager chatgpt_oauth;
+    chatgpt_oauth.init();
     AssistantManager assistant;
     DictationManager dictation;
     TimerManager timers;
@@ -1158,6 +1161,10 @@ int main(int argc, char** argv) {
     // SY6045S channel gain depends on whether Android still applies its stock -4.25 dB speaker curve.
     std::atomic<int> sy_channel_reg{openstation::sy6045s_channel_reg_for_volume_tables(
         openstation::android_flat_volume_curve_active())};
+    std::atomic<bool> hdmi_native_curve{openstation::android_hdmi_volume_curve_active()};
+    LOGI("Audio", "Android volume curves: flat_speaker=%d, native_hdmi_tv=%d",
+         openstation::android_flat_volume_curve_active() ? 1 : 0,
+         hdmi_native_curve.load() ? 1 : 0);
     bool hp_init = false;
     mixer.get_bool("Headphones Jack", hp_init);
     AudioConfig::jack_inserted.store(hp_init);
@@ -1253,8 +1260,12 @@ int main(int argc, char** argv) {
 
     auto sync_hdmi_policy_volume = [&](const std::string& route, int pct, bool force, bool settle) {
         if (!uses_hdmi(route) || hdmi_policy_state.load() != 1) return;
-        const bool compensate = (route == "hdmi" && !AudioConfig::hdmi_max && night_cap.load() == 100);
-        const int idx = openstation::hdmi_volume_index_for_pct(pct, compensate);
+        // Android's AudioPolicyManager applies the TV-aligned curve natively via
+        // OPENSTATION_HDMI_MEDIA_VOLUME_CURVE in /vendor/etc/device_volume_tables.xml +
+        // audio_policy_volumes.xml. Always pass the exact 1:1 logical index `pct` here so
+        // AudioService and AudioPolicyManager never fight between two different dB levels
+        // (which caused a ~20 dB drop/snap stutter on every remote/wheel volume tick).
+        const int idx = std::clamp(pct, 0, 100);
         hdmi_volume_worker.request(idx, force, settle);
     };
 
@@ -1601,6 +1612,7 @@ int main(int argc, char** argv) {
     ensure_hwcomposer_video_scaling_fix_active();
                 sy_channel_reg.store(openstation::sy6045s_channel_reg_for_volume_tables(
                     openstation::android_flat_volume_curve_active()));
+                hdmi_native_curve.store(openstation::android_hdmi_volume_curve_active());
                 reapply_current_volume_and_route(true, true);
                 return;
             }
@@ -1666,9 +1678,10 @@ int main(int argc, char** argv) {
         scmd["voiceName"] = json::Value::make_str(active_voice(c.assistant));
         // The launcher picks the grammatical gender from the voice catalogue of the
         // active backend (OpenAI voice ids are not in its Gemini table).
-        scmd["provider"] = json::Value::make_str(c.assistant.mode);
+        const bool is_oa = (c.assistant.mode == "openai" || c.assistant.routing == "chatgpt_oauth");
+        scmd["provider"] = json::Value::make_str(is_oa ? "openai" : c.assistant.mode);
         scmd["voiceGender"] = json::Value::make_str(
-            voice_is_male(c.assistant.mode == "openai" ? "openai" : "gemini", active_voice(c.assistant)) ? "male" : "female");
+            voice_is_male(is_oa ? "openai" : "gemini", active_voice(c.assistant)) ? "male" : "female");
         send_udp_json(8086, scmd.dump(-1));
     };
 
@@ -1729,6 +1742,14 @@ int main(int argc, char** argv) {
     };
 
     std::mutex config_apply_mu;
+    std::string last_oauth_rt_sig;
+    auto oauth_rt_sig = [](const AssistantConfig& a) {
+        return a.routing + "|" + a.openai_oauth_realtime_model + "|" + a.openai_oauth_voice + "|" + a.openai_oauth_proxy;
+    };
+    {
+        std::lock_guard<std::mutex> lk(cfg_mu);
+        last_oauth_rt_sig = oauth_rt_sig(cfg.assistant);
+    }
     auto apply_hw_config = [&](const DaemonConfig& c, bool /*hp_plugged*/) {
         leds.update_config(c.led_ring, c.led_screen);
         leds.set_mic_muted(c.audio.mic_muted);
@@ -1745,6 +1766,13 @@ int main(int argc, char** argv) {
         audio.update_config(c.audio);
         audio.set_mic_muted(c.audio.mic_muted);
         assistant.update_config(c.assistant);
+        {
+            const std::string sig = oauth_rt_sig(c.assistant);
+            if (sig != last_oauth_rt_sig) {
+                last_oauth_rt_sig = sig;
+                chatgpt_oauth.reset_realtime_availability();
+            }
+        }
         assistant.set_mic_muted(c.audio.mic_muted);
         assistant.set_mic_sensitivity(c.audio.mic_sensitivity);
         wyoming.update_config(c.wyoming);
@@ -4225,10 +4253,62 @@ int main(int argc, char** argv) {
         }
         return openstation::gemini_transcribe_16k_pcm(pcm, key, proxy, out_text, out_err);
     };
+    acb.is_chatgpt_oauth_logged_in = [&]() -> bool {
+        return chatgpt_oauth.is_logged_in();
+    };
+    acb.mint_chatgpt_realtime_key = [&](const AssistantConfig& acfg,
+                                        std::string& out_key,
+                                        std::string& out_model,
+                                        std::vector<std::string>& out_hosts,
+                                        std::string& out_err,
+                                        const std::atomic<bool>* abort_req) -> bool {
+        return chatgpt_oauth.mint_realtime_ephemeral_key(
+            acfg.openai_oauth_realtime_model,
+            acfg.openai_oauth_voice,
+            acfg.openai_oauth_proxy,
+            out_key, out_model, out_hosts, out_err, abort_req);
+    };
+    acb.mark_chatgpt_realtime_unavailable = [&](const std::string& reason) {
+        chatgpt_oauth.mark_realtime_unavailable(reason);
+    };
+    acb.transcribe_oauth_audio = [&](const std::vector<int16_t>& pcm,
+                                     std::string& out_text,
+                                     std::string& out_err,
+                                     const std::atomic<bool>* abort_req) -> bool {
+        std::string proxy;
+        {
+            std::lock_guard<std::mutex> lk(cfg_mu);
+            proxy = cfg.assistant.openai_oauth_proxy;
+        }
+        return chatgpt_oauth.transcribe_16k_pcm(pcm, proxy, out_text, out_err, abort_req);
+    };
+    // Shared tool executor kept alive outside `acb` (which is std::move'd into AssistantManager).
+    std::function<json::Value(const std::string&, const json::Value&, const std::atomic<bool>*)> execute_tool_fn;
+    acb.chatgpt_oauth_turn = [&](const AssistantConfig& acfg,
+                                 const std::string& instructions,
+                                 const std::vector<ContextTurn>& history,
+                                 const std::string& user_text,
+                                 const json::Value& tools,
+                                 std::string& out_answer,
+                                 std::string& out_err,
+                                 const std::atomic<bool>* abort_req) -> bool {
+        return chatgpt_oauth.run_voice_turn(
+            acfg.openai_oauth_model,
+            acfg.openai_oauth_proxy,
+            instructions,
+            history,
+            user_text,
+            tools,
+            execute_tool_fn,
+            nullptr,
+            out_answer,
+            out_err,
+            abort_req);
+    };
     std::mutex search_sources_mu;
     json::Value latest_search_sources = json::Value::make_obj();
-    acb.execute_tool = [&](const std::string& name, const json::Value& args,
-                           const std::atomic<bool>* abort_req) -> json::Value {
+    execute_tool_fn = [&](const std::string& name, const json::Value& args,
+                          const std::atomic<bool>* abort_req) -> json::Value {
         // Session-level cancellation (OpenAI tool budget) falls back to the daemon stop flag.
         const std::atomic<bool>* abort = abort_req ? abort_req : &g_stop;
         using json::Value;
@@ -4871,6 +4951,10 @@ int main(int argc, char** argv) {
                     chosen = normalize_openai_voice(req_voice, cfg.assistant.openai_voice);
                     changed = chosen != cfg.assistant.openai_voice;
                     cfg.assistant.openai_voice = chosen;
+                } else if (cfg.assistant.routing == "chatgpt_oauth") {
+                    chosen = normalize_openai_voice(req_voice, cfg.assistant.openai_oauth_voice);
+                    changed = chosen != cfg.assistant.openai_oauth_voice;
+                    cfg.assistant.openai_oauth_voice = chosen;
                 } else {
                     chosen = normalize_voice_name(req_voice, cfg.assistant.voice_name);
                     cfg.assistant.voice_name = chosen;
@@ -4882,8 +4966,9 @@ int main(int argc, char** argv) {
             save_cfg();
             res["ok"] = Value::make_bool(true);
             res["voice"] = Value::make_str(active_voice(c.assistant));
-            // A reconnect is a new paid session for OpenAI: only when the voice really changed.
-            res["reloadVoice"] = Value::make_bool(c.assistant.mode == "openai" ? changed : true);
+            // A reconnect is a new session for OpenAI / ChatGPT OAuth: only when the voice really changed.
+            res["reloadVoice"] = Value::make_bool(
+                (c.assistant.mode == "openai" || c.assistant.routing == "chatgpt_oauth") ? changed : true);
             return res;
         }
 
@@ -5932,6 +6017,7 @@ int main(int argc, char** argv) {
         res["error"] = Value::make_str("unknown tool");
         return res;
     };
+    acb.execute_tool = execute_tool_fn;
     acb.get_plugin_tools = [&]() -> json::Value {
         return plugins.get_assistant_tool_decls();
     };
@@ -5973,7 +6059,7 @@ int main(int argc, char** argv) {
             er["error"] = json::Value::make_str("recursive plugin tool call blocked");
             return er;
         }
-        return acb.execute_tool(tname, targs, nullptr);
+        return execute_tool_fn(tname, targs, nullptr);
     };
     pcb.mqtt_publish = [&](const std::string& topic, const std::string& payload, bool retain) -> bool {
         return mqtt.is_connected() && mqtt.publish(topic, payload, retain);
@@ -6345,16 +6431,24 @@ int main(int argc, char** argv) {
     };
     dcb.is_stt_ready = [&]() {
         std::lock_guard<std::mutex> lk(cfg_mu);
-        return !cfg.assistant.gemini_api_key.empty();
+        return !cfg.assistant.gemini_api_key.empty() || chatgpt_oauth.is_logged_in();
     };
     dcb.transcribe_audio = [&](const std::vector<int16_t>& pcm, std::string& out_text, std::string& out_err) -> bool {
-        std::string key, proxy;
+        std::string key, proxy, oauth_proxy;
         {
             std::lock_guard<std::mutex> lk(cfg_mu);
             key = cfg.assistant.gemini_api_key;
             proxy = cfg.assistant.gemini_proxy_host;
+            oauth_proxy = cfg.assistant.openai_oauth_proxy;
         }
-        return openstation::gemini_transcribe_16k_pcm(pcm, key, proxy, out_text, out_err);
+        if (!key.empty()) {
+            return openstation::gemini_transcribe_16k_pcm(pcm, key, proxy, out_text, out_err);
+        }
+        if (chatgpt_oauth.is_logged_in()) {
+            return chatgpt_oauth.transcribe_16k_pcm(pcm, oauth_proxy, out_text, out_err, &g_stop);
+        }
+        out_err = "Нет ключа Gemini API или входа в ChatGPT";
+        return false;
     };
     dictation.start(std::move(dcb));
 
@@ -6713,6 +6807,7 @@ fi
         root["audio"] = std::move(au);
 
         root["assistant"] = assistant.get_status_json();
+        root["assistant"]["chatgptOAuth"] = chatgpt_oauth.status_json();
         root["startupShownThisBoot"] = Value::make_bool(is_startup_shown_flag());
         {
             const std::string raw_post_ota_ver = read_first_line(kPostOtaWizardPath);
@@ -7918,6 +8013,39 @@ fi
                 assistant.stop_session("webui_stop");
                 return HttpResponse::json("{\"ok\":true}");
             }
+            if (req.method == "GET" && req.path == "/api/assistant/chatgpt_oauth/status") {
+                return HttpResponse::json(chatgpt_oauth.status_json().dump(-1));
+            }
+            if (req.method == "POST" && req.path == "/api/assistant/chatgpt_oauth/start") {
+                std::string proxy;
+                {
+                    std::lock_guard<std::mutex> lk(cfg_mu);
+                    proxy = cfg.assistant.openai_oauth_proxy;
+                }
+                json::Value v;
+                if (json::Parser::parse(req.body, v) && v.is_obj()) {
+                    if (const auto* p = v.get("proxy"); p && p->is_str() && !trim_ws_copy(p->as_str()).empty()) {
+                        proxy = trim_ws_copy(p->as_str());
+                    }
+                }
+                json::Value info;
+                std::string err;
+                if (!chatgpt_oauth.start_device_login(proxy, info, err)) {
+                    json::Value out = json::Value::make_obj();
+                    out["ok"] = json::Value::make_bool(false);
+                    out["error"] = json::Value::make_str(err.empty() ? "Не удалось запустить вход ChatGPT" : err);
+                    return HttpResponse::json(out.dump(-1), 502);
+                }
+                return HttpResponse::json(info.dump(-1));
+            }
+            if (req.method == "POST" && req.path == "/api/assistant/chatgpt_oauth/cancel") {
+                chatgpt_oauth.cancel_device_login();
+                return HttpResponse::json(chatgpt_oauth.status_json().dump(-1));
+            }
+            if (req.method == "POST" && req.path == "/api/assistant/chatgpt_oauth/logout") {
+                chatgpt_oauth.logout();
+                return HttpResponse::json(chatgpt_oauth.status_json().dump(-1));
+            }
             if (req.path.rfind("/api/dictation/", 0) == 0) {
                 // OpenStation keyboard microphone key (local speech recognition).
                 json::Value v;
@@ -8003,8 +8131,12 @@ fi
                     c = cfg;
                 }
                 // Backend: explicit "provider", else non-empty OpenAI fields, else the
-                // saved mode, else Gemini (what the pre-OpenAI clients always sent).
-                std::string provider = c.assistant.mode == "openai" ? "openai" : "gemini";
+                // saved mode (or chatgpt_oauth routing), else Gemini.
+                std::string provider = c.assistant.mode == "openai"
+                    ? "openai"
+                    : ((c.assistant.mode == "gemini" && c.assistant.routing == "chatgpt_oauth")
+                           ? "chatgpt_oauth"
+                           : "gemini");
                 std::string oa_key;
                 std::string oa_model = c.assistant.openai_model;
                 std::string oa_proxy;
@@ -8024,7 +8156,59 @@ fi
                     const bool openai_fields = !oa_key.empty() || v.get("openaiModel") != nullptr;
                     if (v.get("provider") == nullptr && openai_fields) provider = "openai";
                 }
-                if (provider != "openai" && provider != "gemini") provider = "gemini";
+                if (provider != "openai" && provider != "gemini" && provider != "chatgpt_oauth") provider = "gemini";
+                if (provider == "chatgpt_oauth") {
+                    const auto t0 = std::chrono::steady_clock::now();
+                    std::string proxy = c.assistant.openai_oauth_proxy;
+                    if (v.is_obj()) {
+                        if (const auto* p = v.get("openaiOauthProxy");
+                            p && p->is_str() && !trim_ws_copy(p->as_str()).empty()) {
+                            proxy = trim_ws_copy(p->as_str());
+                        }
+                    }
+                    json::Value pr = json::Value::make_obj();
+                    pr["provider"] = json::Value::make_str("chatgpt_oauth");
+                    pr["kind"] = json::Value::make_str("oauth");
+                    if (!chatgpt_oauth.is_logged_in()) {
+                        pr["ok"] = json::Value::make_bool(false);
+                        pr["code"] = json::Value::make_int(401);
+                        pr["error"] = json::Value::make_str(
+                            "Аккаунт ChatGPT не подключён — выполните вход в блоке «Модель и способ подключения».");
+                        return HttpResponse::json(pr.dump(-1), 200);
+                    }
+                    std::string tok, acc, err;
+                    if (!chatgpt_oauth.ensure_valid_access_token(proxy, tok, acc, err, false, nullptr)) {
+                        const auto dt = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                            std::chrono::steady_clock::now() - t0).count();
+                        pr["ok"] = json::Value::make_bool(false);
+                        pr["latencyMs"] = json::Value::make_int(dt);
+                        pr["error"] = json::Value::make_str(
+                            err.empty() ? "Не удалось проверить токен ChatGPT OAuth" : err);
+                        return HttpResponse::json(pr.dump(-1), 200);
+                    }
+                    std::string rt_key, rt_model, rt_err;
+                    std::vector<std::string> rt_hosts;
+                    const bool rt_ok = chatgpt_oauth.mint_realtime_ephemeral_key(
+                        c.assistant.openai_oauth_realtime_model,
+                        c.assistant.openai_oauth_voice,
+                        proxy,
+                        rt_key,
+                        rt_model,
+                        rt_hosts,
+                        rt_err,
+                        nullptr);
+                    const auto dt = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                        std::chrono::steady_clock::now() - t0).count();
+                    pr["ok"] = json::Value::make_bool(true);
+                    pr["latencyMs"] = json::Value::make_int(dt);
+                    pr["realtimeOk"] = json::Value::make_bool(rt_ok);
+                    pr["model"] = json::Value::make_str(rt_ok ? rt_model : c.assistant.openai_oauth_model);
+                    if (!rt_ok && !rt_err.empty()) {
+                        pr["note"] = json::Value::make_str(
+                            "Realtime недоступен (" + rt_err + "), будет использован Codex + озвучка.");
+                    }
+                    return HttpResponse::json(pr.dump(-1), 200);
+                }
                 if (provider == "openai") {
                     if (oa_key.empty()) oa_key = c.assistant.openai_api_key;
                     (void)oa_proxy; // personal relay is not supported in this build (direct route only)
@@ -8109,6 +8293,7 @@ fi
                     c = cfg;
                 }
                 assistant.update_config(c.assistant);
+        chatgpt_oauth.reset_realtime_availability();
                 push_style_sync_to_launcher(c);
                 save_cfg();
                 leds.trigger_task_icon(c.assistant.agent_mode ? "terminal" : "check",
@@ -9857,6 +10042,7 @@ fi
     audio.stop();
     timers.stop();
     assistant.stop();
+    chatgpt_oauth.stop();
     ota.stop();
     if (plugin_sched_thread.joinable()) plugin_sched_thread.join();
     plugins.stop();

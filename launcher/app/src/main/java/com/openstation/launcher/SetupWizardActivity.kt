@@ -1428,7 +1428,7 @@ class SetupWizardActivity : Activity() {
             }
         val btnShow =
             makeActionPill("Стартовое шоу") {
-                postAsync("http://127.0.0.1:8080/api/system/startup_show", "{}")
+                postAsync("http://127.0.0.1:8080/api/system/startup_show", """{"force":true}""")
             }.apply {
                 SpriteIcons.setStart(this, R.drawable.ic_sp_sparkle, 15, 6)
             }

@@ -35,6 +35,9 @@ bool ensure_hardvol_passthrough_active(AlsaMixer& mixer);
 bool ensure_hwcomposer_video_scaling_fix_active();
 // True when /vendor/etc/device_volume_tables.xml carries OpenStation's flat 0 dB curve.
 bool android_flat_volume_curve_active();
+// True when /vendor/etc/device_volume_tables.xml + /vendor/etc/audio_policy_volumes.xml carry
+// OpenStation's native TV-aligned HDMI curve (OPENSTATION_HDMI_MEDIA_VOLUME_CURVE).
+bool android_hdmi_volume_curve_active();
 // Quiet low end of the volume curve ("Плавная громкость" plugin); thread-safe.
 void set_quiet_low_end(const QuietLowEnd& q);
 QuietLowEnd get_quiet_low_end();

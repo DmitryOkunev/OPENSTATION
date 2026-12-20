@@ -109,11 +109,94 @@
     const mode = $("astRouting").value;
     $("astPcFields").hidden = mode !== "pc";
     $("astCloudFields").hidden = mode !== "cloud";
+    if ($("astChatGptOAuthFields")) $("astChatGptOAuthFields").hidden = mode !== "chatgpt_oauth";
     $("astRouteHint").textContent = ({
       pc: "Быстрые команды и вопросы на домашнем ПК (голосовой ввод через облачное распознавание Gemini).",
       cloud: "Быстрые команды и текстовый чат с выбранным облачным провайдером (голос распознаётся через Gemini).",
+      chatgpt_oauth: "Экспериментальный голосовой режим по подписке ChatGPT Plus/Pro (OAuth): нативная голосовая модель OpenAI Realtime через Smart DNS, без VPN и API-ключа (при недоступности Realtime — авто-переход на Codex + озвучку).",
       live: "Прямой голосовой диалог с Gemini Live без промежуточной оффлайн-модели: быстрее отклик, выше точность речи и распознавание экрана ТВ."
     })[mode] || "";
+  }
+  async function refreshStatus(populateInputs = false) {
+    const s = await api("/api/status");
+    applyTelemetry(s, populateInputs);
+    return s;
+  }
+  let cgOauthPollTimer = null;
+  let cgOauthPollSeq = 0;
+  let cgOauthPollInFlight = false;
+  function stopCgOauthPoll() {
+    cgOauthPollSeq++;
+    if (cgOauthPollTimer) { clearInterval(cgOauthPollTimer); cgOauthPollTimer = null; }
+  }
+  function renderChatGptOAuth(o) {
+    const st = $("cgOauthStatus");
+    const box = $("cgOauthDeviceBox");
+    const btnIn = $("btnCgOauthLogin");
+    const btnOut = $("btnCgOauthLogout");
+    if (!st) return;
+    const info = o || {};
+    const logged = !!info.loggedIn;
+    const pending = !!info.pending;
+    if (pending) {
+      st.textContent = logged
+        ? "Переподключение ChatGPT — подтвердите вход в браузере…"
+        : "Ожидание подтверждения входа в браузере…";
+      st.className = "status-banner live";
+    } else if (logged) {
+      const who = [info.email, info.plan ? String(info.plan).toUpperCase() : ""].filter(Boolean).join(" · ");
+      const rtSuffix = info.realtimeState === "ready"
+        ? " · Голос: Realtime"
+        : (info.realtimeState === "fallback" ? " · Режим: Codex + TTS" : "");
+      const errSuffix = info.error ? ` · Ошибка: ${info.error}` : "";
+      st.textContent = `Вход выполнен${who ? ": " + who : ""}${rtSuffix}${errSuffix}`;
+      st.className = info.error ? "status-banner warn" : "status-banner ok";
+    } else if (info.error) {
+      st.textContent = `Ошибка входа: ${info.error}`;
+      st.className = "status-banner err";
+    } else {
+      st.textContent = "Аккаунт ChatGPT не подключён";
+      st.className = "status-banner";
+    }
+    if (box) box.hidden = !pending;
+    if (pending && info.userCode && $("cgOauthCode")) {
+      $("cgOauthCode").textContent = info.userCode;
+    }
+    if (info.verificationUrl && $("cgOauthLink")) {
+      $("cgOauthLink").href = info.verificationUrl;
+      $("cgOauthLink").textContent = info.verificationUrl;
+    }
+    if (btnIn) {
+      btnIn.textContent = logged ? "Переподключить ChatGPT" : "Войти через ChatGPT";
+      btnIn.disabled = pending;
+    }
+    if (btnOut) btnOut.hidden = !logged;
+    if (pending && !cgOauthPollTimer) {
+      const pollSeq = ++cgOauthPollSeq;
+      cgOauthPollTimer = setInterval(async () => {
+        if (document.hidden || cgOauthPollInFlight) return;
+        cgOauthPollInFlight = true;
+        try {
+          const cur = await api("/api/assistant/chatgpt_oauth/status");
+          if (pollSeq !== cgOauthPollSeq) return;
+          renderChatGptOAuth(cur);
+          if (!cur?.pending) {
+            stopCgOauthPoll();
+            if (cur?.loggedIn && !cur?.error) {
+              showToast("Вход в ChatGPT выполнен!");
+              refreshStatus().catch(() => {});
+            } else if (cur?.error) {
+              showToast("Ошибка входа ChatGPT: " + cur.error, true);
+              refreshStatus().catch(() => {});
+            }
+          }
+        } catch {} finally {
+          cgOauthPollInFlight = false;
+        }
+      }, 3000);
+    } else if (!pending) {
+      stopCgOauthPoll();
+    }
   }
   let cloudEditing = false;
   function showCloudProvider() {
@@ -174,7 +257,7 @@
       if (pick.value !== current || !pick.dataset.signature) {
         $("newMemoryNote").value = "";
         $("aliceTextPrompt").value = "";
-        if (cfg.mode !== "openai") $("astVoice").value = cfg.voiceName || "Aoede";
+        if (cfg.mode !== "openai" && cfg.routing !== "chatgpt_oauth") $("astVoice").value = cfg.voiceName || "Aoede";
       }
       pick.dataset.signature = signature;
       pick.replaceChildren(...names.map(name => new Option(name,name)));
@@ -494,7 +577,11 @@
   }
 
   async function pushConfig(notify = false) {
-    saveTimer = null;
+    if (saveTimer) {
+      clearTimeout(saveTimer);
+      saveTimer = null;
+    }
+    if (!notify && dirtySections.size === 0) return;
     const onlyDirty = !notify && dirtySections.size > 0;
     const activeDirty = onlyDirty ? new Set(dirtySections) : null;
     const want = (sec) => !onlyDirty || activeDirty.has(sec);
@@ -620,6 +707,10 @@
       ast.routing = $("astRouting").value;
       ast.pcAddress = $("astPcAddress").value.trim();
       ast.pcModel = $("astPcModel").value.trim();
+      if ($("astOauthRealtimeModel")) ast.openaiOauthRealtimeModel = $("astOauthRealtimeModel").value;
+      if ($("astOauthVoice")) ast.openaiOauthVoice = $("astOauthVoice").value;
+      if ($("astOauthModel")) ast.openaiOauthModel = $("astOauthModel").value;
+      if ($("astOauthProxy")) ast.openaiOauthProxy = $("astOauthProxy").value.trim() || "smart-auto";
       ast.listener = $("listenerPick").value || "Общий";
       const newKey = $("astApiKey")?.value.trim() || "";
       if (newKey) { sentAssistantKey = newKey; sentAssistantProvider = pid; }
@@ -630,7 +721,11 @@
         if ($("astOpenAiProxyHost") && prov.routeSupported === true) ast.openaiProxyHost = $("astOpenAiProxyHost").value.trim();
         if ($("astOpenAiTranscription")) ast.openaiTranscription = $("astOpenAiTranscription").checked;
       } else {
-        ast.voiceName = $("astVoice")?.value || "Aoede";
+        if (ast.routing === "chatgpt_oauth") {
+          ast.openaiOauthVoice = $("astOauthVoice")?.value || $("astVoice")?.value || "marin";
+        } else {
+          ast.voiceName = $("astVoice")?.value || "Aoede";
+        }
         if (newKey) ast.geminiApiKey = newKey;
         ast.geminiModel = ($("astModel")?.value.trim()) || state?.config?.assistant?.geminiModel || GEMINI_MODEL;
         if ($("astProxyHost")) ast.geminiProxyHost = $("astProxyHost").value.trim();
@@ -933,7 +1028,9 @@
       }
     }
 
-    if ($("otaSyncBootanim") && document.activeElement !== $("otaSyncBootanim") && typeof ba.syncWithOta === "boolean") {
+    if ($("otaSyncBootanim") && document.activeElement !== $("otaSyncBootanim") &&
+        !saveTimer && !configPushInFlight && !dirtySections.has("ota") &&
+        typeof ba.syncWithOta === "boolean") {
       $("otaSyncBootanim").checked = ba.syncWithOta;
     }
 
@@ -1218,7 +1315,8 @@
   const KEY_SAVED_PLACEHOLDER = "Ключ уже сохранён; пустое поле оставляет его без изменений";
   const GEMINI_MODEL = "gemini-3.8-live";
   let appliedProvider = "";
-  let voiceListSig = "";
+  let astVoiceListSig = "";
+  let wizVoiceListSig = "";
   let providersSig = "";
   let wizBannerSig = "";
   let wizProviderTouched = false;
@@ -1246,11 +1344,17 @@
     if (sel && sel.value) return sel.value;
     return state?.config?.assistant?.mode || "gemini";
   }
+  function isChatGptOAuthActive(rawMode, rawRouting) {
+    const m = rawMode === undefined ? uiProviderMode() : rawMode;
+    const r = rawRouting === undefined ? ($("astRouting")?.value || state?.config?.assistant?.routing || "live") : rawRouting;
+    return m === "gemini" && r === "chatgpt_oauth";
+  }
   function voicesForProvider(pid) {
     const id = pid === "openai" ? "openai" : "gemini";
     const a = state?.assistant || {};
     const clean = (list) => (Array.isArray(list) ? list.filter((v) => v && typeof v.id === "string") : []);
-    if (a.provider === id && clean(a.voices).length) return clean(a.voices);
+    const voiceProv = a.voiceProvider || a.provider;
+    if (voiceProv === id && clean(a.voices).length) return clean(a.voices);
     const own = clean(providerEntry(id).voices);
     return own.length ? own : FALLBACK_PROVIDERS[id].voices;
   }
@@ -1391,13 +1495,24 @@
     if (isOpenAi) fillModelSelect($("astOpenAiModel"), prov.models, $("astModel")?.value.trim() || modelNow);
     if ($("astModel")) $("astModel").readOnly = false;
 
-    const voices = voicesForProvider(pid);
-    const sig = pid + ":" + voices.map((v) => v.id).join(",");
-    if (sig !== voiceListSig) {
-      voiceListSig = sig;
-      const preferred = isOpenAi ? (cfgAst.openaiVoice || prov.defaultVoice) : (cfgAst.voiceName || prov.defaultVoice);
-      rebuildVoiceSelect($("astVoice"), voices, preferred);
-      rebuildVoiceSelect($("wizVoice"), voices, preferred);
+    const oauthActive = isChatGptOAuthActive(rawMode === undefined ? uiProviderMode() : rawMode);
+    const astVoicePid = (isOpenAi || oauthActive) ? "openai" : "gemini";
+    const astVoices = voicesForProvider(astVoicePid);
+    const astSig = astVoicePid + ":" + astVoices.map((v) => v.id).join(",");
+    if (astSig !== astVoiceListSig) {
+      astVoiceListSig = astSig;
+      const astPreferred = oauthActive
+        ? ($("astOauthVoice")?.value || cfgAst.openaiOauthVoice || "marin")
+        : (isOpenAi ? (cfgAst.openaiVoice || prov.defaultVoice) : (cfgAst.voiceName || prov.defaultVoice));
+      rebuildVoiceSelect($("astVoice"), astVoices, astPreferred);
+    }
+
+    const wizVoices = voicesForProvider(pid);
+    const wizSig = pid + ":" + wizVoices.map((v) => v.id).join(",");
+    if (wizSig !== wizVoiceListSig) {
+      wizVoiceListSig = wizSig;
+      const wizPreferred = isOpenAi ? (cfgAst.openaiVoice || prov.defaultVoice) : (cfgAst.voiceName || prov.defaultVoice);
+      rebuildVoiceSelect($("wizVoice"), wizVoices, wizPreferred);
     }
 
     syncProviderOptions();
@@ -1470,13 +1585,24 @@
       const pid = providerOf(cfgAst);
       const prov = providerEntry(pid);
       const isVoiceMode = !!cfgAst && (cfgAst.mode === "gemini" || cfgAst.mode === "openai");
-      const needsKey = isVoiceMode && requiresVoiceKey(pid, cfgAst) && !providerKeySet(pid, cfgAst);
-      $("goToVoiceKey").hidden = !needsKey;
-      $("btnAliceTrigger").classList.toggle("btn-accent", !needsKey);
+      const isOauthRoute = !!cfgAst && cfgAst.mode === "gemini" && cfgAst.routing === "chatgpt_oauth";
+      const oauthLogged = !!ast?.chatgptOAuth?.loggedIn;
+      const needsOauth = isOauthRoute && !oauthLogged;
+      const needsKey = !isOauthRoute && isVoiceMode && requiresVoiceKey(pid, cfgAst) && !providerKeySet(pid, cfgAst);
+      const goBtn = $("goToVoiceKey");
+      if (goBtn) {
+        goBtn.hidden = !(needsKey || needsOauth);
+        goBtn.textContent = needsOauth ? "Войти в ChatGPT" : "Ввести ключ";
+        goBtn.dataset.target = needsOauth ? "btnCgOauthLogin" : "astApiKey";
+      }
+      $("btnAliceTrigger").classList.toggle("btn-accent", !needsKey && !needsOauth);
       $("btnAliceStop").classList.toggle("inactive", !ast?.active);
       if (ast?.lastError) {
         ban.textContent = `Ошибка: ${ast.lastError}`;
         ban.className = "status-banner err";
+      } else if (needsOauth) {
+        ban.textContent = "Для режима ChatGPT (OAuth) выполните вход в блоке «Модель и способ подключения».";
+        ban.className = "status-banner warn";
       } else if (needsKey) {
         ban.textContent = `Для голосового диалога нужен ${prov.keyLabel || "ключ API"}.`;
         ban.className = "status-banner warn";
@@ -1723,21 +1849,42 @@
       if (populateInputs || (!saveTimer && !configPushInFlight && !dirtySections.size && !switchingListener)) {
         syncProfiles(c);
         syncCloud(c);
-        if (populateInputs || !["astPcAddress", "astPcModel"].includes(document.activeElement?.id)) {
-          const effRouting = (c.routing === "pc" || c.routing === "cloud") ? c.routing : "live";
+        if (populateInputs || !["astPcAddress", "astPcModel", "astOauthProxy"].includes(document.activeElement?.id)) {
+          const effRouting = (c.routing === "pc" || c.routing === "cloud" || c.routing === "chatgpt_oauth") ? c.routing : "live";
           $("astRouting").value = effRouting;
           $("astPcAddress").value = c.pcAddress || "";
           $("astPcModel").value = c.pcModel || "";
+          if ($("astOauthRealtimeModel")) $("astOauthRealtimeModel").value = c.openaiOauthRealtimeModel || "gpt-realtime-2.1-mini";
+          if ($("astOauthVoice")) $("astOauthVoice").value = c.openaiOauthVoice || "marin";
+          if ($("astOauthModel")) $("astOauthModel").value = c.openaiOauthModel || "gpt-5.4-mini";
+          if ($("astOauthProxy")) $("astOauthProxy").value = c.openaiOauthProxy || "smart-auto";
           showRouting();
+          if (effRouting === "chatgpt_oauth" && $("astVoice") && document.activeElement !== $("astVoice")) {
+            const ov = c.openaiOauthVoice || "marin";
+            if (Array.from($("astVoice").options || []).some((o) => o.value === ov)) $("astVoice").value = ov;
+          }
         }
       }
-      const last = ({local:"станция",pc:"домашний ПК",cloud:"облачная модель",gemini_text:"текст в Gemini",live:(c.mode === "openai" ? "OpenAI Realtime" : "Gemini Live")})[ast.lastRoute];
+      renderChatGptOAuth(ast.chatgptOAuth);
+      const last = ({
+        local:"станция",
+        pc:"домашний ПК",
+        cloud:"облачная модель",
+        chatgpt_oauth_realtime:"ChatGPT Realtime (OAuth)",
+        chatgpt_oauth_codex:"ChatGPT Codex + TTS (OAuth)",
+        gemini_text:"текст в Gemini",
+        live:(c.mode === "openai" ? "OpenAI Realtime" : "Gemini Live")
+      })[ast.lastRoute];
       const info = [];
       if (c.mode === "openai") {
         if (!c.openaiApiKeySet) info.push("Нужен ключ OpenAI");
         else info.push("OpenAI Realtime");
       } else if (c.mode && c.mode !== "gemini") {
         info.push("Встроенный ассистент отключён");
+      } else if (c.routing === "chatgpt_oauth") {
+        const oa = ast.chatgptOAuth || {};
+        if (!oa.loggedIn) info.push("Выполните вход в ChatGPT");
+        else info.push("ChatGPT OAuth (" + (c.openaiOauthRealtimeModel || "gpt-realtime-2.1-mini") + ")");
       } else if (c.routing !== "live") {
         if (!c.geminiApiKeySet) info.push("Добавьте ключ Gemini для распознавания голоса");
         if (c.routing === "cloud") info.push(c.cloudKeySet && c.cloudModel ? "Сохранена модель " + c.cloudModel : "Укажите модель и ключ API");
@@ -1883,15 +2030,16 @@
 
       if (cfg.assistant) {
         const cfgAst = cfg.assistant;
+        if ($("astMode") && !saveTimer && !configPushInFlight) $("astMode").value = cfgAst.mode || "gemini";
         const pid = providerOf({ mode: uiProviderMode() });
         const isOpenAi = pid === "openai";
+        const oauthActive = isChatGptOAuthActive(uiProviderMode(), cfgAst.routing);
         const prov = providerEntry(pid);
         applyProviderFields(undefined, { populate: true });
         if ($("astEnabled")) $("astEnabled").checked = !!cfgAst.enabled;
         if ($("astName") && document.activeElement !== $("astName")) {
           $("astName").value = cfgAst.name || "Алиса";
         }
-        if ($("astMode") && !saveTimer && !configPushInFlight) $("astMode").value = cfgAst.mode || "gemini";
         if ($("astApiKey")) $("astApiKey").value = "";
         if ($("astProxyHost")) {
           $("astProxyHost").value =
@@ -1900,7 +2048,9 @@
         if ($("astOpenAiProxyHost")) $("astOpenAiProxyHost").value = cfgAst.openaiProxyHost || "";
         if ($("astOpenAiTranscription")) $("astOpenAiTranscription").checked = cfgAst.openaiTranscription !== false;
         if ($("astVoice")) {
-          $("astVoice").value = isOpenAi ? (cfgAst.openaiVoice || prov.defaultVoice || "marin") : (cfgAst.voiceName || "Aoede");
+          $("astVoice").value = oauthActive
+            ? (cfgAst.openaiOauthVoice || "marin")
+            : (isOpenAi ? (cfgAst.openaiVoice || prov.defaultVoice || "marin") : (cfgAst.voiceName || "Aoede"));
         }
         if ($("astPrompt")) $("astPrompt").value = cfgAst.systemPrompt || "";
         syncPromptPresetButtons(cfgAst.systemPrompt || "");
@@ -2472,7 +2622,7 @@
     "captureMode", "aecEnable", "nsEnable", "pdmGain", "pdmFilter", "startupVolume", "startupMaxVolume", "actShort", "actLong", "remoteShort", "remoteLong", "remoteDouble",
     "remoteLeftLong", "remoteRightLong", "remoteBackLong", "remotePlayDouble",
     "rotaryInvert", "rotaryStep", "locCity",
-    "wyoEn", "wyoAlways", "astEnabled", "astMode", "astRouting", "astPcAddress", "astPcModel", "astVoice", "astModel",
+    "wyoEn", "wyoAlways", "astEnabled", "astMode", "astRouting", "astPcAddress", "astPcModel", "astOauthRealtimeModel", "astOauthVoice", "astOauthModel", "astOauthProxy", "astVoice", "astModel",
     "astOpenAiModel", "astOpenAiTranscription", "astOpenAiProxyHost",
     "astPrompt", "astWakeEn", "astQuickMusic", "astWakeGuard", "astChime", "astSearch", "astEchoGuard", "astQuietWhisper", "astSpeakerRecognition",
     "astFollowUp", "astMaxSess", "otaAutoCheck", "otaSyncBootanim", "otaRepo", "otaBranch"
@@ -2559,7 +2709,36 @@
         .catch((e) => showToast("Ошибка времени: " + e.message, true));
     });
   }
-  $("astRouting").addEventListener("change",showRouting);
+  $("astRouting").addEventListener("change", () => {
+    if ($("astMode") && $("astMode").value !== "gemini") {
+      $("astMode").value = "gemini";
+      if ($("wizProvider") && $("wizProvider").value !== "gemini") $("wizProvider").value = "gemini";
+      wizBannerSig = "";
+    }
+    showRouting();
+    applyProviderFields(uiProviderMode());
+    if (state) {
+      applyAliceBanner(state.assistant?.state || "idle", state.assistant, Object.assign({}, state.config?.assistant || {}, {
+        mode: uiProviderMode(),
+        routing: $("astRouting").value
+      }));
+      syncWizardTelemetry(state, false);
+    }
+  });
+  if ($("astVoice")) {
+    $("astVoice").addEventListener("change", () => {
+      if (isChatGptOAuthActive() && $("astOauthVoice") && $("astVoice").value) {
+        $("astOauthVoice").value = $("astVoice").value;
+      }
+    });
+  }
+  if ($("astOauthVoice")) {
+    $("astOauthVoice").addEventListener("change", () => {
+      if (isChatGptOAuthActive() && $("astVoice") && $("astOauthVoice").value) {
+        $("astVoice").value = $("astOauthVoice").value;
+      }
+    });
+  }
   for (const id of ["astCloudProvider","astCloudWorkspace","astCloudModel","astCloudKey"]) {
     $(id).addEventListener("input", () => {
       cloudEditing = true;
@@ -2569,6 +2748,62 @@
   }
   $("astCloudSave").onclick = () => saveCloud(false);
   $("astCloudClear").onclick = () => saveCloud(true);
+  if ($("btnCgOauthLogin")) {
+    $("btnCgOauthLogin").onclick = async () => {
+      const btn = $("btnCgOauthLogin");
+      btn.disabled = true;
+      stopCgOauthPoll();
+      try {
+        const proxy = $("astOauthProxy")?.value.trim() || "smart-auto";
+        const res = await api("/api/assistant/chatgpt_oauth/start", "POST", { proxy });
+        renderChatGptOAuth({
+          loggedIn: !!state?.assistant?.chatgptOAuth?.loggedIn,
+          pending: true,
+          userCode: res.userCode || "",
+          verificationUrl: res.verificationUrl || "https://auth.openai.com/codex/device",
+          error: ""
+        });
+        showToast("Откройте ссылку и введите код " + (res.userCode || ""));
+      } catch (e) {
+        btn.disabled = false;
+        showToast("Ошибка запуска входа ChatGPT: " + e.message, true);
+      }
+    };
+  }
+  if ($("btnCgOauthCopy")) {
+    $("btnCgOauthCopy").onclick = async () => {
+      const code = $("cgOauthCode")?.textContent?.trim() || "";
+      if (!code) return;
+      const copied = await copyTextSafe(code);
+      showToast(copied ? ("Код скопирован: " + code) : ("Скопируйте код вручную: " + code), !copied);
+    };
+  }
+  if ($("btnCgOauthCancel")) {
+    $("btnCgOauthCancel").onclick = async () => {
+      stopCgOauthPoll();
+      try {
+        const cur = await api("/api/assistant/chatgpt_oauth/cancel", "POST", {});
+        renderChatGptOAuth(cur);
+        showToast("Авторизация ChatGPT отменена");
+      } catch (e) {
+        showToast("Ошибка отмены: " + e.message, true);
+      }
+    };
+  }
+  if ($("btnCgOauthLogout")) {
+    $("btnCgOauthLogout").onclick = async () => {
+      if (!confirm("Выйти из аккаунта ChatGPT на станции?")) return;
+      stopCgOauthPoll();
+      try {
+        const cur = await api("/api/assistant/chatgpt_oauth/logout", "POST", {});
+        renderChatGptOAuth(cur);
+        showToast("Выход из ChatGPT выполнен");
+        refreshStatus().catch(() => {});
+      } catch (e) {
+        showToast("Ошибка выхода: " + e.message, true);
+      }
+    };
+  }
   $("listenerPick").onchange = e => changeListener("select",e.target.value);
   $("listenerAdd").onclick = () => changeListener("create",prompt("Имя нового профиля")?.trim());
   $("clearMemoryNotes").onclick = () => {
@@ -3575,6 +3810,10 @@
   }
 
   function buildAssistantTestBody(pid, source) {
+    if (pid === "chatgpt_oauth") {
+      const proxy = $("astOauthProxy")?.value.trim() || state?.config?.assistant?.openaiOauthProxy || "smart-auto";
+      return { openaiOauthProxy: proxy };
+    }
     const isOpenAi = pid === "openai";
     const key = $(source === "wiz" ? "wizApiKey" : "astApiKey")?.value.trim() || "";
     const body = {};
@@ -3599,8 +3838,10 @@
   }
 
   async function runAssistantTest(provider, body, targetEl) {
-    const pid = provider === "openai" ? "openai" : "gemini";
-    const label = providerEntry(pid).label || (pid === "openai" ? "OpenAI Realtime" : "Gemini Live");
+    const pid = provider === "openai" ? "openai" : (provider === "chatgpt_oauth" ? "chatgpt_oauth" : "gemini");
+    const label = pid === "chatgpt_oauth"
+      ? "ChatGPT OAuth"
+      : (providerEntry(pid).label || (pid === "openai" ? "OpenAI Realtime" : "Gemini Live"));
     const isBanner = !!(targetEl && targetEl.classList.contains("status-banner"));
     if (targetEl) {
       setSpriteText(targetEl, "hourglass", `Проверка связи (${label})...`);
@@ -3616,7 +3857,14 @@
     try {
       const r = await api("/api/assistant/test", "POST", Object.assign({ provider: pid }, body || {}));
       if (r.ok) {
-        show(`Связь работает (${r.latencyMs} мс)`, "ok", false);
+        if (pid === "chatgpt_oauth") {
+          const msg = r.note
+            ? `ChatGPT OAuth работает (${r.latencyMs} мс) · ${r.note}`
+            : `ChatGPT Realtime работает (${r.latencyMs} мс)`;
+          show(msg, "ok", false);
+        } else {
+          show(`Связь работает (${r.latencyMs} мс)`, "ok", false);
+        }
       } else {
         show(`Ошибка${r.code ? " (" + r.code + ")" : ""}: ${r.error || "нет ответа"}`, "err", true);
       }
@@ -4069,7 +4317,7 @@
     if ($("wizDiagHw")) {
       $("wizDiagHw").textContent = hw.fb5Present ? "Активен" : "Отключён";
     }
-    if (cfg.assistant && !saveTimer && !configPushInFlight) {
+    if (cfg.assistant && !saveTimer && !configPushInFlight && !dirtySections.has("assistant")) {
       const storedPid = providerOf(cfg.assistant);
       if ($("astMode") && $("astMode").value !== (cfg.assistant.mode || "gemini")) {
         $("astMode").value = cfg.assistant.mode || "gemini";
@@ -4225,14 +4473,23 @@
       const wProv = providerEntry(wPid);
       const wKeySet = providerKeySet(wPid, cfg.assistant);
       const keyRequired = requiresVoiceKey(wPid, cfg.assistant);
-      const wSig = [wPid, wKeySet, keyRequired, wProv.keyLabel || ""].join(":");
+      const wIsOauth = wPid === "gemini" && cfg.assistant?.routing === "chatgpt_oauth";
+      const wOauthLogged = !!d.assistant?.chatgptOAuth?.loggedIn;
+      const wSig = [wPid, wKeySet, keyRequired, wIsOauth, wOauthLogged, wProv.keyLabel || ""].join(":");
       if (wSig !== wizBannerSig) {
         wizBannerSig = wSig;
-        $("wizGeminiBanner").className = "status-banner" + (wKeySet ? " ok" : "");
-        $("wizGeminiBanner").textContent = wKeySet
-          ? `✓ ${wProv.keyLabel || "Ключ"} сохранён. Нажмите «Сохранить и проверить связь», чтобы проверить подключение.`
-          : !keyRequired ? "Для местных команд ключ Gemini не нужен. Режим обработки запросов выбирается в настройках ассистента."
-          : `Укажите ${wProv.keyLabel || "API-ключ ассистента"}${wPid === "gemini" ? " (бесплатно на aistudio.google.com/apikey)" : ""} и нажмите «Сохранить и проверить связь».`;
+        if (wIsOauth) {
+          $("wizGeminiBanner").className = "status-banner " + (wOauthLogged ? "ok" : "warn");
+          $("wizGeminiBanner").textContent = wOauthLogged
+            ? "✓ Вход в ChatGPT (OAuth) выполнен — ключ Gemini не требуется."
+            : "Выбран режим ChatGPT по подписке (OAuth). Выполните вход в разделе «Алиса → Модель и способ подключения».";
+        } else {
+          $("wizGeminiBanner").className = "status-banner" + (wKeySet ? " ok" : "");
+          $("wizGeminiBanner").textContent = wKeySet
+            ? `✓ ${wProv.keyLabel || "Ключ"} сохранён. Нажмите «Сохранить и проверить связь», чтобы проверить подключение.`
+            : !keyRequired ? "Для местных команд ключ Gemini не нужен. Режим обработки запросов выбирается в настройках ассистента."
+            : `Укажите ${wProv.keyLabel || "API-ключ ассистента"}${wPid === "gemini" ? " (бесплатно на aistudio.google.com/apikey)" : ""} и нажмите «Сохранить и проверить связь».`;
+        }
       }
     }
 
@@ -4240,11 +4497,15 @@
       const cPid = providerOf(cfg.assistant);
       const cProv = providerEntry(cPid);
       const cKeySet = providerKeySet(cPid, cfg.assistant);
+      const cIsOauth = cPid === "gemini" && cfg.assistant?.routing === "chatgpt_oauth";
+      const cOauthLogged = !!d.assistant?.chatgptOAuth?.loggedIn;
       const checks = [
         { ok: true, txt: "Станция в сети и готова" },
-        !cKeySet && !requiresVoiceKey(cPid, cfg.assistant)
-          ? { ok: true, txt: "Для местных команд ключ Gemini не нужен" }
-          : { ok: cKeySet, txt: cKeySet ? `Ключ (${cleanAstName} / ${cProv.label || "Gemini"}) задан` : `${cProv.keyLabel || "Ключ ассистента"} не задан (Шаг 4)` },
+        cIsOauth
+          ? { ok: cOauthLogged, txt: cOauthLogged ? "ChatGPT по подписке (OAuth) подключён" : "ChatGPT (OAuth): требуется вход в разделе «Алиса»" }
+          : (!cKeySet && !requiresVoiceKey(cPid, cfg.assistant)
+            ? { ok: true, txt: "Для местных команд ключ Gemini не нужен" }
+            : { ok: cKeySet, txt: cKeySet ? `Ключ (${cleanAstName} / ${cProv.label || "Gemini"}) задан` : `${cProv.keyLabel || "Ключ ассистента"} не задан (Шаг 4)` }),
         { ok: !!ww.ready, txt: ww.ready ? `Отклик на фразу «${cleanAstName}» активен` : "Отклик на фразу выключен" },
         { ok: agentOn, txt: agentOn ? "Агент ADB активен по стоку" : "Агент ADB выключен (опц.)" },
         { ok: !!m.hasAuth, txt: m.hasAuth ? `Яндекс Музыка: @${m.userLogin || "OK"}` : "Яндекс Музыка: без входа (опц.)" }
@@ -4319,7 +4580,7 @@
       configPushInFlight--;
     }
     if (next) {
-      applyTelemetry(next, true);
+      applyTelemetry(next, false);
       if (toastMsg) showToast(toastMsg);
     }
     return next;
@@ -4340,7 +4601,7 @@
 
   if ($("btnTestAlice")) {
     $("btnTestAlice").addEventListener("click", () => {
-      const pid = providerOf({ mode: uiProviderMode() });
+      const pid = isChatGptOAuthActive() ? "chatgpt_oauth" : providerOf({ mode: uiProviderMode() });
       runAssistantTest(pid, buildAssistantTestBody(pid, "ast"), $("aliceTestResult"));
     });
   }
@@ -4663,6 +4924,19 @@
         if (document.execCommand("copy")) return true;
       } catch {}
     }
+    try {
+      const ta = document.createElement("textarea");
+      ta.value = txt;
+      ta.setAttribute("readonly", "");
+      ta.style.cssText = "position:fixed;left:-9999px;top:0;opacity:0;pointer-events:none;";
+      document.body.appendChild(ta);
+      ta.focus();
+      ta.select();
+      try { ta.setSelectionRange(0, txt.length); } catch {}
+      const ok = document.execCommand("copy");
+      document.body.removeChild(ta);
+      if (ok) return true;
+    } catch {}
     return false;
   }
 
@@ -4838,16 +5112,24 @@
     if ($("wizName")) $("wizName").value = clean;
 
     const pid = providerOf({ mode: uiProviderMode() });
+    const oauthActive = isChatGptOAuthActive();
+    const voicePid = (pid === "openai" || oauthActive) ? "openai" : "gemini";
     const voiceEl = $("astVoice") || $("wizVoice");
     let voice = voiceEl ? voiceEl.value : "";
-    const genderOk = wantGender === "male" ? isMaleVoice(voice, pid) : isFemaleVoice(voice, pid);
-    if (!genderOk) voice = defaultVoiceFor(pid, wantGender);
+    const genderOk = wantGender === "male" ? isMaleVoice(voice, voicePid) : isFemaleVoice(voice, voicePid);
+    if (!genderOk) voice = defaultVoiceFor(voicePid, wantGender);
     if ($("astVoice")) $("astVoice").value = voice;
-    if ($("wizVoice")) $("wizVoice").value = voice;
+    if (oauthActive) {
+      if ($("astOauthVoice")) $("astOauthVoice").value = voice;
+    } else if ($("wizVoice")) {
+      $("wizVoice").value = voice;
+    }
 
     syncAssistantNameLabels(clean);
     const patch = { name: clean };
-    if (pid === "openai") patch.openaiVoice = voice; else patch.voiceName = voice;
+    if (oauthActive) patch.openaiOauthVoice = voice;
+    else if (pid === "openai") patch.openaiVoice = voice;
+    else patch.voiceName = voice;
     await pushPartialConfig({ assistant: patch }, `Ассистент переименован: «${clean}»`);
   }
   if ($("btnApplyAstName")) {

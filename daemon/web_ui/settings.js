@@ -244,7 +244,7 @@
   }
   window.revealSetting = revealSetting;
 
-  $("goToVoiceKey").addEventListener("click", () => revealSetting("astApiKey"));
+  $("goToVoiceKey").addEventListener("click", () => revealSetting($("goToVoiceKey").dataset.target || "astApiKey"));
   const launcher = $("findSettings");
   const dialog = el("dialog");
   dialog.id = "settingsFinder";

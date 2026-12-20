@@ -286,13 +286,14 @@ int SoundCloudMusic::api_method(const std::string& method,
                                 const std::string* override_oauth) {
     if (!ensure_client_id(false)) return 503;
 
-    auto perform_once = [&](int& status_code, bool with_oauth) -> bool {
+    auto perform_once = [&](int& status_code, bool with_oauth, std::string* used_tok_out = nullptr) -> bool {
         std::string cid, tok;
         {
             std::lock_guard<std::mutex> lk(mu_);
             cid = client_id_;
             tok = override_oauth ? *override_oauth : oauth_token_;
         }
+        if (used_tok_out) *used_tok_out = with_oauth ? tok : std::string();
         std::string full = url_or_path;
         if (full.rfind("http://", 0) != 0 && full.rfind("https://", 0) != 0) {
             if (full.empty() || full[0] != '/') full.insert(full.begin(), '/');
@@ -339,7 +340,8 @@ int SoundCloudMusic::api_method(const std::string& method,
                                 ep_path.rfind("/stream", 0) == 0);
 
     int code = 0;
-    if (perform_once(code, send_oauth)) return code;
+    std::string used_tok;
+    if (perform_once(code, send_oauth, &used_tok)) return code;
     if (code == 401 && send_oauth && !override_oauth && !is_private_ep) {
         // Never allow an expired/revoked oauth_token to poison public endpoints.
         out = Value::make_null();
@@ -347,23 +349,25 @@ int SoundCloudMusic::api_method(const std::string& method,
     }
     if ((code == 401 || code == 403) && ensure_client_id(true)) {
         out = Value::make_null();
-        if (perform_once(code, send_oauth && (is_private_ep || override_oauth != nullptr))) {
+        if (perform_once(code, send_oauth && (is_private_ep || override_oauth != nullptr), &used_tok)) {
             return code;
         }
     }
     if (code == 401 && is_private_ep && send_oauth && !override_oauth) {
-        bool had_tok = false;
+        bool cleared = false;
         {
             std::lock_guard<std::mutex> lk(mu_);
-            had_tok = !oauth_token_.empty();
-            oauth_token_.clear();
-            user_id_ = 0;
-            username_.clear();
-            full_name_.clear();
-            avatar_url_.clear();
-            last_error_ = "Сессия SoundCloud истекла — войдите заново.";
+            if (!used_tok.empty() && oauth_token_ == used_tok) {
+                oauth_token_.clear();
+                user_id_ = 0;
+                username_.clear();
+                full_name_.clear();
+                avatar_url_.clear();
+                last_error_ = "Сессия SoundCloud истекла — войдите заново.";
+                cleared = true;
+            }
         }
-        if (had_tok) {
+        if (cleared) {
             save_state();
             LOGW("SoundCloud", "Cleared expired OAuth token after 401 on %s", url_or_path.c_str());
         }

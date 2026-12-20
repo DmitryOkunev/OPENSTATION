@@ -626,6 +626,7 @@
               <label for="astRouting">Режим встроенного ассистента</label>
               <select id="astRouting">
                 <option value="live">Gemini Live (прямой голосовой ИИ)</option>
+                <option value="chatgpt_oauth">ChatGPT по подписке (OAuth · голос · экспериментально)</option>
                 <option value="pc">Локальный ИИ на домашнем ПК (облачное распознавание речи)</option>
                 <option value="cloud">Сторонняя облачная модель (DeepSeek / GLM / Qwen / OpenAI)</option>
               </select>
@@ -668,8 +669,71 @@
                 <input id="astCloudKey" type="password" maxlength="512" autocomplete="new-password" />
               </div>
               <p class="hint">Используйте доверенную сеть. Панель передаёт ключ на колонку по HTTP. Запросы к провайдеру идут по HTTPS и могут быть платными. При смене провайдера или пространства укажите новый ключ.</p>
-              <button type="button" class="btn primary" id="astCloudSave">Сохранить модель и ключ</button>
+              <button type="button" class="btn btn-accent" id="astCloudSave">Сохранить модель и ключ</button>
               <button type="button" class="btn" id="astCloudClear">Удалить ключ</button>
+            </div>
+            <div id="astChatGptOAuthFields" hidden>
+              <div class="status-banner warn" id="cgOauthBanner" style="margin-bottom:10px">
+                Экспериментальный режим по подписке ChatGPT Plus/Pro (OAuth). Голосовая модель OpenAI Realtime с инструментами станции (при недоступности Realtime — Codex + озвучка).
+              </div>
+              <div class="status-banner" id="cgOauthStatus" style="margin-bottom:10px">Аккаунт ChatGPT не подключён</div>
+              <div id="cgOauthDeviceBox" hidden style="padding:12px;border:1px solid rgba(56,189,248,0.35);border-radius:12px;background:rgba(15,23,42,0.55);margin-bottom:12px">
+                <p class="hint" style="margin:0 0 8px">1. Откройте ссылку на телефоне или ПК и войдите в ChatGPT:</p>
+                <div style="margin-bottom:10px;overflow-wrap:anywhere;font-size:0.92rem">
+                  <a id="cgOauthLink" href="https://auth.openai.com/codex/device" target="_blank" rel="noopener noreferrer" style="color:#38bdf8;font-weight:600">https://auth.openai.com/codex/device</a>
+                </div>
+                <p class="hint" style="margin:0 0 6px">2. Введите одноразовый код подтверждения:</p>
+                <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-bottom:8px">
+                  <code id="cgOauthCode" style="font-size:1.35rem;font-weight:700;letter-spacing:0.12em;padding:6px 12px;border-radius:8px;background:rgba(255,255,255,0.08);color:#fff">----</code>
+                  <button type="button" class="btn btn-sm" id="btnCgOauthCopy">Скопировать код</button>
+                  <button type="button" class="btn btn-sm" id="btnCgOauthCancel">Отмена</button>
+                </div>
+                <p class="hint" id="cgOauthPollHint" style="margin:0">Ожидание подтверждения входа…</p>
+              </div>
+              <div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:12px">
+                <button type="button" class="btn btn-accent" id="btnCgOauthLogin">Войти через ChatGPT</button>
+                <button type="button" class="btn" id="btnCgOauthLogout" hidden>Выйти из ChatGPT</button>
+              </div>
+              <div class="form-row">
+                <label for="astOauthVoice">Голос OpenAI Realtime</label>
+                <select id="astOauthVoice">
+                  <option value="marin">Marin — Женский, естественный (рекомендуется)</option>
+                  <option value="coral">Coral — Женский, тёплый</option>
+                  <option value="shimmer">Shimmer — Женский, лёгкий</option>
+                  <option value="sage">Sage — Женский, спокойный</option>
+                  <option value="alloy">Alloy — Мужской, нейтральный</option>
+                  <option value="cedar">Cedar — Мужской, мягкий</option>
+                  <option value="ash">Ash — Мужской, уверенный</option>
+                  <option value="ballad">Ballad — Мужской, выразительный</option>
+                  <option value="echo">Echo — Мужской, глубокий</option>
+                  <option value="verse">Verse — Мужской, живой</option>
+                </select>
+              </div>
+              <div class="form-row">
+                <label for="astOauthRealtimeModel">Голосовая модель Realtime</label>
+                <select id="astOauthRealtimeModel">
+                  <option value="gpt-realtime-2.1-mini">gpt-realtime-2.1-mini (быстрая · рекомендуется)</option>
+                  <option value="gpt-realtime-2.1">gpt-realtime-2.1 (полная)</option>
+                  <option value="gpt-realtime-1.5">gpt-realtime-1.5 (Codex Realtime 1.5)</option>
+                  <option value="gpt-realtime-mini">gpt-realtime-mini</option>
+                  <option value="gpt-realtime">gpt-realtime</option>
+                </select>
+              </div>
+              <div class="form-row">
+                <label for="astOauthModel">Резервная модель Codex (если Realtime недоступен)</label>
+                <select id="astOauthModel">
+                  <option value="gpt-5.4-mini">gpt-5.4-mini (быстрая)</option>
+                  <option value="gpt-5.4">gpt-5.4</option>
+                  <option value="gpt-5.3-codex">gpt-5.3-codex</option>
+                  <option value="gpt-5.2">gpt-5.2</option>
+                  <option value="gpt-5.1-codex-mini">gpt-5.1-codex-mini</option>
+                </select>
+              </div>
+              <div class="form-row">
+                <label for="astOauthProxy">Маршрут / Smart DNS (для РФ без VPN)</label>
+                <input id="astOauthProxy" type="text" maxlength="128" placeholder="smart-auto" autocomplete="off" />
+              </div>
+              <p class="hint"><code>smart-auto</code> — авто-маршрут через встроенный Smart DNS (работает из РФ без VPN); <code>direct</code> — напрямую / через ваш VPN на роутере; либо укажите IP/хост своего SNI-прокси.</p>
             </div>
             <p class="hint" id="astRouteStatus" role="status"></p>
             <h2>Семейные профили</h2>
@@ -1841,7 +1905,7 @@
             </div>
           </div>
           <div class="wizard-header-actions">
-            <span class="badge ok" id="wizFwBadge">v2.0.16</span>
+            <span class="badge ok" id="wizFwBadge">v2.0.17</span>
             <button class="btn btn-sm" id="btnWizClose" type="button" title="Свернуть мастер" aria-label="Свернуть мастер"><img class="sp-ico sp-ico-btn" src="/sprites/close.svg" alt="" aria-hidden="true" /></button>
           </div>
         </div>

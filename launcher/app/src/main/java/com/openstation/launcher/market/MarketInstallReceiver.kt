@@ -34,6 +34,8 @@ class MarketInstallReceiver : BroadcastReceiver() {
                     } catch (e: Throwable) {
                         notifyResult(false, "Не удалось открыть системный установщик: ${e.message}")
                     }
+                } else {
+                    notifyResult(false, "Системный установщик не вернул окно подтверждения")
                 }
             }
             PackageInstaller.STATUS_SUCCESS -> {

@@ -576,3 +576,115 @@ test("microphone status distinguishes playback, loopback and an idle echo estima
   assert.doesNotMatch(label({...e, aecEngine:"OFF", aecActive:false}), /AEC3/);
   assert.match(label({...e, backend:"paused_muted"}), /выключен/);
 });
+
+test("ChatGPT OAuth status shows reconnect/errors, stops stale polls, and uses refreshStatus", async () => {
+  const code = fragment("app.js", "async function refreshStatus(", "let cloudEditing = false;");
+  const nodes = {
+    cgOauthStatus: { textContent: "", className: "" },
+    cgOauthDeviceBox: { hidden: true },
+    cgOauthCode: { textContent: "" },
+    cgOauthLink: { href: "", textContent: "" },
+    btnCgOauthLogin: { textContent: "", disabled: false },
+    btnCgOauthLogout: { hidden: true }
+  };
+  let intervalFn = null;
+  let pollResponse = null;
+  let pollResolve = null;
+  const toasts = [];
+  const telemetries = [];
+  const ctx = {
+    $: id => nodes[id] || null,
+    document: { hidden: false },
+    setInterval: fn => { intervalFn = fn; return 1; },
+    clearInterval: () => { intervalFn = null; },
+    showToast: (msg, err = false) => toasts.push([msg, err]),
+    applyTelemetry: (s, pop) => telemetries.push([s, pop]),
+    api: async path => {
+      if (path === "/api/status") return { firmwareVersion: "2.0.17" };
+      return new Promise(resolve => { pollResolve = () => resolve(pollResponse); });
+    }
+  };
+  vm.runInNewContext(code, ctx);
+  // Logged in + pending reconnect keeps device box visible and live status
+  ctx.renderChatGptOAuth({ loggedIn: true, pending: true, userCode: "ABCD-1234", verificationUrl: "https://auth.openai.com/codex/device" });
+  assert.equal(nodes.cgOauthDeviceBox.hidden, false);
+  assert.equal(nodes.cgOauthCode.textContent, "ABCD-1234");
+  assert.match(nodes.cgOauthStatus.textContent, /Переподключение/);
+  assert.equal(nodes.cgOauthStatus.className, "status-banner live");
+  assert.ok(typeof intervalFn === "function");
+
+  // Stale in-flight poll cancelled before resolving must not re-open device box
+  const inFlight = intervalFn();
+  ctx.stopCgOauthPoll();
+  ctx.renderChatGptOAuth({ loggedIn: false, pending: false, error: "" });
+  assert.equal(nodes.cgOauthDeviceBox.hidden, true);
+  pollResponse = { loggedIn: false, pending: true, userCode: "STALE-9999" };
+  pollResolve();
+  await inFlight;
+  assert.equal(nodes.cgOauthDeviceBox.hidden, true);
+  assert.equal(nodes.cgOauthCode.textContent, "ABCD-1234");
+
+  // Logged in with refresh error surfaces warning instead of hiding error
+  ctx.renderChatGptOAuth({ loggedIn: true, pending: false, email: "u@example.com", plan: "plus", error: "token expired" });
+  assert.equal(nodes.cgOauthStatus.className, "status-banner warn");
+  assert.match(nodes.cgOauthStatus.textContent, /token expired/);
+
+  // Poll completing with loggedIn=true calls defined refreshStatus() -> applyTelemetry(..., false)
+  ctx.renderChatGptOAuth({ loggedIn: false, pending: true, userCode: "NEW-5678" });
+  const donePoll = intervalFn();
+  pollResponse = { loggedIn: true, pending: false, email: "u@example.com", plan: "pro", error: "" };
+  pollResolve();
+  await donePoll;
+  await turn();
+  assert.equal(toasts.length, 1);
+  assert.equal(toasts[0][1], false);
+  assert.equal(telemetries.length, 1);
+  assert.equal(telemetries[0][1], false);
+});
+
+test("voicesForProvider uses voiceProvider so ChatGPT OAuth OpenAI voices never pollute Gemini", () => {
+  const code = fragment("app.js", "const FALLBACK_PROVIDERS =", "function setBlockVisible(");
+  const ctx = {
+    $: () => null,
+    state: {
+      config: { assistant: { mode: "gemini", routing: "chatgpt_oauth" } },
+      assistant: {
+        provider: "gemini",
+        voiceProvider: "openai",
+        voices: [{ id: "marin", label: "Marin", gender: "female", default: true }],
+        providers: [
+          { id: "gemini", voices: [{ id: "Aoede", label: "Aoede", gender: "female", default: true }] },
+          { id: "openai", voices: [{ id: "marin", label: "Marin", gender: "female", default: true }] }
+        ]
+      }
+    }
+  };
+  vm.runInNewContext(code, ctx);
+  assert.deepEqual(ctx.voicesForProvider("gemini").map(v => v.id), ["Aoede"]);
+  assert.deepEqual(ctx.voicesForProvider("openai").map(v => v.id), ["marin"]);
+  assert.equal(ctx.isChatGptOAuthActive("gemini", "chatgpt_oauth"), true);
+  assert.equal(ctx.isChatGptOAuthActive("openai", "chatgpt_oauth"), false);
+});
+
+test("plugins setPersonaVoiceContext switches to OpenAI voices for ChatGPT OAuth routing", () => {
+  const code = fragment("plugins.js", "function setPersonaVoiceContext(", "async function refreshPersonaVoiceContext(");
+  const ctx = { personaVoiceContext: {} };
+  vm.runInNewContext(code, ctx);
+  ctx.setPersonaVoiceContext({
+    config: { assistant: { mode: "gemini", routing: "chatgpt_oauth", openaiOauthVoice: "coral", voiceName: "Aoede" } },
+    assistant: {
+      provider: "gemini",
+      voiceProvider: "openai",
+      voiceName: "coral",
+      voices: [{ id: "marin", label: "Marin", gender: "female" }, { id: "coral", label: "Coral", gender: "female" }],
+      providers: [
+        { id: "gemini", voices: [{ id: "Aoede", label: "Aoede", gender: "female" }] },
+        { id: "openai", voices: [{ id: "marin", label: "Marin", gender: "female" }, { id: "coral", label: "Coral", gender: "female" }] }
+      ]
+    }
+  });
+  assert.equal(ctx.personaVoiceContext.ready, true);
+  assert.equal(ctx.personaVoiceContext.provider, "openai");
+  assert.equal(ctx.personaVoiceContext.voiceName, "coral");
+  assert.deepEqual(ctx.personaVoiceContext.voices.map(v => v.id), ["marin", "coral"]);
+});

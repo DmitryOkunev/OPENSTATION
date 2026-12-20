@@ -193,8 +193,19 @@ object MarketInstaller {
         preferDaemonRoot: Boolean,
         onDone: (Boolean, String) -> Unit
     ) {
+        uninstallPackageDetailed(context, packageName, preferDaemonRoot) { ok, msg, _ ->
+            onDone(ok, msg)
+        }
+    }
+
+    fun uninstallPackageDetailed(
+        context: Context,
+        packageName: String,
+        preferDaemonRoot: Boolean,
+        onDone: (ok: Boolean, message: String, pendingUserDialog: Boolean) -> Unit
+    ) {
         if (MarketRepository.PROTECTED_PACKAGES.contains(packageName)) {
-            mainHandler.post { onDone(false, "Системный пакет прошивки защищён от удаления") }
+            mainHandler.post { onDone(false, "Системный пакет прошивки защищён от удаления", false) }
             return
         }
         val appCtx = context.applicationContext
@@ -202,25 +213,25 @@ object MarketInstaller {
             if (preferDaemonRoot && checkDaemonOnline()) {
                 val (ok, msg) = callDaemonUninstall(packageName)
                 if (ok) {
-                    mainHandler.post { onDone(true, "Приложение удалено") }
+                    mainHandler.post { onDone(true, "Приложение удалено", false) }
                     return@thread
                 }
                 // Surface specific pm error unless daemon endpoint absent
                 if (!msg.contains("unknown endpoint")) {
-                    mainHandler.post { onDone(false, friendlyPmError(msg)) }
+                    mainHandler.post { onDone(false, friendlyPmError(msg), false) }
                     return@thread
                 }
             }
-            // Fallback: system uninstall dialog
+            // Fallback: system uninstall dialog (asynchronous — user must confirm in system UI)
             mainHandler.post {
                 try {
                     val intent = Intent(Intent.ACTION_DELETE, Uri.parse("package:$packageName")).apply {
                         addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                     }
                     appCtx.startActivity(intent)
-                    onDone(true, "Открыт системный запрос удаления")
+                    onDone(true, "Открыт системный запрос удаления", true)
                 } catch (e: Throwable) {
-                    onDone(false, "Не удалось удалить приложение: ${e.message}")
+                    onDone(false, "Не удалось удалить приложение: ${e.message}", false)
                 }
             }
         }

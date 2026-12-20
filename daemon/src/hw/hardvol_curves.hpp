@@ -139,9 +139,59 @@ inline bool is_openstation_flat_volume_tables(const std::string& xml) {
     return xml.find("OPENSTATION_FLAT_VOLUME_CURVE") != std::string::npos;
 }
 
+inline bool is_openstation_hdmi_volume_table_defined(const std::string& xml) {
+    return xml.find("OPENSTATION_HDMI_MEDIA_VOLUME_CURVE") != std::string::npos;
+}
+
+inline bool find_hdmi_music_volume_tag(const std::string& xml, size_t& out_start, size_t& out_end) {
+    size_t pos = 0;
+    while ((pos = xml.find("<volume", pos)) != std::string::npos) {
+        const size_t end = xml.find('>', pos);
+        if (end == std::string::npos) break;
+        const std::string tag = xml.substr(pos, end - pos + 1);
+        if (tag.find("stream=\"AUDIO_STREAM_MUSIC\"") != std::string::npos &&
+            tag.find("deviceCategory=\"DEVICE_CATEGORY_EXT_MEDIA\"") != std::string::npos) {
+            out_start = pos;
+            out_end = end + 1;
+            return true;
+        }
+        pos = end + 1;
+    }
+    return false;
+}
+
+inline bool is_openstation_hdmi_policy_patched(const std::string& audio_policy_volumes_xml) {
+    size_t start = 0, end = 0;
+    if (!find_hdmi_music_volume_tag(audio_policy_volumes_xml, start, end)) return false;
+    const std::string tag = audio_policy_volumes_xml.substr(start, end - start);
+    return tag.find("ref=\"OPENSTATION_HDMI_MEDIA_VOLUME_CURVE\"") != std::string::npos;
+}
+
+// Rewrites only stock AUDIO_STREAM_MUSIC / DEVICE_CATEGORY_EXT_MEDIA -> DEFAULT_MEDIA_VOLUME_CURVE
+// to OPENSTATION_HDMI_MEDIA_VOLUME_CURVE so Android's AudioPolicyManager applies the TV-aligned
+// curve natively without index fighting or volume-step stutters. Leaves FULL_SCALE_VOLUME_CURVE
+// (e.g. extras/hdmi-max) and custom curves untouched.
+inline bool patch_audio_policy_volumes_for_hdmi(const std::string& xml, std::string& out_xml) {
+    out_xml.clear();
+    size_t start = 0, end = 0;
+    if (!find_hdmi_music_volume_tag(xml, start, end)) return false;
+    const std::string tag = xml.substr(start, end - start);
+    static constexpr const char* kStockRef = "ref=\"DEFAULT_MEDIA_VOLUME_CURVE\"";
+    static constexpr const char* kNewRef = "ref=\"OPENSTATION_HDMI_MEDIA_VOLUME_CURVE\"";
+    const size_t ref_pos = tag.find(kStockRef);
+    if (ref_pos == std::string::npos) return false;
+    std::string patched_tag = tag;
+    patched_tag.replace(ref_pos, std::char_traits<char>::length(kStockRef), kNewRef);
+    out_xml.reserve(xml.size() + 32);
+    out_xml.append(xml, 0, start);
+    out_xml.append(patched_tag);
+    out_xml.append(xml, end, std::string::npos);
+    return true;
+}
+
 inline const char* openstation_flat_volume_tables_xml() {
     return R"(<?xml version="1.0" encoding="UTF-8"?>
-<!-- OPENSTATION_FLAT_VOLUME_CURVE: prevent Android AudioFlinger double-attenuation on top of hardware amp curve -->
+<!-- OPENSTATION_FLAT_VOLUME_CURVE: prevent Android AudioFlinger double-attenuation on top of hardware amp curve; align HDMI media curve for TV -->
 <volumes>
     <reference name="SPEAKER_VOLUME_CURVE_WITH_EQ_HEADROOM">
         <point>1,0</point>
@@ -157,6 +207,14 @@ inline const char* openstation_flat_volume_tables_xml() {
     </reference>
     <reference name="HEADSET_VOLUME_CURVE_DEFAULT">
         <point>1,0</point>
+        <point>100,0</point>
+    </reference>
+    <reference name="OPENSTATION_HDMI_MEDIA_VOLUME_CURVE">
+        <point>1,-3800</point>
+        <point>10,-2500</point>
+        <point>20,-1800</point>
+        <point>50,-850</point>
+        <point>70,-425</point>
         <point>100,0</point>
     </reference>
 </volumes>

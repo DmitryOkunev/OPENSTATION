@@ -56,17 +56,22 @@ constexpr size_t kMaxLivePcmSamples = 16000 * 5;
 
 // Settings of the active cloud voice provider (mode "openai" selects OpenAI Realtime).
 bool uses_openai(const AssistantConfig& c) { return c.mode == "openai"; }
+bool uses_chatgpt_oauth(const AssistantConfig& c) { return c.mode != "openai" && c.routing == "chatgpt_oauth"; }
 
 const std::string& active_api_key(const AssistantConfig& c) {
     return uses_openai(c) ? c.openai_api_key : c.gemini_api_key;
 }
 
 std::string active_model(const AssistantConfig& c) {
-    return uses_openai(c) ? c.openai_model : (c.gemini_model.empty() ? std::string("gemini-3.8-live") : c.gemini_model);
+    if (uses_openai(c)) return c.openai_model;
+    if (uses_chatgpt_oauth(c)) return c.openai_oauth_realtime_model;
+    return c.gemini_model.empty() ? std::string("gemini-3.8-live") : c.gemini_model;
 }
 
 const char* active_provider_label(const AssistantConfig& c) {
-    return uses_openai(c) ? "OpenAI" : "Gemini";
+    if (uses_openai(c)) return "OpenAI";
+    if (uses_chatgpt_oauth(c)) return "ChatGPT OAuth";
+    return "Gemini";
 }
 
 // Recognition hints shared by both backends (Gemini customVocabulary / OpenAI keywords).
@@ -528,6 +533,9 @@ void AssistantManager::update_config(const AssistantConfig& cfg) {
             (!uses_openai(cfg) && (cfg.routing != cfg_.routing ||
             cfg.cloud_provider != cfg_.cloud_provider || cfg.cloud_workspace != cfg_.cloud_workspace ||
             cfg.cloud_model != cfg_.cloud_model || cfg.cloud_api_key != cfg_.cloud_api_key ||
+            cfg.openai_oauth_realtime_model != cfg_.openai_oauth_realtime_model ||
+            cfg.openai_oauth_model != cfg_.openai_oauth_model ||
+            cfg.openai_oauth_proxy != cfg_.openai_oauth_proxy ||
             cfg.listener != cfg_.listener || cfg.pc_address != cfg_.pc_address || cfg.pc_model != cfg_.pc_model))) {
             stop_cur = true;
         }
@@ -658,7 +666,7 @@ void AssistantManager::feed_audio_16k(const int16_t* samples, size_t count, floa
     if (voice_active) {
         last_voice_ms_.store(now_ms);
     }
-    if (uses_openai(c) && state_.load() != AssistantState::Idle && state_.load() != AssistantState::Error) {
+    if ((uses_openai(c) || uses_chatgpt_oauth(c)) && state_.load() != AssistantState::Idle && state_.load() != AssistantState::Error) {
         if (!voice_gate_playback && activity_rms >= activity_thresh) {
             if (++speech_run_frames_ >= 10) uncommitted_speech_.store(true);
         } else {
@@ -824,7 +832,7 @@ void AssistantManager::feed_audio_16k(const int16_t* samples, size_t count, floa
     // still valid. Keep a possible follow-up locally until TurnDone.
     // A new playback burst, mute or session change discards the candidate.
     if (st == AssistantState::Speaking &&
-        (uses_openai(c) || (c.mode == "gemini" && c.routing == "live"))) {
+        (uses_openai(c) || (c.mode == "gemini" && (c.routing == "live" || c.routing == "chatgpt_oauth")))) {
         const bool drained = cb_.speaker_fifo_active && !cb_.speaker_fifo_active();
         std::lock_guard<std::mutex> lk(tx_mu_);
         if (state_.load() == st && session_seq_.load() == capture_sid &&
@@ -1102,9 +1110,16 @@ bool AssistantManager::send_text_prompt(const std::string& text, const std::stri
         set_error(std::string(active_provider_label(c)) + " API ключ не задан", true);
         return false;
     }
-    if (!uses_openai(c) && is_active() && (c.routing != "live" || c.gemini_api_key.empty())) {
-        stop_session("new_text");
-        return start_session_internal(TriggerSource::Text, clean, "text", 0, nullptr, SessionStyle::Normal, 0, shown);
+    if (!uses_openai(c) && is_active()) {
+        bool native_open = false;
+        if (uses_chatgpt_oauth(c)) {
+            std::lock_guard<std::mutex> handoff(native_interrupt_mu_);
+            native_open = native_session_open_;
+        }
+        if ((c.routing != "live" && !native_open) || (c.routing == "live" && c.gemini_api_key.empty())) {
+            stop_session("new_text");
+            return start_session_internal(TriggerSource::Text, clean, "text", 0, nullptr, SessionStyle::Normal, 0, shown);
+        }
     }
     if (is_active() && !session_abort_.load()) {
         invalidate_full_barge();
@@ -1230,7 +1245,7 @@ bool AssistantManager::preview_voice(const std::string& voice, const std::string
     if (!running_.load()) return false;
     {
         std::lock_guard<std::mutex> lk(cfg_mu_);
-        if (!voice_known(uses_openai(cfg_) ? "openai" : "gemini", voice)) return false;
+        if (!voice_known((uses_openai(cfg_) || uses_chatgpt_oauth(cfg_)) ? "openai" : "gemini", voice)) return false;
     }
     // A preview is its own one-shot session; never start it from inside a live tool call.
     if (t_in_session_tool_call) return false;
@@ -1336,8 +1351,10 @@ bool AssistantManager::start_session_internal(TriggerSource src,
         set_error("Ассистент отключён или выбран режим Wyoming", false);
         return false;
     }
-    if (!uses_openai(c) && style == SessionStyle::Preview && (c.gemini_api_key.empty() ||
-        c.routing == "pc" || c.routing == "cloud")) return false;
+    if (!uses_openai(c) && style == SessionStyle::Preview) {
+        const bool oauth_ready = uses_chatgpt_oauth(c) && cb_.is_chatgpt_oauth_logged_in && cb_.is_chatgpt_oauth_logged_in();
+        if (!oauth_ready && (c.gemini_api_key.empty() || c.routing != "live")) return false;
+    }
     if (src != TriggerSource::Text && mic_muted_.load()) {
         set_error("Микрофон выключен (MUTE)", true);
         return false;
@@ -1374,7 +1391,7 @@ bool AssistantManager::start_session_internal(TriggerSource src,
             mic_muted_.load() || remote_turn_.load()) return false;
         // An established OpenAI conversation has a native cancel/truncate protocol.
         // Keep its socket, items and tools: a wake name is a new turn, not a new conversation.
-        if (uses_openai(c) && !session_abort_.load()) {
+        if ((uses_openai(c) || uses_chatgpt_oauth(c)) && !session_abort_.load()) {
             std::lock_guard<std::mutex> handoff(native_interrupt_mu_);
             if (native_session_open_) {
                 std::lock_guard<std::mutex> playback_lock(playback_mu_);
@@ -1647,7 +1664,7 @@ std::string AssistantManager::personalize_system_prompt(std::string custom_sp,
 
 AssistantConfig AssistantManager::apply_session_profile(AssistantConfig c, bool announcement, SessionStyle style) const {
     std::lock_guard<std::mutex> lk(profile_mu_);
-    const char* provider = uses_openai(c) ? "openai" : "gemini";
+    const char* provider = (uses_openai(c) || uses_chatgpt_oauth(c)) ? "openai" : "gemini";
     if (profile_override_active_) {
         if (!trim_str(profile_override_.name).empty()) c.name = trim_str(profile_override_.name);
         if (!announcement) c.follow_up_sec = std::clamp(profile_override_.follow_up_sec, 4, 18);
@@ -1660,11 +1677,13 @@ AssistantConfig AssistantManager::apply_session_profile(AssistantConfig c, bool 
                 else voice = active_voice(c);
             }
             if (uses_openai(c)) c.openai_voice = voice;
+            else if (uses_chatgpt_oauth(c)) c.openai_oauth_voice = voice;
             else c.voice_name = voice;
         }
     }
     if (style == SessionStyle::Preview && voice_known(provider, preview_voice_name_)) {
         if (uses_openai(c)) c.openai_voice = preview_voice_name_;
+        else if (uses_chatgpt_oauth(c)) c.openai_oauth_voice = preview_voice_name_;
         else c.voice_name = preview_voice_name_;
     }
     if (style == SessionStyle::Greet) c.follow_up_sec = std::max(c.follow_up_sec, 8);
@@ -1681,7 +1700,7 @@ std::string AssistantManager::build_session_prompt(const AssistantConfig& c, Ses
         profile_active = profile_override_active_;
         if (profile_active) profile = profile_override_;
     }
-    const bool male = is_male_voice(active_voice(effective), uses_openai(effective) ? "openai" : "gemini");
+    const bool male = is_male_voice(active_voice(effective), (uses_openai(effective) || uses_chatgpt_oauth(effective)) ? "openai" : "gemini");
     std::string sys_text = build_system_prompt_text(effective, male,
         cb_.get_runtime_context ? cb_.get_runtime_context() : std::string(),
         cb_.get_plugin_instructions ? cb_.get_plugin_instructions() : std::string(),
@@ -1771,13 +1790,19 @@ void AssistantManager::clear_dialog() {
     last_route_.clear();
 }
 
-std::vector<int16_t> AssistantManager::capture_voice_for_chat(TriggerSource src) {
+std::vector<int16_t> AssistantManager::capture_voice_for_chat(TriggerSource src,
+                                                              bool is_followup,
+                                                              int followup_wait_ms,
+                                                              int vad_silence_ms) {
     set_state(AssistantState::Listening);
     const auto start = steady_now_ms();
     int64_t last_word = 0;
     const bool remote = src == TriggerSource::Remote;
+    const int silence_stop_ms = std::clamp(vad_silence_ms, 650, 2000);
+    const int init_wait_ms = is_followup ? std::clamp(followup_wait_ms, 2000, 10000) : 3500;
     std::vector<int16_t> collected;
     collected.reserve(16000 * 6);
+    bool checked_prebuf = false;
     while (running_ && !session_abort_ && !mic_muted_) {
         std::vector<int16_t> batch;
         bool end = false;
@@ -1797,6 +1822,17 @@ std::vector<int16_t> AssistantManager::capture_voice_for_chat(TriggerSource src)
             }
         }
         const auto now = steady_now_ms();
+        if (!checked_prebuf) {
+            checked_prebuf = true;
+            // If speech was already captured during Realtime fallback / wake pre-roll (>450 ms),
+            // seed last_word from recent speech so VAD silence ends promptly instead of stalling 3.5-5.5s.
+            if (!is_followup && !remote && collected.size() >= 7200) {
+                const int64_t pre_speech = last_speech_ms_.load();
+                if (pre_speech > 0 && now - pre_speech < 10000) {
+                    last_word = pre_speech;
+                }
+            }
+        }
         if (remote) {
             if (end) break;
             if (now - start > 20000) return {};
@@ -1804,13 +1840,19 @@ std::vector<int16_t> AssistantManager::capture_voice_for_chat(TriggerSource src)
         }
         const auto activity = last_speech_ms_.load();
         if (activity >= start) last_word = std::max(last_word, activity);
-        if (last_word && now - last_word >= 900 && now - start >= 750) break;
+        if (last_word && now - last_word >= silence_stop_ms && now - start >= 650) break;
         const auto voice_activity = last_voice_ms_.load();
         const int64_t since_voice_ms = (voice_activity >= start) ? (now - voice_activity) : -1;
-        if ((!last_word && speech_window_expired(now - start, since_voice_ms, false, 3500, 5500, 1200)) ||
-            now - start >= 12500) break;
+        if (is_followup) {
+            if (!last_word && now - start >= init_wait_ms) return {};
+            if (now - start >= 12500) break;
+        } else {
+            if ((!last_word && speech_window_expired(now - start, since_voice_ms, false, init_wait_ms, 5500, 1200)) ||
+                now - start >= 12500) break;
+        }
     }
     if (!running_ || session_abort_ || mic_muted_) return {};
+    if (is_followup && !last_word) return {};
     return collected;
 }
 
@@ -1853,14 +1895,18 @@ bool AssistantManager::route_turn(uint64_t sid, TriggerSource& src, std::string&
         return false;
     }
     const bool service = announcement || style!=SessionStyle::Normal;
-    const bool live_route = (cfg.routing != "pc" && cfg.routing != "cloud");
+    const bool oauth_route = (cfg.routing == "chatgpt_oauth");
+    const bool live_route = (cfg.routing != "pc" && cfg.routing != "cloud" && !oauth_route);
     const bool gemini = !cfg.gemini_api_key.empty() && live_route;
     if (gemini && style!=SessionStyle::Home) {
         route("live");
         return false;
     }
-    for (unsigned turn=0; turn<6 && running_ && !session_abort_; ++turn) {
-        route(cfg.routing == "pc" || cfg.routing == "cloud" ? cfg.routing : "local");
+    const bool started_with_voice = (src != TriggerSource::Text);
+    bool auto_followup = false;
+    for (unsigned turn=0; turn<8 && running_ && !session_abort_; ++turn) {
+        route(oauth_route ? "chatgpt_oauth_codex"
+                          : (cfg.routing == "pc" || cfg.routing == "cloud" ? cfg.routing : "local"));
         std::string answer;
         if (service) {
             answer=text;
@@ -1870,29 +1916,46 @@ bool AssistantManager::route_turn(uint64_t sid, TriggerSource& src, std::string&
             }
         } else {
             if (src!=TriggerSource::Text) {
+                const bool oauth_logged = oauth_route && cb_.is_chatgpt_oauth_logged_in && cb_.is_chatgpt_oauth_logged_in();
                 if (cfg.gemini_api_key.empty() && live_route) {
                     answer="Добавьте ключ Gemini API в веб-панели для общения с ассистентом.";
-                } else if (!cb_.transcribe_audio) {
+                } else if (oauth_route && !oauth_logged) {
+                    answer="Выполните вход в ChatGPT через веб-панель в разделе Алиса.";
+                } else if (!cb_.transcribe_audio && !(oauth_logged && cb_.transcribe_oauth_audio)) {
                     answer="Облачное распознавание речи недоступно.";
                 } else {
-                    std::vector<int16_t> pcm = capture_voice_for_chat(src);
+                    const int fu_ms = std::clamp(cfg.follow_up_sec, 2, 10) * 1000;
+                    std::vector<int16_t> pcm = capture_voice_for_chat(src, auto_followup, fu_ms, cfg.vad_silence_ms);
                     if (session_abort_ || !running_ || mic_muted_) return true;
                     if (pcm.empty()) {
+                        if (auto_followup) return true; // clean silent exit after follow-up window
                         answer="Не расслышала команду.";
                     } else {
                         set_state(AssistantState::Thinking);
                         std::string stt_err;
-                        if (!cb_.transcribe_audio(pcm, text, stt_err) || trim_str(text).empty()) {
-                            LOGW("Assistant", "Cloud STT fallback failed: %s", stt_err.c_str());
-                            answer = cfg.gemini_api_key.empty()
-                                ? "Для голосового ввода нужен ключ Gemini API."
+                        bool stt_ok = false;
+                        if (oauth_logged && cb_.transcribe_oauth_audio) {
+                            stt_ok = cb_.transcribe_oauth_audio(pcm, text, stt_err, &session_abort_) && !trim_str(text).empty();
+                        }
+                        if (!stt_ok && !session_abort_ && !cfg.gemini_api_key.empty() && cb_.transcribe_audio) {
+                            std::string g_err;
+                            stt_ok = cb_.transcribe_audio(pcm, text, g_err) && !trim_str(text).empty();
+                            if (!stt_ok && stt_err.empty()) stt_err = g_err;
+                        }
+                        if (!stt_ok) {
+                            LOGW("Assistant", "Cloud STT failed: %s", stt_err.c_str());
+                            if (auto_followup) return true;
+                            answer = (!oauth_logged && cfg.gemini_api_key.empty())
+                                ? "Для голосового ввода нужен вход в ChatGPT или ключ Gemini API."
                                 : "Не удалось разобрать речь.";
                         }
                     }
                 }
                 if (session_abort_ || !running_ || mic_muted_) return true;
                 if (!text.empty()) {
-                    append_history("user",text,false);
+                    // UI history only here; conversation_ is recorded right after snapshot_context() below
+                    // so we never send a duplicate user message to Codex and also remember text turns.
+                    append_history("user", text, false);
                     emit_event("message","user",text);
                 }
             }
@@ -1914,12 +1977,33 @@ bool AssistantManager::route_turn(uint64_t sid, TriggerSource& src, std::string&
                 }
                 if (session_abort_ || !running_) return true;
                 if (intent.kind==Kind::Media) {
-                    if (uses_internet(intent.media.command) && !gemini && cfg.routing!="cloud") answer="Эта команда требует интернета.";
+                    if (uses_internet(intent.media.command) && !gemini && cfg.routing!="cloud" && !oauth_route)
+                        answer="Эта команда требует интернета.";
                     else if (cb_.quick_command) { cb_.quick_command(intent.media); answer="Готово"; }
                 } else if (intent.kind==Kind::Invalid) answer=intent.text;
                 else if (intent.kind!=Kind::Unknown && cb_.local_command) answer=cb_.local_command(intent);
                 if (session_abort_ || !running_) return true;
-                if (answer.empty() && (cfg.routing=="pc" || cfg.routing=="cloud")) {
+                if (answer.empty() && oauth_route) {
+                    route("chatgpt_oauth_codex");
+                    if (!cb_.is_chatgpt_oauth_logged_in || !cb_.is_chatgpt_oauth_logged_in() || !cb_.chatgpt_oauth_turn) {
+                        answer = "Выполните вход в ChatGPT через веб-панель в разделе Алиса.";
+                    } else {
+                        const std::string instructions = build_session_prompt(cfg, style);
+                        const json::Value tools = openai_rt::convert_tool_decls(
+                            build_tool_decls(cfg, "openai", cb_.get_plugin_tools ? cb_.get_plugin_tools() : json::Value::make_arr()));
+                        const auto history_snap = snapshot_context();
+                        {
+                            std::lock_guard<std::mutex> lk(hist_mu_);
+                            const std::string clean_u = trim_str(text);
+                            if (!clean_u.empty()) conversation_.append("user", clean_u, 0);
+                        }
+                        std::string oa_err;
+                        if (!cb_.chatgpt_oauth_turn(cfg, instructions, history_snap, text, tools, answer, oa_err, &session_abort_)) {
+                            LOGW("Assistant", "ChatGPT OAuth turn failed: %s", oa_err.c_str());
+                            answer = oa_err.empty() ? "Не удалось получить ответ от ChatGPT." : oa_err;
+                        }
+                    }
+                } else if (answer.empty() && (cfg.routing=="pc" || cfg.routing=="cloud")) {
                     route(cfg.routing);
                     answer=chat_completion(cfg,text);
                 } else if (answer.empty()) {
@@ -1930,7 +2014,7 @@ bool AssistantManager::route_turn(uint64_t sid, TriggerSource& src, std::string&
         if (!running_ || session_abort_) return true;
         if (!service) {
             { std::lock_guard<std::mutex> lk(hist_mu_); last_model_text_=answer; }
-            append_history("model",answer,false);
+            append_history("model", answer, oauth_route);
             emit_event("message","model",answer);
         }
         if (cb_.show_screen_text) {
@@ -1941,17 +2025,35 @@ bool AssistantManager::route_turn(uint64_t sid, TriggerSource& src, std::string&
         if (answer=="Готово" || !cb_.speak_local) return true;
         initial_wake_command_.store(false);
         set_state(AssistantState::Speaking);
-        const uint64_t id=sid*8+turn+1;
-        if (cb_.speak_local(id,answer,cfg.routing=="pc" || cfg.routing=="cloud")) {
+        const uint64_t id=sid*16+turn+1;
+        if (cb_.speak_local(id,answer,cfg.routing=="pc" || cfg.routing=="cloud" || oauth_route)) {
             std::unique_lock<std::mutex> lk(tx_mu_);
-            tx_cv_.wait_for(lk,std::chrono::seconds(40),[&] {
+            tx_cv_.wait_for(lk,std::chrono::seconds(45),[&] {
                 return !running_ || session_abort_ || speech_done_==id || state_==AssistantState::Listening;
             });
         }
+        const bool interrupted_listen = (state_ == AssistantState::Listening);
         if (speech_done_!=id && cb_.clear_playback) cb_.clear_playback();
-        if (service || session_abort_ || !running_ || state_!=AssistantState::Listening) return true;
-        src=TriggerSource::Manual;
-        text.clear();
+        if (service || session_abort_ || !running_) return true;
+        if (interrupted_listen) {
+            auto_followup = false;
+            src = TriggerSource::Manual;
+            text.clear();
+            continue;
+        }
+        if (oauth_route && started_with_voice && cfg.follow_up_sec > 0 && !mic_muted_.load()) {
+            // Brief acoustic tail guard before opening follow-up window
+            std::this_thread::sleep_for(std::chrono::milliseconds(180));
+            {
+                std::lock_guard<std::mutex> lk(tx_mu_);
+                tx_pcm_.clear();
+            }
+            auto_followup = true;
+            src = TriggerSource::Manual;
+            text.clear();
+            continue;
+        }
+        return true;
     }
     return true;
 }
@@ -2323,7 +2425,11 @@ void AssistantManager::warm_gemini_loop() {
 void AssistantManager::run_turn(uint64_t sid, TriggerSource src, std::string initial_text,
                                 AssistantConfig cfg_snap, bool announcement,
                                 std::vector<ContextTurn> replay_context, SessionStyle style) {
-    const bool openai = uses_openai(cfg_snap);
+    bool openai = uses_openai(cfg_snap);
+    bool openai_oauth_realtime = false;
+    std::string oauth_rt_key;
+    std::string oauth_rt_model;
+    std::vector<std::string> oauth_rt_hosts;
     bool initial_service_text_pending = src == TriggerSource::Text && style != SessionStyle::Normal;
     const char* prov = active_provider_label(cfg_snap);
     LOGI("Assistant", "Session #%llu started (src=%s, provider=%s, model=%s, voice=%s)",
@@ -2333,8 +2439,29 @@ void AssistantManager::run_turn(uint64_t sid, TriggerSource src, std::string ini
          active_model(cfg_snap).c_str(),
          active_voice(cfg_snap).c_str());
 
-    const bool routed_text = !openai && cfg_snap.routing != "live" && !announcement && style == SessionStyle::Normal;
-    if (route_turn(sid, src, initial_text, cfg_snap, announcement, style)) {
+    if (uses_chatgpt_oauth(cfg_snap) && style != SessionStyle::Home &&
+        cb_.is_chatgpt_oauth_logged_in && cb_.is_chatgpt_oauth_logged_in() &&
+        cb_.mint_chatgpt_realtime_key) {
+        std::string rt_err;
+        if (cb_.mint_chatgpt_realtime_key(cfg_snap, oauth_rt_key, oauth_rt_model, oauth_rt_hosts, rt_err, &session_abort_) &&
+            !oauth_rt_key.empty()) {
+            openai = true;
+            openai_oauth_realtime = true;
+            cfg_snap.openai_voice = cfg_snap.openai_oauth_voice;
+            cfg_snap.openai_model = oauth_rt_model.empty() ? cfg_snap.openai_oauth_realtime_model : oauth_rt_model;
+            {
+                std::lock_guard<std::mutex> lk(hist_mu_);
+                last_route_ = "chatgpt_oauth_realtime";
+            }
+            LOGI("Assistant", "ChatGPT OAuth Realtime voice ready (model=%s, voice=%s, proxyHosts=%zu)",
+                 cfg_snap.openai_model.c_str(), cfg_snap.openai_voice.c_str(), oauth_rt_hosts.size());
+        } else if (!session_abort_.load()) {
+            LOGW("Assistant", "ChatGPT OAuth Realtime unavailable (%s); falling back to Codex voice loop",
+                 rt_err.c_str());
+        }
+    }
+
+    auto finish_routed_turn = [&]() {
         if (remote_recording_.exchange(false) && cb_.stop_remote_capture) cb_.stop_remote_capture();
         remote_end_pending_.store(false);
         remote_turn_.store(false);
@@ -2348,6 +2475,11 @@ void AssistantManager::run_turn(uint64_t sid, TriggerSource src, std::string ini
         wake_suppress_until_ms_.store(steady_now_ms()+450);
         wake_word_.set_paused(mic_muted_.load());
         set_state(AssistantState::Idle);
+    };
+
+    const bool routed_text = !openai && cfg_snap.routing != "live" && !announcement && style == SessionStyle::Normal;
+    if (!openai_oauth_realtime && route_turn(sid, src, initial_text, cfg_snap, announcement, style)) {
+        finish_routed_turn();
         return;
     }
     struct WarmYieldGuard {
@@ -2404,10 +2536,14 @@ void AssistantManager::run_turn(uint64_t sid, TriggerSource src, std::string ini
     WsUpgradeInfo upgrade_info;
     std::string ws_path = openai ? openai_rt::ws_path(cfg_snap)
                                  : std::string(kGeminiWsPathPrefix) + url_encode_query(cfg_snap.gemini_api_key);
-    const std::vector<std::pair<std::string, std::string>> extra_headers =
-        openai ? openai_rt::handshake_headers(cfg_snap)
-               : std::vector<std::pair<std::string, std::string>>();
+    std::vector<std::pair<std::string, std::string>> extra_headers =
+        openai_oauth_realtime
+            ? std::vector<std::pair<std::string, std::string>>{{"Authorization", "Bearer " + oauth_rt_key}}
+            : (openai ? openai_rt::handshake_headers(cfg_snap)
+                      : std::vector<std::pair<std::string, std::string>>());
     std::string err;
+    bool fallback_to_codex = false;
+    std::string codex_fallback_reason;
 
     std::atomic<bool> session_alive{true};
     // Runs for the whole session: an aborted session must keep tool_abort_ set while
@@ -2702,6 +2838,24 @@ void AssistantManager::run_turn(uint64_t sid, TriggerSource src, std::string ini
         bool connected = false;
         if (warm_active) {
             connected = ws.is_connected();
+        } else if (openai_oauth_realtime) {
+            const std::vector<std::string> hosts =
+                oauth_rt_hosts.empty() ? std::vector<std::string>{""} : oauth_rt_hosts;
+            for (const auto& h : hosts) {
+                if (session_abort_.load() || !running_.load()) break;
+                upgrade_info = WsUpgradeInfo{};
+                err.clear();
+                if (ws.connect(openai_rt::kHost, openai_rt::kPort, ws_path, kCaBundlePath, err, 8000,
+                               h, false, extra_headers, &upgrade_info, /*fetch_error_body=*/true)) {
+                    connected = true;
+                    LOGI("Assistant", "ChatGPT OAuth Realtime WS connected via '%s'",
+                         h.empty() ? "direct" : h.c_str());
+                    break;
+                }
+                LOGW("Assistant", "ChatGPT OAuth Realtime WS via '%s' failed (http=%d): %s",
+                     h.empty() ? "direct" : h.c_str(), upgrade_info.status, openai_rt::scrub_secrets(err).c_str());
+                if (upgrade_info.status == 400 || upgrade_info.status == 401 || upgrade_info.status == 404) break;
+            }
         } else if (openai) {
             connected = ws.connect(openai_rt::kHost, openai_rt::kPort, ws_path, kCaBundlePath, err, 8000,
                                    "", false, extra_headers, &upgrade_info, /*fetch_error_body=*/true);
@@ -2712,6 +2866,15 @@ void AssistantManager::run_turn(uint64_t sid, TriggerSource src, std::string ini
         }
         if (!connected) {
             if (session_abort_.load() || !running_.load()) {
+                break;
+            }
+            if (openai_oauth_realtime && !had_interaction) {
+                fallback_to_codex = true;
+                codex_fallback_reason = upgrade_info.status != 0
+                    ? ("Realtime WS HTTP " + std::to_string(upgrade_info.status))
+                    : ("Realtime WS: " + openai_rt::scrub_secrets(err));
+                LOGW("Assistant", "ChatGPT OAuth Realtime WS failed (%s); falling back to Codex voice loop",
+                     codex_fallback_reason.c_str());
                 break;
             }
             if (!retried_route && has_proxy_cfg) {
@@ -4275,6 +4438,24 @@ void AssistantManager::run_turn(uint64_t sid, TriggerSource src, std::string ini
             native_session_open_ = false;
             name_at_close = name_interrupt_pending_.exchange(false);
         }
+        auto remint_oauth_realtime = [&]() -> bool {
+            if (!openai_oauth_realtime) return true;
+            cfg_snap.openai_voice = cfg_snap.openai_oauth_voice;
+            if (!cb_.mint_chatgpt_realtime_key) return false;
+            std::string new_ek, new_model, rt_err;
+            std::vector<std::string> new_hosts;
+            if (!cb_.mint_chatgpt_realtime_key(cfg_snap, new_ek, new_model, new_hosts, rt_err, &session_abort_) ||
+                new_ek.empty()) {
+                LOGW("Assistant", "ChatGPT OAuth Realtime reconnect key mint failed: %s", rt_err.c_str());
+                return false;
+            }
+            oauth_rt_key = std::move(new_ek);
+            cfg_snap.openai_model = new_model.empty() ? cfg_snap.openai_oauth_realtime_model : new_model;
+            ws_path = openai_rt::ws_path(cfg_snap);
+            extra_headers = {{"Authorization", "Bearer " + oauth_rt_key}};
+            if (!new_hosts.empty()) oauth_rt_hosts = std::move(new_hosts);
+            return true;
+        };
         if (name_at_close && running_.load() && !session_abort_.load()) {
             flush_live_user();
             flush_live_model();
@@ -4282,6 +4463,7 @@ void AssistantManager::run_turn(uint64_t sid, TriggerSource src, std::string ini
             replay_context = snapshot_context();
             seen_barge_seq = barge_in_seq_.load();
             ws.close();
+            if (!remint_oauth_realtime()) break;
             fatal_error = false;
             continue;
         }
@@ -4299,6 +4481,7 @@ void AssistantManager::run_turn(uint64_t sid, TriggerSource src, std::string ini
             search_question.clear();
             { std::lock_guard<std::mutex> lock(tx_mu_); tx_pcm_.clear(); }
             ws.close();
+            if (!remint_oauth_realtime()) break;
             fatal_error = false;
             continue;
         }
@@ -4312,11 +4495,13 @@ void AssistantManager::run_turn(uint64_t sid, TriggerSource src, std::string ini
             ws.close();
             {
                 std::lock_guard<std::mutex> lk(cfg_mu_);
-                if (!cfg_.enabled || cfg_.mode != cfg_snap.mode || active_api_key(cfg_).empty() ||
-                    (!openai && (cfg_.routing != cfg_snap.routing || cfg_.listener != cfg_snap.listener))) break;
+                if (!cfg_.enabled || cfg_.mode != cfg_snap.mode ||
+                    (!openai_oauth_realtime && active_api_key(cfg_).empty()) ||
+                    ((!openai || openai_oauth_realtime) && (cfg_.routing != cfg_snap.routing || cfg_.listener != cfg_snap.listener))) break;
                 cfg_snap = cfg_;
             }
             cfg_snap = apply_session_profile(cfg_snap, announcement, style);
+            if (!remint_oauth_realtime()) break;
             AssistantProfile prof;
             bool prof_active = false;
             std::string prof_greeting;
@@ -4423,6 +4608,14 @@ void AssistantManager::run_turn(uint64_t sid, TriggerSource src, std::string ini
     }
     ws.close();
     cleanup_watcher();
+
+    if (fallback_to_codex && running_.load() && !session_abort_.load()) {
+        if (cb_.mark_chatgpt_realtime_unavailable) cb_.mark_chatgpt_realtime_unavailable(codex_fallback_reason);
+        route_turn(sid, src, initial_text, cfg_snap, announcement, style);
+        finish_routed_turn();
+        return;
+    }
+
     initial_wake_command_.store(false);
     invalidate_full_barge();
 
@@ -4537,7 +4730,8 @@ json::Value AssistantManager::get_status_json() {
     {
         // Voice catalogue of the active backend plus one entry per backend, so the
         // Web UI and the launcher stop hard-coding provider voices and labels.
-        const char* provider = uses_openai(c) ? "openai" : "gemini";
+        const char* provider = (uses_openai(c) || uses_chatgpt_oauth(c)) ? "openai" : "gemini";
+        obj["voiceProvider"] = Value::make_str(provider);
         auto voices_json = [&](const char* p) {
             Value arr = Value::make_arr();
             for (const auto& v : voices_for(p)) {
@@ -4624,7 +4818,8 @@ json::Value AssistantManager::get_status_json() {
         diag["lastErrorKind"] = Value::make_str(last_openai_diag_.last_error_kind);
         obj["diag"] = std::move(diag);
     }
-    obj["localReady"] = Value::make_bool(!active_api_key(c).empty() || (!uses_openai(c) && (c.routing == "pc" || c.routing == "cloud")));
+    const bool oauth_ready = uses_chatgpt_oauth(c) && cb_.is_chatgpt_oauth_logged_in && cb_.is_chatgpt_oauth_logged_in();
+    obj["localReady"] = Value::make_bool(!active_api_key(c).empty() || oauth_ready || (!uses_openai(c) && (c.routing == "pc" || c.routing == "cloud")));
     obj["routing"] = Value::make_str(uses_openai(c) ? "live" : c.routing);
     obj["pcConfigured"] = Value::make_bool(local_voice::valid_pc(c.pc_address) && !c.pc_model.empty());
     obj["agentMode"] = Value::make_bool(c.agent_mode);

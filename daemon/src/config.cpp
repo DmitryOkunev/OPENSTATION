@@ -275,7 +275,7 @@ void DaemonConfig::sanitize_and_validate() {
     norm_action(input.remote_back_long, "stop_alarm", true, false);
     norm_action(input.remote_play_double, "next", true, false);
 
-    if (!is_one_of(assistant.routing, {"live", "pc", "cloud"})) assistant.routing = "live";
+    if (!is_one_of(assistant.routing, {"live", "pc", "cloud", "chatgpt_oauth"})) assistant.routing = "live";
     utf8_truncate(assistant.pc_address, 40);
     utf8_truncate(assistant.pc_model, 128);
     utf8_truncate(assistant.cloud_model, 128);
@@ -375,6 +375,27 @@ void DaemonConfig::sanitize_and_validate() {
         }
         assistant.openai_proxy_host = std::move(clean_oa_proxy);
         if (!is_one_of(assistant.openai_turn_mode, {"manual", "server_vad"})) assistant.openai_turn_mode = "manual";
+        if (!is_one_of(assistant.openai_oauth_realtime_model,
+                       {"gpt-realtime-2.1-mini", "gpt-realtime-2.1", "gpt-realtime-1.5",
+                        "gpt-realtime-mini", "gpt-realtime"})) {
+            assistant.openai_oauth_realtime_model = "gpt-realtime-2.1-mini";
+        }
+        if (!is_one_of(assistant.openai_oauth_voice,
+                       {"alloy", "ash", "ballad", "coral", "echo", "sage", "shimmer", "verse", "marin", "cedar"})) {
+            assistant.openai_oauth_voice = "marin";
+        }
+        if (!is_one_of(assistant.openai_oauth_model,
+                       {"gpt-5.4-mini", "gpt-5.4", "gpt-5.3-codex", "gpt-5.2", "gpt-5.1-codex-mini"})) {
+            assistant.openai_oauth_model = "gpt-5.4-mini";
+        }
+        std::string clean_oauth_proxy;
+        clean_oauth_proxy.reserve(assistant.openai_oauth_proxy.size());
+        for (unsigned char uc : assistant.openai_oauth_proxy) {
+            if (uc <= 0x20 || uc >= 0x7F) continue;
+            clean_oauth_proxy.push_back(static_cast<char>(uc));
+            if (clean_oauth_proxy.size() >= 128) break;
+        }
+        assistant.openai_oauth_proxy = clean_oauth_proxy.empty() ? std::string("smart-auto") : std::move(clean_oauth_proxy);
     }
     if (assistant.system_prompt.empty()) {
         assistant.system_prompt = DaemonConfig().assistant.system_prompt;
@@ -624,6 +645,10 @@ json::Value DaemonConfig::to_json() const {
     ast["openaiProxyHost"] = Value::make_str(assistant.openai_proxy_host);
     ast["openaiTurnMode"] = Value::make_str(assistant.openai_turn_mode);
     ast["openaiTranscription"] = Value::make_bool(assistant.openai_transcription);
+    ast["openaiOauthRealtimeModel"] = Value::make_str(assistant.openai_oauth_realtime_model);
+    ast["openaiOauthVoice"] = Value::make_str(assistant.openai_oauth_voice);
+    ast["openaiOauthModel"] = Value::make_str(assistant.openai_oauth_model);
+    ast["openaiOauthProxy"] = Value::make_str(assistant.openai_oauth_proxy);
     {
         Value mn = Value::make_arr();
         for (const auto& s : assistant.memory_notes) mn.push(Value::make_str(s));
@@ -888,6 +913,10 @@ void DaemonConfig::from_json(const json::Value& v) {
         if (auto* x = ast->get("openaiProxyHost"); x && x->is_str()) assistant.openai_proxy_host = x->as_str();
         if (auto* x = ast->get("openaiTurnMode"); x && x->is_str() && !x->as_str().empty()) assistant.openai_turn_mode = x->as_str();
         if (auto* x = ast->get("openaiTranscription"); x && x->is_bool()) assistant.openai_transcription = x->as_bool();
+        if (auto* x = ast->get("openaiOauthRealtimeModel"); x && x->is_str() && !x->as_str().empty()) assistant.openai_oauth_realtime_model = x->as_str();
+        if (auto* x = ast->get("openaiOauthVoice"); x && x->is_str() && !x->as_str().empty()) assistant.openai_oauth_voice = x->as_str();
+        if (auto* x = ast->get("openaiOauthModel"); x && x->is_str() && !x->as_str().empty()) assistant.openai_oauth_model = x->as_str();
+        if (auto* x = ast->get("openaiOauthProxy"); x && x->is_str()) assistant.openai_oauth_proxy = x->as_str();
         if (auto* mn = ast->get("memoryNotes"); mn && mn->is_arr()) {
             assistant.memory_notes.clear();
             for (const auto& item : mn->arr_val) {

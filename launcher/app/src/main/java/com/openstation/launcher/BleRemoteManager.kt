@@ -594,7 +594,7 @@ class BleRemoteManager(private val context: Context) {
         scanMode: Int = ScanSettings.SCAN_MODE_LOW_LATENCY,
         cancelIdleConnect: Boolean = true
     ) {
-        stopScan()
+        stopScan(scheduleReconnect = false)
         if (!context.checkBluetoothPermission(scan = true)) {
             onStatus("error", "Нет доступа к поиску Bluetooth-устройств")
             return
@@ -625,7 +625,7 @@ class BleRemoteManager(private val context: Context) {
             if (!handledResult.compareAndSet(false, true)) return
             if (!scanning.compareAndSet(true, false)) return
 
-            stopScan()
+            stopScan(scheduleReconnect = false)
             val label = (recordName?.takeIf { it.isNotBlank() } ?: devName).ifBlank { "Yandex Remote" }
             Log.i(TAG, "Discovered BLE remote: $label [${dev.address}] bondState=${dev.bondState}")
             onStatus("found", "Найден пульт $label (${dev.address}), сопрягаю...")
@@ -634,24 +634,34 @@ class BleRemoteManager(private val context: Context) {
 
         val cb = object : ScanCallback() {
             override fun onScanResult(callbackType: Int, result: ScanResult?) {
-                if (activeScanCallback === this) handleCandidate(result)
+                handler.post {
+                    if (activeScanCallback === this) handleCandidate(result)
+                }
             }
 
             override fun onBatchScanResults(results: MutableList<ScanResult>?) {
-                results?.forEach { if (activeScanCallback === this) handleCandidate(it) }
+                val snapshot = results?.toList() ?: return
+                handler.post {
+                    for (item in snapshot) {
+                        if (activeScanCallback !== this) break
+                        handleCandidate(item)
+                    }
+                }
             }
 
             override fun onScanFailed(errorCode: Int) {
-                if (activeScanCallback === this && scanning.compareAndSet(true, false)) {
-                    stopScan()
-                    val reason = when (errorCode) {
-                        SCAN_FAILED_ALREADY_STARTED -> "сканер уже запущен"
-                        SCAN_FAILED_APPLICATION_REGISTRATION_FAILED -> "сбой регистрации GATT (нужен рестарт BT)"
-                        SCAN_FAILED_FEATURE_UNSUPPORTED -> "режим BLE не поддерживается"
-                        else -> "код $errorCode"
+                handler.post {
+                    if (activeScanCallback === this && scanning.compareAndSet(true, false)) {
+                        stopScan(scheduleReconnect = false)
+                        val reason = when (errorCode) {
+                            SCAN_FAILED_ALREADY_STARTED -> "сканер уже запущен"
+                            SCAN_FAILED_APPLICATION_REGISTRATION_FAILED -> "сбой регистрации GATT (нужен рестарт BT)"
+                            SCAN_FAILED_FEATURE_UNSUPPORTED -> "режим BLE не поддерживается"
+                            else -> "код $errorCode"
+                        }
+                        onStatus("error", "Ошибка BLE-сканера ($reason)")
+                        if (reconnectActive) scheduleReconnect(25_000L)
                     }
-                    onStatus("error", "Ошибка BLE-сканера ($reason)")
-                    if (reconnectActive) scheduleReconnect(25_000L)
                 }
             }
         }
@@ -701,7 +711,7 @@ class BleRemoteManager(private val context: Context) {
 
         val timeout = Runnable {
             if (activeScanCallback === cb && scanning.compareAndSet(true, false)) {
-                stopScan()
+                stopScan(scheduleReconnect = false)
                 onStatus("not_found", "Пульт не найден. Удерживайте «Домой» и «−» 5 сек до мигания и повторите.")
                 if (reconnectActive) scheduleReconnect(15_000L)
             }
@@ -1205,7 +1215,7 @@ class BleRemoteManager(private val context: Context) {
         }
     }
 
-    fun stopScan() {
+    fun stopScan(scheduleReconnect: Boolean = true) {
         scanTimeoutRunnable?.let { handler.removeCallbacks(it) }
         scanTimeoutRunnable = null
         scanConnectPollRunnable?.let { handler.removeCallbacks(it) }
@@ -1220,7 +1230,7 @@ class BleRemoteManager(private val context: Context) {
         try {
             getAdapter()?.bluetoothLeScanner?.stopScan(cb)
         } catch (_: SecurityException) {} catch (_: IllegalStateException) {}
-        if (reconnectActive && !hidConnecting.get() && bondReceiver == null) {
+        if (scheduleReconnect && reconnectActive && !hidConnecting.get() && bondReceiver == null) {
             scheduleReconnect(15_000L)
         }
     }

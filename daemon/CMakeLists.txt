@@ -77,6 +77,7 @@ if(ANDROID)
         src/assistant/assistant_catalog.cpp
         src/assistant/gemini_live_parser.cpp
         src/assistant/openai_realtime.cpp
+        src/assistant/chatgpt_oauth.cpp
         src/assistant/wake_word.cpp
         src/assistant/dictation_manager.cpp
         src/assistant/timer_manager.cpp
@@ -410,6 +411,17 @@ if(OPENSTATION_BUILD_TESTS)
             src/net/http_client.cpp
         )
         target_link_libraries(internet_radio_test PRIVATE mbedtls mbedx509 mbedcrypto Threads::Threads)
+
+        openstation_add_test(chatgpt_oauth_test
+            tests/chatgpt_oauth_test.cpp
+            src/assistant/chatgpt_oauth.cpp
+            src/assistant/openai_realtime.cpp
+            src/assistant/proxy_selector.cpp
+            src/assistant/tls_ws_client.cpp
+            src/net/http_client.cpp
+            src/system/station_helpers.cpp
+        )
+        target_link_libraries(chatgpt_oauth_test PRIVATE mbedtls mbedx509 mbedcrypto Threads::Threads)
 
         openstation_add_test(hdmi_max_route_test
             ../extras/hdmi-max/route_test.cpp

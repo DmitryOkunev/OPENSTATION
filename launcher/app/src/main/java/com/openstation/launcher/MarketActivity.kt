@@ -81,6 +81,10 @@ class MarketActivity : Activity() {
     private var lastModalAnchor: View? = null
     private var activeTaskCancel: AtomicBoolean? = null
     private var activeTaskRunning = false
+    private var activeTaskStage = ""
+    private var pendingTabRefresh = false
+    private var pendingReinstallApp: MarketApp? = null
+    private var pendingReinstallAnchor: View? = null
 
     // State
     private var currentTab = MarketTab.CATALOG
@@ -107,12 +111,40 @@ class MarketActivity : Activity() {
         LiquidGlassKit.ensureInitialized(this)
         StationAudioService.ensureStarted(this)
         refreshInstalledListAsync()
-        if (currentTab == MarketTab.LOCAL_APK || currentTab == MarketTab.SETTINGS) {
-            renderActiveTab()
+        if (currentTab == MarketTab.LOCAL_APK) {
+            renderActiveTabIfNoModal()
+        }
+        val pending = pendingReinstallApp
+        if (pending != null) {
+            val anchor = pendingReinstallAnchor
+            pendingReinstallApp = null
+            pendingReinstallAnchor = null
+            val checkAndInstall = {
+                if (!isFinishing && !isDestroyed) {
+                    if (MarketRepository.getInstalledVersionCode(packageManager, pending.packageName) < 0L) {
+                        startCatalogInstall(pending, anchor)
+                    } else {
+                        Toast.makeText(this, "Удаление ${pending.name} не подтверждено", Toast.LENGTH_SHORT).show()
+                        refreshInstalledListAsync()
+                    }
+                }
+            }
+            if (MarketRepository.getInstalledVersionCode(packageManager, pending.packageName) < 0L) {
+                startCatalogInstall(pending, anchor)
+            } else {
+                // System uninstall dialog may finish slightly before PackageManager commits removal.
+                mainHandler.postDelayed({ checkAndInstall() }, 450L)
+            }
         }
     }
 
     override fun onDestroy() {
+        activeTaskCancel?.set(true)
+        activeTaskRunning = false
+        activeTaskCancel = null
+        activeTaskStage = ""
+        pendingReinstallApp = null
+        pendingReinstallAnchor = null
         mainHandler.removeCallbacksAndMessages(null)
         MarketInstallReceiver.activeCallback = null
         inspectExecutor.shutdownNow()
@@ -140,10 +172,22 @@ class MarketActivity : Activity() {
         }
     }
 
+    private fun cancelOrCloseActiveTask() {
+        val cancelFlag = activeTaskCancel
+        val alreadyCancelled = cancelFlag?.getAndSet(true) == true
+        if (!activeTaskRunning || activeTaskStage == "install" || alreadyCancelled) {
+            activeTaskRunning = false
+            activeTaskCancel = null
+            activeTaskStage = ""
+            MarketInstallReceiver.activeCallback = null
+            closeModal()
+        }
+    }
+
     private fun handleBackPressed(): Boolean {
         if (modalScrim.visibility == View.VISIBLE) {
             if (activeTaskRunning) {
-                activeTaskCancel?.set(true)
+                cancelOrCloseActiveTask()
             } else {
                 closeModal()
             }
@@ -454,11 +498,12 @@ class MarketActivity : Activity() {
             val cat = MarketRepository.loadCatalog(applicationContext, customUrl, forceNetwork)
             val apps = MarketRepository.queryInstalledApps(applicationContext, showSystemInstalled)
             mainHandler.post {
+                if (isFinishing || isDestroyed) return@post
                 daemonRootAlive = alive
                 catalog = cat
                 installedApps = apps
                 updateHeaderBadges()
-                renderActiveTab()
+                renderActiveTabIfNoModal()
                 if (!catalogLoadedOnce) {
                     catalogLoadedOnce = true
                     focusPrimaryCatalogCardIfIdle()
@@ -472,14 +517,24 @@ class MarketActivity : Activity() {
             val apps = MarketRepository.queryInstalledApps(applicationContext, showSystemInstalled)
             val alive = MarketInstaller.checkDaemonOnline()
             mainHandler.post {
+                if (isFinishing || isDestroyed) return@post
                 installedApps = apps
                 daemonRootAlive = alive
                 updateHeaderBadges()
                 if (currentTab == MarketTab.CATALOG || currentTab == MarketTab.UPDATES || currentTab == MarketTab.INSTALLED) {
-                    renderActiveTab()
+                    renderActiveTabIfNoModal()
                 }
             }
         }
+    }
+
+    private fun renderActiveTabIfNoModal() {
+        if (::modalScrim.isInitialized && modalScrim.visibility == View.VISIBLE) {
+            pendingTabRefresh = true
+            return
+        }
+        pendingTabRefresh = false
+        renderActiveTab()
     }
 
     private fun updateHeaderBadges() {
@@ -1408,7 +1463,14 @@ class MarketActivity : Activity() {
         }
         val anchor = lastModalAnchor
         lastModalAnchor = null
+        if (pendingTabRefresh) {
+            pendingTabRefresh = false
+            renderActiveTab()
+        }
         if (anchor != null && anchor.isAttachedToWindow && anchor.isFocusable && anchor.requestFocus()) {
+            return
+        }
+        if (tabButtons[currentTab]?.requestFocus() == true) {
             return
         }
         if (::mainContentCol.isInitialized) {
@@ -1694,6 +1756,7 @@ class MarketActivity : Activity() {
         val cancelFlag = AtomicBoolean(false)
         activeTaskCancel = cancelFlag
         activeTaskRunning = true
+        activeTaskStage = "download"
 
         val (uiRoot, tvTitle, tvStage, pb, tvStats, btnAction) = buildProgressModalViews(app.name, cancelFlag)
         showModal(uiRoot, rowAnchor, 540)
@@ -1706,6 +1769,8 @@ class MarketActivity : Activity() {
             cancelled = cancelFlag,
             listener = object : MarketInstaller.TaskListener {
                 override fun onStage(event: InstallStageEvent) {
+                    if (isFinishing || isDestroyed || activeTaskCancel !== cancelFlag) return
+                    activeTaskStage = event.stage
                     when (event.stage) {
                         "download" -> {
                             tvStage.text = "Шаг 1/3 · Загрузка APK..."
@@ -1732,7 +1797,9 @@ class MarketActivity : Activity() {
                 }
 
                 override fun onSuccess(message: String) {
+                    if (isFinishing || isDestroyed || activeTaskCancel !== cancelFlag) return
                     activeTaskRunning = false
+                    activeTaskStage = ""
                     pb.isIndeterminate = false
                     pb.progress = 100
                     tvTitle.text = "${app.name} — Готово"
@@ -1744,7 +1811,9 @@ class MarketActivity : Activity() {
                 }
 
                 override fun onError(message: String, needsUnknownSourcesPermission: Boolean) {
+                    if (isFinishing || isDestroyed || activeTaskCancel !== cancelFlag) return
                     activeTaskRunning = false
+                    activeTaskStage = ""
                     pb.isIndeterminate = false
                     tvTitle.text = "${app.name} — Ошибка"
                     SpriteIcons.setBadge(tvStage, R.drawable.ic_sp_cross, message, 15, 6)
@@ -1778,12 +1847,21 @@ class MarketActivity : Activity() {
     private fun reinstallCatalogApp(app: MarketApp, rowAnchor: View?) {
         closeModal()
         Toast.makeText(this, "Удаляю старую версию ${app.name}...", Toast.LENGTH_SHORT).show()
-        MarketInstaller.uninstallPackage(this, app.packageName, MarketPrefs.isPreferDaemonRoot(this)) { ok, msg ->
-            if (ok) {
-                startCatalogInstall(app, rowAnchor)
-            } else {
+        MarketInstaller.uninstallPackageDetailed(this, app.packageName, MarketPrefs.isPreferDaemonRoot(this)) { ok, msg, pendingUserDialog ->
+            if (isFinishing || isDestroyed) return@uninstallPackageDetailed
+            if (!ok) {
                 Toast.makeText(this, "Не удалось удалить ${app.name}: $msg", Toast.LENGTH_LONG).show()
                 refreshInstalledListAsync()
+            } else if (pendingUserDialog) {
+                pendingReinstallApp = app
+                pendingReinstallAnchor = rowAnchor
+                Toast.makeText(
+                    this,
+                    "Подтвердите удаление старой версии ${app.name}, после этого начнётся установка",
+                    Toast.LENGTH_LONG
+                ).show()
+            } else {
+                startCatalogInstall(app, rowAnchor)
             }
         }
     }
@@ -1793,6 +1871,7 @@ class MarketActivity : Activity() {
         val cancelFlag = AtomicBoolean(false)
         activeTaskCancel = cancelFlag
         activeTaskRunning = true
+        activeTaskStage = "download"
         val v = buildProgressModalViews("Обновление приложений", cancelFlag)
         showModal(v.root, anchor, 540)
         v.btnAction.requestFocus()
@@ -1802,7 +1881,9 @@ class MarketActivity : Activity() {
         val failed = mutableListOf<String>()
 
         fun finish() {
+            if (isFinishing || isDestroyed || activeTaskCancel !== cancelFlag) return
             activeTaskRunning = false
+            activeTaskStage = ""
             v.pb.isIndeterminate = false
             v.pb.progress = 100
             v.tvTitle.text = if (cancelFlag.get()) "Обновление остановлено" else "Обновление завершено"
@@ -1821,11 +1902,13 @@ class MarketActivity : Activity() {
         }
 
         fun next(i: Int) {
+            if (isFinishing || isDestroyed || activeTaskCancel !== cancelFlag) return
             if (i >= apps.size || cancelFlag.get()) {
                 finish()
                 return
             }
             val app = apps[i]
+            activeTaskStage = "download"
             v.tvTitle.text = "Обновление ${i + 1} из ${apps.size}: ${app.name}"
             v.pb.isIndeterminate = true
             v.tvStats.text = "v${MarketRepository.getInstalledVersionName(packageManager, app.packageName)} → v${app.versionName}"
@@ -1836,6 +1919,8 @@ class MarketActivity : Activity() {
                 cancelled = cancelFlag,
                 listener = object : MarketInstaller.TaskListener {
                     override fun onStage(event: InstallStageEvent) {
+                        if (isFinishing || isDestroyed || activeTaskCancel !== cancelFlag) return
+                        activeTaskStage = event.stage
                         when (event.stage) {
                             "download" -> {
                                 v.tvStage.text = "Загрузка APK..."
@@ -1854,11 +1939,13 @@ class MarketActivity : Activity() {
                     }
 
                     override fun onSuccess(message: String) {
+                        if (isFinishing || isDestroyed || activeTaskCancel !== cancelFlag) return
                         updated += app.name
                         next(i + 1)
                     }
 
                     override fun onError(message: String, needsUnknownSourcesPermission: Boolean) {
+                        if (isFinishing || isDestroyed || activeTaskCancel !== cancelFlag) return
                         if (MarketInstaller.isSignatureConflict(message)) {
                             needReinstall += app.name
                         } else {
@@ -1878,6 +1965,7 @@ class MarketActivity : Activity() {
         val cancelFlag = AtomicBoolean(false)
         activeTaskCancel = cancelFlag
         activeTaskRunning = true
+        activeTaskStage = "install"
 
         val (uiRoot, tvTitle, tvStage, pb, tvStats, btnAction) = buildProgressModalViews(label, cancelFlag)
         btnAction.text = "Закрыть"
@@ -1885,6 +1973,7 @@ class MarketActivity : Activity() {
             cancelFlag.set(true)
             activeTaskRunning = false
             activeTaskCancel = null
+            activeTaskStage = ""
             MarketInstallReceiver.activeCallback = null
             closeModal()
         }
@@ -1897,6 +1986,8 @@ class MarketActivity : Activity() {
             preferDaemonRoot = MarketPrefs.isPreferDaemonRoot(this),
             listener = object : MarketInstaller.TaskListener {
                 override fun onStage(event: InstallStageEvent) {
+                    if (isFinishing || isDestroyed || activeTaskCancel !== cancelFlag) return
+                    activeTaskStage = event.stage
                     tvStage.text = if (daemonRootAlive && MarketPrefs.isPreferDaemonRoot(this@MarketActivity)) {
                         "Установка APK на станцию (root)..."
                     } else {
@@ -1907,7 +1998,9 @@ class MarketActivity : Activity() {
                 }
 
                 override fun onSuccess(message: String) {
+                    if (isFinishing || isDestroyed || activeTaskCancel !== cancelFlag) return
                     activeTaskRunning = false
+                    activeTaskStage = ""
                     pb.isIndeterminate = false
                     pb.progress = 100
                     tvTitle.text = "$label — Готово"
@@ -1918,7 +2011,9 @@ class MarketActivity : Activity() {
                 }
 
                 override fun onError(message: String, needsUnknownSourcesPermission: Boolean) {
+                    if (isFinishing || isDestroyed || activeTaskCancel !== cancelFlag) return
                     activeTaskRunning = false
+                    activeTaskStage = ""
                     pb.isIndeterminate = false
                     tvTitle.text = "$label — Ошибка"
                     SpriteIcons.setBadge(tvStage, R.drawable.ic_sp_cross, message, 15, 6)
@@ -1974,7 +2069,8 @@ class MarketActivity : Activity() {
         }
         val btnAction = MarketUiKit.createPill(this, "Отменить", PillStyle.GLASS) {
             if (activeTaskRunning) {
-                cancelFlag.set(true)
+                tvStage.text = "Отмена..."
+                cancelOrCloseActiveTask()
             } else {
                 closeModal()
             }

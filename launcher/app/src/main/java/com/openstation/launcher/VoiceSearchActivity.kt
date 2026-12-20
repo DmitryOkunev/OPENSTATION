@@ -206,8 +206,19 @@ class VoiceSearchActivity : Activity() {
             }
         }
 
-    private fun startSession() {
+    private val pollLock = Any()
+
+    private fun cancelPollLocked() {
         pollFuture?.cancel(false)
+        pollFuture = null
+    }
+
+    private fun cancelPoll() {
+        synchronized(pollLock) { cancelPollLocked() }
+    }
+
+    private fun startSession() {
+        cancelPoll()
         finishingEarly.set(false)
         val sid = "vs_${System.currentTimeMillis()}"
         sessionId = sid
@@ -225,17 +236,27 @@ class VoiceSearchActivity : Activity() {
 
         io.execute {
             val res = DictationHttpClient.start(sid)
-            if (sessionId != sid) return@execute
+            if (sessionId != sid || finishedResult) return@execute
             if (!res.ok) {
                 handler.post { showErrorState(res.error) }
                 return@execute
             }
-            pollFuture = io.scheduleWithFixedDelay({
-                if (sessionId != sid) return@scheduleWithFixedDelay
-                val snap = DictationHttpClient.status(sid) ?: return@scheduleWithFixedDelay
-                if (sessionId != sid) return@scheduleWithFixedDelay
-                handler.post { renderSnapshot(sid, snap) }
-            }, 60L, 80L, TimeUnit.MILLISECONDS)
+            synchronized(pollLock) {
+                if (sessionId == sid && !finishedResult && !finishingEarly.get()) {
+                    cancelPollLocked()
+                    pollFuture = io.scheduleWithFixedDelay({
+                        if (sessionId != sid || finishedResult || finishingEarly.get()) {
+                            synchronized(pollLock) {
+                                if (sessionId != sid) cancelPollLocked()
+                            }
+                            return@scheduleWithFixedDelay
+                        }
+                        val snap = DictationHttpClient.status(sid) ?: return@scheduleWithFixedDelay
+                        if (sessionId != sid || finishedResult || finishingEarly.get()) return@scheduleWithFixedDelay
+                        handler.post { renderSnapshot(sid, snap) }
+                    }, 60L, 80L, TimeUnit.MILLISECONDS)
+                }
+            }
         }
     }
 
@@ -261,7 +282,7 @@ class VoiceSearchActivity : Activity() {
                 if (clean.isNotEmpty()) tvTranscript.text = clean
             }
             "final" -> {
-                pollFuture?.cancel(false)
+                cancelPoll()
                 val clean = SpeechSearchPolicy.normalizeRecognizedQuery(snap.text)
                 if (clean.isEmpty()) {
                     showErrorState("Речь не распознана — попробуйте сказать чуть громче")
@@ -270,11 +291,11 @@ class VoiceSearchActivity : Activity() {
                 }
             }
             "error" -> {
-                pollFuture?.cancel(false)
+                cancelPoll()
                 showErrorState(snap.error.ifBlank { "Распознавание речи недоступно" })
             }
             "cancelled", "idle" -> {
-                pollFuture?.cancel(false)
+                cancelPoll()
                 showErrorState("Голосовой ввод отменён")
             }
         }
@@ -283,6 +304,7 @@ class VoiceSearchActivity : Activity() {
     private fun finishSessionEarly() {
         val sid = sessionId
         if (sid.isBlank() || finishedResult || !finishingEarly.compareAndSet(false, true)) return
+        cancelPoll()
         tvStatus.text = "Завершаю..."
         btnDone.isEnabled = false
         try {
@@ -303,7 +325,7 @@ class VoiceSearchActivity : Activity() {
     }
 
     private fun showErrorState(msg: String) {
-        pollFuture?.cancel(false)
+        cancelPoll()
         finishingEarly.set(false)
         orbRing.scaleX = 1f
         orbRing.scaleY = 1f

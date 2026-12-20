@@ -422,14 +422,13 @@ class SoundCloudPlayer(private val context: Context) {
                 }
             }
 
-            requestFocusLocked()
-
             val fmp4Playlist = hlsPlaylist?.takeIf { !it.mapUri.isNullOrBlank() && it.segments.isNotEmpty() }
             if (fmp4Playlist != null) {
                 val durations = fmp4Playlist.segments.map { it.durationSec }
                 val token = prepared.token
                 synchronized(lock) {
                     if (released || playGen.get() != gen || yieldedToExternal) return@submitNet
+                    requestFocusLocked()
                     currentCodecLabel = "AAC"
                     lateinit var fmp4: SoundCloudFmp4Player
                     fmp4 = SoundCloudFmp4Player(
@@ -503,6 +502,7 @@ class SoundCloudPlayer(private val context: Context) {
 
             synchronized(lock) {
                 if (released || playGen.get() != gen || yieldedToExternal) return@submitNet
+                requestFocusLocked()
                 currentCodecLabel = finalCodecLabel
 
                 val mp = MediaPlayer()

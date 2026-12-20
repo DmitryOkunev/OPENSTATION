@@ -1165,6 +1165,10 @@ class SpatialScreensaverOverlay(
             atmosphereView.setRunning(true)
             handler.removeCallbacks(oneSecondTick)
             handler.post(oneSecondTick)
+            handler.removeCallbacks(autoCycleRunnable)
+            handler.postDelayed(autoCycleRunnable, 90_000L)
+            handler.removeCallbacks(burnInDriftRunnable)
+            handler.postDelayed(burnInDriftRunnable, 60_000L)
         }
     }
 
@@ -1172,6 +1176,10 @@ class SpatialScreensaverOverlay(
         videoBackground.setRunning(false)
         atmosphereView.setRunning(false)
         handler.removeCallbacks(oneSecondTick)
+        handler.removeCallbacks(autoCycleRunnable)
+        handler.removeCallbacks(burnInDriftRunnable)
+        handler.removeCallbacks(dimChromeRunnable)
+        hudContainer.animate().cancel()
     }
 
     fun release() {

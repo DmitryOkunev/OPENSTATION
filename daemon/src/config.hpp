@@ -137,7 +137,7 @@ struct AssistantConfig {
     std::string gemini_api_key;
     std::string gemini_model = "gemini-3.8-live";
     // Transport remains independent from the Wyoming/off selector.
-    std::string routing = "live"; // live, pc, cloud (offline/hybrid Vosk modes removed)
+    std::string routing = "live"; // live, pc, cloud, chatgpt_oauth (offline/hybrid Vosk modes removed)
     std::string pc_address;
     std::string pc_model;
     std::string cloud_provider = "deepseek";
@@ -186,6 +186,13 @@ struct AssistantConfig {
     std::string openai_proxy_host;     // personal SNI relay host; "" = direct route only
     std::string openai_turn_mode = "manual"; // manual (turn_detection:null + commit) | server_vad
     bool openai_transcription = true;  // input_audio_transcription for live transcripts and local intents
+    // Experimental ChatGPT Plus/Pro OAuth mode (routing == "chatgpt_oauth"):
+    // primary path uses native OpenAI Realtime voice via ephemeral client_secrets;
+    // automatic fallback uses Codex Responses + Russian TTS.
+    std::string openai_oauth_realtime_model = "gpt-realtime-2.1-mini";
+    std::string openai_oauth_voice = "marin";
+    std::string openai_oauth_model = "gpt-5.4-mini";
+    std::string openai_oauth_proxy = "smart-auto";
 };
 
 // Cloud voice backends that share the wake word / session / tool pipeline.
@@ -195,7 +202,9 @@ inline bool is_voice_mode(const std::string& mode) {
 
 // Voice of the active backend (each backend has its own voice catalogue).
 inline const std::string& active_voice(const AssistantConfig& c) {
-    return c.mode == "openai" ? c.openai_voice : c.voice_name;
+    if (c.mode == "openai") return c.openai_voice;
+    if (c.routing == "chatgpt_oauth") return c.openai_oauth_voice;
+    return c.voice_name;
 }
 
 struct WyomingConfig {
