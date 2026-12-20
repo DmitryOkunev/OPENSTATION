@@ -3,6 +3,8 @@
 #include "utils/base64.hpp"
 #include "utils/json_min.hpp"
 
+#include <algorithm>
+
 namespace openstation {
 
 namespace {
@@ -20,7 +22,8 @@ live::ErrorKind classify_error_text(const std::string& text) {
 
 } // namespace
 
-std::vector<live::LiveEvent> parse_gemini_server_json(const std::string& raw) {
+static std::vector<live::LiveEvent> parse_frame(const std::string& raw,
+                                                std::unordered_set<std::string>* cancelled) {
     using json::Value;
     using Kind = live::LiveEvent::Kind;
     std::vector<live::LiveEvent> out;
@@ -52,6 +55,14 @@ std::vector<live::LiveEvent> parse_gemini_server_json(const std::string& raw) {
         ev.kind = Kind::GoingAway;
         if (const auto* p = ga->get("timeLeft"); p && p->is_str()) ev.text = p->as_str();
         out.push_back(std::move(ev));
+    }
+
+    if (const auto* cancel = msg.get("toolCallCancellation"); cancelled && cancel && cancel->is_obj()) {
+        if (const auto* ids = cancel->get("ids"); ids && ids->is_arr()) {
+            for (const auto& id : ids->arr_val) {
+                if (id.is_str() && !id.str_val.empty()) cancelled->insert(id.str_val);
+            }
+        }
     }
 
     if (const auto* tc = msg.get("toolCall"); tc && tc->is_obj()) {
@@ -156,6 +167,42 @@ std::vector<live::LiveEvent> parse_gemini_server_json(const std::string& raw) {
     }
 
     return out;
+}
+
+std::vector<live::LiveEvent> parse_gemini_server_json(const std::string& raw) {
+    return parse_frame(raw, nullptr);
+}
+
+std::vector<live::LiveEvent> GeminiSessionEvents::parse(
+        const std::string& raw, std::deque<live::LiveEvent>& held) {
+    using Kind = live::LiveEvent::Kind;
+    std::unordered_set<std::string> cancelled;
+    auto events = parse_frame(raw, &cancelled);
+    // Keep unrelated calls and all other event types in the original order.
+    auto prune = [](auto& batch, auto drop) {
+        for (auto& ev : batch) {
+            if (ev.kind != Kind::ToolCalls) continue;
+            auto& calls = ev.calls;
+            calls.erase(std::remove_if(calls.begin(), calls.end(), drop), calls.end());
+        }
+        batch.erase(std::remove_if(batch.begin(), batch.end(), [](const auto& ev) {
+            return ev.kind == Kind::ToolCalls && ev.calls.empty();
+        }), batch.end());
+    };
+    if (!cancelled.empty()) {
+        seen_.insert(cancelled.begin(), cancelled.end());
+        prune(held, [&](const live::ToolCall& call) { return cancelled.count(call.id) != 0; });
+    }
+    const bool interrupted = std::any_of(events.begin(), events.end(), [](const auto& ev) {
+        return ev.kind == Kind::Interrupted;
+    });
+    prune(events, [&](const live::ToolCall& call) {
+        // Legacy models omit ids. Equal names and arguments alone may be
+        // intentional repetitions, so never merge calls by their payload.
+        const bool duplicate = !call.id.empty() && !seen_.insert(call.id).second;
+        return duplicate || interrupted;
+    });
+    return events;
 }
 
 live::ErrorKind classify_gemini_close(uint16_t code, const std::string& reason) {

@@ -16,15 +16,22 @@ class FollowUpOnset {
     // Soft onsets can precede three clearly voiced frames by over
     // 300 ms. Retain the onset only if speech is later confirmed.
     static constexpr size_t kLead = 420 * 16;
+    static constexpr size_t kMinVoice = 60 * 16;
+    // Completed, contiguous speech runs, using [begin,end) offsets in pcm_.
+    // At most 13 confirmed runs fit; the active tail is tracked separately.
+    struct Run {
+        size_t begin, end;
+        int64_t end_ms;
+    };
+    std::vector<Run> runs_;
     std::vector<int16_t> pcm_;
     size_t voiced_ = 0;
-    bool confirmed_ = false;
     int64_t last_ms_ = 0;
 public:
     void clear() {
         pcm_.clear();
+        runs_.clear();
         voiced_ = 0;
-        confirmed_ = false;
         last_ms_ = 0;
     }
 
@@ -35,25 +42,39 @@ public:
             clear();
             return;
         }
-        if (now_ms - last_ms_ > 120 || now_ms < last_ms_) clear();
+        if (now_ms < last_ms_ || now_ms - last_ms_ > 120) clear();
+        const bool voice = raw_rms > std::max(48.f, noise * 2.2f + 8.f);
+        if (!voice && voiced_ >= kMinVoice)
+            runs_.push_back({pcm_.size() - voiced_, pcm_.size(), last_ms_});
         last_ms_ = now_ms;
         if (pcm_.empty()) pcm_.reserve(kCapacity);
-        const size_t limit = confirmed_ ? kCapacity : kLead;
+        const size_t limit = !runs_.empty() || voiced_ >= kMinVoice ? kCapacity : kLead;
         if (pcm_.size() + count > limit) {
             const size_t drop = std::min(pcm_.size(), pcm_.size() + count - limit);
             pcm_.erase(pcm_.begin(), pcm_.begin() + drop);
+            for (auto& run : runs_) {
+                run.begin -= std::min(run.begin, drop);
+                run.end -= std::min(run.end, drop);
+            }
+            runs_.erase(std::remove_if(runs_.begin(), runs_.end(), [](const Run& run) {
+                return run.end - run.begin < kMinVoice;
+            }), runs_.end());
         }
         pcm_.insert(pcm_.end(), data, data + count);
-        if (raw_rms > std::max(48.f, noise * 2.2f + 8.f)) {
-            voiced_ = std::min<size_t>(16 * 60, voiced_ + count);
-            if (voiced_ >= 16 * 60) confirmed_ = true;
-        } else {
-            voiced_ = 0;
-        }
+        voiced_ = voice ? std::min(pcm_.size(), voiced_ + count) : 0;
     }
 
-    bool take(std::vector<int16_t>& out, int64_t now_ms) {
-        const bool ok = confirmed_ && now_ms >= last_ms_ && now_ms - last_ms_ <= 150;
+    bool take(std::vector<int16_t>& out, int64_t now_ms, size_t required_ms = 60) {
+        // The same run must meet both the PCM and time constraints. A new
+        // short burst cannot refresh an older, partially evicted utterance.
+        required_ms = std::max(required_ms, kMinVoice / 16);
+        const bool ok = now_ms >= last_ms_ && now_ms - last_ms_ <= 150 &&
+            required_ms <= kCapacity / 16 &&
+            (voiced_ / 16 >= required_ms ||
+             std::any_of(runs_.begin(), runs_.end(), [&](const Run& run) {
+                 return (run.end - run.begin) / 16 >= required_ms &&
+                        last_ms_ - run.end_ms <= static_cast<int64_t>(kCapacity / 16 - required_ms);
+             }));
         if (ok) out.insert(out.end(), pcm_.begin(), pcm_.end());
         clear();
         return ok;
@@ -64,6 +85,10 @@ public:
 // server a margin for the client end marker to arrive over the network.
 inline int gemini_pause_ms(int configured_ms) {
     return std::clamp(configured_ms, 600, 2650);
+}
+inline int stream_end_pause_ms(int configured_ms, bool gemini) {
+    return gemini ? gemini_pause_ms(configured_ms)
+                  : std::clamp(configured_ms, 1100, 2000) - 500;
 }
 inline int gemini_server_pause_ms(int configured_ms) {
     return gemini_pause_ms(configured_ms) + 350;

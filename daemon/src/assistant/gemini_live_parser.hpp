@@ -3,6 +3,8 @@
 #include "assistant/live_event.hpp"
 
 #include <cstdint>
+#include <deque>
+#include <unordered_set>
 #include <string>
 #include <vector>
 
@@ -21,6 +23,14 @@ namespace openstation {
 // ModelTextDelta for outputTranscription, TurnDone for turnComplete or
 // generationComplete. "interactionStatus" is ignored (thinking is locked off).
 std::vector<live::LiveEvent> parse_gemini_server_json(const std::string& raw);
+
+// A call can be resent in the same or a later batch. Keep identities for one
+// Live session, including calls still waiting for the transcript to settle.
+class GeminiSessionEvents {
+    std::unordered_set<std::string> seen_;
+public:
+    std::vector<live::LiveEvent> parse(const std::string& raw, std::deque<live::LiveEvent>& held);
+};
 
 // Classifies a clean WebSocket close like the legacy retry logic did:
 // 1007/1006/0 or a geo reason -> GeoBlocked (try the alternate route),

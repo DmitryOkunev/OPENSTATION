@@ -1,4 +1,6 @@
 #include "config.hpp"
+#include "hw/tv_power_policy.hpp"
+#include "assistant/assistant_voices.hpp"
 #include "assistant/assistant_personalization.hpp"
 #include <cassert>
 #include <string>
@@ -20,6 +22,39 @@ int main() {
     using namespace openstation;
 
     DaemonConfig defaults;
+    for (const auto& voice : voices_for("gemini")) {
+        DaemonConfig c, copy;
+        c.assistant.voice_name = voice.id;
+        c.sanitize_and_validate();
+        copy.from_json(c.to_json());
+        copy.sanitize_and_validate();
+        assert(copy.assistant.voice_name == voice.id);
+    }
+    AudioConfig a;
+    assert(a.output_route == "speakers");
+    AudioConfig::tv_on = true;
+    assert(a.effective_route() == "speakers");
+    AudioConfig::jack_inserted = true;
+    assert(a.effective_route() == "headphones");
+    a.output_route = "auto";
+    assert(a.effective_route() == "headphones");
+    AudioConfig::jack_inserted = false;
+    assert(a.effective_route() == "hdmi");
+    AudioConfig::tv_on = false;
+    assert(a.effective_route() == "speakers");
+    TvPowerPolicy power;
+    const std::string report = " <Report Power Status> src: 0, dst: 4, params: 0";
+    power.observe("[R] time=1" + report + "0", 1, true);
+    assert(!power.active(2, true, true, 0, false));
+    power.observe("[R] time=2" + report + "0", 10);
+    assert(power.active(12, true, true, 0, false));
+    assert(!power.active(12, false, true, 1, true));
+    power.observe("[R] time=2" + report + "0", 12000);
+    assert(!power.active(14000, true, true, -1, false));
+    power.observe("[R] time=3" + report + "1", 15000);
+    assert(!power.active(15100, true, true, 1, true));
+    power.observe("[T] time=4" + report + "0", 16000);
+    assert(!power.active(16000, true, true, 1, false));
     assert(defaults.assistant.agent_mode == true);
     assert(defaults.assistant.voice_barge_in_mode == "commands");
     const auto parse_patch = [](const char* text) {

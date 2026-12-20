@@ -543,7 +543,7 @@
 
     if (want("audio") && $("eqPreset")) {
       payload.audio = {
-        outputRoute: document.querySelector("#audioRoutes .seg.active")?.dataset.route || "auto",
+        outputRoute: document.querySelector("#audioRoutes .seg.active")?.dataset.route || "speakers",
         eqPreset: $("eqPreset").value,
         bassBoost: parseInt($("bassBoost")?.value || "20", 10),
         eqBands: currentEqBands,
@@ -1764,7 +1764,7 @@
       if (d.ota?.state === "error") {
         showToast("Откат OTA: " + (d.ota.error || d.ota.lastError || "ошибка обновления"), true);
       } else {
-        showToast("Прошивка OpenStation Max v" + (d.firmwareVersion || "2.0.9") + " активна!");
+        showToast("Прошивка OpenStation Max v" + (d.firmwareVersion || "2.0.13") + " активна!");
         if (isPostOtaValid(d) && $("wizardModal")?.style.display !== "flex") {
           openWizard(1);
         }
@@ -2012,6 +2012,12 @@
           .then((res) => { if (res && res.time) { stationClockMeta.offsetMs = res.time.epochMs - Date.now(); stationClockMeta.utcOffsetSec = res.time.utcOffsetSec; stationClockMeta.tz = res.time.tz || ""; stationClockMeta.synced = !!res.time.synced; stationClockMeta.source = res.time.source || ""; renderStationTimeWidget(); } })
           .catch(() => {});
       }
+    }
+    if (d?.audio && $("routeNow")) {
+      const current = {speakers:"колонка", headphones:"джек 3,5 мм", hdmi:"телевизор по HDMI", both:"вместе"};
+      const label = current[d.audio.effectiveRoute];
+      $("routeNow").textContent = d.audio.hdmiRouteState === "error" ? "Не удалось переключить HDMI" :
+        d.audio.hdmiRouteState === "pending" ? "Переключение звука…" : label ? "Сейчас играет " + label : "";
     }
     if (d && d.zigbee) applyZigbeeState(d.zigbee);
   }
@@ -2692,7 +2698,7 @@
           api("/api/music/soundcloud/command", "POST", { action: "play_pause" })
             .catch((e) => showToast("Ошибка SoundCloud: " + e.message, true));
         } else if (m.sourceType === "spotify" || (currentMusicProvider && currentMusicProvider.startsWith("plugin:"))) {
-          api("/api/music/control", "POST", { action: "play_pause" })
+          api("/api/music/control", "POST", { action: "play_pause", fromUi: true })
             .catch((e) => showToast("Ошибка музыки: " + e.message, true));
         } else {
           sendMusicCmd({ cmd: "music_action", action: "PLAY_PAUSE" });
@@ -2706,7 +2712,7 @@
           .then(() => showToast("Включаем SoundCloud..."))
           .catch((e) => showToast("Ошибка SoundCloud: " + e.message, true));
       } else if (currentMusicProvider === "spotify" || (currentMusicProvider && currentMusicProvider.startsWith("plugin:"))) {
-        api("/api/music/control", "POST", { action: "play", service: currentMusicProvider })
+        api("/api/music/control", "POST", { action: "play", service: currentMusicProvider, fromUi: true })
           .then(() => showToast("Включаем музыку..."))
           .catch((e) => showToast("Ошибка музыки: " + e.message, true));
       } else {
@@ -3506,7 +3512,7 @@
             applyOtaState(msg.data, state?.firmwareVersion);
             if (msg.data?.state === "up_to_date" && msg.data?.progressPct === 100 && !msg.data?.updateAvailable && otaPendingRestart) {
               otaPendingRestart = false;
-              showToast("Прошивка обновлена до v" + (msg.data.installedVersion || "2.0.9"));
+              showToast("Прошивка обновлена до v" + (msg.data.installedVersion || "2.0.13"));
               if (isPostOtaValid(state) && $("wizardModal")?.style.display !== "flex") {
                 openWizard(1);
               }
@@ -4010,7 +4016,7 @@
     const ast = d.assistant || {};
     const ww = ast.wakeWord || {};
     const m = d.music || {};
-    const fw = d.firmwareVersion || "2.0.9";
+    const fw = d.firmwareVersion || "2.0.13";
 
     if ($("wizFwBadge")) {
       $("wizFwBadge").textContent = `v${fw}`;
@@ -4238,7 +4244,7 @@
       }
       if ($("wizWakeEn")) $("wizWakeEn").checked = wCfg.wakeWordEnabled !== false;
       if ($("wizAudioRoute") && document.activeElement !== $("wizAudioRoute")) {
-        $("wizAudioRoute").value = cfg.audio?.outputRoute || "auto";
+        $("wizAudioRoute").value = cfg.audio?.outputRoute || "speakers";
         if (!$("wizAudioRoute").value) $("wizAudioRoute").value = "auto";
       }
       if ($("wizEqPreset") && document.activeElement !== $("wizEqPreset")) {
@@ -4588,7 +4594,7 @@
           autoBrightness: $("wizAutoBri") ? $("wizAutoBri").checked : true
         },
         audio: {
-          outputRoute: $("wizAudioRoute")?.value || "auto",
+          outputRoute: $("wizAudioRoute")?.value || "speakers",
           eqPreset: $("wizEqPreset")?.value || "balanced"
         },
         input: {
@@ -4701,7 +4707,7 @@
     });
   }
   async function triggerOtaInstall(force) {
-    const ver = state?.ota?.latestVersion || state?.firmwareVersion || "2.0.9";
+    const ver = state?.ota?.latestVersion || state?.firmwareVersion || "2.0.13";
     const msg = force
       ? `Скачать и переустановить OpenStation Max v${ver}? Все ваши ключи и настройки сохранятся.`
       : `Установить обновление OpenStation Max v${ver}? Все ваши ключи и настройки сохранятся.`;
@@ -5841,6 +5847,9 @@
   }
 
   let currentMusicProvider = "yandex";
+  let voiceMusicProvider = "yandex";
+  let voiceMusicLocked = false;
+  let musicTabInitialized = false;
   let providerChoice = 0;
   let musicServices = [];
   let providerWrites = Promise.resolve();
@@ -6254,6 +6263,60 @@
     setSpotifyFrameVisibility();
   }
 
+  function renderVoiceMusicConfig(provider, locked) {
+    voiceMusicProvider = provider || "yandex";
+    voiceMusicLocked = Boolean(locked);
+    const sel = $("musicVoiceDefault");
+    if (sel) {
+      if (musicServices.length) {
+        sel.replaceChildren();
+        for (const service of musicServices) {
+          const opt = document.createElement("option");
+          opt.value = service.id;
+          opt.textContent = service.name;
+          sel.append(opt);
+        }
+      }
+      if (Array.from(sel.options).some((opt) => opt.value === voiceMusicProvider)) {
+        sel.value = voiceMusicProvider;
+      }
+    }
+    const lockEl = $("musicVoiceLock");
+    if (lockEl) lockEl.checked = voiceMusicLocked;
+    const hintEl = $("musicVoiceHint");
+    if (hintEl) {
+      const svc = musicServices.find((s) => s.id === voiceMusicProvider);
+      const name = svc ? svc.name : voiceMusicProvider;
+      hintEl.textContent = voiceMusicLocked
+        ? `Закреплено: все голосовые команды включения музыки идут только в «${name}». Вкладки выше не меняют этот выбор.`
+        : `По команде «включи трек» — «${name}» (другой сервис можно назвать вслух). Вкладки выше не меняют этот выбор.`;
+    }
+  }
+
+  function saveVoiceMusicConfig(patch, toastText) {
+    const nextProvider = patch.provider !== undefined ? patch.provider : voiceMusicProvider;
+    const nextLocked = patch.locked !== undefined ? Boolean(patch.locked) : voiceMusicLocked;
+    const choice = ++providerChoice;
+    renderVoiceMusicConfig(nextProvider, nextLocked);
+    providerWrites = providerWrites.then(async () => {
+      try {
+        const saved = await api("/api/music/provider", "POST", patch);
+        if (choice === providerChoice) {
+          renderVoiceMusicConfig(saved.provider || nextProvider, saved.locked);
+          if (toastText) showToast(toastText);
+        }
+      } catch (error) {
+        if (choice === providerChoice) {
+          showToast(error.message, true);
+          try {
+            const saved = await api("/api/music/provider");
+            renderVoiceMusicConfig(saved.provider, saved.locked);
+          } catch (_) {}
+        }
+      }
+    });
+  }
+
   async function syncMusicProvider() {
     let overrideProvider = "";
     if (openSpotifyFromLink) {
@@ -6266,7 +6329,10 @@
       openRadioFromLink = false;
       overrideProvider = "radio";
     }
-    if (overrideProvider) renderMusicProvider(overrideProvider);
+    if (overrideProvider) {
+      musicTabInitialized = true;
+      renderMusicProvider(overrideProvider);
+    }
     const choice = providerChoice;
     try {
       await providerWrites;
@@ -6278,7 +6344,10 @@
           const btn = document.createElement("button"); btn.type = "button"; btn.className = "seg";
           btn.dataset.provider = service.id; btn.textContent = service.name; group.append(btn);
         }
-        renderMusicProvider(overrideProvider || data.provider);
+        renderVoiceMusicConfig(data.provider, data.locked);
+        const keepTab = musicTabInitialized && musicServices.some((s) => s.id === currentMusicProvider);
+        musicTabInitialized = true;
+        renderMusicProvider(overrideProvider || (keepTab ? currentMusicProvider : data.provider));
       }
     } catch (_) {}
   }
@@ -6286,19 +6355,22 @@
   $("musicProvider").addEventListener("click", (event) => {
     const button = event.target.closest("[data-provider]");
     if (!button) return;
-    const provider = button.dataset.provider;
-    const choice = ++providerChoice;
-    renderMusicProvider(provider);
-    providerWrites = providerWrites.then(async () => {
-      try { await api("/api/music/provider", "POST", { provider }); }
-      catch (error) {
-        if (choice === providerChoice) {
-          showToast(error.message, true);
-          try { const saved = await api("/api/music/provider"); renderMusicProvider(saved.provider); } catch (_) {}
-        }
-      }
-    });
+    musicTabInitialized = true;
+    renderMusicProvider(button.dataset.provider);
   });
+  if ($("musicVoiceDefault")) {
+    $("musicVoiceDefault").addEventListener("change", (event) => {
+      const id = event.target.value;
+      const svc = musicServices.find((s) => s.id === id);
+      saveVoiceMusicConfig({ provider: id }, `Голосовой сервис: ${svc ? svc.name : id}`);
+    });
+  }
+  if ($("musicVoiceLock")) {
+    $("musicVoiceLock").addEventListener("change", (event) => {
+      const locked = event.target.checked;
+      saveVoiceMusicConfig({ locked }, locked ? "Сервис для голоса закреплён" : "Закрепление снято");
+    });
+  }
   function renderPluginMusic() {
     const panel = $("musicPlugin"); if (!panel) return;
     panel.hidden = ["yandex", "spotify", "soundcloud", "radio"].includes(currentMusicProvider);
@@ -6313,7 +6385,7 @@
     const buttons = document.createElement("div"); buttons.className = "btn-row"; panel.append(buttons);
     async function command(action, extra = {}) {
       buttons.querySelectorAll("button").forEach(b => b.disabled = true);
-      try { await api("/api/music/control", "POST", {service: service.id, action, ...extra}); await refresh(); }
+      try { await api("/api/music/control", "POST", {service: service.id, action, fromUi: true, ...extra}); await refresh(); }
       catch(e) { showToast(e.message, true); }
       finally { buttons.querySelectorAll("button").forEach(b => b.disabled = false); }
     }

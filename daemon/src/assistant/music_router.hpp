@@ -6,6 +6,9 @@
 #include <chrono>
 #include <cstdio>
 #include <fstream>
+#ifdef _WIN32
+#include <filesystem>
+#endif
 #include <functional>
 #include <future>
 #include <map>
@@ -38,7 +41,11 @@ struct Service {
 };
 // Pure selection policy: unknown statuses cannot silently select a different service.
 inline std::string choose(const std::vector<Service>& services,const std::map<std::string,Value>& states,
- const std::string& selected,const std::string& explicit_service,const std::string& action,std::string& failure){
+ const std::string& selected,const std::string& explicit_service,const std::string& action,std::string& failure,bool locked=false){
+ if(locked&&!transport(action)){
+  for(const auto& s:services)if(s.id==selected)return selected;
+  failure="selected_service_unavailable";return "";
+ }
  if(!explicit_service.empty()){
   for(const auto& s:services)if(s.id==explicit_service)return s.id;
   std::vector<std::string> matches;
@@ -61,7 +68,7 @@ inline std::string choose(const std::vector<Service>& services,const std::map<st
 class Router {
  using Clock=std::chrono::steady_clock;
  struct Cache{Value value;Clock::time_point at;std::string revision;};
- std::function<std::vector<Service>()> registry_;std::string path_,selected_="yandex";
+ std::function<std::vector<Service>()> registry_;std::string path_,selected_="yandex";bool locked_=false;
  std::mutex mu_,command_mu_;std::map<std::string,Cache> cache_;
  Value state(const Service& s,const std::atomic<bool>* abort,bool force=false){
   {std::lock_guard<std::mutex> lk(mu_);auto it=cache_.find(s.id);if(!force&&it!=cache_.end()&&it->second.revision==s.revision&&Clock::now()-it->second.at<std::chrono::seconds(2))return it->second.value;}
@@ -71,17 +78,39 @@ class Router {
  }
 public:
  Router(std::string path,std::string legacy,std::function<std::vector<Service>()> registry):registry_(std::move(registry)),path_(std::move(path)),selected_(std::move(legacy)){
-  std::ifstream in(path_);std::string raw((std::istreambuf_iterator<char>(in)),{});Value v;if(json::Parser::parse(raw,v)&&!str(v,"provider").empty())selected_=str(v,"provider");
+  std::ifstream in(path_);std::string raw((std::istreambuf_iterator<char>(in)),{});Value v;
+  if(json::Parser::parse(raw,v)){
+   if(!str(v,"provider").empty())selected_=str(v,"provider");
+   if(const auto* l=v.get("locked");l&&l->is_bool())locked_=l->as_bool();
+  }
  }
  std::string selected(){std::lock_guard<std::mutex> lk(mu_);return selected_;}
- Value select(const std::string& id){
-  auto services=registry_();if(std::none_of(services.begin(),services.end(),[&](const Service& s){return s.id==id;}))return error("unknown_service","Музыкальный сервис недоступен");
-  std::lock_guard<std::mutex> lk(mu_);Value v=Value::make_obj();v["provider"]=Value::make_str(id);
+ bool is_locked(){std::lock_guard<std::mutex> lk(mu_);return locked_;}
+ Value select_config(const std::string& id,bool has_id,bool has_locked,bool locked_val){
+  std::string next_id;
+  if(has_id){
+   auto services=registry_();if(std::none_of(services.begin(),services.end(),[&](const Service& s){return s.id==id;}))return error("unknown_service","Музыкальный сервис недоступен");
+   next_id=id;
+  }
+  std::lock_guard<std::mutex> lk(mu_);
+  const std::string save_id=has_id?next_id:selected_;
+  const bool save_locked=has_locked?locked_val:locked_;
+  Value v=Value::make_obj();v["provider"]=Value::make_str(save_id);v["locked"]=Value::make_bool(save_locked);
   const auto tmp=path_+".tmp";{std::ofstream out(tmp,std::ios::trunc);out<<v.dump();out.close();if(!out)return error("save_failed","Не удалось сохранить выбор сервиса");}
-  if(std::rename(tmp.c_str(),path_.c_str()))return error("save_failed","Не удалось сохранить выбор сервиса");selected_=id;v["ok"]=Value::make_bool(true);return v;
+#ifdef _WIN32
+  // The Windows C runtime refuses to replace an existing destination.
+  // Keep the previous selection intact if replacement fails.
+  std::error_code ec;
+  std::filesystem::rename(tmp,path_,ec);
+  if(ec)return error("save_failed","Не удалось сохранить выбор сервиса");
+#else
+  if(std::rename(tmp.c_str(),path_.c_str()))return error("save_failed","Не удалось сохранить выбор сервиса");
+#endif
+  selected_=save_id;locked_=save_locked;v["ok"]=Value::make_bool(true);return v;
  }
+ Value select(const std::string& id){return select_config(id,true,false,false);}
  Value catalog(bool with_status=false,const std::atomic<bool>* abort=nullptr,bool force=false){
-  auto services=registry_();Value out=Value::make_obj();out["provider"]=Value::make_str(selected());out["services"]=Value::make_arr();out["ok"]=Value::make_bool(true);
+  auto services=registry_();Value out=Value::make_obj();out["provider"]=Value::make_str(selected());out["locked"]=Value::make_bool(is_locked());out["services"]=Value::make_arr();out["ok"]=Value::make_bool(true);
   std::vector<std::future<Value>> jobs;
   if(with_status)for(const auto& s:services)jobs.push_back(std::async(std::launch::async,[&,s]{return state(s,abort,force);}));
   size_t index=0;
@@ -89,9 +118,13 @@ public:
    if(with_status)row["status"]=jobs[index++].get();out["services"].push(row);}
   return out;
  }
- std::string instructions(){auto c=catalog();std::string out="Музыкальный сервис по умолчанию: "+str(c,"provider")+". Доступные сервисы (используй точный ID в service): ";
+ std::string instructions(){auto c=catalog();const auto prov=str(c,"provider");const bool locked=field(c,"locked").as_bool();
+  std::string out=locked
+   ?("ПРИНУДИТЕЛЬНЫЙ музыкальный сервис по умолчанию: "+prov+" (закреплён пользователем). Для ВСЕХ запросов на включение музыки/трека/исполнителя/жанра/подборки (включая «включи детскую музыку») ОБЯЗАТЕЛЬНО вызывай music_control без другого service. ")
+   :("Музыкальный сервис по умолчанию: "+prov+". ");
+  out+="Доступные сервисы (используй точный ID в service): ";
   for(const auto& s:field(c,"services").arr_val)out+=str(s,"id")+" = "+str(s,"name")+"; ";
-  return out+"Общие музыкальные команды выполняй через music_control. Короткие команды «дальше», «пауза», «продолжить» обрабатываются отдельно по текущему состоянию проигрывателя. Если к тебе поступило «дальше» без играющего проигрывателя, продолжи тему только текущего открытого диалога; если темы нет, уточни «Что продолжить?». Явная просьба «продолжи сказку/рассказ» сохраняет смысл рассказа даже во время музыки. Наличие музыки не меняет смысл других запросов: на «который час» ответь временем, не вызывай музыкальные инструменты. Эти правила не меняют приоритет остановки ответа по «стоп». Явно названный сервис передавай в service. Иначе service не передавай: запуск пойдёт выбранному сервису, транспорт — текущему проигрывателю. Никогда не пробуй другой сервис после ошибки. Специальные инструменты плагинов сохраняются для функций вне music_control. Не произноси вступления перед музыкальной командой. Успех silent означает конец хода без речи; ошибку объясни кратко, при ambiguous_player уточни сервис.";
+  return out+"Общие музыкальные команды выполняй через music_control (radio_control вызывай ТОЛЬКО если пользователь прямо сказал слово «радио» или назвал конкретную радиостанцию; жанры и подборки вроде «детская музыка» отправляй в music_control). Короткие команды «дальше», «пауза», «продолжить» обрабатываются отдельно по текущему состоянию проигрывателя. Если к тебе поступило «дальше» без играющего проигрывателя, продолжи тему только текущего открытого диалога; если темы нет, уточни «Что продолжить?». Явная просьба «продолжи сказку/рассказ» сохраняет смысл рассказа даже во время музыки. Наличие музыки не меняет смысл других запросов: на «который час» ответь временем, не вызывай музыкальные инструменты. Эти правила не меняют приоритет остановки ответа по «стоп». Явно названный сервис передавай в service (если сервис не закреплён). Иначе service не передавай: запуск пойдёт выбранному сервису, транспорт — текущему проигрывателю. Никогда не пробуй другой сервис после ошибки. Специальные инструменты плагинов сохраняются для функций вне music_control. Не произноси вступления перед музыкальной командой. Успех silent означает конец хода без речи; ошибку объясни кратко, при ambiguous_player уточни сервис.";
  }
  Value short_command(const std::string& action, bool dialogue_context, const std::atomic<bool>* abort) {
   const auto command=action=="next"?ShortMusicCommand::Next:action=="stop"?ShortMusicCommand::Stop:action=="pause"?ShortMusicCommand::Pause:action=="play"?ShortMusicCommand::Resume:ShortMusicCommand::None;
@@ -117,7 +150,8 @@ public:
    std::vector<std::future<Value>> jobs;for(const auto& s:services)jobs.push_back(std::async(std::launch::async,[&,s]{return state(s,abort,true);}));
    for(size_t i=0;i<services.size();++i)states[services[i].id]=jobs[i].get();
   }
-  const auto target=choose(services,states,selected(),explicit_id,action,failure);
+  const bool apply_lock=is_locked()&&!field(args,"fromUi").as_bool();
+  const auto target=choose(services,states,selected(),explicit_id,action,failure,apply_lock);
   if(target.empty()){auto v=error(failure,failure=="ambiguous_player"?"Играет несколько сервисов. Уточните, которым управлять":failure=="no_active_player"?"Нет активного проигрывателя":failure=="player_state_unknown"?"Не удалось определить текущий проигрыватель. Назовите сервис":"Выбранный музыкальный сервис недоступен");
    if(failure=="player_state_unknown"){v["unavailableServices"]=Value::make_arr();for(const auto& entry:states)if(!success(entry.second)){Value e=Value::make_obj();e["id"]=Value::make_str(entry.first);e["error"]=field(entry.second,"error");e["timedOut"]=field(entry.second,"timedOut");v["unavailableServices"].push(e);}}return v;}
   const auto it=std::find_if(services.begin(),services.end(),[&](const Service& s){return s.id==target;});const Service s=*it;

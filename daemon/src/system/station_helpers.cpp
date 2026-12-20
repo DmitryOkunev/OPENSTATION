@@ -428,7 +428,11 @@ void exec_hdmi_cec_action(const std::string& raw_act) {
     auto send_frame = [&] {
         if (!write_cec_hex(cmd)) ++failed;
     };
-    if (act == "wake") {
+    if (act == "query_power") {
+        // Give Device Power Status is a query only. Never wake the TV to test it.
+        snprintf(cmd, sizeof(cmd), "%X0 8F", la);
+        send_frame();
+    } else if (act == "wake") {
         snprintf(cmd, sizeof(cmd), "%X0 04", la);
         send_frame();
         usleep(80000);
@@ -1346,6 +1350,11 @@ std::string extract_media_session_summary(const std::string& ms_dump) {
 
 } // namespace
 
+std::string get_tv_media_summary() {
+    ShellResult ms = run_argv_with_timeout({"/system/bin/dumpsys", "media_session"}, 2, 16384);
+    return ms.exit_code == 0 ? extract_media_session_summary(ms.output) : "";
+}
+
 std::string get_tv_foreground_summary() {
     ShellResult sr = run_shell_with_timeout(
         "dumpsys window windows 2>/dev/null | grep -E 'mCurrentFocus|mFocusedApp' | head -n 2", 2, 2048);
@@ -1372,10 +1381,7 @@ TvScreenCapture capture_tv_screen_for_assistant(int max_width) {
                                  : cap.focused_window.substr(0, slash);
     }
 
-    ShellResult ms = run_argv_with_timeout({"/system/bin/dumpsys", "media_session"}, 2, 16384);
-    if (ms.exit_code == 0) {
-        cap.media_summary = extract_media_session_summary(ms.output);
-    }
+    cap.media_summary = get_tv_media_summary();
 
     std::vector<uint8_t> raw;
     std::string bin_err;

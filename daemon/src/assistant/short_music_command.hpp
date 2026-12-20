@@ -6,11 +6,33 @@
 
 namespace openstation {
 enum class ShortMusicCommand { None, Next, Pause, Resume, Stop };
+// Normalization strips digits and quotation marks. Don't turn a qualified
+// request or a quoted title into a one-word player control.
+inline bool has_short_command_qualifier(const std::string& raw) {
+    return raw.find_first_of("0123456789%\"")!=std::string::npos ||
+           raw.find("«")!=std::string::npos || raw.find("“")!=std::string::npos;
+}
 inline ShortMusicCommand short_music_command(const std::string& raw, const std::string& names) {
+    if (has_short_command_qualifier(raw)) return ShortMusicCommand::None;
     SentencePieceTokenizer tokenizer;
     auto text = tokenizer.normalize_spoken_phrase(raw);
     const auto name = recovery_wake_prefix(text, names);
     if (!name.empty()) text = text.size() == name.size() ? "" : text.substr(name.size()+1);
+    if (text.rfind("пожалуйста ", 0) == 0) text.erase(0, std::string("пожалуйста ").size());
+    const std::string polite = " пожалуйста";
+    if (text.size() > polite.size() && text.compare(text.size()-polite.size(), polite.size(), polite) == 0)
+        text.resize(text.size()-polite.size());
+    if (text == "останови музыку" || text == "выключи музыку" || text == "останови воспроизведение")
+        return ShortMusicCommand::Stop;
+    if (text == "включи следующий трек" || text == "включи следующую песню" ||
+        text == "следующая композиция" || text == "пропусти трек")
+        return ShortMusicCommand::Next;
+    if (text == "поставь музыку на паузу" || text == "музыку на паузу" ||
+        text == "поставь на паузу музыку" || text == "приостанови музыку")
+        return ShortMusicCommand::Pause;
+    if (text == "продолжи музыку" || text == "возобнови музыку" ||
+        text == "продолжить воспроизведение" || text == "сними музыку с паузы")
+        return ShortMusicCommand::Resume;
     if (text == "дальше" || text == "следующая" || text == "следующее" || text == "следующий" ||
         text == "следующая песня" || text == "следующий трек") return ShortMusicCommand::Next;
     if (text == "пауза" || text == "на паузу" || text == "поставь на паузу") return ShortMusicCommand::Pause;
@@ -19,6 +41,7 @@ inline ShortMusicCommand short_music_command(const std::string& raw, const std::
     return ShortMusicCommand::None;
 }
 inline bool short_voice_stop(const std::string& raw,const std::string& names) {
+    if (has_short_command_qualifier(raw)) return false;
     SentencePieceTokenizer tokenizer;
     auto text=tokenizer.normalize_spoken_phrase(raw);
     const auto name=recovery_wake_prefix(text,names);

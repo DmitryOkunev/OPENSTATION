@@ -32,6 +32,14 @@ public:
     bool ready(bool openai,int64_t now) const {
         return final||(!openai&&first_output&&!text.empty()&&now-last_input>=500);
     }
+    // A speculative response may arrive before the last words of a command.
+    // Once we run out of time, forward the provider response without ever
+    // executing a still-changing prefix as a separate local command.
+    bool release_due(bool openai, bool playback, int64_t now) const {
+        if (ready(openai,now)) return true;
+        const int budget = (!openai && !playback && text.empty()) ? 450 : 950;
+        return first_output && now-first_output >= budget;
+    }
     bool expired(int64_t now) const {return first_output&&now-first_output>=4000;}
 };
 }

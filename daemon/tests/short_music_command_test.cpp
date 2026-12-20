@@ -13,9 +13,20 @@ int main(){
  assert(short_music_command("Макс продолжить","макс")==C::Resume);
  for(const auto& text:{"следующая серия","следующее слово","следующий вопрос","продолжи сказку","Алиса продолжи сказку","что значит дальше","не ставь на паузу","Алиса который час","дальше расскажи","включи музыку","Алиса стоп"})assert(short_music_command(text,"алиса")==C::None);
  assert(short_music_command("Алиса пауза","макс")==C::None);
+ assert(short_music_command("Алиса, пожалуйста, поставь музыку на паузу!","алиса")==C::Pause);
+ assert(short_music_command("Возобнови музыку, пожалуйста.","алиса")==C::Resume);
+ assert(short_music_command("Включи следующий трек","алиса")==C::Next);
+ assert(short_music_command("Выключи музыку","алиса")==C::Stop);
+ for(const auto* s : {"не выключи музыку", "выключи музыку через час", "если выключи музыку",
+                      "включи следующий трек и свет", "включи следующую серию", "продолжи музыку из кино"})
+    assert(short_music_command(s,"алиса")==C::None);
  assert(short_voice_stop("Алиса, стоп.","алиса"));
  assert(short_voice_stop("Джарвис стоп","джарвис"));
  assert(short_voice_stop("Стоп!","макс"));
+ for(const auto* s:{"Алиса пауза 10", "продолжи 3", "следующий трек 2", "«выключи музыку»", "\"пауза\""})
+    assert(short_music_command(s,"алиса")==C::None);
+ for(const auto* s:{"Алиса стоп 2","Стоп 20%","«стоп»","\"стоп\""})
+    assert(!short_voice_stop(s,"алиса"));
  for(const auto& text:{"не стоп","скажи слово стоп","Алиса стоп музыку","Алиса"})assert(!short_voice_stop(text,"алиса"));
  std::vector<std::string> states={"idle","idle"};std::vector<int> calls(2);int stale=-1;
  std::vector<Service> services(2);
@@ -41,6 +52,19 @@ int main(){
  states={"playing","idle"};result=r.short_command("stop",false,nullptr);assert(success(result)&&calls[0]==4);
  CommandTranscriptGate g;live::LiveEvent ev;ev.kind=K::ToolCalls;
  assert(g.stash(ev,100));assert(!g.ready(true,200));
+ assert(g.release_due(false,false,550)); // no transcript, preserve low latency
+ CommandTranscriptGate late;
+ late.stash(ev,100);
+ live::LiveEvent part;
+ part.kind=K::UserTextDelta;part.text="продолжи";
+ late.input(part,525);
+ assert(!late.release_due(false,false,550));
+ part.text=" сказку";late.input(part,960);
+ assert(late.release_due(false,false,1050) && !late.ready(false,1050));
+ assert(late.release_due(true,false,1050) && !late.ready(true,1050));
+ assert(short_music_command(late.text,"алиса")==C::None);
+ assert(late.ready(false,1460));
+ assert(!late.ready(true,1460)); // manual commits still require final text
  ev.kind=K::UserTextDelta;ev.text="продолжи";g.input(ev,200);assert(!g.ready(true,300)&&!g.ready(false,300));
  ev.text=" сказку";g.input(ev,600);assert(!g.ready(false,900));assert(g.ready(false,1100));assert(short_music_command(g.text,"алиса")==C::None);
  ev.text="Алиса, пауза.";ev.user_text_final=true;g.input(ev,1200);assert(g.ready(true,1200)&&g.text==ev.text);
@@ -54,5 +78,38 @@ int main(){
  history.clear();assert(history.snapshot().empty()&&history.bytes()==0);
  auto fresh=history.append("user","который час");assert(fresh>old);
  history.record_tool_receipt(old,"old","не должно появиться");assert(history.snapshot().size()==1&&history.snapshot()[0].text=="который час");
+ {
+    using json::Value;
+    auto params = Value::make_obj(), outcome = Value::make_obj();
+    params["action"] = Value::make_str("play");
+    outcome["ok"] = Value::make_bool(true);
+    auto receipt = [&] { return ConversationContext::tool_receipt("manage_apps",params,outcome); };
+    assert(receipt().find("выполнение не подтверждено") != std::string::npos);
+    outcome["playbackVerified"] = Value::make_bool(false);
+    assert(receipt().find("выполнение не подтверждено") != std::string::npos);
+    outcome["playbackVerified"] = Value::make_bool(true);
+    assert(receipt().find("выполнено") != std::string::npos);
+    params["action"] = Value::make_str("inspect");
+    outcome["playbackVerified"] = Value::make_bool(false);
+    assert(receipt().find("выполнено") != std::string::npos);
+    params["action"] = Value::make_str("type");
+    outcome["textVerified"] = Value::make_bool(false);
+    assert(receipt().find("выполнение не подтверждено") != std::string::npos);
+    outcome["textVerified"] = Value::make_bool(true);
+    outcome["userActionRequired"] = Value::make_bool(true);
+    assert(receipt().find("выполнение не подтверждено") != std::string::npos);
+    outcome["ok"] = Value::make_bool(false);
+    assert(receipt().find("ошибка") != std::string::npos);
+    params["action"] = Value::make_str("play\nsecret=DO_NOT_REPLAY");
+    assert(receipt().find("DO_NOT_REPLAY") == std::string::npos);
+    params = Value::make_obj();outcome = Value::make_obj();
+    params["percent"] = Value::make_int(95);
+    outcome["ok"] = Value::make_bool(true);
+    outcome["volumePercent"] = Value::make_int(40);
+    auto level = ConversationContext::tool_receipt("set_volume",params,outcome);
+    assert(level.find("40") != std::string::npos && level.find("95") == std::string::npos);
+    outcome["ok"] = Value::make_bool(false);
+    assert(ConversationContext::tool_receipt("set_volume",params,outcome).find("40")==std::string::npos);
+ }
  std::cout<<"PASS strict player state, exact phrases, transcript ordering, history reset and stale receipts\n";
 }

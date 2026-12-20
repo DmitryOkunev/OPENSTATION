@@ -188,7 +188,7 @@ class SetupWizardActivity : Activity() {
     private var curMusicLoggedIn = false
     private var curMusicUser = ""
     private var curMusicPlus = false
-    private var curRoute = "auto"
+    private var curRoute = "speakers"
     private var curEq = "balanced"
     private var curRingMode = "music"
     private var curRingColorHex = "#00d4ff"
@@ -1207,7 +1207,7 @@ class SetupWizardActivity : Activity() {
             }
         rightCard.addView(makeScreenTitle("Звучание и Выход"))
 
-        rightCard.addView(makeSubLabel("Куда выводить звук"))
+        rightCard.addView(makeSubLabel("Авто — джек, включённый ТВ или колонка"))
         val rRow = makeChoiceRow()
         StationCapabilities.audioRoutes.forEach { id ->
             val lbl = StationCapabilities.routeLabel(id)
@@ -2181,7 +2181,7 @@ class SetupWizardActivity : Activity() {
                         curAudioRms = engine?.optDouble("monoRms", 0.0)?.toInt() ?: 0
                         curAudioNoise = engine?.optInt("noiseFloor", 0) ?: 0
 
-                        curRoute = auCfg?.optString("outputRoute", "auto") ?: "auto"
+                        curRoute = auCfg?.optString("outputRoute", "speakers") ?: "speakers"
                         curEq = auCfg?.optString("eqPreset", "balanced") ?: "balanced"
                         curRingMode = ringCfg?.optString("mode", "music") ?: "music"
                         curRingColorHex = ringCfg?.optString("color", "#00d4ff") ?: "#00d4ff"

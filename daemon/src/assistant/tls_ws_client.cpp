@@ -22,8 +22,10 @@
 #include <fcntl.h>
 #include <netdb.h>
 #include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <poll.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/types.h>
 #include <unistd.h>
 
@@ -219,6 +221,8 @@ int connect_tcp_nonblock(const std::string& host,
             last_err = errno;
             continue;
         }
+        int one = 1;
+        setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
         set_nonblock(fd);
 
         int rc = ::connect(fd, p->ai_addr, p->ai_addrlen);
@@ -388,6 +392,81 @@ int TlsWsClient::bio_recv(void* ctx, unsigned char* buf, size_t len) {
     return static_cast<int>(n);
 }
 
+struct CachedCaBundle {
+    mbedtls_x509_crt chain{};
+    std::string path;
+    uint64_t size = 0;
+    int64_t mtime_sec = 0;
+    int64_t mtime_nsec = 0;
+    bool has_file = false;
+
+    CachedCaBundle() { mbedtls_x509_crt_init(&chain); }
+    ~CachedCaBundle() { mbedtls_x509_crt_free(&chain); }
+};
+
+namespace {
+std::mutex g_ca_cache_mu;
+std::shared_ptr<const CachedCaBundle> g_ca_cache;
+
+std::shared_ptr<const CachedCaBundle> load_cached_ca_bundle(const std::string& ca_pem_path, bool& cache_hit) {
+    cache_hit = false;
+    bool has_file = false;
+    uint64_t fsize = 0;
+    int64_t msec = 0;
+    int64_t mnsec = 0;
+    if (!ca_pem_path.empty()) {
+        struct stat st {};
+        if (stat(ca_pem_path.c_str(), &st) == 0 && S_ISREG(st.st_mode) && access(ca_pem_path.c_str(), R_OK) == 0) {
+            has_file = true;
+            fsize = static_cast<uint64_t>(st.st_size);
+            msec = static_cast<int64_t>(st.st_mtim.tv_sec);
+            mnsec = static_cast<int64_t>(st.st_mtim.tv_nsec);
+        }
+    }
+    {
+        std::lock_guard<std::mutex> lk(g_ca_cache_mu);
+        if (g_ca_cache &&
+            g_ca_cache->has_file == has_file &&
+            (!has_file || (g_ca_cache->path == ca_pem_path && g_ca_cache->size == fsize &&
+                           g_ca_cache->mtime_sec == msec && g_ca_cache->mtime_nsec == mnsec))) {
+            cache_hit = true;
+            return g_ca_cache;
+        }
+    }
+    auto fresh = std::make_shared<CachedCaBundle>();
+    fresh->path = has_file ? ca_pem_path : "";
+    fresh->size = fsize;
+    fresh->mtime_sec = msec;
+    fresh->mtime_nsec = mnsec;
+    fresh->has_file = has_file;
+
+    int loaded_certs = 0;
+    if (has_file) {
+        int r = mbedtls_x509_crt_parse_file(&fresh->chain, ca_pem_path.c_str());
+        if (r >= 0) {
+            loaded_certs++;
+        } else {
+            LOGW("TlsWs", "CA file parse partial/failed (%s): %d", ca_pem_path.c_str(), r);
+        }
+    }
+    {
+        int r = mbedtls_x509_crt_parse(
+            &fresh->chain,
+            reinterpret_cast<const unsigned char*>(kFallbackCaRootsPem),
+            sizeof(kFallbackCaRootsPem));
+        if (r >= 0) {
+            loaded_certs++;
+        }
+    }
+    if (loaded_certs == 0) {
+        return nullptr;
+    }
+    std::lock_guard<std::mutex> lk(g_ca_cache_mu);
+    g_ca_cache = fresh;
+    return fresh;
+}
+} // namespace
+
 void TlsWsClient::cleanup_tls() {
     int fd = -1;
     {
@@ -401,10 +480,12 @@ void TlsWsClient::cleanup_tls() {
     if (tls_inited_) {
         mbedtls_ssl_free(&ssl_);
         mbedtls_ssl_config_free(&conf_);
-        mbedtls_x509_crt_free(&cacert_);
+        ca_ref_.reset();
         mbedtls_ctr_drbg_free(&ctr_drbg_);
         mbedtls_entropy_free(&entropy_);
         tls_inited_ = false;
+    } else {
+        ca_ref_.reset();
     }
     rx_buf_.clear();
     frag_acc_.clear();
@@ -467,14 +548,16 @@ bool TlsWsClient::connect(const std::string& host,
     // Ensure valid RTC time for X.509 certificate verification
     ensure_sntp_time(1800);
 
+    const int64_t t_connect0 = steady_now_ms();
     const std::string& tcp_target = connect_host_override.empty() ? host : connect_host_override;
     std::string connected_ip;
     int fd = connect_tcp_nonblock(tcp_target, port, timeout_ms, abort_req_, connected_ip, err_out);
     if (fd < 0) {
         return false;
     }
-    LOGI("TlsWs", "TCP connected %s:%d -> %s (target=%s)",
-         host.c_str(), port, connected_ip.c_str(), tcp_target.c_str());
+    const int64_t tcp_ms = steady_now_ms() - t_connect0;
+    LOGI("TlsWs", "TCP connected %s:%d -> %s (target=%s, tcp=%lldms)",
+         host.c_str(), port, connected_ip.c_str(), tcp_target.c_str(), static_cast<long long>(tcp_ms));
     {
         std::lock_guard<std::mutex> flk(sock_fd_mu_);
         sock_fd_.store(fd);
@@ -482,7 +565,6 @@ bool TlsWsClient::connect(const std::string& host,
 
     mbedtls_ssl_init(&ssl_);
     mbedtls_ssl_config_init(&conf_);
-    mbedtls_x509_crt_init(&cacert_);
     mbedtls_ctr_drbg_init(&ctr_drbg_);
     mbedtls_entropy_init(&entropy_);
     tls_inited_ = true;
@@ -496,26 +578,12 @@ bool TlsWsClient::connect(const std::string& host,
         return false;
     }
 
-    // Load CA bundle from disk if available, plus built-in fallback Google/DigiCert/ISRG roots
-    int loaded_certs = 0;
-    if (!ca_pem_path.empty() && access(ca_pem_path.c_str(), R_OK) == 0) {
-        int r = mbedtls_x509_crt_parse_file(&cacert_, ca_pem_path.c_str());
-        if (r >= 0) {
-            loaded_certs++;
-        } else {
-            LOGW("TlsWs", "CA file parse partial/failed (%s): %d", ca_pem_path.c_str(), r);
-        }
-    }
-    {
-        int r = mbedtls_x509_crt_parse(
-            &cacert_,
-            reinterpret_cast<const unsigned char*>(kFallbackCaRootsPem),
-            sizeof(kFallbackCaRootsPem));
-        if (r >= 0) {
-            loaded_certs++;
-        }
-    }
-    if (loaded_certs == 0) {
+    // Reuse parsed CA bundle across TLS handshakes (reloads automatically if file changes).
+    const int64_t t_ca0 = steady_now_ms();
+    bool ca_hit = false;
+    ca_ref_ = load_cached_ca_bundle(ca_pem_path, ca_hit);
+    const int64_t ca_ms = steady_now_ms() - t_ca0;
+    if (!ca_ref_) {
         err_out = "No valid CA certificates loaded";
         cleanup_tls();
         return false;
@@ -532,7 +600,7 @@ bool TlsWsClient::connect(const std::string& host,
     }
 
     mbedtls_ssl_conf_authmode(&conf_, MBEDTLS_SSL_VERIFY_REQUIRED);
-    mbedtls_ssl_conf_ca_chain(&conf_, &cacert_, nullptr);
+    mbedtls_ssl_conf_ca_chain(&conf_, const_cast<mbedtls_x509_crt*>(&ca_ref_->chain), nullptr);
     mbedtls_ssl_conf_rng(&conf_, mbedtls_ctr_drbg_random, &ctr_drbg_);
 
     rc = mbedtls_ssl_setup(&ssl_, &conf_);
@@ -552,6 +620,7 @@ bool TlsWsClient::connect(const std::string& host,
     mbedtls_ssl_set_bio(&ssl_, this, &TlsWsClient::bio_send, &TlsWsClient::bio_recv, nullptr);
 
     // TLS handshake
+    const int64_t t_tls0 = steady_now_ms();
     auto hs_deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
     while (!abort_req_.load()) {
         rc = mbedtls_ssl_handshake(&ssl_);
@@ -599,10 +668,12 @@ bool TlsWsClient::connect(const std::string& host,
         return false;
     }
 
+    const int64_t tls_ms = steady_now_ms() - t_tls0;
     if (tls_probe_only) {
         cleanup_tls();
         return true;
     }
+    const int64_t t_ws0 = steady_now_ms();
 
     // Generate Sec-WebSocket-Key (16 random bytes base64-encoded)
     uint8_t key_raw[16];
@@ -723,7 +794,11 @@ bool TlsWsClient::connect(const std::string& host,
     }
 
     connected_.store(true);
-    LOGI("TlsWs", "Connected wss://%s:%d (%s)", host.c_str(), port, mbedtls_ssl_get_version(&ssl_));
+    const int64_t ws_ms = steady_now_ms() - t_ws0;
+    LOGI("TlsWs", "Connected wss://%s:%d (%s, ca=%lldms%s tls=%lldms ws=%lldms)",
+         host.c_str(), port, mbedtls_ssl_get_version(&ssl_),
+         static_cast<long long>(ca_ms), ca_hit ? "(hit)" : "",
+         static_cast<long long>(tls_ms), static_cast<long long>(ws_ms));
     return true;
 }
 
@@ -852,6 +927,11 @@ bool TlsWsClient::send_text(const std::string& text) {
         return send_ws_frame(0x01, reinterpret_cast<const uint8_t*>(clean.data()), clean.size());
     }
     return send_ws_frame(0x01, reinterpret_cast<const uint8_t*>(text.data()), text.size());
+}
+
+bool TlsWsClient::send_ping(const std::string& payload) {
+    size_t len = std::min<size_t>(payload.size(), 125);
+    return send_ws_frame(0x09, reinterpret_cast<const uint8_t*>(payload.data()), len);
 }
 
 bool TlsWsClient::send_pong(const std::string& payload) {

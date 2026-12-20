@@ -131,7 +131,7 @@ json::Value stub_plugin_tool() {
 // Explicitly approved additions to the old setup contract. This literal is kept
 // independent of the builder: an unrelated prompt change must still fail parity.
 constexpr const char* kIntentionalCapabilitiesAddition =
-    "\n- Интернет-радио: radio_control(play, query) выбирает станцию/жанр; пустой query — последнюю/избранную. "
+    "\n- Интернет-радио: radio_control(play, query) вызывай ТОЛЬКО если пользователь прямо сказал слово «радио» или назвал конкретную радиостанцию; НЕ используй radio_control для обычной музыки, жанров или подборок вроде «детская музыка» (для них используй music_control). "
     "next/prev переключают станции, stop останавливает радио, open открывает его экран.\n"
     "- Home Assistant: сначала ha_get_states для реальных устройств и состояний, затем ha_call_service для управления. "
     "Встроенный Zigbee: zigbee_list_devices, zigbee_control и zigbee_permit_join для сопряжения.\n"
@@ -323,6 +323,17 @@ json::Value project_known_additions(json::Value fresh) {
     assert(at != std::string::npos);
     prompt.erase(at, std::string(kIntentionalCapabilitiesAddition).size());
     assert(prompt.find(kIntentionalCapabilitiesAddition) == std::string::npos);
+    const std::string bluetooth = "- Переключай Bluetooth только по прямой просьбе. Вопрос, цитата, отрицание и подключение к другому устройству не являются командой.\n";
+    const auto bt_pos = prompt.find(bluetooth);
+    assert(bt_pos != std::string::npos);
+    prompt.erase(bt_pos, bluetooth.size());
+    const auto app_begin = prompt.find("- Действия внутри приложений");
+    const auto app_end = prompt.find('\n', app_begin);
+    assert(app_begin != std::string::npos && app_end != std::string::npos);
+    const auto app_instructions = prompt.substr(app_begin, app_end-app_begin);
+    for (const char* token : {"Кинопоиск", "playbackVerified=true", "select", "inspect", "подписки"})
+        assert(app_instructions.find(token) != std::string::npos);
+    prompt.erase(app_begin, app_end+1-app_begin);
     const auto look_at = prompt.find(kLookAtScreenPromptAddition);
     assert(look_at != std::string::npos);
     prompt.erase(look_at, std::string(kLookAtScreenPromptAddition).size());
@@ -374,6 +385,18 @@ json::Value project_known_additions(json::Value fresh) {
                 fn["behavior"] = json::Value::make_str("BLOCKING");
             }
             if (name == "set_led_screen") remove_enum_id(fn["parameters"]["properties"]["mode"], "face");
+            if (name == "set_audio_route") {
+                assert(fn["description"].as_str().find("TV power") != std::string::npos);
+                fn["description"] = json::Value::make_str("Switch audio output route between built-in speakers, 3.5mm jack headphones, HDMI, both, or auto.");
+            }
+            if (name == "manage_apps") {
+                auto& props = fn["parameters"]["properties"];
+                for (const char* action : {"open","play","search","inspect","select","type","key"})
+                    remove_enum_id(props["action"], action);
+                for (const char* p : {"key","query","title","image"}) assert(props.obj_val.erase(p) == 1);
+                props["app"]["description"] = json::Value::make_str("App display name or Android package name (for launch or close)");
+                fn["description"] = json::Value::make_str("List installed TV apps, launch an app, force-close an app, or open a URL on the connected TV.");
+            }
             if (name == "manage_timer") {
                 auto& action = fn["parameters"]["properties"]["action"];
                 remove_enum_id(action, "stop");

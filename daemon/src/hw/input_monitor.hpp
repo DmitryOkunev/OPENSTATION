@@ -48,6 +48,7 @@ public:
 
     void set_remote_assistant_double_enabled(bool en) { remote_assistant_double_.store(en); }
     bool headphone_plugged() const { return hp_plugged_.load(); }
+    void seed_headphone_state(bool plugged) { hp_plugged_.store(plugged); }
 
 private:
     enum class DevRole { Keypad, Rotary, HeadphoneJack, RemoteControl };

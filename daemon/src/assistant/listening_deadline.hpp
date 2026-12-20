@@ -1,19 +1,38 @@
 #pragma once
 #include <algorithm>
 #include <chrono>
+#include "assistant/conversation_input.hpp"
 
 namespace openstation {
+
+// The follow-up timeout controls when speech can start, not how long a
+// provider may wait for its end marker. Do not extend an already closed
+// turn or reset the absolute noise deadline.
+inline bool finishing_live_input(bool openai, bool speaking, bool pending, int run_frames,
+                                 int64_t activity_ms, int64_t last_end_ms, int64_t model_ms,
+                                 int64_t now_ms, int vad_ms, int64_t elapsed_ms, int wait_sec) {
+    if (speaking || activity_ms <= 0 || activity_ms <= std::max(last_end_ms, model_ms) ||
+        now_ms < activity_ms) return false;
+    const auto age = now_ms - activity_ms;
+    if (openai && !pending) {
+        // Up to ten 20 ms frames are needed to qualify a late onset. Allow
+        // just one bounded opportunity, even with repeated noise bursts.
+        return run_frames > 0 && age < 100 && elapsed_ms < wait_sec * 1000LL + 240;
+    }
+    return age <= stream_end_pause_ms(vad_ms, !openai) + 110;
+}
+
 // Manual-turn input has no transcript until the utterance is committed. Keep
 // the window anchored to the end of playback, not each energy spike. Speech
 // already in progress may finish, but even continuous noise has a hard limit.
 inline bool openai_listening_deadline_expired(std::chrono::steady_clock::duration idle,
                                              std::chrono::steady_clock::duration elapsed,
                                              int follow_up_sec, bool had_interaction,
-                                             bool speech_pending) {
+                                             bool speech_pending, bool finishing = false) {
     const int wait = had_interaction ? std::max(1, follow_up_sec) : std::max(8, follow_up_sec);
-    return idle >= std::chrono::seconds(wait) ||
-           (!speech_pending && elapsed >= std::chrono::seconds(wait)) ||
-           elapsed >= std::chrono::seconds(std::max(30, wait));
+    if (elapsed >= std::chrono::seconds(std::max(30, wait))) return true;
+    return !finishing && (idle >= std::chrono::seconds(wait) ||
+           (!speech_pending && elapsed >= std::chrono::seconds(wait)));
 }
 
 // Noise can keep the local energy detector active indefinitely. Bound the
@@ -55,7 +74,9 @@ inline bool listening_deadline_expired_with_speech_grace(
     bool had_interaction,
     bool user_speaking,
     int64_t since_recent_voice_ms,
-    int64_t extra_grace_ms = 1500) {
+    int64_t extra_grace_ms = 1500,
+    bool finishing = false) {
+    if (finishing) idle = std::chrono::steady_clock::duration::zero();
     if (follow_up_sec > 0 && since_recent_voice_ms >= 0 && since_recent_voice_ms <= 1500) {
         const auto granted = std::chrono::milliseconds(std::clamp<int64_t>(extra_grace_ms, 0, 2000));
         idle = (idle > granted) ? (idle - granted) : std::chrono::steady_clock::duration::zero();

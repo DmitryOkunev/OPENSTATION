@@ -75,6 +75,8 @@ struct DialogEntry {
     std::string ts;
 };
 
+class TlsWsClient;
+
 class AssistantManager {
 public:
     AssistantManager() = default;
@@ -106,6 +108,7 @@ public:
     void local_speech_done(uint64_t id) { speech_done_.store(id); tx_cv_.notify_all(); }
     void clear_dialog();
     bool announce_update(const std::string& text);
+    void invalidate_warm_gemini(bool reset_backoff = false);
 
     // --- Host API v3: runtime profile override (never persisted to config.json) ---
     void set_profile_override(const AssistantProfile& profile);
@@ -178,6 +181,17 @@ private:
     void handle_voice_stop(bool bare_stop, uint64_t expected_epoch = UINT64_MAX);
     void start_announcement_worker();
     void announcement_worker_loop();
+    void start_warm_worker();
+    void stop_warm_worker();
+    void warm_gemini_loop();
+    std::string build_warm_gemini_key(const AssistantConfig& c, bool use_proxy, bool google_search) const;
+    bool take_warm_gemini(const std::string& key,
+                          bool& use_proxy_out,
+                          bool& google_search_out,
+                          bool& affective_out,
+                          std::string& baked_ctx_out,
+                          std::string& baked_dt_out,
+                          std::unique_ptr<TlsWsClient>& ws_out);
     // Pending onset audio in "full" mode is protected across barge-in handoff.
     void invalidate_full_barge();
 
@@ -325,6 +339,32 @@ private:
     std::atomic<bool> announce_stop_{false};
     std::string last_announce_text_;
     int64_t last_announce_ms_ = 0;
+
+    // Pre-warmed standby Gemini Live WebSocket (already past setupComplete) for instant wake response.
+    struct WarmGeminiState {
+        std::unique_ptr<TlsWsClient> ws;
+        std::string key;
+        std::string runtime_ctx;
+        std::string baked_dt;
+        bool use_proxy = false;
+        std::string proxy_host;
+        bool google_search = false;
+        bool affective_in_setup = false;
+        int64_t created_ms = 0;
+        int64_t last_ping_ms = 0;
+    };
+    std::mutex warm_mu_;
+    std::condition_variable warm_cv_;
+    std::thread warm_thread_;
+    std::atomic<bool> warm_stop_{false};
+    std::atomic<bool> warm_yield_{false};
+    std::atomic<bool> warm_invalidate_req_{false};
+    std::mutex warm_abort_mu_;
+    TlsWsClient* warm_abort_target_ = nullptr;
+    WarmGeminiState warm_;
+    int64_t warm_next_try_ms_ = 0;
+    int warm_fail_count_ = 0;
+    std::atomic<uint64_t> warm_hits_{0};
 };
 
 } // namespace openstation

@@ -1,7 +1,11 @@
 #include "assistant/volume_command.hpp"
 #include "assistant/command_transcript_gate.hpp"
 #include "assistant/short_music_command.hpp"
+#ifdef NDEBUG
+#undef NDEBUG
+#endif
 #include <cassert>
+#include <limits>
 #include <iostream>
 using namespace openstation;
 using O=VolumeOperation;
@@ -20,6 +24,44 @@ std::string spoken(int n) {
     return std::string(tens[n/10])+(n%10?" "+std::string(small[n%10]):"");
 }
 int main() {
+    using json::Value;
+    auto args = Value::make_obj();
+    assert(!valid_volume_request(args, true) && !valid_volume_request(args, false));
+    for (double n : {-1., 0.5, 100.1, 101., 1e40, std::numeric_limits<double>::infinity(),
+                     std::numeric_limits<double>::quiet_NaN()}) {
+        args["percent"] = Value::make_num(n);
+        assert(!valid_volume_request(args, false) && !valid_volume_request(args, true));
+    }
+    args["percent"] = Value::make_str("30");
+    assert(!valid_volume_request(args, false));
+    args["percent"] = Value::make_int(100);
+    assert(valid_volume_request(args, false) && valid_volume_request(args, true));
+    args["target"] = Value::make_str("headphones");
+    assert(valid_volume_request(args, false) && !valid_volume_request(args, true));
+    args["target"] = Value::make_str("unknown");
+    assert(!valid_volume_request(args, false));
+    args["target"] = Value::make_str("all");
+    args["direction"] = Value::make_str("up");
+    assert(!valid_volume_request(args, false));
+    args.obj_val.erase("percent");
+    assert(valid_volume_request(args, false));
+    args["steps"] = Value::make_int(11);
+    assert(!valid_volume_request(args, false));
+    args["steps"] = Value::make_int(1);
+    assert(valid_volume_request(args, false));
+    args["direction"] = Value::make_str("mute");
+    assert(!valid_volume_request(args, false));
+    args.obj_val.erase("steps");
+    assert(valid_volume_request(args, false));
+    args = Value::make_obj();
+    args["deltaPercent"] = Value::make_int(-100);
+    assert(valid_volume_request(args, true) && !valid_volume_request(args, false));
+    args["deltaPercent"] = Value::make_int(-101);
+    assert(!valid_volume_request(args, true));
+    args["deltaPercent"] = Value::make_int(10);
+    args["percent"] = Value::make_int(30);
+    assert(!valid_volume_request(args, true) && !valid_volume_request(args, false));
+
     // Exhaust the full public percentage range in both ASR representations.
     for(int n=0;n<=100;++n)for(const auto& token:{std::to_string(n),spoken(n)}) {
         expect("Алиса, громкость "+token+" процентов.",O::Absolute,n);
@@ -31,14 +73,39 @@ int main() {
     expect("Алиса, громкость пятнадцать процентов.",O::Absolute,15);
     expect("А если громче на пятнадцать процентов?",O::Relative,15);
     expect("Алиса тише",O::Relative,-kVoiceVolumeStep);
+    expect("Алиса, сделай, пожалуйста, музыку тише на пять процентов",O::Relative,-5);
+    expect("Сделай потише музыку",O::Relative,-kVoiceVolumeStep);
+    expect("Прибавь музыку на 7 процентов",O::Relative,7);
+    expect("Убавь музыку до двадцати",O::Absolute,20);
+    expect("Убавь музыку в спальне",O::None);
+    expect("Не прибавь музыку",O::None);
+    expect("Сделай музыку потише и включи свет",O::None);
     expect("сделай музыку потише",O::Relative,-kVoiceVolumeStep);
     expect("увеличь громкость",O::Relative,kVoiceVolumeStep);
     expect("снизь громкость до двадцати пяти процентов",O::Absolute,25);
     expect("Джарвис громкость 57%",O::Absolute,57,"джарвис");
     expect("Макс, пожалуйста, сделай громче на 7 процентов",O::Relative,7,"макс");
     expect("Jarvis громкость 15",O::Absolute,15,"джарвис");
-    expect("громкость 100000000000000000000",O::Absolute,100);
-    expect("громче на сто двадцать процентов",O::Relative,100);
+    expect("громче на один процентный пункт",O::Relative,1);
+    expect("тише на два процентных пункта",O::Relative,-2);
+    expect("громкость 00085%",O::Absolute,85);
+    for(const auto* n:{"101","150","000150","100000000000000000000","сто один","сто двадцать",
+                      "двести","тысяча","сто ноль","0,5",".5",",5","15½","1/2","½","пять запятая три",
+                      "пять целых три десятых","+ 15","- 15","плюс","процентных"}) {
+        for(const auto* prefix:{"громкость ","поставь громкость на ","громче на ","убавь звук до "}) {
+            const auto request = std::string(prefix)+n+" процентов";
+            expect(request,O::Clarify);
+            auto args = volume_command_args(parse_volume_command(request,"алиса"));
+            assert(!args.get("percent") && !args.get("deltaPercent"));
+        }
+    }
+    expect("громче на сто двадцать процентов",O::Clarify);
+    expect("громкость 100000000000000000000",O::Clarify);
+    expect("громкость 100,1%",O::Clarify);
+    expect("сделай громкость до",O::Clarify);
+    expect("прибавь громкость на процентов",O::Clarify);
+    expect("убавь громкость на 2 процентных",O::Clarify);
+    expect("«Алиса, громче на сорок процентов»",O::None);
     for(const auto* s:{"громкость 15 или 57","громкость 15 57","громкость -15","громкость −15","громкость - 15",
         "громкость 15.5%","громкость 15,5 процента","громкость полтора процента","тише на","громкость",
         "громкость на 15","громче 15","громкость двадцать тридцать","громкость на сколько-то процентов"}) expect(s,O::Clarify);

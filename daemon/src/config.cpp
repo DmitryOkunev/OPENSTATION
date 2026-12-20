@@ -1,5 +1,6 @@
 #include "config.hpp"
 #include "assistant/cloud_chat.hpp"
+#include "assistant/assistant_voices.hpp"
 #include "hw/face_styles.hpp"
 #include "utils/logger.hpp"
 
@@ -51,18 +52,6 @@ bool is_one_of(const std::string& val, std::initializer_list<const char*> choice
         if (val == c) return true;
     }
     return false;
-}
-
-bool ascii_ieq(const std::string& a, const char* b) {
-    size_t blen = std::strlen(b);
-    if (a.size() != blen) return false;
-    for (size_t i = 0; i < blen; ++i) {
-        char x = a[i], y = b[i];
-        if (x >= 'A' && x <= 'Z') x = static_cast<char>(x - 'A' + 'a');
-        if (y >= 'A' && y <= 'Z') y = static_cast<char>(y - 'A' + 'a');
-        if (x != y) return false;
-    }
-    return true;
 }
 
 std::string sanitize_hostname(const std::string& raw) {
@@ -224,7 +213,7 @@ void DaemonConfig::sanitize_and_validate() {
     led_screen.scroll_speed = std::clamp(led_screen.scroll_speed, 1, 100);
 
     if (!is_one_of(audio.output_route, {"auto", "speakers", "headphones", "both", "hdmi"})) {
-        audio.output_route = "auto";
+        audio.output_route = "speakers";
     }
     audio.woofer_volume = std::clamp(audio.woofer_volume, 0, 255);
     audio.tweeters_volume = std::clamp(audio.tweeters_volume, 0, 255);
@@ -333,24 +322,8 @@ void DaemonConfig::sanitize_and_validate() {
         }
         assistant.gemini_proxy_host = std::move(clean_proxy);
     }
-    if (assistant.voice_name.empty() || assistant.voice_name.size() > 32) {
-        assistant.voice_name = "Aoede";
-    }
-    {
-        // Gemini rejects the setup for an unknown voice name, so an id of another
-        // provider (written by a UI that picked the wrong field) must never get through.
-        static const char* const kGeminiVoices[] = {"Aoede", "Kore", "Leda", "Zephyr", "Puck", "Charon", "Fenrir", "Orus"};
-        std::string canonical;
-        for (const char* v : kGeminiVoices) {
-            if (ascii_ieq(assistant.voice_name, v)) { canonical = v; break; }
-        }
-        if (canonical.empty()) {
-            LOGW("Config", "Unknown Gemini voice '%s', falling back to Aoede", assistant.voice_name.c_str());
-            assistant.voice_name = "Aoede";
-        } else {
-            assistant.voice_name = canonical;
-        }
-    }
+    // Use the same catalogue as the UI and live setup, including voices after Orus.
+    assistant.voice_name = canonical_gemini_voice(assistant.voice_name);
     {
         // OpenAI key travels in an HTTP header: nothing outside printable ASCII is
         // ever valid there (CR/LF anywhere would be a header injection).

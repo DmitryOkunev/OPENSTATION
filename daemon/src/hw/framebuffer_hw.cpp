@@ -1130,16 +1130,25 @@ void FramebufferHw::render_ring(double t_sec, const LedRingConfig& cfg) {
         Rgb rcol = scale_rgb(Rgb{255, 22, 32}, pulse);
         for (int i = 0; i < 24; ++i) logical[i] = rcol;
     } else if (ny_active) {
-        static constexpr Rgb kGarlandPalette[4] = {
-            {255, 198, 58},   // warm gold
-            {255, 38, 66},    // ruby red
-            {34, 228, 118},   // emerald pine
-            {85, 212, 255},   // frosty ice
+        // Silky rotating winter garland (pine emerald, warm champagne gold, frosted ice, ruby berry)
+        static constexpr Rgb kWinterRing[4] = {
+            {255, 206, 82},   // champagne gold
+            {22, 198, 96},    // pine emerald
+            {152, 220, 255},  // frosted ice
+            {242, 48, 72},    // ruby berry
         };
         for (int i = 0; i < 24; ++i) {
-            float wave = 0.42f + 0.58f * (0.5f + 0.5f * std::sin(static_cast<float>(t_sec * 2.6 + i * 1.15)));
-            float beat = peak_spec > 0.04f ? std::clamp(0.75f + spec[i] * 0.55f, 0.75f, 1.3f) : 1.0f;
-            logical[i] = scale_rgb(kGarlandPalette[i % 4], std::min(1.0f, wave * beat));
+            const float u = static_cast<float>(std::fmod(i * 0.34 - t_sec * 0.42 + 240.0, 4.0));
+            const int i0 = static_cast<int>(u) & 3;
+            const int i1 = (i0 + 1) & 3;
+            const float frac = u - std::floor(u);
+            const float smooth_t = frac * frac * (3.0f - 2.0f * frac);
+            const Rgb base = lerp_rgb(kWinterRing[i0], kWinterRing[i1], smooth_t);
+            const float breath = 0.56f + 0.44f * (0.5f + 0.5f * std::sin(static_cast<float>(t_sec * 1.9 + i * 0.78)));
+            const float twinkle = std::pow(0.5f + 0.5f * std::sin(static_cast<float>(t_sec * 3.1 + i * 2.3)), 4.0f);
+            const float beat = peak_spec > 0.04f ? std::clamp(0.82f + spec[i] * 0.42f, 0.82f, 1.22f) : 1.0f;
+            const Rgb spark = lerp_rgb(base, Rgb{255, 248, 225}, twinkle * 0.38f);
+            logical[i] = scale_rgb(spark, std::min(1.0f, breath * beat));
         }
     } else if (cfg.mode == "off") {
         logical.fill(Rgb{0, 0, 0});
@@ -2942,61 +2951,194 @@ void FramebufferHw::render_screen(double t_sec, const LedScreenConfig& cfg) {
     } else if (asleep && !sleep_clock) {
         // target remains black, crossfades smoothly off
     } else if (ny_active && !asleep) {
-        // Festive New Year snowfall + stylized tree + twinkling garland lights on the 25x16 matrix.
-        for (int y = 0; y < static_cast<int>(H); ++y) {
-            const float v = static_cast<float>(y) / std::max(1, static_cast<int>(H) - 1);
-            Rgb sky{
-                static_cast<uint8_t>(2 + 4 * v),
-                static_cast<uint8_t>(6 + 14 * v),
-                static_cast<uint8_t>(24 + 26 * v)
-            };
-            for (int x = 0; x < static_cast<int>(W); ++x) pset(x, y, sky);
+        // Pure monochrome white scene (R=G=B=L) tailored specifically for the Station Max
+        // 25x16 white LED matrix on a pitch-black background (sky LEDs completely off).
+        // Luminance hierarchy keeps every element razor-sharp through the dark fabric grille:
+        //   0      = pure black sky
+        //   36..48 = velvety pine tree interior
+        //   88..178= sculpted branch contours, trunk & snow-laden bough tips
+        //   28..165= winding S-curve snowy path with traveling moonlight ripple & glints
+        //   215..255 = chasing garland jewels, radiant cross-star & foreground snowfall
+        const int w_i = static_cast<int>(W);
+        const int h_i = static_cast<int>(H);
+        const float beat = std::clamp(
+            (smoothed_spec_[0] + smoothed_spec_[1] + smoothed_spec_[2] + smoothed_spec_[3]) * 0.35f,
+            0.0f, 1.0f);
+
+        auto lset = [&](int x, int y, float lum) {
+            const float v = std::clamp(lum, 0.0f, 255.0f);
+            pset_rgb(x, y, v, v, v);
+        };
+        auto lmax = [&](int x, int y, float lum) {
+            if (x < 0 || y < 0 || x >= w_i || y >= h_i) return;
+            const size_t idx = static_cast<size_t>(y) * W + static_cast<size_t>(x);
+            const float v = std::clamp(lum, 0.0f, 255.0f);
+            if (v > target[idx].r) {
+                target[idx].r = v;
+                target[idx].g = v;
+                target[idx].b = v;
+            }
+        };
+
+        // 1. Three delicate distant pinpoint stars in the pure-black upper-left sky.
+        struct NyStar { int x; int y; float phase; float speed; };
+        static constexpr NyStar kStars[3] = {
+            {3,  2, 0.2f, 1.25f},
+            {9,  4, 2.1f, 1.65f},
+            {12, 1, 4.0f, 1.05f},
+        };
+        for (const auto& s : kStars) {
+            const float tw = 0.14f + 0.44f * std::pow(0.5f + 0.5f * std::sin(static_cast<float>(t_sec * s.speed + s.phase)), 2.5f);
+            lset(s.x, s.y, 255.0f * tw);
         }
-        // Subtle settled snowdrift along bottom rows.
-        for (int x = 0; x < static_cast<int>(W); ++x) {
-            const float crest = 0.5f + 0.5f * std::sin(static_cast<float>(x * 0.42));
-            pset(x, 15, Rgb{155, 205, 245});
-            if (crest > 0.42f) pset(x, 14, scale_rgb(Rgb{120, 175, 230}, 0.65f + 0.35f * crest));
-        }
-        // Twinkling cozy tree on right (x=17..23, y=5..14)
-        for (int row = 0; row < 8; ++row) {
-            const int y = 6 + row;
-            const int half_w = std::min(3, (row + 1) / 2);
-            for (int dx = -half_w; dx <= half_w; ++dx) {
-                pset(20 + dx, y, (row & 1) ? Rgb{18, 128, 52} : Rgb{24, 156, 66});
+
+        // 2. Winding S-curve snowy path carved out of pure black leading to the tree clearing.
+        struct Pt { float x; float y; };
+        static constexpr Pt kPathCtrl[] = {
+            {-0.2f, 15.1f}, {2.2f, 14.2f}, {4.8f, 12.2f}, {7.0f, 11.4f},
+            {9.4f, 12.8f},  {11.2f, 14.6f}, {13.6f, 15.0f}, {16.2f, 14.5f}, {18.4f, 14.2f},
+        };
+        constexpr int kCtrlCount = static_cast<int>(sizeof(kPathCtrl) / sizeof(kPathCtrl[0]));
+        constexpr int kSamplesPerSeg = 8;
+        struct PathSample { float x; float y; float hw; float u; };
+        static constexpr int kTotalSamples = (kCtrlCount - 1) * kSamplesPerSeg;
+        std::array<PathSample, kTotalSamples> path_samples{};
+        for (int seg = 0; seg < kCtrlCount - 1; ++seg) {
+            for (int s = 0; s < kSamplesPerSeg; ++s) {
+                const float u = static_cast<float>(s) / static_cast<float>(kSamplesPerSeg);
+                const float t_all = static_cast<float>(seg * kSamplesPerSeg + s) / static_cast<float>(kTotalSamples);
+                path_samples[seg * kSamplesPerSeg + s] = {
+                    kPathCtrl[seg].x + (kPathCtrl[seg + 1].x - kPathCtrl[seg].x) * u,
+                    kPathCtrl[seg].y + (kPathCtrl[seg + 1].y - kPathCtrl[seg].y) * u,
+                    0.62f * (1.0f - t_all) + 0.42f * t_all,
+                    t_all
+                };
             }
         }
-        pset(20, 14, Rgb{110, 62, 24});
-        const float star_p = 0.72f + 0.28f * std::sin(static_cast<float>(t_sec * 4.5));
-        pset(20, 5, scale_rgb(Rgb{255, 222, 85}, star_p));
-        struct Ornament { int x; int y; Rgb col; double phase; };
-        static constexpr Ornament kOrnaments[4] = {
-            {19, 8,  {255, 42, 70},  0.0},
-            {21, 10, {80, 220, 255}, 1.4},
-            {19, 12, {255, 205, 65}, 2.7},
-            {22, 13, {255, 65, 115}, 4.1},
+        const float ripple_pos = static_cast<float>(std::fmod(t_sec * 0.22, 1.35));
+        for (int y = 10; y < h_i; ++y) {
+            for (int x = 0; x < w_i; ++x) {
+                float best = 0.0f;
+                float best_u = 0.0f;
+                for (const auto& ps : path_samples) {
+                    const float d = std::hypot(static_cast<float>(x) - ps.x, static_cast<float>(y) - ps.y);
+                    if (d < ps.hw + 0.46f) {
+                        const float cov = std::clamp((ps.hw + 0.46f - d) / 0.50f, 0.0f, 1.0f);
+                        if (cov > best) {
+                            best = cov;
+                            best_u = ps.u;
+                        }
+                    }
+                }
+                const float md = std::hypot((static_cast<float>(x) - 18.0f) / 3.9f,
+                                            (static_cast<float>(y) - 14.8f) / 1.15f);
+                const float mound = std::clamp((1.0f - md) / 0.36f, 0.0f, 1.0f) * 0.72f;
+                const float cov = std::max(best, mound);
+                if (cov > 0.08f) {
+                    float lum = 28.0f + 132.0f * std::pow(cov, 0.92f);
+                    const float du = best_u - ripple_pos;
+                    const float ripple = std::exp(-(du * du) / 0.025f) * best;
+                    lum += ripple * (52.0f + 22.0f * beat);
+                    const float sp_spd = 3.0f + static_cast<float>((x * 7 + y * 13) % 5) * 0.45f;
+                    const float sp_p = std::sin(static_cast<float>(t_sec * sp_spd) + x * 2.7f + y * 3.1f);
+                    if (sp_p > 0.93f) {
+                        lum += ((sp_p - 0.93f) / 0.07f) * 95.0f;
+                    }
+                    lset(x, y, lum);
+                }
+            }
+        }
+
+        // 3. Sculpted 3-tier monochrome pine tree centered at x=18 (high contrast edges + dark interior).
+        const int cx = 18;
+        lset(cx, 14, 88.0f);
+        struct TierRow { int y; int hw; bool edge; };
+        static constexpr TierRow kTiers[] = {
+            {4, 0, false},
+            {5, 0, false}, {6, 1, false}, {7, 2, true},
+            {8, 1, false}, {9, 2, false}, {10, 3, true},
+            {11, 2, false}, {12, 3, false}, {13, 4, true},
         };
-        for (const auto& o : kOrnaments) {
-            const float g = 0.50f + 0.50f * std::sin(static_cast<float>(t_sec * 3.8 + o.phase));
-            pset(o.x, o.y, scale_rgb(o.col, g));
+        for (const auto& tr : kTiers) {
+            for (int dx = -tr.hw; dx <= tr.hw; ++dx) {
+                const bool is_outer = (std::abs(dx) == tr.hw);
+                float lum = 36.0f;
+                if (tr.edge && is_outer) {
+                    lum = 178.0f; // bright snow-dusted outer bough tips
+                } else if (tr.edge && std::abs(dx) == tr.hw - 1) {
+                    lum = 104.0f; // soft snow shelf step
+                } else if (is_outer) {
+                    lum = 96.0f;  // crisp branch silhouette contour
+                }
+                const float breathe = 0.90f + 0.14f * std::sin(static_cast<float>(t_sec * 1.4 - tr.y * 0.4 + std::abs(dx) * 0.35));
+                lset(cx + dx, tr.y, lum * breathe);
+            }
         }
-        // Top garland corner bulbs
-        static constexpr Rgb kBulbs[4] = {{255, 195, 55}, {255, 42, 72}, {40, 225, 125}, {80, 215, 255}};
-        for (int b = 0; b < 6; ++b) {
-            const int bx = 1 + b * 3;
-            const float blink = 0.38f + 0.62f * (0.5f + 0.5f * std::sin(static_cast<float>(t_sec * 3.1 + b * 1.1)));
-            pset(bx, 0, scale_rgb(kBulbs[b % 4], blink));
+
+        // Diagonal animated fairy-light garland (bright sparkling white jewels over dark tree body).
+        struct GarlandBulb { int x; int y; float phase; };
+        static constexpr GarlandBulb kGarland[10] = {
+            {18, 5,  0.0f},
+            {17, 7,  0.9f}, {19, 7,  1.8f},
+            {18, 9,  2.7f},
+            {16, 10, 3.6f}, {20, 10, 4.5f},
+            {17, 12, 5.4f}, {19, 12, 6.3f},
+            {15, 13, 7.1f}, {21, 13, 7.9f},
+        };
+        for (const auto& b : kGarland) {
+            const float wave = 0.5f + 0.5f * std::sin(static_cast<float>(t_sec * 2.6) - b.phase * 0.85f);
+            const float tw = std::min(1.0f, std::pow(wave, 1.85f) * (1.0f + 0.28f * beat));
+            lmax(b.x, b.y, 44.0f + 211.0f * tw);
         }
-        // Soft falling snowflakes with wind drift across full 25x16 matrix.
-        for (int f = 0; f < 18; ++f) {
-            const double speed = 2.3 + (f % 4) * 0.72;
-            const double sy = std::fmod(t_sec * speed + f * 2.13, static_cast<double>(H) + 1.5) - 0.5;
-            const double base_x = std::fmod(f * 3.7 + 0.8, static_cast<double>(W));
-            const double sway = 0.9 * std::sin(t_sec * (1.2 + (f % 3) * 0.35) + f * 1.7);
-            double sx = std::fmod(base_x + sway + static_cast<double>(W), static_cast<double>(W));
-            const float bright = 0.58f + 0.42f * (0.5f + 0.5f * std::sin(static_cast<float>(t_sec * 2.8 + f)));
-            const Rgb flake = (f % 3 == 0) ? Rgb{255, 255, 255} : Rgb{185, 232, 255};
-            splat_soft(target, static_cast<float>(sx), static_cast<float>(sy), flake, bright);
+
+        // Radiant pulsing tree-top star at (18, 3) with crisp 4-point cross sparkle.
+        const float star_p = std::clamp(0.65f + 0.35f * std::sin(static_cast<float>(t_sec * 3.1)) + 0.18f * beat, 0.0f, 1.0f);
+        lset(cx, 3, 212.0f + 43.0f * star_p);
+        const float halo = 0.24f + 0.42f * (0.5f + 0.5f * std::sin(static_cast<float>(t_sec * 3.1)));
+        lmax(cx, 2, 255.0f * halo * 0.82f);
+        lmax(cx - 1, 3, 255.0f * halo * 0.70f);
+        lmax(cx + 1, 3, 255.0f * halo * 0.70f);
+        lmax(cx, 4, 255.0f * (0.40f + 0.34f * star_p));
+
+        // 4. Crisp 3-layer parallax falling snow (max-blended so flakes never blow out the tree).
+        const double breeze = 0.65 * std::sin(t_sec * 0.42) + 0.25 * std::sin(t_sec * 0.95 + 1.1);
+        for (int f = 0; f < 20; ++f) {
+            const int layer = (f < 7) ? 0 : ((f < 14) ? 1 : 2);
+            double speed = 0.95;
+            double drift = 0.0;
+            float peak = 64.0f;
+            bool vertical_glide = false;
+            if (layer == 0) {
+                speed = 0.95 + (f % 3) * 0.22;
+                drift = breeze * 0.50 + 0.22 * std::sin(t_sec * 0.9 + f * 1.9);
+                peak = 62.0f + 24.0f * std::sin(static_cast<float>(t_sec * 2.1 + f));
+            } else if (layer == 1) {
+                speed = 1.65 + (f % 4) * 0.22;
+                drift = breeze * 0.88 + 0.40 * std::sin(t_sec * 1.3 + f * 1.7);
+                peak = 135.0f + 38.0f * std::sin(static_cast<float>(t_sec * 2.7 + f * 1.3));
+                vertical_glide = true;
+            } else {
+                speed = 2.45 + (f % 3) * 0.32;
+                drift = breeze * 1.25 + 0.48 * std::sin(t_sec * 1.7 + f * 2.3);
+                peak = 225.0f + 30.0f * std::sin(static_cast<float>(t_sec * 3.8 + f * 2.1));
+                vertical_glide = true;
+            }
+            const double sy = std::fmod(t_sec * speed + f * 2.71, static_cast<double>(H) + 1.6) - 0.8;
+            const double base_x = std::fmod(f * 5.17 + layer * 1.9 + 0.6, static_cast<double>(W));
+            const double sx = std::fmod(base_x + drift + static_cast<double>(W) * 4.0, static_cast<double>(W));
+            float fade = 1.0f;
+            if (sy > static_cast<double>(H) - 1.2) {
+                fade = std::clamp(static_cast<float>((static_cast<double>(H) + 0.3 - sy) / 1.5), 0.0f, 1.0f);
+            }
+            const int px = (static_cast<int>(std::lround(sx)) % w_i + w_i) % w_i;
+            if (vertical_glide) {
+                const int y0 = static_cast<int>(std::floor(sy));
+                const float ty = static_cast<float>(sy) - static_cast<float>(y0);
+                lmax(px, y0, peak * fade * std::pow(std::max(0.0f, 1.0f - ty), 1.18f));
+                lmax(px, y0 + 1, peak * fade * std::pow(std::max(0.0f, ty), 1.18f));
+            } else {
+                lmax(px, static_cast<int>(std::lround(sy)), peak * fade);
+            }
         }
     } else if (cfg.mode == "off") {
         // target remains black, crossfades smoothly off

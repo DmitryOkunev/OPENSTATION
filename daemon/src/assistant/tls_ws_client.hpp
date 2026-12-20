@@ -2,6 +2,7 @@
 
 #include <atomic>
 #include <cstdint>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <utility>
@@ -92,6 +93,8 @@ inline std::string build_upgrade_request(const std::string& host,
 bool ensure_sntp_time(int timeout_ms = 2000, bool force_resync = false);
 int64_t last_sntp_sync_epoch();
 
+struct CachedCaBundle;
+
 class TlsWsClient {
 public:
     TlsWsClient() = default;
@@ -116,6 +119,7 @@ public:
                  bool fetch_error_body = false);
 
     bool send_text(const std::string& text);
+    bool send_ping(const std::string& payload = "");
     bool send_pong(const std::string& payload);
     void send_close(uint16_t code = 1000);
 
@@ -152,7 +156,7 @@ private:
 
     mbedtls_ssl_context ssl_{};
     mbedtls_ssl_config conf_{};
-    mbedtls_x509_crt cacert_{};
+    std::shared_ptr<const CachedCaBundle> ca_ref_;
     mbedtls_ctr_drbg_context ctr_drbg_{};
     mbedtls_entropy_context entropy_{};
     bool tls_inited_ = false;

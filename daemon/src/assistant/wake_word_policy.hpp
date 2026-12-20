@@ -6,6 +6,7 @@
 #include <array>
 #include <cmath>
 #include <cstddef>
+#include <string_view>
 
 namespace openstation {
 
@@ -180,7 +181,7 @@ struct WakeAddressHistory {
         return false;
     }
 
-    Decision check(int start_ago_ms, bool playback) const {
+    Decision check(int start_ago_ms, bool playback, int sensitivity = 0) const {
         int audible = 0, voiced = 0;
         const int span = std::clamp(start_ago_ms / 32 + 3, 38, capacity);
         float peak = 0;
@@ -193,13 +194,23 @@ struct WakeAddressHistory {
         // Never accept a click or pure energy fallback as an idle name.
         // Over music the hardware VQE can confuse VAD, so use energy only.
         if (audible < 3 || (!playback && voiced < 2)) return Decision::NoSpeech;
-        if (playback || start_ago_ms < 0 || start_ago_ms > 2000) return Decision::Accept;
+        // At high gain the TV can be as loud as a distant caller. Require evidence
+        // of a continuous voiced background before treating a name as a mention.
+        // Missing timestamps only justify a veto with a full second of context.
+        const bool uncertain = start_ago_ms < 0 || start_ago_ms > 2000;
+        if ((playback || uncertain) && sensitivity < 80) return Decision::Accept;
+        if (uncertain && count < 52) return Decision::Accept;
         // Look immediately BEFORE the first keyword token, allowing 96 ms
         // of alignment uncertainty. A pause or clear foreground onset
         // separates an address from background conversation.
         int speech = 0, gap = 0;
         float preceding = 0;
-        const int begin = start_ago_ms / 32 + 3;
+        const int begin = uncertain ? 28 : start_ago_ms / 32 + 3;
+        if (playback || uncertain) {
+            peak = 0;
+            for (int i = 0; i < std::min(count, begin); ++i)
+                peak = std::max(peak, ago(i).level);
+        }
         for (int i=begin; i<std::min(count,begin+21); ++i) {
             const auto& f = ago(i);
             if (!f.audible) {
@@ -210,7 +221,29 @@ struct WakeAddressHistory {
                 preceding = std::max(preceding, f.level);
             }
         }
-        if (speech >= 6 && peak < 2.5f * preceding) return Decision::Mention;
+        if (playback || uncertain) {
+            // A single loud transient before the name must not suppress a call.
+            int sustained = 0;
+            double power = 0.0;
+            int continuous = 0;
+            for (int i = begin; i < std::min(count, begin + 21); ++i) {
+                const auto& f = ago(i);
+                sustained += f.audible && f.voiced && peak < 1.65f * f.level;
+                if (f.audible && f.voiced) {
+                    // Cap transients. Natural connected speech alternates
+                    // loud vowels with weaker consonants, unlike a flat bed.
+                    const double level = std::min(peak, f.level);
+                    power += level * level;
+                    ++continuous;
+                }
+            }
+            // Only trust this comparison with a known onset and 672 ms of
+            // pre-roll. Protect a clear foreground level rise or a pause.
+            if (!uncertain && continuous >= 19 && speech >= 19 && sustained >= 4 &&
+                power * 4.0 >= 21.0 * peak * peak) return Decision::Mention;
+            if (speech >= (uncertain ? 17 : 12) && sustained >= (uncertain ? 12 : 8))
+                return Decision::Mention;
+        } else if (speech >= 6 && peak < 2.5f * preceding) return Decision::Mention;
         return Decision::Accept;
     }
 };
@@ -218,6 +251,15 @@ struct WakeAddressHistory {
 inline float wake_threshold(float configured, int sensitivity) {
     const float sens = std::clamp(sensitivity, 10, 100) / 100.f;
     return std::clamp(configured * (.95f - sens * .35f), .09f, .35f);
+}
+// Only reduce the decoder bias for the built-in Russian name. A high score
+// can complete a partial phonetic match ("Алисина") even at high confidence.
+// User keywords and the reply/stop graphs have separate calibrations.
+inline float idle_name_score(std::string_view keywords, int sensitivity) {
+    constexpr std::string_view stock = "▁а ли са @алиса";
+    while (!keywords.empty() && (keywords.back() == '\n' || keywords.back() == '\r'))
+        keywords.remove_suffix(1);
+    return sensitivity >= 80 && keywords == stock ? .05f : .5f;
 }
 inline bool use_idle_calibration(bool guard, float threshold, float score) {
     return guard && std::abs(threshold - .20f) < 1e-4f && std::abs(score - 1.5f) < 1e-4f;

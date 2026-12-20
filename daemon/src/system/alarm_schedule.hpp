@@ -1,8 +1,10 @@
 #pragma once
 
 #include "config.hpp"
+#include "system/alert_request.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <ctime>
@@ -91,49 +93,6 @@ inline std::vector<AlarmFired> alarm_fired_parse(const std::string& text) {
     return out;
 }
 
-inline std::string alarm_trim_copy(std::string s) {
-    while (!s.empty() && std::isspace(static_cast<unsigned char>(s.front()))) s.erase(s.begin());
-    while (!s.empty() && std::isspace(static_cast<unsigned char>(s.back()))) s.pop_back();
-    return s;
-}
-
-inline std::string alarm_utf8_lower(const std::string& s) {
-    std::string out;
-    out.reserve(s.size());
-    for (size_t i = 0; i < s.size();) {
-        const unsigned char c = static_cast<unsigned char>(s[i]);
-        if (c < 0x80) {
-            out.push_back((c >= 'A' && c <= 'Z') ? static_cast<char>(c + ('a' - 'A')) : static_cast<char>(c));
-            ++i;
-            continue;
-        }
-        if (i + 1 < s.size()) {
-            const unsigned char c2 = static_cast<unsigned char>(s[i + 1]);
-            if (c == 0xD0 && c2 >= 0x90 && c2 <= 0x9F) {
-                out.push_back(static_cast<char>(0xD0));
-                out.push_back(static_cast<char>(c2 + 0x20));
-                i += 2;
-                continue;
-            }
-            if (c == 0xD0 && c2 >= 0xA0 && c2 <= 0xAF) {
-                out.push_back(static_cast<char>(0xD1));
-                out.push_back(static_cast<char>(c2 - 0x20));
-                i += 2;
-                continue;
-            }
-            if (c == 0xD0 && c2 == 0x81) {
-                out.push_back(static_cast<char>(0xD1));
-                out.push_back(static_cast<char>(0x91));
-                i += 2;
-                continue;
-            }
-        }
-        out.push_back(static_cast<char>(c));
-        ++i;
-    }
-    return out;
-}
-
 enum class AlarmMusicKind { Chime, MyWave, CalmWave, Liked, Radio, MusicQuery };
 
 struct AlarmMusicPlan {
@@ -183,30 +142,45 @@ inline AlarmMusicPlan classify_alarm_music(const AlarmEntry& a) {
     return {AlarmMusicKind::MusicQuery, q};
 }
 
-inline std::array<bool, 7> parse_alarm_days_csv(const std::string& csv) {
+// Fail the whole request on an unknown day. A partial set or an empty
+// set would silently change the recurrence or overwrite a one-shot alarm.
+inline std::array<bool, 7> parse_alarm_days_csv(const std::string& csv, bool& valid) {
     std::array<bool, 7> days{};
+    valid = true;
+    if (alarm_trim_copy(csv).empty()) return days;
     size_t pos = 0;
-    while (pos < csv.size()) {
+    while (true) {
         size_t comma = csv.find(',', pos);
         if (comma == std::string::npos) comma = csv.size();
         std::string tok = alarm_utf8_lower(alarm_trim_copy(csv.substr(pos, comma - pos)));
-        if (tok == "1" || tok == "mon" || tok == "пн") days[0] = true;
-        else if (tok == "2" || tok == "tue" || tok == "вт") days[1] = true;
-        else if (tok == "3" || tok == "wed" || tok == "ср") days[2] = true;
-        else if (tok == "4" || tok == "thu" || tok == "чт") days[3] = true;
-        else if (tok == "5" || tok == "fri" || tok == "пт") days[4] = true;
-        else if (tok == "6" || tok == "sat" || tok == "сб") days[5] = true;
-        else if (tok == "7" || tok == "0" || tok == "sun" || tok == "вс") days[6] = true;
-        else if (tok == "daily" || tok == "ежедневно") days.fill(true);
-        else if (tok == "weekdays" || tok == "будни") {
+        if (tok == "1" || tok == "mon" || tok == "пн" || tok == "понедельник") days[0] = true;
+        else if (tok == "2" || tok == "tue" || tok == "вт" || tok == "вторник") days[1] = true;
+        else if (tok == "3" || tok == "wed" || tok == "ср" || tok == "среда") days[2] = true;
+        else if (tok == "4" || tok == "thu" || tok == "чт" || tok == "четверг") days[3] = true;
+        else if (tok == "5" || tok == "fri" || tok == "пт" || tok == "пятница") days[4] = true;
+        else if (tok == "6" || tok == "sat" || tok == "сб" || tok == "суббота") days[5] = true;
+        else if (tok == "7" || tok == "0" || tok == "sun" || tok == "вс" || tok == "воскресенье") days[6] = true;
+        else if (tok == "daily" || tok == "ежедневно" || tok == "каждый день") days.fill(true);
+        else if (tok == "weekdays" || tok == "будни" || tok == "по будням" ||
+                 tok == "1-5" || tok == "пн-пт" || tok == "пн–пт") {
             for (int d = 0; d < 5; ++d) days[d] = true;
-        } else if (tok == "weekend" || tok == "выходные") {
+        } else if (tok == "weekend" || tok == "выходные" || tok == "по выходным" ||
+                   tok == "6-7" || tok == "сб-вс" || tok == "сб–вс") {
             days[5] = true;
             days[6] = true;
+        } else {
+            valid = false;
+            return {};
         }
+        if (comma == csv.size()) break;
         pos = comma + 1;
     }
     return days;
+}
+
+inline int alarm_clock_field(const json::Value* value, int maximum) {
+    const double n = value ? value->as_double(-1) : -1;
+    return n >= 0 && n <= maximum && std::trunc(n) == n ? static_cast<int>(n) : -1;
 }
 
 inline bool upsert_alarm(std::vector<AlarmEntry>& alarms,
@@ -271,48 +245,14 @@ inline int cancel_matching_alarms(std::vector<AlarmEntry>& alarms, const std::st
         alarms.clear();
         return n;
     }
-    if (low.empty() || low == "будильник" || low == "alarm") {
-        for (size_t i = 0; i < alarms.size(); ++i) {
-            if (alarms[i].enabled) {
-                alarms.erase(alarms.begin() + static_cast<ptrdiff_t>(i));
-                return 1;
-            }
-        }
-        return 0;
-    }
-    // Try numeric id match.
-    bool digits = !low.empty();
-    for (char c : low) {
-        if (c < '0' || c > '9') { digits = false; break; }
-    }
-    std::string norm_time;
-    if (q.size() == 4 || q.size() == 5) {
-        size_t colon = q.find(':');
-        if (colon == 1 || colon == 2) {
-            int h = std::atoi(q.substr(0, colon).c_str());
-            int m = std::atoi(q.substr(colon + 1).c_str());
-            if (h >= 0 && h <= 23 && m >= 0 && m <= 59) {
-                char buf[8];
-                std::snprintf(buf, sizeof(buf), "%02d:%02d", h, m);
-                norm_time = buf;
-            }
-        }
-    }
-    int removed = 0;
-    for (auto it = alarms.begin(); it != alarms.end();) {
-        bool match = false;
-        if (digits && it->id == std::atoi(low.c_str())) match = true;
-        else if (!norm_time.empty() && it->time == norm_time) match = true;
-        else if (alarm_utf8_lower(it->label).find(low) != std::string::npos) match = true;
-        else if (!it->music_query.empty() && alarm_utf8_lower(it->music_query).find(low) != std::string::npos) match = true;
-        if (match) {
-            it = alarms.erase(it);
-            ++removed;
-        } else {
-            ++it;
-        }
-    }
-    return removed;
+    const auto time = alert_time(low);
+    const bool generic = low.empty() || low == "будильник" || low == "alarm";
+    return erase_unique_alert(alarms, [&](const AlarmEntry& item) -> int {
+        if (generic) return item.enabled ? 1 : 0;
+        if (alert_digits(low)) return std::to_string(item.id) == low ? 1 : 0;
+        if (!time.empty()) return item.time == time ? 1 : 0;
+        return std::max(alert_label_rank(item.label,low), alert_label_rank(item.music_query,low));
+    });
 }
 
 }  // namespace openstation

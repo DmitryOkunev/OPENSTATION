@@ -1,5 +1,7 @@
 #pragma once
 
+#include "system/alert_request.hpp"
+#include <initializer_list>
 #include <string>
 #include <string_view>
 
@@ -116,25 +118,207 @@ inline bool is_liked_music_query(std::string_view query,
            nq == "мои лайки" || nq == "мои мне нравится";
 }
 
-// Input is already lower-cased by the transcript handler. Match only short,
-// unambiguous requests; named devices must continue through the normal path.
-inline bool is_assistant_stop_request(const std::string& text) {
-    std::string normalized;
-    for (unsigned char ch : text) {
-        if (ch == ',' || ch == '.' || ch == '!' || ch == '?' || ch == '\n' || ch == '\t' || ch == ' ') {
-            if (!normalized.empty() && normalized.back() != ' ') normalized += ' ';
-        } else {
-            normalized += static_cast<char>(ch);
+namespace detail {
+
+inline bool intent_in(std::string_view text, std::initializer_list<std::string_view> phrases) {
+    for (auto phrase : phrases) if (text == phrase) return true;
+    return false;
+}
+
+// Keep the full request, including negations, other targets and qualifiers.
+// In particular, normalization alone would turn a quoted command into a real one.
+inline std::string direct_request(std::string_view text, std::string_view wake_name) {
+    for (auto quote : {"\"", "'", "«", "»", "“", "”", "„", "‘", "’"})
+        if (text.find(quote) != std::string_view::npos) return {};
+    auto words = normalize_intent_text(text);
+    auto strip = [&](std::string_view prefix) {
+        if (!prefix.empty() && words.size() > prefix.size() && words[prefix.size()] == ' ' &&
+            words.compare(0, prefix.size(), prefix) == 0) words.erase(0, prefix.size() + 1);
+    };
+    if (!wake_name.empty()) strip(normalize_intent_text(wake_name));
+    else { strip("алиса"); strip("alice"); }
+    words = " " + words + " ";
+    for (auto filler : {" пожалуйста ", " please "}) {
+        const auto pos = words.find(filler);
+        if (pos != std::string::npos) words.erase(pos, std::string_view(filler).size() - 1);
+    }
+    if (words.size() <= 2) return {};
+    words = words.substr(1, words.size() - 2);
+    return words;
+}
+
+// Accept either word order ("отключи микрофон", "микрофон отключи").
+// Requiring the remaining phrase to match a verb keeps questions and speech
+// about a phone's or television's microphone out of the local device path.
+inline std::string_view request_verb(std::string_view text,
+                                     std::initializer_list<std::string_view> targets) {
+    for (auto target : targets) {
+        if (text.size() <= target.size()) continue;
+        const size_t offset = text.size() - target.size();
+        if (text[offset - 1] == ' ' && text.substr(offset) == target)
+            return text.substr(0, offset - 1);
+        if (text[target.size()] == ' ' && text.substr(0, target.size()) == target)
+            return text.substr(target.size() + 1);
+    }
+    return {};
+}
+
+inline bool switch_on(std::string_view verb) {
+    return intent_in(verb, {"включи", "включить", "вруби", "включите", "активируй",
+                            "turn on", "switch on", "enable", "on"});
+}
+inline bool switch_off(std::string_view verb) {
+    return intent_in(verb, {"выключи", "выключить", "выключите", "отключи", "отключить",
+                            "отключите", "выруби", "деактивируй", "turn off", "switch off",
+                            "disable", "off"});
+}
+
+} // namespace detail
+
+// A spoken noun disambiguates overlapping timer/alarm IDs. Stop is
+// limited to the currently ringing signal.
+inline AlertRequest alert_request(const std::string& speech, const std::string& target,
+                                  bool stop, std::string_view wake_name = {}) {
+    AlertRequest out;
+    auto& q = out.target;
+    q = alarm_utf8_lower(alarm_trim_copy(target));
+    const auto request = detail::direct_request(speech, wake_name);
+    const auto text = " " + request + " ";
+    const auto word = [&](const std::string& w) { return text.find(" "+w+" ") != std::string::npos; };
+    const bool alarm = word("будильник") || word("будильники") || word("будильника") ||
+                       word("будильников") || word("alarm") || word("alarms");
+    const bool timer = word("таймер") || word("таймеры") || word("таймера") ||
+                       word("таймеров") || word("timer") || word("timers");
+    const bool alarm_arg = q == "alarm" || q == "будильник" || q == "все будильники" || !alert_time(q).empty();
+    const bool timer_arg = q == "timer" || q == "таймер" || q == "все таймеры";
+    const auto cancel_verb = [](std::string_view verb) {
+        return detail::intent_in(verb, {"отмени", "отменить", "отмените", "сними", "удали", "удалить",
+            "удалите", "сбрось", "убери", "очисти", "останови", "отключи", "выключи",
+            "отключить", "выключить", "выруби", "cancel", "delete", "remove", "clear"});
+    };
+    const std::string_view words(request);
+    const bool cancel = cancel_verb(words.substr(0, words.find(' '))) ||
+                        cancel_verb(words.substr(words.rfind(' ') + 1));
+    if ((alarm && timer) || (timer && alarm_arg) || (alarm && timer_arg) ||
+        speech.find('?') != std::string::npos || (!speech.empty() && request.empty()) ||
+        word("не") || word("зачем") || word("почему") || word("как") || word("если") ||
+        word("кроме") || word("ли") || word("когда") || word("только") || word("кто") ||
+        word("который") || word("что") || word("покажи") || word("скажи") ||
+        word("do") || word("not") || word("except") ||
+        (!stop && (!cancel || (!timer && !alarm)))) {
+        out.valid = false;
+        return out;
+    }
+    out.kind = alarm || alarm_arg ? AlarmTarget::Alarm :
+               timer || timer_arg || !stop ? AlarmTarget::Timer : AlarmTarget::Any;
+    if (q == "alarm" || q == "будильник" || q == "timer" || q == "таймер") q.clear();
+    if (stop && !request.empty() && !alarm && !timer &&
+        !detail::intent_in(request, {"стоп", "останови", "хватит", "выключи", "отключи", "замолчи",
+                                    "выключи сигнал", "отключи сигнал", "останови звонок", "выключи звонок",
+                                    "прекрати", "тихо", "стоп сигнал", "stop", "dismiss", "silence"}))
+        out.valid = false;
+    if (all_alerts(q)) {
+        // Only a complete, unqualified request authorizes an entire group.
+        // "Удали все будильники на семь" needs clarification, never a wipe.
+        if (!stop && !cancel_verb(detail::request_verb(request,
+                {"все будильники", "все мои будильники", "все таймеры", "все мои таймеры",
+                 "all timers", "all alarms", "all my timers", "all my alarms"}))) out.valid = false;
+        q = "all";
+    } else if (!stop) {
+        if (word("все") || word("всех") || word("all")) out.valid = false;
+        // An omitted target would delete the most recent timer or the
+        // only enabled alarm. Allow that fallback only for a generic request.
+        const bool generic = cancel_verb(detail::request_verb(request,
+            {"последний таймер", "мой таймер", "таймер", "мой будильник", "будильник",
+             "last timer", "the timer", "the alarm", "timer", "alarm"}));
+        if (generic != q.empty()) out.valid = false;
+        // A clock explicitly present in the transcript wins over a conflicting
+        // inferred time, label or ID. Ask rather than deleting the wrong entry.
+        if (alarm) {
+            const auto colon = speech.find(':');
+            if (colon != std::string::npos) {
+                const auto left = speech.find_last_not_of("0123456789", colon ? colon - 1 : 0);
+                const auto start = left == std::string::npos ? 0 : left + 1;
+                const auto end = speech.find_first_not_of("0123456789", colon + 1);
+                const auto clock = alert_time(speech.substr(start, end - start));
+                if (clock.empty() || clock != alert_time(q) || speech.find(':', colon + 1) != std::string::npos)
+                    out.valid = false;
+            }
         }
     }
-    if (!normalized.empty() && normalized.back() == ' ') normalized.pop_back();
-    return normalized == "выключись" || normalized == "алиса выключись" ||
-           normalized == "выключись пожалуйста" || normalized == "алиса выключись пожалуйста" ||
-           normalized == "пожалуйста выключись" || normalized == "алиса пожалуйста выключись";
+    return out;
+}
+
+inline bool is_assistant_stop_request(const std::string& text, std::string_view wake_name = {}) {
+    return detail::intent_in(detail::direct_request(text, wake_name),
+        {"выключись", "отключись", "заверши разговор", "закончи разговор", "заверши диалог",
+         "закончи диалог", "прекрати разговор", "прекрати диалог"});
+}
+
+// Both directions change privacy settings. Only an explicit request in the
+// current turn can authorize either one, including when ASR is unavailable.
+inline bool microphone_change_conflicts(std::string_view text, bool muted,
+                                         std::string_view wake_name = {}) {
+    if (text.find('?') != std::string_view::npos) return true;
+    const auto request = detail::direct_request(text, wake_name);
+    const auto verb = detail::request_verb(request,
+        {"микрофон на колонке", "микрофоны на колонке", "микрофон на станции", "микрофоны на станции",
+         "свой микрофон", "свои микрофоны", "микрофон", "микрофоны",
+         "the microphone", "the mic", "microphone", "mic"});
+    if (muted)
+        return !(detail::switch_off(verb) || detail::intent_in(verb, {"замьюти", "заглуши", "mute"}) ||
+                 detail::intent_in(request, {"turn mic off", "turn the mic off", "turn the microphone off"}));
+    return !(detail::switch_on(verb) || detail::intent_in(verb, {"размьюти", "unmute"}) ||
+             detail::intent_in(request, {"turn mic on", "turn the mic on", "turn the microphone on"}));
+}
+
+inline bool bluetooth_change_conflicts(std::string_view text, std::string_view action,
+                                       std::string_view wake_name = {}) {
+    if (action == "status") return false;
+    if (text.find('?') != std::string_view::npos) return true;
+    auto request = detail::direct_request(text, wake_name);
+    if (request.empty()) return true;
+    for (std::string_view alias : {"блютуз", "блютус", "блютут", "блютуф", "blue tooth"}) {
+        const auto pos = request.find(alias);
+        if (pos != std::string::npos) request.replace(pos, alias.size(), "bluetooth");
+    }
+    const auto verb = detail::request_verb(request, {"режим bluetooth", "bluetooth на колонке",
+                                                     "bluetooth на станции", "bluetooth"});
+    if (action == "toggle") return !detail::intent_in(verb, {"переключи", "toggle"});
+    if (action == "disable" || action == "off")
+        return !detail::switch_off(verb) && request != "turn bluetooth off";
+    if (!detail::intent_in(action, {"enable", "discoverable", "on"})) return true;
+    return !(detail::switch_on(verb) ||
+             detail::intent_in(verb, {"в режим", "перейди в", "переключись в", "запусти", "открой",
+                                      "подключи", "подключи телефон по", "подключи мой телефон по",
+                                      "подключи телефон через", "подключи планшет по"}) ||
+             detail::intent_in(request, {"режим bluetooth", "turn bluetooth on",
+                                         "подключи телефон по bluetooth к колонке",
+                                         "подключи телефон к колонке по bluetooth"}));
+}
+
+inline std::string spoken_timer_duration(int seconds, bool remaining = false) {
+    const auto unit = [](int n, const char* one, const char* few, const char* many) {
+        const int last = n % 10, tail = n % 100;
+        const char* word = tail >= 11 && tail <= 14 ? many :
+                           last == 1 ? one : (last >= 2 && last <= 4 ? few : many);
+        return std::to_string(n) + " " + word;
+    };
+    std::string result;
+    if (seconds >= 3600) result = unit(seconds / 3600, "час", "часа", "часов");
+    if (int m = seconds / 60 % 60) {
+        if (!result.empty()) result += " ";
+        result += unit(m, remaining ? "минута" : "минуту", "минуты", "минут");
+    }
+    if (seconds % 60 || result.empty()) {
+        if (!result.empty()) result += " ";
+        result += unit(seconds % 60, remaining ? "секунда" : "секунду", "секунды", "секунд");
+    }
+    return result;
 }
 
 inline bool block_power_tool_for_stop(bool stop_requested, const std::string& tool) {
-    return stop_requested && (tool == "tv_hdmi_cec" || tool == "remote_control" || tool == "device_power");
+    return stop_requested && tool != "stop_assistant";
 }
 
 inline std::string normalize_device_power_action(const std::string& raw) {

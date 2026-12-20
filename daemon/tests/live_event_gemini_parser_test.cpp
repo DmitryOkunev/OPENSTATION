@@ -105,6 +105,34 @@ int main() {
         expect_signature(R"({"goAway":{"timeLeft":"30s"},"serverContent":{"turnComplete":true}})", "going_away|turn_done");
     }
 
+    {
+        openstation::GeminiSessionEvents session;
+        std::deque<LiveEvent> held;
+        const auto batch = R"({"toolCall":{"functionCalls":[{"id":"a","name":"timer"},{"id":"a","name":"timer"},{"id":"b","name":"timer"}]}})";
+        auto calls = session.parse(batch, held);
+        assert(calls.size() == 1 && calls.front().calls.size() == 2);
+        assert(calls.front().calls[0].id == "a" && calls.front().calls[1].id == "b");
+        held.push_back(calls.front());
+        assert(session.parse(batch, held).empty());
+        auto more = session.parse(R"({"toolCall":{"functionCalls":[{"id":"a","name":"timer"},{"id":"c","name":"timer"}]},"serverContent":{"turnComplete":true}})", held);
+        assert(more.size() == 2 && more.front().calls.size() == 1 && more.front().calls[0].id == "c");
+        assert(more.back().kind == Kind::TurnDone);
+        held.push_back(more.back());
+        session.parse(R"({"toolCallCancellation":{"ids":["b","d"]}})", held);
+        assert(held.size() == 2 && held.front().calls.size() == 1 && held.front().calls[0].id == "a");
+        session.parse(R"({"toolCallCancellation":{"ids":["a"]}})", held);
+        assert(held.size() == 1 && held.front().kind == Kind::TurnDone);
+        assert(session.parse(R"({"toolCall":{"functionCalls":[{"id":"d","name":"timer"}]}})", held).empty());
+        assert(session.parse(R"({"toolCall":{"functionCalls":[]}})", held).empty());
+        auto legacy = session.parse(R"({"toolCall":{"functionCalls":[{"name":"timer"},{"name":"timer"}]}})", held);
+        assert(legacy.size() == 1 && legacy.front().calls.size() == 2);
+        auto intr = session.parse(R"({"toolCall":{"functionCalls":[{"id":"e","name":"timer"}]},"serverContent":{"interrupted":true}})", held);
+        assert(intr.size() == 1 && intr.front().kind == Kind::Interrupted);
+        assert(session.parse(R"({"toolCall":{"functionCalls":[{"id":"e","name":"timer"}]}})", held).empty());
+        openstation::GeminiSessionEvents fresh;
+        assert(fresh.parse(batch, held).front().calls.size() == 2);
+    }
+
     // --- toolCall with two calls ---
     {
         const char* frame =

@@ -688,11 +688,27 @@ void Session::request_response(std::vector<std::string>& tx) {
     created_ms_ = 0;  // stamped by take_due; response.created sets the precise time
 }
 
+void Session::discard_gated_input(std::vector<std::string>& tx) {
+    if (!transcript_gate_) return;
+    if (!gated_item_id_.empty()) {
+        Value del = make_event("conversation.item.delete", next_event_id());
+        del["item_id"] = Value::make_str(gated_item_id_);
+        append(std::move(del), tx);
+        dropped_user_item_id_ = gated_item_id_;
+    } else if (!awaiting_input_commit_.empty() && params_.turn_mode == "manual") {
+        discarded_commits_.push_back(awaiting_input_commit_);
+    }
+    awaiting_input_commit_.clear();
+    transcript_done_ = true;
+    transcript_gate_ = false;
+    gated_item_id_.clear();
+    gate_commit_ms_ = 0;
+}
+
 std::vector<live::LiveEvent> Session::resolve_transcript_gate(const std::string& transcript, int64_t /*now_ms*/,
                                                              std::vector<std::string>& tx) {
     using Kind = live::LiveEvent::Kind;
     std::vector<live::LiveEvent> out;
-    transcript_gate_ = false;
     const std::string text = trim_ws(transcript);
     std::string reason;
     if (text.empty()) {
@@ -705,12 +721,7 @@ std::vector<live::LiveEvent> Session::resolve_transcript_gate(const std::string&
     if (!reason.empty()) {
         // The item is already in the conversation: remove it so the model never sees its own
         // words as a user turn, and hand the turn back without a response.
-        if (!gated_item_id_.empty()) {
-            Value del = make_event("conversation.item.delete", next_event_id());
-            del["item_id"] = Value::make_str(gated_item_id_);
-            append(std::move(del), tx);
-        }
-        dropped_user_item_id_ = gated_item_id_;
+        discard_gated_input(tx);
         last_error_detail_ = "turn dropped (" + scrub_secrets(reason) + ")";
         live::LiveEvent ev;
         ev.kind = Kind::TurnDropped;
@@ -726,11 +737,11 @@ std::vector<live::LiveEvent> Session::resolve_transcript_gate(const std::string&
             ev.item_id = gated_item_id_;
             out.push_back(std::move(ev));
         }
+        transcript_gate_ = false;
+        gated_item_id_.clear();
+        gate_commit_ms_ = 0;
         request_response(tx);
     }
-    gated_text_.clear();
-    gated_item_id_.clear();
-    gate_commit_ms_ = 0;
     return out;
 }
 
@@ -884,6 +895,10 @@ std::vector<live::LiveEvent> Session::finish_response(const json::Value& respons
                                                       std::vector<std::string>& tx) {
     std::vector<live::LiveEvent> out;
     const std::string id = str_field(response, "id");
+    if (id.empty() || !finished_responses_.insert(id).second) return out;
+    // The old response ID stays in response_id_ until the next created
+    // acknowledgement. Neither terminal status may close the new request.
+    if (id == cancelled_id_ && cancel_seq_ != create_seq_) return out;
     const std::string status = str_field(response, "status");
     const Value* usage = response.get("usage");
     if (usage && usage->is_obj()) {
@@ -901,7 +916,6 @@ std::vector<live::LiveEvent> Session::finish_response(const json::Value& respons
         if (ours && create_seq_ == cancel_seq_) {
             response_active_ = false;
             cancel_pending_ = false;
-            drop_until_done_ = false;
             pending_calls_.clear();
             done_with_calls_ms_ = 0;
             if (defer_create_) {
@@ -915,7 +929,6 @@ std::vector<live::LiveEvent> Session::finish_response(const json::Value& respons
             // Cancelled by the server itself (server_vad / policy): the current response is over.
             response_active_ = false;
             cancel_pending_ = false;
-            drop_until_done_ = false;
             pending_calls_.clear();
             done_with_calls_ms_ = 0;
             last_error_detail_ = "response.done{cancelled} for the current response without a client cancel";
@@ -935,7 +948,6 @@ std::vector<live::LiveEvent> Session::finish_response(const json::Value& respons
         (!id.empty() && id == cancelled_id_ && create_seq_ == cancel_seq_);
     if (interrupted_completion) {
         cancel_pending_ = false;
-        drop_until_done_ = false;
         pending_calls_.clear();
         done_with_calls_ms_ = 0;
     }
@@ -1024,7 +1036,17 @@ std::vector<live::LiveEvent> Session::on_server_frame(const std::string& raw, in
     if (type == "conversation.created") return out;
 
     if (type == "input_audio_buffer.committed") {
-        committed_user_item_id_ = str_field(msg, "item_id");
+        const std::string item_id = str_field(msg, "item_id");
+        if (item_id.empty() || !seen_input_items_.insert(item_id).second) return out;
+        if (!discarded_commits_.empty()) {
+            discarded_commits_.erase(discarded_commits_.begin());
+            Value del = make_event("conversation.item.delete", next_event_id());
+            del["item_id"] = Value::make_str(item_id);
+            append(std::move(del), tx);
+            return out;
+        }
+        committed_user_item_id_ = item_id;
+        awaiting_input_commit_.clear();
         transcript_done_ = !params_.transcription;
         if (transcript_gate_) gated_item_id_ = committed_user_item_id_;
         return out;
@@ -1033,7 +1055,9 @@ std::vector<live::LiveEvent> Session::on_server_frame(const std::string& raw, in
     if (type == "response.created") {
         const Value* r = msg.get("response");
         const std::string id = r ? str_field(*r, "id") : std::string();
-        if (!id.empty()) response_id_ = id;
+        if (id.empty() || finished_responses_.count(id) || !started_responses_.insert(id).second)
+            return out;
+        response_id_ = id;
         created_ms_ = now_ms;
         if (cancel_pending_) {
             if (!cancelled_id_.empty()) {
@@ -1047,7 +1071,6 @@ std::vector<live::LiveEvent> Session::on_server_frame(const std::string& raw, in
                 cancel_pending_ = false;
             }
         }
-        if (drop_until_done_ && !cancelled_id_.empty() && response_id_ != cancelled_id_) drop_until_done_ = false;
         awaiting_created_ = false;
         roll_ledger();
         prev_output_text_ = output_text_;  // the reply a barge-in may have cut short
@@ -1061,7 +1084,9 @@ std::vector<live::LiveEvent> Session::on_server_frame(const std::string& raw, in
 
     // Deltas of the response the user interrupted are not played and not shown.
     const std::string response_id = str_field(msg, "response_id");
-    const bool dropped = drop_until_done_ && !cancelled_id_.empty() && response_id == cancelled_id_;
+    const bool dropped = !response_id.empty() &&
+        (response_id == cancelled_id_ || finished_responses_.count(response_id) ||
+         (!response_id_.empty() && !awaiting_created_ && response_id != response_id_));
 
     if (type == "response.output_audio.delta") {
         if (dropped) return out;
@@ -1108,15 +1133,17 @@ std::vector<live::LiveEvent> Session::on_server_frame(const std::string& raw, in
     }
 
     // Input transcription runs asynchronously after the commit: always late for the host's timers.
-    if (!dropped_user_item_id_.empty() && str_field(msg, "item_id") == dropped_user_item_id_ &&
-        type.find("conversation.item.input_audio_transcription.") == 0) return out;
+    if (type.find("conversation.item.input_audio_transcription.") == 0) {
+        const auto item_id = str_field(msg, "item_id");
+        // A delayed word from a previous turn must not reach either the
+        // new barge-in gate or the local short-command dispatcher.
+        if (!awaiting_input_commit_.empty() || transcript_done_ || item_id.empty() ||
+            item_id == dropped_user_item_id_ || item_id != committed_user_item_id_) return out;
+    }
     if (type == "conversation.item.input_audio_transcription.delta") {
         const std::string delta = str_field(msg, "delta");
         if (delta.empty()) return out;
-        if (transcript_gate_) {
-            gated_text_ += delta;  // shown only if the turn turns out to be the user's
-            return out;
-        }
+        if (transcript_gate_) return out; // Only the final transcript may pass the echo check.
         live::LiveEvent ev;
         ev.kind = Kind::UserTextDelta;
         ev.text = delta;
@@ -1126,10 +1153,7 @@ std::vector<live::LiveEvent> Session::on_server_frame(const std::string& raw, in
         return out;
     }
 
-    const bool current_user_item = committed_user_item_id_.empty() ||
-                                   str_field(msg, "item_id") == committed_user_item_id_;
     if (type == "conversation.item.input_audio_transcription.completed") {
-        if (!current_user_item) return out;
         transcript_done_ = true;
         const std::string transcript = str_field(msg, "transcript");
         if (transcript_gate_) {
@@ -1148,7 +1172,6 @@ std::vector<live::LiveEvent> Session::on_server_frame(const std::string& raw, in
         return out;
     }
     if (type == "conversation.item.input_audio_transcription.failed") {
-        if (!current_user_item) return out;
         transcript_done_ = true;
         if (const Value* e = msg.get("error"); e && e->is_obj()) {
             last_error_detail_ = "input transcription failed: " + error_detail(*e);
@@ -1166,9 +1189,15 @@ std::vector<live::LiveEvent> Session::on_server_frame(const std::string& raw, in
             last_error_detail_ = "dropped function call of the cancelled response id=" + response_id;
             return out;
         }
+        // The next response must not inherit calls delivered late, after
+        // completion, or delivered twice by the transport.
+        if (dropped || !response_active_ || awaiting_created_ || response_id.empty() ||
+            response_id != response_id_) return out;
         PendingCall call;
         call.call_id = str_field(msg, "call_id");
         call.name = str_field(msg, "name");
+        if (call.call_id.empty() || call.name.empty() || !seen_calls_.insert(call.call_id).second)
+            return out;
         const std::string args = str_field(msg, "arguments");
         Value parsed;
         if (args.empty()) {
@@ -1202,6 +1231,19 @@ std::vector<live::LiveEvent> Session::on_server_frame(const std::string& raw, in
         static const Value kEmpty = Value::make_obj();
         if (!e || !e->is_obj()) e = &kEmpty;
         const std::string code = str_field(*e, "code");
+        const std::string event_id = str_field(*e, "event_id");
+        if (!event_id.empty()) {
+            const auto abandoned = std::find(discarded_commits_.begin(), discarded_commits_.end(), event_id);
+            if (abandoned != discarded_commits_.end()) {
+                discarded_commits_.erase(abandoned);
+            } else if (event_id == awaiting_input_commit_) {
+                awaiting_input_commit_.clear();
+                if (transcript_gate_) {
+                    auto dropped = resolve_transcript_gate("", now_ms, tx);
+                    out.insert(out.end(), dropped.begin(), dropped.end());
+                }
+            }
+        }
         bool create_rejected_ = false;
         if (code == "response_cancel_not_active") {
             // Only the cancel we sent last, with no newer response.create in between, proves that
@@ -1210,7 +1252,6 @@ std::vector<live::LiveEvent> Session::on_server_frame(const std::string& raw, in
                 str_field(*e, "event_id") == last_cancel_evt_) {
                 response_active_ = false;
                 cancel_pending_ = false;
-                drop_until_done_ = false;
                 if (defer_create_) {
                     defer_create_ = false;
                     send_create(tx);
@@ -1299,7 +1340,6 @@ std::vector<live::LiveEvent> Session::take_due(int64_t now_ms, std::vector<std::
         // No response.done{cancelled} arrived: resynchronise instead of waiting forever.
         response_active_ = false;
         cancel_pending_ = false;
-        drop_until_done_ = false;
         last_error_detail_ = "cancel watchdog: no response.done{cancelled} within 2000 ms; resynchronised";
         if (defer_create_) {
             defer_create_ = false;
@@ -1312,14 +1352,7 @@ std::vector<live::LiveEvent> Session::take_due(int64_t now_ms, std::vector<std::
 
     if (response_active_ && !cancel_pending_ && created_ms_ != 0 &&
         now_ms - created_ms_ >= kResponseWatchdogMs) {
-        const std::string evt = next_event_id();
-        Value cancel = make_event("response.cancel", evt);
-        if (!response_id_.empty()) cancel["response_id"] = Value::make_str(response_id_);
-        append(std::move(cancel), tx);
-        cancel_pending_ = true;
-        cancelled_id_ = response_id_;
-        cancel_seq_ = create_seq_;
-        last_cancel_evt_ = evt;
+        cancel_response(tx);
         cancel_ms_ = now_ms;
         last_error_detail_ = "response watchdog: no response.done within 30000 ms; cancelled";
         live::LiveEvent ev;
@@ -1358,15 +1391,20 @@ void Session::end_turn(std::vector<std::string>& tx, bool gate_on_transcript) {
     // The server rejects a commit with less than 100 ms of audio (buffer too small):
     // a create after such a commit makes the model re-answer the previous turn.
     if (!appended_ || appended_ms_ < 100) return;
-    append(make_event("input_audio_buffer.commit", next_event_id()), tx);
+    // A replacement voice turn must still pass the echo check even if the
+    // previous one has not received its final transcript yet.
+    gate_on_transcript = gate_on_transcript || transcript_gate_;
+    discard_gated_input(tx);
+    awaiting_input_commit_ = next_event_id();
+    append(make_event("input_audio_buffer.commit", awaiting_input_commit_), tx);
+    transcript_done_ = !params_.transcription;
     appended_ = false;
     appended_ms_ = 0;
-    if (gate_on_transcript && params_.transcription && !transcript_gate_) {
+    if (gate_on_transcript && params_.transcription) {
         // A turn that interrupted a reply may be the station hearing that reply: let the
         // server transcribe it first (resolve_transcript_gate decides), no create yet.
         transcript_gate_ = true;
         gated_item_id_.clear();
-        gated_text_.clear();
         gate_commit_ms_ = 0;  // stamped by take_due
         ++diag_.gated_turns;
         return;
@@ -1394,6 +1432,7 @@ void Session::restore_context(const std::vector<ContextTurn>& history, std::vect
 }
 
 void Session::send_text(const std::string& text, std::vector<std::string>& tx) {
+    discard_gated_input(tx);
     Value content = Value::make_obj();
     content["type"] = Value::make_str("input_text");
     content["text"] = Value::make_str(text);
@@ -1451,23 +1490,10 @@ void Session::on_local_barge_in(uint64_t written_total_48k, uint64_t cur_start_4
                                 std::vector<std::string>& tx, bool has_prev) {
     // Generation can finish well before playback. Truncate that completed reply
     // too, without sending an invalid response.cancel for an inactive response.
+    discard_gated_input(tx);
     if (cancel_pending_) return;
+    cancel_response(tx);
     if (!response_active_ && ledger_.empty() && prev_ledger_.empty()) return;
-    if (response_active_) {
-    const std::string evt = next_event_id();
-    Value cancel = make_event("response.cancel", evt);
-    // Between response.create and response.created the last known id belongs to a finished
-    // response: omit it, the cancel then hits the default conversation's active response and
-    // response.created binds the bookkeeping to it.
-    if (!response_id_.empty() && !awaiting_created_) cancel["response_id"] = Value::make_str(response_id_);
-    append(std::move(cancel), tx);
-    cancelled_id_ = awaiting_created_ ? std::string() : response_id_;
-    cancel_seq_ = create_seq_;
-    last_cancel_evt_ = evt;
-    cancel_pending_ = true;
-    cancel_ms_ = 0;  // stamped by take_due
-    drop_until_done_ = true;
-    }
     ++diag_.barges;
 
     // Truncate/delete right away: the server must not wait for response.done to learn what was heard.
@@ -1497,7 +1523,15 @@ void Session::clear_input_buffer(std::vector<std::string>& tx) {
 }
 
 void Session::cancel_response(std::vector<std::string>& tx) {
+    // The server can finish before the user interrupts, while the tool calls
+    // are still waiting for ASR or held by the host's transcript gate. The
+    // host discards those events on interruption and will send no results.
+    pending_calls_.clear();
+    done_with_calls_ms_ = 0;
+    tools_running_ = false;
     if (!response_active_ || cancel_pending_) return;
+    // Before response.created the last ID belongs to an older response.
+    // Cancel the active response without naming that stale ID.
     const std::string evt = next_event_id();
     Value cancel = make_event("response.cancel", evt);
     if (!response_id_.empty() && !awaiting_created_) cancel["response_id"] = Value::make_str(response_id_);
@@ -1507,7 +1541,6 @@ void Session::cancel_response(std::vector<std::string>& tx) {
     last_cancel_evt_ = evt;
     cancel_pending_ = true;
     cancel_ms_ = 0;  // stamped by take_due
-    drop_until_done_ = true;
 }
 
 } // namespace openai_rt

@@ -122,6 +122,7 @@ struct TvScreenCapture {
 
 // Lightweight current foreground window / app description for assistant context.
 std::string get_tv_foreground_summary();
+std::string get_tv_media_summary();
 
 // Captures the TV HDMI screen via `/system/bin/screencap`, downscales to <= max_width,
 // encodes baseline JPEG (~40 KB) + base64, and collects active window & media metadata.

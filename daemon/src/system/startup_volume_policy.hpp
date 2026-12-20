@@ -2,10 +2,18 @@
 
 #include <algorithm>
 #include <charconv>
+#include <cstdint>
 #include <optional>
 #include <string_view>
 
 namespace openstation {
+
+// The Android broadcast can arrive via HTTP after a newer rotary command.
+// SystemClock.uptimeMillis and Android steady_clock both use CLOCK_MONOTONIC.
+// Older launchers do not provide a timestamp and retain the original behavior.
+inline bool stale_volume_event(int64_t event_ms, int64_t command_ms, int64_t now_ms) {
+    return event_ms > 0 && command_ms <= now_ms && event_ms < command_ms;
+}
 
 // Power-on volume policy. After power-on the daemon starts at audio.startup_volume and ramps to the
 // last user volume on the first sound, but never above audio.startup_max_volume. A user who last

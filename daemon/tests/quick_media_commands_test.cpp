@@ -45,6 +45,17 @@ int main() {
     assert(quick_command_from_transcript("  на паузу! ").command == QuickCommand::Pause);
     assert(quick_command_from_transcript("сними с паузы").command == QuickCommand::Play);
     assert(quick_command_from_transcript("продолжить").command == QuickCommand::Play);
+    assert(quick_command_from_transcript("пожалуйста, возобнови воспроизведение").command == QuickCommand::Play);
+    assert(quick_command_from_transcript("включи предыдущую песню").command == QuickCommand::Previous);
+    assert(quick_command_from_transcript("переключи трек, пожалуйста!").command == QuickCommand::Next);
+    assert(quick_command_from_transcript("музыку на паузу").command == QuickCommand::Pause);
+    assert(quick_command_from_transcript("прибавь громкость").command == QuickCommand::Louder);
+    assert(quick_command_from_transcript("убавь звук").command == QuickCommand::Quieter);
+    for (auto phrase : {"не выключи музыку", "кто сказал выключи музыку", "выключи музыку через час",
+                        "сделай музыку тише когда я уйду", "включи радио если будет скучно",
+                        "включи радио маяк и выключи лампу", "включи на ютубе не надо",
+                        "найди на ютубе    ", "остановим музыку"})
+        assert(quick_command_from_transcript(phrase).command == QuickCommand::None);
     assert(quick_command_from_transcript("предыдущий трек").command == QuickCommand::Previous);
     assert(quick_command_from_transcript("следующее видео").command == QuickCommand::VideoNext);
     assert(quick_command_from_transcript("там можно сделать громче музыку").command == QuickCommand::None);
@@ -55,11 +66,28 @@ int main() {
     assert(quick_command_from_transcript("перемотай на две минуты вперёд").seconds == 120);
     assert(quick_command_from_transcript("перемотай вперед на секунду").seconds == 1);
     assert(quick_command_from_transcript("перемотай на 601 секунду назад").command == QuickCommand::None);
+    assert(quick_command_from_transcript("перемотай на минуту и десять секунд назад").seconds == -70);
+    assert(quick_command_from_transcript("прокрути на полторы минуты вперёд").seconds == 90);
+    assert(quick_command_from_transcript("перемотай назад на девяносто одну секунду").seconds == -91);
+    assert(quick_command_from_transcript("перемотай на десять минут вперёд").seconds == 600);
+    for (auto phrase : {"перемотай на минуту", "перемотай назад на 10 минут 1 секунду",
+                        "перемотай назад минуту две минуты", "перемотай на 5 секунд назад и стоп"})
+        assert(quick_command_from_transcript(phrase).command == QuickCommand::None);
+    assert(quick_command_from_transcript("перемотай назад на 2мин 30сек").seconds == -150);
+    assert(quick_command_from_transcript("перемотай вперёд на минуту с половиной").seconds == 90);
+    assert(quick_command_from_transcript("перемотай назад на 9,5мин 30сек").seconds == -600);
+    assert(quick_command_from_transcript("перемотай назад на 9,5мин 31сек").command == QuickCommand::None);
+    assert(quick_duration_seconds("1 секунда", 0) == 0);
+    assert(quick_duration_seconds("35791394,5 мин", 2147483647) == 0);
     assert(quick_command_from_transcript("перемотай на много секунд назад").command == QuickCommand::None);
     assert(quick_command_from_transcript("включи на ютубе").command == QuickCommand::None);
     const auto search = quick_command_from_transcript("найди на ютубе северное сияние");
     assert(search.command == QuickCommand::YouTubeSearch && search.query == "северное сияние");
     assert(quick_command_from_transcript("найди на ютуби джаз").query == "джаз");
+    const auto suffix = quick_command_from_transcript("найди северное сияние на ютубе");
+    assert(suffix.command == QuickCommand::YouTubeSearch && suffix.query == "северное сияние");
+    const auto yt_radio = quick_command_from_transcript("включи радио маяк на youtube");
+    assert(yt_radio.command == QuickCommand::YouTube && yt_radio.query == "радио маяк");
     const auto play = quick_command_from_transcript("включи на youtube северное сияние");
     assert(play.command == QuickCommand::YouTube && play.query == "северное сияние");
     assert(quick_command_from_transcript("включи радио").command == QuickCommand::RadioPlay);
@@ -76,6 +104,21 @@ int main() {
     assert(quick_command_from_transcript("перемотай вперёд на сорок две секунды").seconds == 42);
     assert(quick_command_from_transcript("хватит").command == QuickCommand::AlarmStop);
     assert(quick_command_from_transcript("останови будильник").command == QuickCommand::AlarmStop);
+
+    for (const auto* phrase : {"выключи таймер!", "отключи таймер", "останови таймер", "стоп таймер",
+                               "сбрось таймер", "убери таймер", "выруби таймер, пожалуйста"}) {
+        const auto action = quick_command_from_transcript(phrase);
+        assert(action.command == QuickCommand::AlarmStop && action.alarm_target == AlarmTarget::Timer);
+    }
+    for (const auto* phrase : {"выключи будильник", "отключи будильник", "останови будильник", "стоп будильник"}) {
+        const auto action = quick_command_from_transcript(phrase);
+        assert(action.command == QuickCommand::AlarmStop && action.alarm_target == AlarmTarget::Alarm);
+    }
+    for (const auto* phrase : {"хватит", "выключи", "отбой"})
+        assert(quick_command_from_transcript(phrase).alarm_target == AlarmTarget::Any);
+    for (const auto* phrase : {"не выключи будильник", "выключи таймер?", "выключи таймер потом",
+                               "«выключи таймер»", "\"стоп будильник\"", "отключи будильник на завтра"})
+        assert(quick_command_from_transcript(phrase).command == QuickCommand::None);
 
     QuietSpeech voiced, unvoiced, silence, noise_floor;
     std::array<int16_t, 320> frame{};

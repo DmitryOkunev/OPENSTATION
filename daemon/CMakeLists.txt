@@ -54,6 +54,7 @@ if(ANDROID)
         src/main.cpp
         src/config.cpp
         src/system/station_helpers.cpp
+        src/system/tv_app_control.cpp
         src/system/smart_home.cpp
         src/hw/alsa_mixer.cpp
         src/hw/framebuffer_hw.cpp
@@ -249,6 +250,7 @@ if(OPENSTATION_BUILD_TESTS)
         openstation_add_test(${t} tests/${t}.cpp)
     endforeach()
 
+    openstation_add_test(tv_app_control_test tests/tv_app_control_test.cpp src/system/tv_app_control.cpp)
     openstation_add_test(grounded_search_test tests/grounded_search_test.cpp src/net/grounded_search.cpp)
     openstation_add_test(short_music_command_test tests/short_music_command_test.cpp
         src/assistant/gemini_live_parser.cpp src/assistant/assistant_catalog.cpp)

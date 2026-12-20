@@ -1,4 +1,5 @@
 #include "assistant/assistant_intents.hpp"
+#include "assistant/volume_command.hpp"
 #include "assistant/assistant_catalog.hpp"
 #include "assistant/music_reply_policy.hpp"
 #include "assistant/music_router.hpp"
@@ -17,6 +18,7 @@
 #include "hw/alsa_mixer.hpp"
 #include "hw/audio_engine.hpp"
 #include "hw/hdmi_route_worker.hpp"
+#include "hw/tv_power_policy.hpp"
 #include "hw/framebuffer_hw.hpp"
 #include "hw/face_styles.hpp"
 #include "utils/base64.hpp"
@@ -53,6 +55,7 @@
 #include "system/apps_catalog_policy.hpp"
 #include "system/smart_home.hpp"
 #include "system/station_helpers.hpp"
+#include "system/tv_app_control.hpp"
 #include "utils/json_min.hpp"
 #include "utils/logger.hpp"
 #include "utils/daemon_instance_lock.hpp"
@@ -93,7 +96,7 @@
 
 namespace {
 
-constexpr const char* kFirmwareVersion = "2.0.12";
+constexpr const char* kFirmwareVersion = "2.0.13";
 constexpr const char* kPostOtaWizardPath = "/data/local/openstation/post_ota_wizard.ver";
 constexpr const char* kLastBootedFwPath = "/data/local/openstation/.last_booted_fw_ver";
 constexpr const char* kVolumeTargetPath = "/data/local/openstation/volume_target";
@@ -798,7 +801,7 @@ int main(int argc, char** argv) {
     };
     openstation::AudioConfig::hdmi_max =
         file_exists_plain("/data/local/openstation/nsz-hdmi-boost/enabled");
-    auto tv_is_on = [&]() {
+    auto hdmi_boost_active = [&]() {
         if (!openstation::AudioConfig::hdmi_max) return false;
 #if defined(__ANDROID__)
         char value[PROP_VALUE_MAX]{};
@@ -808,7 +811,7 @@ int main(int argc, char** argv) {
         return false;
 #endif
     };
-    openstation::AudioConfig::tv_on.store(tv_is_on());
+    AudioConfig::tv_on.store(false);
     auto start_tp = std::chrono::steady_clock::now();
 
     std::mutex dns_mu;
@@ -1065,6 +1068,7 @@ int main(int argc, char** argv) {
         openstation::android_flat_volume_curve_active())};
     bool hp_init = false;
     mixer.get_bool("Headphones Jack", hp_init);
+    AudioConfig::jack_inserted.store(hp_init);
     {
         int init_pct = 10;
         int init_max = 100;
@@ -1115,6 +1119,8 @@ int main(int argc, char** argv) {
         rcmd["cmd"] = json::Value::make_str("audio_route");
         rcmd["route"] = json::Value::make_str(route);
         rcmd["hdmiActive"] = json::Value::make_bool(uses_hdmi(route));
+        rcmd["hdmiCompensate"] = json::Value::make_bool(
+            route == "hdmi" && !AudioConfig::hdmi_max && night_cap.load() == 100);
         rcmd["percent"] = json::Value::make_int(clamped);
         send_udp_json(8086, rcmd.dump(-1));
 
@@ -1705,9 +1711,14 @@ int main(int argc, char** argv) {
         {std::lock_guard<std::mutex> lk(cfg_mu);n=cfg.night;}
         const bool active=is_night(n);
         const int cap=active?n.volume:100;
-        night_cap.store(cap);
+        const bool limit_changed = night_cap.exchange(cap) != cap;
         leds.night_light_limit.store(active?n.light:100);
         if(volume_osd_pct.load()>cap)set_android_volume_pct(cap,false,nullptr,nullptr,nullptr,AndroidVolumeWrite::Internal);
+        if (limit_changed) {
+            std::string route;
+            { std::lock_guard<std::mutex> lk(cfg_mu); route = cfg.audio.effective_route(); }
+            if (uses_hdmi(route)) push_hdmi_route_to_launcher(route, volume_osd_pct.load(), false);
+        }
         if(active!=night_was_active){
             night_was_active=active;
             DaemonConfig c;
@@ -2004,6 +2015,7 @@ int main(int argc, char** argv) {
         LOGI("Dictation", "Remote voice key -> keyboard dictation");
         return true;
     };
+    inputs.seed_headphone_state(AudioConfig::jack_inserted.load());
     inputs.start([&](HwEventType ev) {
         DaemonConfig c;
         {
@@ -2039,9 +2051,7 @@ int main(int argc, char** argv) {
                     apply_curve_unlocked(v, false, true, false);
                     if (is_udp_port_bound(8086)) {
                         json::Value vcmd = json::Value::make_obj();
-                        vcmd["cmd"] = json::Value::make_str(night_cap.load()<100?"volume_set":"volume_step");
-                        vcmd["dir"] = json::Value::make_int(up ? 1 : -1);
-                        vcmd["steps"] = json::Value::make_int(steps);
+                        vcmd["cmd"] = json::Value::make_str("volume_set");
                         vcmd["percent"] = json::Value::make_int(v);
                         vcmd["showUi"] = json::Value::make_bool(false);
                         vcmd["showOsd"] = json::Value::make_bool(true);
@@ -2200,11 +2210,15 @@ int main(int argc, char** argv) {
             }
             case HwEventType::JackPlugged:
             case HwEventType::JackUnplugged: {
-                reapply_current_volume_and_route(true, c.audio.output_route == "auto");
+                AudioConfig::jack_inserted.store(ev == HwEventType::JackPlugged);
+                if (c.audio.output_route == "auto" || c.audio.output_route == "speakers")
+                    reapply_current_volume_and_route(true, true);
                 break;
             }
         }
     });
+
+    AudioConfig::jack_inserted.store(inputs.headphone_plugged());
 
     // Apply loaded hardware configuration right away (snapshot: input/geo threads may already mutate cfg)
     {
@@ -2650,10 +2664,11 @@ int main(int argc, char** argv) {
     };
 
     // Stops the ringing alarm or timer; returns it via out param (false if nothing was ringing).
-    auto stop_ringing_alarm = [&](RingingAlarm& out) -> bool {
+    auto stop_ringing_alarm = [&](RingingAlarm& out, const AlertRequest& request = {}) -> bool {
         {
             std::lock_guard<std::mutex> lk(alarm_mu);
-            if (!alarm_ringing) return false;
+            if (!alarm_ringing || !request.matches_ring(ringing_alarm.is_timer, ringing_alarm.id,
+                                                        ringing_alarm.label, ringing_alarm.time)) return false;
             alarm_ringing = false;
             out = ringing_alarm;
         }
@@ -2849,13 +2864,7 @@ int main(int argc, char** argv) {
         }
     };
 
-    auto is_yandex_music_query = [&](const std::string& q) -> bool {
-        return contains_case_insensitive(q, "yandex") ||
-               contains_case_insensitive(q, "music") ||
-               contains_case_insensitive(q, "яндекс") ||
-               contains_case_insensitive(q, "музык") ||
-               contains_case_insensitive(q, "xlam");
-    };
+    auto is_yandex_music_query = openstation::tvapp::music_app;
 
     auto trigger_task_icon_for_app = [&](const std::string& pkg, const std::string& label) {
         std::string combined = pkg + " " + label;
@@ -2943,6 +2952,24 @@ int main(int argc, char** argv) {
     auto resolve_app_pkg = [&](const std::string& q, std::string& out_pkg, std::string& out_label) {
         out_pkg.clear();
         out_label.clear();
+        // Prefer an unambiguous exact name, package or localized alias. A
+        // substring such as "Яндекс" can identify several unrelated apps.
+        int best = 0;
+        bool ambiguous = false;
+        const auto installed = list_apps_json_arr();
+        for (const auto& app : installed.arr_val) {
+            const auto p = app.get("package") ? app.get("package")->as_str() : "";
+            const auto l = app.get("label") ? app.get("label")->as_str() : "";
+            const int score = openstation::tvapp::rank(q, p, l);
+            if (!score || score < best || !is_valid_package_name(p)) continue;
+            if (score == best) { if (p != out_pkg) ambiguous = true; continue; }
+            best = score;
+            ambiguous = false;
+            out_pkg = p;
+            out_label = l.empty() ? p : l;
+        }
+        if (ambiguous) { out_pkg.clear(); out_label.clear(); return; }
+        if (best) return;
         {
             std::lock_guard<std::mutex> lk(apps_mu);
             for (const auto& a : apps_cache.arr_val) {
@@ -3278,7 +3305,7 @@ int main(int argc, char** argv) {
                 MusicPlaybackState cur;
                 uint64_t seen_seq = prev_seq;
                 bool saw_buffering = false;
-                auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(3000);
+                auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(6500);
                 while (!g_stop.load() && !(abort && abort->load()) && std::chrono::steady_clock::now() < deadline) {
                     {
                         std::lock_guard<std::mutex> lk(music_mu);
@@ -3759,7 +3786,7 @@ int main(int argc, char** argv) {
             case QuickCommand::Pause: player_action = "PAUSE"; media_key = "pause"; break;
             case QuickCommand::AlarmStop: {
                 RingingAlarm stopped;
-                if (stop_ringing_alarm(stopped)) {
+                if (stop_ringing_alarm(stopped, {action.alarm_target, {}})) {
                     leds.trigger_flash(0, 212, 255, 350);
                 }
                 return;
@@ -3798,32 +3825,29 @@ int main(int argc, char** argv) {
     };
     acb.local_command = [&](const local_voice::Intent& intent) -> std::string {
         using local_voice::Kind;
-        auto duration = [](int s) {
-            if (s >= 3600 && s % 3600 == 0) return std::to_string(s/3600) + " ч";
-            if (s >= 60 && s % 60 == 0) return std::to_string(s/60) + " мин";
-            return std::to_string(s) + " сек";
-        };
         switch (intent.kind) {
             case Kind::Scene: {
                 auto result=house.voice(intent.text,time(nullptr));
                 if (intent.number && result.empty()) return "Нет такого ручного сценария";
                 return result;
             }
-            case Kind::Volume:
-                set_android_volume_pct(intent.number,true);
-                return "Громкость " + std::to_string(intent.number) + "%";
+            case Kind::Volume: {
+                const int applied = set_android_volume_pct(intent.number,true);
+                return "Громкость " + std::to_string(applied) +
+                    (applied < intent.number ? "%. Действует ограничение ночного режима." : "%");
+            }
             case Kind::Timer:
                 timers.set_timer(intent.number,"");
                 leds.trigger_task_icon("timer",255,185,64,3500);
-                return "Таймер на " + duration(intent.number);
+                return "Таймер на " + openstation::spoken_timer_duration(intent.number);
             case Kind::CancelTimer: {
                 RingingAlarm ring;
-                if (stop_ringing_alarm(ring)) return "Сигнал выключен";
+                if (stop_ringing_alarm(ring, {AlarmTarget::Timer, {}})) return "Сигнал выключен";
                 return timers.cancel_timer("") > 0 ? "Последний таймер отменён" : "Нет таймеров";
             }
             case Kind::Remaining: {
                 int left=timers.next_remaining_sec();
-                return left < 0 ? "Нет таймеров" : "Осталось " + duration(left);
+                return left < 0 ? "Нет таймеров" : "До сигнала " + openstation::spoken_timer_duration(left, true);
             }
             case Kind::Time: {
                 openstation::refresh_process_timezone(false);
@@ -4422,22 +4446,22 @@ int main(int argc, char** argv) {
 
         // --- Audio, EQ & Sound Alerts ---
         // Private operation selected from the final transcript, never a model tool.
+        if (name == "__voice_volume" || name == "set_volume") {
+            if (!valid_volume_request(args, name == "__voice_volume")) {
+                res["ok"] = Value::make_bool(false);
+                res["error"] = Value::make_str("Invalid volume. Ask for one integer percent (0..100) or one direction (up/down with 1..10 steps, or mute).");
+                return res;
+            }
+            if (abort && abort->load()) {
+                res["ok"] = Value::make_bool(false);
+                res["error"] = Value::make_str("session aborted");
+                return res;
+            }
+        }
         if (name == "__voice_volume") {
-            const auto* absolute=args.get("percent");
-            const auto* delta=args.get("deltaPercent");
-            if ((absolute && delta) || (!absolute && !delta) ||
-                (absolute && !absolute->is_num()) || (delta && !delta->is_num())) {
-                res["ok"]=Value::make_bool(false);
-                res["error"]=Value::make_str("invalid volume command");
-                return res;
-            }
-            if(abort && abort->load()) {
-                res["ok"]=Value::make_bool(false);
-                res["error"]=Value::make_str("session aborted");
-                return res;
-            }
-            const int applied=absolute?set_android_volume_pct(std::clamp(absolute->as_int(),0,100),true)
-                :step_android_volume_pct(std::clamp(delta->as_int(),-100,100),true);
+            const auto* absolute = args.get("percent");
+            const int applied = absolute ? set_android_volume_pct(absolute->as_int(), true)
+                                         : step_android_volume_pct(args.get("deltaPercent")->as_int(), true);
             res["ok"]=Value::make_bool(true);
             res["volumePercent"]=Value::make_int(applied);
             res["silent"]=Value::make_bool(true);
@@ -4449,7 +4473,8 @@ int main(int argc, char** argv) {
                 std::string d = dir->as_str();
                 int steps = args.get("steps") ? std::clamp(args.get("steps")->as_int(4), 1, 10) : 4;
                 if (d == "mute") {
-                    uinput.send_key(113); // KEY_MUTE
+                    // KEY_MUTE toggles. A second request must keep all outputs silent.
+                    res["volumePercent"] = Value::make_int(set_android_volume_pct(0, true));
                     res["ok"] = Value::make_bool(true);
                     res["action"] = Value::make_str("mute");
                     res["silent"] = Value::make_bool(true);
@@ -4893,7 +4918,12 @@ int main(int argc, char** argv) {
         }
 
         if (name == "set_mic_mute") {
-            bool muted = args.get("muted") ? args.get("muted")->as_bool(true) : true;
+            if (!args.get("muted") || !args.get("muted")->is_bool()) {
+                res["ok"] = Value::make_bool(false);
+                res["error"] = Value::make_str("muted must be a boolean");
+                return res;
+            }
+            bool muted = args.get("muted")->as_bool();
             toggle_mic_mute_state(muted, &muted);
             res["ok"] = Value::make_bool(true);
             res["muted"] = Value::make_bool(muted);
@@ -5014,7 +5044,7 @@ int main(int argc, char** argv) {
             std::string act = args.get("action") ? args.get("action")->as_str("list") : "list";
             if (act == "set") {
                 int sec = args.get("seconds") ? args.get("seconds")->as_int(0) : 0;
-                if (sec < 1 || sec > 86400) {
+                if (sec < 1 || sec > 86400 || args.get("seconds")->as_double() != sec) {
                     res["ok"] = Value::make_bool(false);
                     res["error"] = Value::make_str("seconds must be 1..86400");
                     return res;
@@ -5032,12 +5062,17 @@ int main(int argc, char** argv) {
                 return res;
             }
             if (act == "cancel" || act == "stop") {
+                const auto kind = args.get("__alertKind") ? args.get("__alertKind")->as_str() : "";
+                const auto target = args.get("target") ? args.get("target")->as_str() : "";
+                const AlertRequest request{kind == "alarm" ? AlarmTarget::Alarm :
+                                           kind == "timer" ? AlarmTarget::Timer : AlarmTarget::Any, target};
                 RingingAlarm stopped_ring;
-                const bool stopped_active = stop_ringing_alarm(stopped_ring);
-                std::string target = args.get("target") ? args.get("target")->as_str() : "";
-                int removed = stopped_active && target.empty() ? 0 : timers.cancel_timer(target);
+                // Stopping a signal never deletes a future schedule. Cancelling
+                // a schedule must not silence an unrelated ringing device.
+                const bool stopped_active = act == "stop" && stop_ringing_alarm(stopped_ring, request);
+                const int removed = act == "cancel" && kind == "timer" ? timers.cancel_timer(target) : 0;
                 int removed_alarms = 0;
-                if (!stopped_active && (removed == 0 || target == "all" || target == "все")) {
+                if (act == "cancel" && kind == "alarm") {
                     DaemonConfig c;
                     {
                         std::lock_guard<std::mutex> apply_lk(config_apply_mu);
@@ -5052,15 +5087,16 @@ int main(int argc, char** argv) {
                 if (removed > 0 || removed_alarms > 0 || stopped_active) {
                     leds.trigger_task_icon("check", 72, 238, 145, 3600);
                 }
-                res["ok"] = Value::make_bool(removed > 0 || removed_alarms > 0 || stopped_active);
+                const bool changed = removed > 0 || removed_alarms > 0 || stopped_active;
+                res["ok"] = Value::make_bool(changed);
+                if (!changed) res["error"] = Value::make_str(act == "stop" ?
+                    "Нет подходящего активного сигнала." : "Нет однозначного совпадения. Уточни время, название или номер.");
                 res["removed"] = Value::make_int(removed);
                 res["removedAlarms"] = Value::make_int(removed_alarms);
                 res["stoppedRinging"] = Value::make_bool(stopped_active);
                 res["activeTimers"] = timers.list_timers_json();
-                if (stopped_active && removed == 0 && removed_alarms == 0) {
-                    res["silent"] = Value::make_bool(true);
-                }
-                res["stopSession"] = Value::make_bool(true);
+                if (stopped_active) res["silent"] = Value::make_bool(true);
+                if (changed) res["stopSession"] = Value::make_bool(true);
                 return res;
             }
             DaemonConfig c;
@@ -5075,13 +5111,19 @@ int main(int argc, char** argv) {
         }
 
         if (name == "set_alarm") {
-            const int hour = args.get("hour") ? args.get("hour")->as_int(-1) : -1;
-            const int minute = args.get("minute") ? args.get("minute")->as_int(-1) : -1;
+            const int hour = alarm_clock_field(args.get("hour"), 23);
+            const int minute = alarm_clock_field(args.get("minute"), 59);
             const std::string label = args.get("label") ? args.get("label")->as_str() : "";
             const std::string music_query = args.get("music_query") ? args.get("music_query")->as_str() : "";
-            const std::string days_csv = args.get("days_csv") ? args.get("days_csv")->as_str() : "";
+            const auto* days_csv = args.get("days_csv");
             const bool morning = args.get("morning") ? args.get("morning")->as_bool(false) : false;
-            const auto days = openstation::parse_alarm_days_csv(days_csv);
+            bool valid_days;
+            const auto days = parse_alarm_days_csv(days_csv ? days_csv->as_str() : "", valid_days);
+            if (!valid_days || (days_csv && !days_csv->is_str())) {
+                res["ok"] = Value::make_bool(false);
+                res["error"] = Value::make_str("Уточни дни повтора. Передай дни недели от 1 до 7 через запятую.");
+                return res;
+            }
 
             AlarmEntry saved;
             bool replaced = false;
@@ -5104,7 +5146,7 @@ int main(int argc, char** argv) {
                 res["ok"] = Value::make_bool(false);
                 res["error"] = Value::make_str(
                     (hour < 0 || hour > 23 || minute < 0 || minute > 59)
-                        ? "hour must be 0..23 and minute must be 0..59"
+                        ? "hour and minute must be integers in 0..23 and 0..59"
                         : "maximum 20 alarms allowed");
                 return res;
             }
@@ -5224,6 +5266,7 @@ int main(int argc, char** argv) {
 
         if (name == "music_control") {
             auto routed_args = args;
+            routed_args.obj_val.erase("fromUi");
             const auto service = music::str(args, "service");
             const auto provider = music::str(args, "provider");
             if (!service.empty() && !provider.empty() && service != provider)
@@ -5378,6 +5421,9 @@ int main(int argc, char** argv) {
                 res["ok"] = Value::make_bool(true);
                 res["apps"] = list_apps_json_arr();
                 return res;
+            }
+            if (openstation::tvapp::is_step(act)) {
+                return openstation::tvapp::execute(args, list_apps_json_arr(), uinput, abort);
             }
             if (act == "open_url") {
                 std::string url = args.get("url") ? args.get("url")->as_str() : "";
@@ -6383,6 +6429,8 @@ fi
                                      : (hdmi_policy_failed.load() ? "error" : "pending");
         au["effectiveRoute"] = Value::make_str(c.audio.effective_route());
         au["hdmiRouteState"] = Value::make_str(hdmi_state);
+        au["jackInserted"] = Value::make_bool(AudioConfig::jack_inserted.load());
+        au["tvActive"] = Value::make_bool(AudioConfig::tv_on.load());
         root["audio"] = std::move(au);
 
         root["assistant"] = assistant.get_status_json();
@@ -6703,8 +6751,10 @@ fi
                         const std::string a = act_v ? act_v->as_str() : "";
                         if (a == "play" || a == "resume" || a == "play_pause" || a == "play_wave" ||
                             a == "play_my_wave" || a == "play_query" || a == "play_liked") {
-                            spotify_music.set_provider("soundcloud");
-                            music_router.select("soundcloud");
+                            if (!music_router.is_locked()) {
+                                spotify_music.set_provider("soundcloud");
+                                music_router.select("soundcloud");
+                            }
                             spotify_music.pause_if_playing();
                         }
                     }
@@ -6719,9 +6769,33 @@ fi
                 if(!req.origin.empty()&&req.origin!="http://"+req.host&&req.origin!="https://"+req.host)
                     return HttpResponse::json("{\"error\":\"origin mismatch\"}",403);
                 json::Value input;if(!json::Parser::parse(req.body,input)||!input.is_obj())return HttpResponse::json("{\"error\":\"invalid json\"}",400);
-                auto result=req.path=="/api/music/provider"?music_router.select(music::str(input,"provider")):music_router.execute(input,&g_stop);
+                json::Value result;
+                bool has_provider_id = false;
+                if (req.path == "/api/music/provider") {
+                    const auto* prov_v = input.get("provider");
+                    const auto* lock_v = input.get("locked");
+                    if ((prov_v && (!prov_v->is_str() || prov_v->as_str().empty())) ||
+                        (lock_v && !lock_v->is_bool())) {
+                        result = music::error("invalid_request", "Некорректные параметры выбора сервиса");
+                    } else {
+                        has_provider_id = prov_v != nullptr;
+                        const bool has_locked = lock_v != nullptr;
+                        if (!has_provider_id && !has_locked) {
+                            result = music::error("invalid_request", "Не указан сервис или режим закрепления");
+                        } else {
+                            result = music_router.select_config(
+                                has_provider_id ? prov_v->as_str() : "",
+                                has_provider_id,
+                                has_locked,
+                                has_locked ? lock_v->as_bool() : false);
+                        }
+                    }
+                } else {
+                    result = music_router.execute(input, &g_stop);
+                }
                 if (req.path == "/api/music/provider" && music::success(result)) {
-                    spotify_music.set_provider(music::str(result, "provider"));
+                    if (has_provider_id) spotify_music.set_provider(music::str(result, "provider"));
+                    assistant.invalidate_warm_gemini(true);
                 }
                 return HttpResponse::json(result.dump(),music::success(result)?200:400);
             }
@@ -8246,8 +8320,13 @@ fi
                 int resync_android_pct = -1;
                 {
                     std::lock_guard<std::mutex> lk(vol_apply_mu);
-                    int64_t age_ms = steady_ms_now() - last_daemon_vol_cmd_ms.load();
-                    if (!user_event && age_ms >= 0 && age_ms < 900) {
+                    const int64_t now_ms = steady_ms_now();
+                    const int64_t command_ms = last_daemon_vol_cmd_ms.load();
+                    const int64_t age_ms = now_ms - command_ms;
+                    const auto* event_time = v.get("eventUptimeMs");
+                    const bool stale = event_time && user_event && source->as_str() == "user_volume" &&
+                        openstation::stale_volume_event(event_time->as_i64(), command_ms, now_ms);
+                    if (stale || (!user_event && age_ms >= 0 && age_ms < 900)) {
                         suppressed = true;
                     } else {
                         int pct = volume_osd_pct.load();
@@ -9111,6 +9190,76 @@ fi
             if(!assistant.is_active())audio.play_pcm(pcm.data(),pcm.size()/2,48000,2,true);
         }
     });
+    // Keep dumpsys and the TV's response time off the audio, UI and main loops.
+    std::thread tv_power_worker([&] {
+        openstation::TvPowerPolicy policy;
+        bool monitoring = false, candidate = false;
+        // The extcon state is initially zero on Max even with a live receiver.
+        // It is meaningful only while the driver polls RxSense. Restore the
+        // previous policy when the user leaves Auto or disconnects the cable.
+        constexpr auto rx_policy = "/sys/class/amhdmitx/amhdmitx0/rxsense_policy";
+        constexpr auto rx_state = "/sys/class/amhdmitx/amhdmitx0/hdmi_rxsense/state";
+        bool enabled_rx = false;
+        auto set_rx = [&](char value) {
+            int fd = ::open(rx_policy, O_WRONLY | O_CLOEXEC);
+            if (fd < 0) return false;
+            const bool ok = ::write(fd, &value, 1) == 1;
+            ::close(fd);
+            return ok;
+        };
+        auto restore_rx = [&] {
+            if (enabled_rx && read_first_line(rx_policy) == "1") set_rx('0');
+            enabled_rx = false;
+        };
+        int64_t poll_at = 0, stable_since = 0;
+        auto history = [] {
+            return run_argv_with_timeout({"/system/bin/dumpsys", "-t", "1", "hdmi_control"}, 2, 65536).output;
+        };
+        while (!g_stop.load()) {
+            bool automatic;
+            {
+                std::lock_guard<std::mutex> lk(cfg_mu);
+                automatic = cfg.audio.output_route == "auto";
+            }
+            const bool plugged = automatic && read_first_line("/sys/class/amhdmitx/amhdmitx0/hpd_state") == "1";
+            bool next = false;
+            if (plugged) {
+                if (!monitoring) {
+                    policy = {};
+                    if (read_first_line(rx_policy) == "0" && ::access(rx_state, R_OK) == 0)
+                        enabled_rx = set_rx('1');
+                    policy.observe(history(), steady_ms_now(), true);
+                    monitoring = true;
+                    poll_at = 0;
+                }
+                if (steady_ms_now() >= poll_at) {
+                    exec_hdmi_cec_action("query_power");
+                    std::this_thread::sleep_for(std::chrono::milliseconds(380));
+                    policy.observe(history(), steady_ms_now());
+                    poll_at = steady_ms_now() + 3500;
+                }
+                const bool ready = read_first_line("/sys/class/amhdmitx/amhdmitx0/ready") != "0";
+                int receiver = -1;
+                if (read_first_line(rx_policy) == "1") {
+                    const auto state = read_first_line(rx_state);
+                    if (state == "HDMI=0" || state == "HDMI=1") receiver = state.back() - '0';
+                }
+                next = policy.active(steady_ms_now(), true, ready, receiver, hdmi_boost_active());
+            } else {
+                if (monitoring) restore_rx();
+                monitoring = false;
+            }
+            const auto now = steady_ms_now();
+            if (next != candidate) { candidate = next; stable_since = now; }
+            if ((!next || now - stable_since >= 650) && AudioConfig::tv_on.exchange(next) != next &&
+                automatic && !AudioConfig::jack_inserted.load() && !g_stop.load()) {
+                std::lock_guard<std::mutex> lk(config_apply_mu);
+                reapply_current_volume_and_route(true, true);
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(300));
+        }
+        restore_rx();
+    });
     std::thread home_worker([&]{
         while(!g_stop){
             const auto now=time(nullptr);
@@ -9234,20 +9383,6 @@ fi
         }
 
         auto now = std::chrono::steady_clock::now();
-        static auto next_cec_poll = now;
-        if (now >= next_cec_poll) {
-            next_cec_poll = now + std::chrono::milliseconds(300);
-            const bool on = tv_is_on();
-            if (openstation::AudioConfig::tv_on.exchange(on) != on) {
-                std::lock_guard<std::mutex> apply_lk(config_apply_mu);
-                bool automatic = false;
-                {
-                    std::lock_guard<std::mutex> lk(cfg_mu);
-                    automatic = (cfg.audio.output_route == "auto");
-                }
-                if (automatic) reapply_current_volume_and_route(true, true);
-            }
-        }
         static auto last_fast_reconcile_tp = now;
         const bool in_boot_audio_window =
             std::chrono::duration_cast<std::chrono::seconds>(now - start_tp).count() < 20;
@@ -9412,6 +9547,7 @@ fi
     Logger::instance().set_sink(nullptr);
     http.stop();
     room_worker.join();
+    tv_power_worker.join();
     home_worker.join();
     home_poll.join();
     wyoming.stop();

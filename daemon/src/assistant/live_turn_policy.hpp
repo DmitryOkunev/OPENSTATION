@@ -1,12 +1,12 @@
 #pragma once
 
 #include "hw/voice_gain_policy.hpp"
+#include "assistant/assistant_intents.hpp"
 #include "assistant/conversation_input.hpp"
 #include "utils/text.hpp"
 
 #include <algorithm>
 #include <array>
-#include <cctype>
 #include <cmath>
 #include <cstdint>
 #include <string>
@@ -38,9 +38,7 @@ inline bool should_send_audio_stream_end(bool audio_sent_since_end,
     if (!audio_sent_since_end || !listening_state || playback_active) return false;
     if (activity_ms <= last_audio_end_ms) return false;
     if (activity_ms <= model_audio_ms) return false;
-    if (gemini_live) return now_ms - activity_ms >= gemini_pause_ms(vad_silence_ms);
-    const int silence_ms = std::clamp(vad_silence_ms, 600, 2000);
-    return (now_ms - activity_ms) >= std::max(600, silence_ms - 500);
+    return now_ms - activity_ms >= stream_end_pause_ms(vad_silence_ms, gemini_live);
 }
 
 // Hold Echo Guard across both active audio playback/tail AND Thinking (e.g.
@@ -298,34 +296,12 @@ inline bool is_voice_stop_keyword(const std::string& keyword) {
     return word == "стоп" || word == "замолчи" || word == "хватит";
 }
 
-inline bool contains_word_ascii(const std::string& hay, const std::string& word) {
-    size_t pos = 0;
-    while ((pos = hay.find(word, pos)) != std::string::npos) {
-        const bool left_ok = (pos == 0) || !std::isalnum(static_cast<unsigned char>(hay[pos - 1]));
-        const size_t end = pos + word.size();
-        const bool right_ok = (end >= hay.size()) || !std::isalnum(static_cast<unsigned char>(hay[end]));
-        if (left_ok && right_ok) return true;
-        pos += 1;
-    }
-    return false;
-}
-
-// Guard against the model spontaneously calling set_mic_mute(true) on background noise
-// or "хватит/потише"; unmuting is always allowed, muting requires explicit mic-off phrasing.
+// The old history argument is retained for existing callers but can never
+// authorize an action in a different turn.
 inline bool should_allow_ai_mic_mute(bool requested_mute,
                                      const std::string& turn_user_text,
-                                     const std::string& last_user_text) {
-    if (!requested_mute) return true;
-    auto has_explicit_mic = [](const std::string& raw) -> bool {
-        if (raw.empty()) return false;
-        const std::string lo = ascii_and_ru_lower(raw);
-        return lo.find("микрофон") != std::string::npos ||
-               lo.find("мьют") != std::string::npos ||
-               lo.find("замут") != std::string::npos ||
-               contains_word_ascii(lo, "mic") ||
-               contains_word_ascii(lo, "mute");
-    };
-    return has_explicit_mic(turn_user_text) || has_explicit_mic(last_user_text);
+                                     const std::string& /* last_user_text */) {
+    return !microphone_change_conflicts(turn_user_text, requested_mute);
 }
 
 // Wake-word interruption during Speaking/Thinking runs on the VQE-cleaned

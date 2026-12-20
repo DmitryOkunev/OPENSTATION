@@ -67,6 +67,15 @@ int main() {
             early.observe(block,320,rms,25,start + i * 20,eligible,echo);
         }
     };
+    feed(20,7,175,true,false);
+    assert(!early.take(spoken,160,160)); // insufficient sustained speech for manual commit
+    feed(180,9,175,true,false);
+    assert(early.take(spoken,360,160));
+    assert(spoken.size() == 9*320);
+    spoken.clear();
+    feed(380,9,175,true,false);
+    feed(560,45,20,true,false);
+    assert(!early.take(spoken,1460,160)); // candidate has fallen out of the buffer
     feed(1000,35,180,true,true);
     assert(!early.take(spoken,1700)); // echo only
     feed(2000,35,290,false,false);
@@ -95,6 +104,50 @@ int main() {
     feed(8000,6,150,true,false);
     feed(8400,5,20,true,false);
     assert(!early.take(spoken,8500)); // discontinuity
+
+    // A fresh 60 ms noise burst cannot borrow a 160 ms run from the past.
+    spoken.clear();
+    feed(9000,9,175,true,false);
+    feed(9180,37,20,true,false);
+    feed(9920,3,175,true,false);
+    assert(!early.take(spoken,9980,160) && spoken.empty());
+
+    // A partially trimmed run still counts at exactly 160 ms. Drop one
+    // extra sample, without advancing the clock, and it no longer qualifies.
+    for (bool trim_one : {false,true}) {
+        spoken.clear();
+        feed(10000,9,175,true,false);
+        feed(10180,29,20,true,false);
+        feed(10760,3,175,true,false);
+        if (trim_one) early.observe(block,1,20,25,10800,true,false);
+        assert(early.take(spoken,10820,160) == !trim_one);
+        if (!trim_one) assert(spoken.size() == 800*16 && spoken.front() == 10020);
+        else assert(spoken.empty());
+    }
+
+    // Callback timing can drift from sample count. Neither a stale run
+    // still in PCM nor several short separated runs should be promoted.
+    feed(11000,8,175,true,false);
+    for (int i=1; i<=6; ++i) early.observe(block,320,20,25,11140+i*110,true,false);
+    feed(11820,3,175,true,false);
+    assert(!early.take(spoken,11880,160));
+    feed(12000,4,175,true,false);
+    feed(12080,1,20,true,false);
+    feed(12100,4,175,true,false);
+    assert(!early.take(spoken,12180,160));
+
+    // The existing 120 ms callback and 150 ms consumption limits are inclusive.
+    feed(13000,7,175,true,false);
+    feed(13240,1,175,true,false);
+    assert(early.take(spoken,13390,160));
+    feed(14000,7,175,true,false);
+    feed(14241,1,175,true,false);
+    assert(!early.take(spoken,14261,160));
+    feed(15000,8,175,true,false);
+    assert(!early.take(spoken,15291,160));
+    feed(16000,7,175,true,false);
+    feed(16119,1,175,true,false);
+    assert(!early.take(spoken,16139,160));
 
     // Upstream logical reply guard also protects gaps with no physical audio.
     assert(!is_playback_or_reply_guard_active(false, false));
@@ -333,12 +386,17 @@ int main() {
     assert(!is_voice_stop_keyword("стопка"));
     assert(!is_voice_stop_keyword("алиса"));
 
-    // AI mic mute guard: block spontaneous mute on unrelated chatter, allow explicit request or unmute.
-    assert(should_allow_ai_mic_mute(false, "", ""));
+    // Neither direction can be authorized by a previous request.
+    assert(!should_allow_ai_mic_mute(false, "", ""));
     assert(!should_allow_ai_mic_mute(true, "", ""));
     assert(!should_allow_ai_mic_mute(true, "хватит говорить", "включи микроволновку"));
     assert(should_allow_ai_mic_mute(true, "Выключи МИКРОФОН пожалуйста", ""));
-    assert(should_allow_ai_mic_mute(true, "", "mute the mic"));
+    assert(!should_allow_ai_mic_mute(true, "", "mute the mic"));
+    assert(!should_allow_ai_mic_mute(true, "Не выключай микрофон", "Выключи микрофон"));
+    assert(!should_allow_ai_mic_mute(false, "Сколько времени?", "Включи микрофон"));
+    assert(!should_allow_ai_mic_mute(false, "Выключи микрофон", "Включи микрофон"));
+    assert(should_allow_ai_mic_mute(true, "mute the mic", ""));
+    assert(should_allow_ai_mic_mute(false, "Включи микрофон", ""));
 
     // Wake-word interruption requires VQE audio during Speaking/Thinking,
     // without depending on an idle-mic silence window.

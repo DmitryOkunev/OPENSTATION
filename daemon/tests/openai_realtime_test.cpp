@@ -767,6 +767,54 @@ void test_send_tool_results() {
 
 // --------------------------------------------- ToolCalls wait for transcript ---
 
+void test_delayed_and_duplicate_events() {
+    Fixture f;
+    f.start_turn("r1");
+    f.feed(input_committed("u1"));
+    assert(f.feed(response_created("r1")).empty());
+    assert(signature(f.feed(response_done("r1","completed"))) == "turn_done");
+    assert(f.feed(response_done("r1","completed")).empty());
+    const std::vector<int16_t> pcm(3200,0);
+    f.sess.on_audio_16k(pcm.data(),pcm.size(),f.tx);
+    f.sess.end_turn(f.tx,true);
+    f.tx.clear();
+    f.feed(input_committed("u1")); // duplicate acknowledgement of the first turn
+    assert(f.feed(transcription("completed","u1","стоп")).empty());
+    assert(f.sess.transcript_gate_pending() && f.tx.empty());
+    f.feed(input_committed("u2"));
+    assert(f.feed(transcription("delta","u1","удали")).empty());
+    assert(f.feed(transcription("failed","u1","")).empty());
+    assert(f.sess.transcript_gate_pending() && f.tx.empty());
+    assert(signature(f.feed(transcription("completed","u2","поставь таймер"))) == "user_text_delta");
+    assert(count_type(f.tx,"response.create") == 1);
+    f.feed(input_committed("u2"));
+    assert(f.feed(transcription("delta","u2","повтор")).empty());
+    assert(f.feed(transcription("completed","u2","поставь таймер")).empty());
+    f.feed(response_created("r2"));
+    assert(f.feed(response_created("r1")).empty());
+    assert(f.feed(audio_delta("r1","old",4800)).empty());
+    assert(f.feed(text_delta("response.output_text.delta","r1","stale")).empty());
+    const auto timer = function_call_done("r2","first","manage_timer",R"({"seconds":60})");
+    f.feed(function_call_done("r1","old","manage_timer","{}"));
+    f.feed(function_call_done("other","foreign","manage_timer","{}"));
+    f.feed(timer);
+    f.feed(timer);
+    f.feed(function_call_done("r2","second","manage_timer",R"({"seconds":60})"));
+    assert(f.feed(response_done("r2","completed")).empty());
+    f.feed(function_call_done("r2","too_late","manage_timer","{}"));
+    auto events=f.tick(1100);
+    assert(events.size()==1 && events[0].calls.size()==2);
+    assert(events[0].calls[0].id=="first" && events[0].calls[1].id=="second");
+    assert(f.sess.diag().tool_calls==2);
+    Fixture g;
+    g.start_turn("r3");
+    g.feed(input_committed("a"));
+    g.feed(input_committed("b"));
+    assert(g.feed(transcription("delta","a","пауза")).empty());
+    assert(g.feed(transcription("delta","b","включи")).size()==1);
+    assert(g.feed(transcription("completed","b","включи свет")).size()==1);
+}
+
 void test_tool_calls_wait_for_transcript() {
     // transcript completed before the 400 ms deadline -> immediate
     {
@@ -861,24 +909,27 @@ void test_tool_calls_wait_for_transcript() {
         // budget: 24 calls per session are executable, later ones are only marked
         // (2 emitted above, 11 rounds x 2 = 24 so far)
         for (int round = 0; round < 11; ++round) {
-            f.feed(response_created("resp_r"));
-            for (int i = 0; i < 2; ++i) f.feed(function_call_done("resp_r", "c", "t", "{}"));
+            const auto rid = "round_" + std::to_string(round);
+            f.feed(response_created(rid.c_str()));
+            for (int i = 0; i < 2; ++i)
+                f.feed(function_call_done(rid.c_str(), (rid + "_" + std::to_string(i)).c_str(), "t", "{}"));
             f.now += 1000;
-            f.feed(response_done("resp_r", "completed"));
+            f.feed(response_done(rid.c_str(), "completed"));
             evs = f.tick(f.now + 400);
             assert(evs.size() == 1 && evs[0].calls.size() == 2);
             for (const auto& c : evs[0].calls) assert(!c.args.get("__over_budget"));
         }
         assert(f.sess.diag().tool_calls == 24);
         f.feed(response_created("resp_r"));
-        for (int i = 0; i < 3; ++i) f.feed(function_call_done("resp_r", "c", "t", "{}"));
+        for (int i = 0; i < 3; ++i)
+            f.feed(function_call_done("resp_r", ("over_" + std::to_string(i)).c_str(), "t", "{}"));
         f.now += 1000;
         f.feed(response_done("resp_r", "completed"));
         evs = f.tick(f.now + 400);
         assert(evs.size() == 1 && evs[0].calls.size() == 3);
         for (const auto& c : evs[0].calls) {
             assert(c.args.get("__over_budget") && c.args.get("__over_budget")->as_str() == "1");
-            assert(c.id == "c" && c.name == "t");  // still answered by the host, never executed
+            assert(c.id.find("over_") == 0 && c.name == "t");  // still answered by the host, never executed
         }
         assert(f.sess.diag().tool_calls == 27);
     }
@@ -1146,6 +1197,56 @@ void test_barge_in_ledger() {
 }
 
 // ---------------------------------------------------------------- watchdogs ---
+
+void test_interrupted_tool_round() {
+    // User speaks again after response.done but before the transcript deadline.
+    for (bool delivered : {false,true}) {
+        Fixture f;
+        f.start_turn("old");
+        f.feed(input_committed("item"));
+        f.feed(function_call_done("old","timer","manage_timer","{}"));
+        f.feed(response_done("old","completed"));
+        if (delivered) assert(signature(f.tick(1500)) == "tool_calls");
+        assert(f.sess.tools_pending());
+        f.tx.clear();
+        f.sess.on_local_barge_in(0,0,0,f.tx);
+        assert(!f.sess.tools_pending());
+        assert(f.tx.empty() && f.tick(1800).empty());
+        const std::vector<int16_t> pcm(3200,0);
+        f.sess.on_audio_16k(pcm.data(),pcm.size(),f.tx);
+        f.sess.end_turn(f.tx);
+        assert(count_type(f.tx,"response.create") == 1);
+    }
+    // Old cancel acknowledgement can race the new response.created after a timeout.
+    for (const char* status : {"completed","cancelled"}) {
+        Fixture f;
+        f.start_turn("old");
+        f.feed(function_call_done("old","old_id","manage_timer","{}"));
+        f.sess.on_local_barge_in(0,0,0,f.tx);
+        f.tick(2000);
+        f.tick(4000);
+        assert(!f.sess.tools_pending() && !f.sess.response_active());
+        f.sess.send_text("новая просьба",f.tx);
+        assert(f.feed(response_done("old",status)).empty());
+        assert(f.sess.response_active());
+        f.feed(response_created("new"));
+        f.feed(function_call_done("new","new_id","get_weather","{}"));
+        assert(f.feed(response_done("","completed")).empty() && f.sess.response_active());
+        f.feed(response_done("new","completed"));
+        auto evs=f.tick(5000);
+        assert(evs.size()==1 && evs.front().calls.size()==1 && evs[0].calls[0].id=="new_id");
+    }
+    // An unacknowledged second create has no response ID of its own yet.
+    Fixture g;
+    g.start_turn("finished");
+    g.feed(response_done("finished","completed"));
+    g.sess.send_text("что дальше",g.tx);
+    g.tx.clear();
+    g.tick(2500);
+    g.tick(32500);
+    assert(g.tx.size()==1 && type_of(g.tx.front())=="response.cancel" &&
+           !parse(g.tx.front()).get("response_id"));
+}
 
 void test_watchdogs() {
     // cancel watchdog: no done{cancelled} within 2 s -> resync + deferred create
@@ -1668,6 +1769,56 @@ void test_transcript_gate() {
         evs = f.feed(transcription("completed", "user_2", "Привет"));
         assert(evs.empty());
     }
+    // A delayed commit acknowledgement after the ASR timeout cannot attach to
+    // the next request. Rejected commits never consume another user's item.
+    for (bool rejected : {false,true}) {
+        Fixture f;
+        f.sess.on_audio_16k(pcm.data(),pcm.size(),f.tx);
+        f.sess.end_turn(f.tx,true);
+        const auto commit_id = parse(f.tx.back()).get("event_id")->as_str();
+        f.tx.clear();
+        f.tick(1000);
+        assert(signature(f.tick(1000 + openstation::openai_rt::kTranscriptGateMs))=="turn_dropped");
+        assert(f.tx.empty());
+        f.sess.on_audio_16k(pcm.data(),pcm.size(),f.tx);
+        f.sess.end_turn(f.tx,true);
+        f.tx.clear();
+        if (rejected) {
+            f.feed(error_frame("invalid_request_error","input_audio_buffer_commit_empty","empty",nullptr,commit_id.c_str()));
+            assert(f.tx.empty());
+        } else {
+            f.feed(input_committed("expired"));
+            assert(item_ops(f.tx,"conversation.item.delete")==std::vector<std::string>{"expired"});
+            assert(f.feed(transcription("completed","expired","стоп")).empty());
+            f.tx.clear();
+        }
+        assert(f.sess.transcript_gate_pending());
+        f.feed(input_committed("fresh"));
+        assert(signature(f.feed(transcription("completed","fresh","сколько времени")))=="user_text_delta");
+        assert(count_type(f.tx,"response.create")==1);
+    }
+    // A new voice request or text message supersedes a pending echo check.
+    for (bool text : {false,true}) {
+        Fixture f;
+        f.sess.on_audio_16k(pcm.data(),pcm.size(),f.tx);
+        f.sess.end_turn(f.tx,true);
+        f.feed(input_committed("previous"));
+        f.tx.clear();
+        if (text) f.sess.send_text("Погода",f.tx);
+        else {
+            f.sess.on_audio_16k(pcm.data(),pcm.size(),f.tx);
+            f.sess.end_turn(f.tx,true);
+        }
+        assert(item_ops(f.tx,"conversation.item.delete")==std::vector<std::string>{"previous"});
+        assert(f.feed(transcription("completed","previous","сделай громче")).empty());
+        assert(count_type(f.tx,"response.create")==static_cast<size_t>(text));
+        assert(f.sess.transcript_gate_pending()!=text);
+        if (!text) {
+            f.feed(input_committed("replacement"));
+            assert(signature(f.feed(transcription("completed","replacement","включи свет")))=="user_text_delta");
+            assert(count_type(f.tx,"response.create")==1);
+        }
+    }
     // Transcription failure also fails closed.
     {
         Fixture f;
@@ -1850,11 +2001,13 @@ int main() {
     test_end_turn_min_audio();
     test_send_text();
     test_send_tool_results();
+    test_delayed_and_duplicate_events();
     test_tool_calls_wait_for_transcript();
     test_cancelled_done();
     test_late_done_keeps_new_response_active();
     test_deltas_of_cancelled_response_dropped();
     test_barge_in_ledger();
+    test_interrupted_tool_round();
     test_watchdogs();
     test_inband_special_cases();
     test_classification();

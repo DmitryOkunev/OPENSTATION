@@ -3,11 +3,41 @@
 #include "utils/json_min.hpp"
 #include <algorithm>
 #include <cctype>
+#include <cmath>
 #include <sstream>
 #include <string>
 #include <vector>
 
 namespace openstation {
+// Reject ambiguous or out-of-range tool arguments before rounding or
+// touching Android volume. Only the local transcript path may send a delta.
+inline bool valid_volume_request(const json::Value& args, bool local) {
+    const auto* pct = args.get("percent");
+    const auto* delta = args.get("deltaPercent");
+    const auto* direction = args.get("direction");
+    const auto* steps = args.get("steps");
+    const auto* target = args.get("target");
+    const auto integer = [](const json::Value* value, int lo, int hi) {
+        if (!value || !value->is_num()) return false;
+        const double n = value->as_double(lo - 1);
+        return n >= lo && n <= hi && n == std::trunc(n);
+    };
+    if (local) {
+        if (target || steps || direction || (pct && delta)) return false;
+        return pct ? integer(pct, 0, 100) : integer(delta, -100, 100);
+    }
+    if (delta || (pct && direction)) return false;
+    const auto stage = target ? target->as_str() : "all";
+    if (pct) {
+        return !steps && integer(pct, 0, 100) &&
+               (stage == "all" || stage == "woofer" || stage == "tweeters" || stage == "headphones");
+    }
+    if (!direction || stage != "all") return false;
+    const auto action = direction->as_str();
+    if (action == "mute") return !steps;
+    return (action == "up" || action == "down") && (!steps || integer(steps, 1, 10));
+}
+
 enum class VolumeOperation { None, Absolute, Relative, Clarify };
 struct VolumeCommand {
     VolumeOperation operation = VolumeOperation::None;
@@ -31,6 +61,16 @@ inline std::string normalize_volume_phrase(const std::string& raw) {
             add(raw.substr(start,i-start));
         } else if(raw[i]=='-' || raw.compare(i,3,"−")==0 || raw.compare(i,3,"–")==0) {
             words += " минус "; i += raw[i]=='-'?1:3;
+        } else if (raw[i]=='+') {
+            words += " плюс "; ++i;
+        } else if (raw[i]=='/' || ((raw[i]=='.' || raw[i]==',') &&
+                  i+1<raw.size() && digit(raw[i+1]) &&
+                  (!i || raw[i]=='.' || std::isspace(static_cast<unsigned char>(raw[i-1]))))) {
+            // Preserve leading decimals and division before the speech tokenizer
+            // discards punctuation (".5" must not become "5").
+            words += " дробь "; ++i;
+        } else if (raw.compare(i,2,"½")==0 || raw.compare(i,2,"¼")==0 || raw.compare(i,2,"¾")==0) {
+            words += " дробь "; i+=2;
         } else if (raw[i]=='%') { words += " процентов "; ++i; }
         else words += raw[i++];
     }
@@ -60,24 +100,32 @@ inline int volume_number_word(const std::string& word) {
     return -1;
 }
 inline bool parse_volume_number(const std::vector<std::string>& words, int& number) {
-    if(words.empty()) return false;
-    if(words.size()==1 && !words[0].empty() && std::all_of(words[0].begin(),words[0].end(),[](char c){return c>='0'&&c<='9';})) {
-        number=0;
-        for(char c:words[0]) number=std::min(1000,number*10+c-'0');
+    if(words.empty() || words.size()>2 || words.front().empty()) return false;
+    const auto& first = words.front();
+    if (first[0] >= '0' && first[0] <= '9') {
+        if (words.size()!=1) return false;
+        int value = 0;
+        for (char c : first) {
+            if (c<'0' || c>'9') return false;
+            value = value*10 + (c-'0');
+            if (value>100) return false; // reject before a long transcript can overflow
+        }
+        number = value;
         return true;
     }
-    size_t i=0;number=0;
-    int n=volume_number_word(words[i]);
-    if(n>=100){number=n;if(++i==words.size())return true;n=volume_number_word(words[i]);}
-    if(n<0 || n>=100)return false;
-    number+=n;++i;
-    if(n>=20 && n%10==0 && i<words.size()){
-        n=volume_number_word(words[i]);if(n<1||n>9)return false;
-        number+=n;++i;
+    int value = volume_number_word(first);
+    if (value<0 || value>100) return false;
+    if (words.size()==2) {
+        const int unit = volume_number_word(words[1]);
+        if (value<20 || value>=100 || value%10!=0 || unit<1 || unit>9) return false;
+        value += unit;
     }
-    return i==words.size();
+    number = value;
+    return true;
 }
 inline VolumeCommand parse_volume_command(const std::string& raw,const std::string& names) {
+    if (raw.find('"')!=std::string::npos || raw.find("«")!=std::string::npos ||
+        raw.find("“")!=std::string::npos) return {};
     auto text=normalize_volume_phrase(raw);
     const auto name=recovery_wake_prefix(text,names);
     if(!name.empty()) text=text.size()==name.size()?"":text.substr(name.size()+1);
@@ -96,19 +144,22 @@ inline VolumeCommand parse_volume_command(const std::string& raw,const std::stri
     if(!w.empty()&&w.front()=="а")pop();
     if(!w.empty()&&w.front()=="если")pop();
     if(w.empty())return {};
+    // "Сделай, пожалуйста, потише" is commonly split at both commas.
+    if (w.size() >= 3 && w[1] == "пожалуйста") w.erase(w.begin()+1);
     int direction=0;bool verb=false,set=false,noun=false;
     if(w.front()=="сделай"||w.front()=="сделать"||w.front()=="поставь"||w.front()=="установи"||w.front()=="выстави") {verb=true;set=true;pop();}
     else if(w.front()=="увеличь"||w.front()=="прибавь"||w.front()=="добавь"||w.front()=="подними") {verb=true;direction=1;pop();}
     else if(w.front()=="уменьши"||w.front()=="убавь"||w.front()=="сбавь"||w.front()=="снизь"||w.front()=="понизь") {verb=true;direction=-1;pop();}
     if(!w.empty()&&(w.front()=="громкость"||w.front()=="звук")){noun=true;pop();}
     bool music=false;
-    if(!w.empty()&&set&&(w.front()=="музыку"||w.front()=="колонку")){music=true;pop();}
+    if(!w.empty()&&(set||direction)&&(w.front()=="музыку"||w.front()=="колонку")){music=true;pop();}
     if(!w.empty()&&(w.front()=="громче"||w.front()=="погромче"||w.front()=="тише"||w.front()=="потише")) {
         int d=(w.front()=="громче"||w.front()=="погромче")?1:-1;
         if(direction&&direction!=d)return {VolumeOperation::Clarify};
         direction=d;pop();
-    } else if(music)return {};
+    } else if(music && !direction)return {};
     if(!noun&&!w.empty()&&(w.front()=="громкость"||w.front()=="звук")){noun=true;pop();}
+    if (!noun && direction && !w.empty() && w.front()=="музыку") { music=true; pop(); }
     if(!noun&&!direction)return {};
     // A bare "добавь/убавь" without volume context is not a volume command.
     if(verb&&!noun&&!music&&text.find("громче")==std::string::npos&&text.find("тише")==std::string::npos)return {};
@@ -119,8 +170,10 @@ inline VolumeCommand parse_volume_command(const std::string& raw,const std::stri
     if(w.front()=="до"){to=true;pop();}
     else if(w.front()=="на"){by=true;pop();}
     if(!w.empty()&&(w.back()=="процент"||w.back()=="процента"||w.back()=="процентов"))w.pop_back();
-    if(!w.empty()&&w.back()=="пунктов")w.pop_back();
-    if(!w.empty()&&w.back()=="процентных")w.pop_back();
+    else if(!w.empty()&&(w.back()=="пунктов"||w.back()=="пункта"||w.back()=="пункт")) {
+        w.pop_back();
+        if(!w.empty()&&(w.back()=="процентных"||w.back()=="процентный"))w.pop_back();
+    }
     int amount=0;
     if(!parse_volume_number(w,amount)) {
         // Only quantity ambiguities belong here. Unmatched descriptive clauses
@@ -128,6 +181,9 @@ inline VolumeCommand parse_volume_command(const std::string& raw,const std::stri
         for(const auto& t:w) {
             const bool numeric=!t.empty() && (std::isdigit(static_cast<unsigned char>(t[0]))||t[0]=='-'||t[0]=='+');
             if(!numeric && volume_number_word(t)<0 && t!="или" && t!="либо" && t!="минус" && t!="плюс" &&
+               t!="процентных" && t!="процентный" && t!="процентов" && t!="процента" && t!="процент" &&
+               t!="дробь" && t!="запятая" && t!="точка" && t!="целая" && t!="десятая" && t!="сотая" &&
+               t!="тысяча" && t!="тысячу" && t!="тысяч" && t!="тысячи" &&
                t!="полтора" && t!="половина" && t!="с" && t!="половиной" && t!="целых" && t!="десятых" &&
                t!="сотых" && t!="сколько" && t!="то" && t!="примерно" && t!="около" && t!="от" && t!="до")return {};
         }
@@ -135,7 +191,6 @@ inline VolumeCommand parse_volume_command(const std::string& raw,const std::stri
     }
     if(direction&&!to&&!by)return {VolumeOperation::Clarify};
     if(by&&!direction&&!set)return {VolumeOperation::Clarify};
-    amount=std::clamp(amount,0,100);
     return direction&&!to?VolumeCommand{VolumeOperation::Relative,direction*amount}:VolumeCommand{VolumeOperation::Absolute,amount};
 }
 inline json::Value volume_command_args(const VolumeCommand& command) {

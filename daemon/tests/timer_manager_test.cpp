@@ -28,4 +28,17 @@ int main() {
     assert(timers.cancel_timer("long") == 1);
     timers.stop();
     assert(timers.active_count() == 0);
+    timers.set_timer(65, "Чай");
+    timers.set_timer(75, "Чайник");
+    timers.set_timer(90, "Таймер 123");
+    assert(timers.list_timers_json().arr_val.front().get("remainingSec")->as_int() == 65);
+    assert(timers.cancel_timer(" ЧА ") == 0 && timers.active_count() == 3);
+    assert(timers.cancel_timer("чай") == 1 && timers.active_count() == 2);
+    assert(timers.list_timers_json().arr_val.front().get("label")->as_str() == "Чайник");
+    assert(timers.cancel_timer("123") == 0); // nonexistent ID, never a partial label
+    assert(timers.cancel_timer("999999999999999999999999999") == 0);
+    assert(timers.cancel_timer("ЧАЙН") == 1);
+    timers.set_timer(90, "Таймер 123");
+    assert(timers.cancel_timer("таймер 123") == 0);
+    assert(timers.cancel_timer("ВСЕ") == 2 && timers.active_count() == 0);
 }

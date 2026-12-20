@@ -165,13 +165,71 @@ class StationAudioService : Service() {
         if (running) pushVolumeStateToDaemon(showOsd = true)
     }
 
+    @Volatile private var manualVolumeUptime = 0L
     private var lastManualVolumeMs = -1L
+    private var lastManualPushMs = -1L
+    private var hdmiOutput = false
+    private var hdmiCompensate = false
+    // On the Max an Android volume-key adjustment can update MUSIC's default
+    // device without touching AUX_DIGITAL. Pin the device index explicitly.
+    // AudioSystem is optional on vendor builds. Never change MUSIC to the
+    // compensated index, or the next broadcast would amplify it again.
+    private val setDeviceIndex by lazy {
+        runCatching {
+            Class.forName("android.media.AudioSystem").getMethod("setStreamVolumeIndex",
+                Integer.TYPE, Integer.TYPE, Integer.TYPE)
+        }.getOrNull()
+    }
+
+    private fun applyHdmiIndex(index: Int, maxV: Int, muted: Boolean) {
+        if (!hdmiOutput || android.os.Build.VERSION.SDK_INT != 28) return
+        val level = when {
+            muted -> 0
+            hdmiCompensate -> AudioRoutePolicy.hdmiIndex(index, maxV)
+            else -> index
+        }
+        try {
+            val fn = setDeviceIndex ?: return
+            val result = fn.invoke(null, AudioManager.STREAM_MUSIC, level, 0x400)
+            if (result != 0 && !hdmiIndexFailed) {
+                Log.w(TAG, "HDMI volume index unavailable ($result), using system level")
+                hdmiIndexFailed = true
+            }
+        } catch (e: Exception) {
+            if (!hdmiIndexFailed) Log.w(TAG, "Using system HDMI volume", e)
+            hdmiIndexFailed = true
+        }
+    }
+
+    private var hdmiIndexFailed = false
+    private val hdmiSettle = Runnable {
+        if (running && hdmiOutput) {
+            applyHdmiIndex(audioManager.getStreamVolume(AudioManager.STREAM_MUSIC),
+                audioManager.getStreamMaxVolume(AudioManager.STREAM_MUSIC),
+                audioManager.isStreamMute(AudioManager.STREAM_MUSIC))
+        }
+    }
+    private fun syncHdmiIndex(index: Int, maxV: Int, muted: Boolean) {
+        if (!hdmiOutput) return
+        applyHdmiIndex(index, maxV, muted)
+        // Android AudioService applies stream changes on its own handler.
+        handler.removeCallbacks(hdmiSettle)
+        handler.postDelayed(hdmiSettle, 110L)
+    }
 
     private fun scheduleVolumePush() {
+        manualVolumeUptime = SystemClock.uptimeMillis()
         lastManualVolumeMs = SystemClock.elapsedRealtime()
         val handler = volPushHandler ?: return
         handler.removeCallbacks(pendingVolPush)
-        handler.postDelayed(pendingVolPush, 25L)
+        // Keep sending progress while a key is held instead of postponing
+        // every update until the end of the burst.
+        if (lastManualVolumeMs - lastManualPushMs >= 65L) {
+            lastManualPushMs = lastManualVolumeMs
+            handler.post(pendingVolPush)
+        } else {
+            handler.postDelayed(pendingVolPush, 25L)
+        }
     }
 
     // Serialize UDP volume writes with Android and AVRCP broadcasts.
@@ -228,6 +286,7 @@ class StationAudioService : Service() {
             audioManager.adjustStreamVolume(AudioManager.STREAM_MUSIC, AudioManager.ADJUST_UNMUTE, 0)
         }
         val mutedNow = targetIdx <= 0 && audioManager.isStreamMute(AudioManager.STREAM_MUSIC)
+        syncHdmiIndex(targetIdx, maxV, targetIdx <= 0 || mutedNow)
         if (!mutedNow) {
             ensureSystemStreamMatchesMusic(targetIdx, maxV, muted = false)
         } else {
@@ -407,11 +466,13 @@ class StationAudioService : Service() {
     private val volumeReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
             val stream = intent?.getIntExtra(EXTRA_VOLUME_STREAM_TYPE, -1) ?: -1
-            if (stream == AudioManager.STREAM_MUSIC || stream == -1) {
+            if (stream == AudioManager.STREAM_MUSIC || stream == -1 ||
+                (hdmiOutput && stream == AudioManager.STREAM_SYSTEM)) {
                 val nowMs = SystemClock.elapsedRealtime()
                 val cur = audioManager.getStreamVolume(AudioManager.STREAM_MUSIC)
                 val maxV = max(1, audioManager.getStreamMaxVolume(AudioManager.STREAM_MUSIC))
                 val muted = audioManager.isStreamMute(AudioManager.STREAM_MUSIC)
+                syncHdmiIndex(cur, maxV, muted)
                 if (BtVolumeSyncPolicy.acknowledgesChange(cur, muted, lastStationVolIdx, nowMs - lastStationVolChangeMs)) return
                 recordStationVolumeChange(if (muted) 0 else cur)
                 ensureSystemStreamMatchesMusic(cur, maxV, muted)
@@ -554,6 +615,7 @@ class StationAudioService : Service() {
         try { unregisterReceiver(btEventReceiver) } catch (_: Throwable) {}
         try { unregisterReceiver(btVolumeReceiver) } catch (_: Throwable) {}
         try { unregisterReceiver(screenStateReceiver) } catch (_: Throwable) {}
+        handler.removeCallbacks(hdmiSettle)
         try { volPushHandler?.removeCallbacks(pendingVolPush) } catch (_: Throwable) {}
         try { volPushThread?.quitSafely() } catch (_: Throwable) {}
         volPushHandler = null
@@ -846,8 +908,13 @@ class StationAudioService : Service() {
                     lastRemoteVolCmdMs = SystemClock.elapsedRealtime()
                     if (showOsd) showCurrentVolumeOverlay()
                 }
-                "audio_route" -> {
-                    val route = obj.optString("route", "auto")
+                "audio_route" -> handler.post {
+                    if (!running) return@post
+                    val route = obj.optString("route", "speakers")
+                    hdmiOutput = obj.optBoolean("hdmiActive", route == "hdmi")
+                    hdmiCompensate = route == "hdmi" && obj.optBoolean("hdmiCompensate", false)
+                    handler.removeCallbacks(hdmiSettle)
+                    if (hdmiOutput) handler.postDelayed(hdmiSettle, 175L)
                     val params = AudioRoutePolicy.halParameters(
                         route, obj.optBoolean("hdmiActive", route == "hdmi"), obj.optInt("percent", 100)
                     )
@@ -1630,12 +1697,14 @@ class StationAudioService : Service() {
         }
     }
 
-    private fun postVolumeStateLocked(pct: Int, maxVol: Int, showOsd: Boolean, source: String? = null): Boolean {
+    private fun postVolumeStateLocked(pct: Int, maxVol: Int, showOsd: Boolean, source: String? = null,
+                                      eventUptimeMs: Long = 0L): Boolean {
         return try {
             val bodyObj = JSONObject()
                 .put("percent", pct.coerceIn(0, 100))
                 .put("max", max(1, maxVol))
                 .put("showOsd", showOsd)
+            if (eventUptimeMs > 0L) bodyObj.put("eventUptimeMs", eventUptimeMs)
             if (!source.isNullOrEmpty()) {
                 bodyObj.put("source", source)
             }
@@ -1671,6 +1740,7 @@ class StationAudioService : Service() {
     private fun pushVolumeStateToDaemon(showOsd: Boolean): Boolean {
         synchronized(volPushLock) {
             return try {
+                val eventTime = if (showOsd) manualVolumeUptime else 0L
                 val t0 = lastRemoteVolCmdMs
                 if (!showOsd && SystemClock.elapsedRealtime() - t0 < 900L) return true
                 val cur = audioManager.getStreamVolume(AudioManager.STREAM_MUSIC)
@@ -1678,7 +1748,8 @@ class StationAudioService : Service() {
                 val muted = audioManager.isStreamMute(AudioManager.STREAM_MUSIC)
                 if (lastRemoteVolCmdMs != t0) return true
                 val pct = BtVolumeSyncPolicy.streamIndexToPercent(cur, maxV, muted)
-                postVolumeStateLocked(pct, maxV, showOsd, source = if (showOsd) "user_volume" else null)
+                postVolumeStateLocked(pct, maxV, showOsd, source = if (showOsd) "user_volume" else null,
+                    eventUptimeMs = eventTime)
             } catch (_: Throwable) {
                 false
             }

@@ -389,7 +389,7 @@ class MainActivity : Activity() {
     private var fwVer = BuildConfig.VERSION_NAME
     private var ringMode = "music"
     private var micMuted = false
-    private var outputRoute = "auto"
+    private var outputRoute = "speakers"
     private var eqPreset = "balanced"
     private var eqBandsSynced = FloatArray(10)
     private var bassBoostSynced = 20
@@ -2383,7 +2383,7 @@ class MainActivity : Activity() {
         }
 
         panel.addView(section("Звук и свет", R.drawable.ic_hw_speaker))
-        tileRoute = makeSettingTile(R.drawable.ic_hw_speaker, "Выход звука", "Авто") { cycleOutputRoute() }
+        tileRoute = makeSettingTile(R.drawable.ic_hw_speaker, "Выход звука", "Колонка") { cycleOutputRoute() }
         tileEq = makeSettingTile(R.drawable.ic_hw_eq, "Эквалайзер", "Баланс") { cycleEqPreset() }
         tileMute = makeSettingTile(R.drawable.ic_hw_mic_on, "Микрофон", "Включён") { toggleMute() }
         tileRing = makeSettingTile(R.drawable.ic_hw_ring, "Кольцо", "Спектр") { cycleRingMode() }

@@ -60,14 +60,40 @@ public:
         const bool has_error = error && !error->is_null() &&
             !(error->is_str() && error->as_str().empty()) && !(error->is_bool() && !error->as_bool());
         const bool failed = (ok && ok->is_bool() && !ok->as_bool()) || has_error || (auth && auth->as_bool());
-        const bool unfinished = (pending && pending->as_bool()) || (buffering && buffering->as_bool());
+        const auto* action = args.get("action");
+        const auto* requires_user = result.get("userActionRequired");
+        const auto* playback = result.get("playbackVerified");
+        const auto* entered = result.get("textVerified");
+        // The TV controller reports whether a UI step succeeded separately
+        // from whether the requested content started. A later turn must not
+        // infer successful playback just because an intent was accepted.
+        const bool app = name == "manage_apps" && action && action->is_str();
+        const bool unverified_play = app && action->str_val == "play" &&
+            (!playback || !playback->is_bool() || !playback->as_bool());
+        const bool unverified_text = app && (action->str_val == "search" || action->str_val == "type") &&
+            entered && !entered->as_bool();
+        const bool unfinished = (pending && pending->as_bool()) || (buffering && buffering->as_bool()) ||
+            (requires_user && requires_user->as_bool()) || unverified_play || unverified_text;
         const bool success = ok && ok->is_bool() && ok->as_bool() && !failed && !unfinished;
         json::Value receipt = json::Value::make_obj();
         receipt["инструмент"] = json::Value::make_str(short_label(name));
-        if (const auto* action = args.get("action"); action && action->is_str())
-            receipt["действие"] = json::Value::make_str(short_label(action->as_str()));
-        receipt["результат"] = json::Value::make_str(success ? "выполнено" :
-            (unfinished ? "выполнение не подтверждено" : (failed ? "ошибка" : "результат не подтверждён")));
+        // An arbitrary string in an action field may contain dictated text or
+        // credentials. Keep only a symbolic action identifier.
+        if (action && action->is_str() && !action->str_val.empty() && action->str_val.size() <= 64 &&
+            action->str_val.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-") ==
+                std::string::npos)
+            receipt["действие"] = *action;
+        if (app && playback && playback->is_bool())
+            receipt["воспроизведениеПодтверждено"] = *playback;
+        if (success && name == "set_volume") {
+            // Record the actual level after the night cap or relative step.
+            const auto* applied = result.get("volumePercent");
+            if (applied && applied->is_num() && applied->as_double(-1) >= 0 &&
+                applied->as_double() <= 100 && applied->as_int() == applied->as_double())
+                receipt["громкостьПроцентов"] = *applied;
+        }
+        receipt["результат"] = json::Value::make_str(failed ? "ошибка" : (success ? "выполнено" :
+            (unfinished ? "выполнение не подтверждено" : "результат не подтверждён")));
         return receipt.dump(-1) + "\n";
     }
     void tool_result(uint64_t user_id, const std::string& call_id,

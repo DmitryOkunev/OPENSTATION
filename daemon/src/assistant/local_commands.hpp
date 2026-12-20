@@ -35,34 +35,31 @@ inline std::string_view strip_name(std::string_view s, std::string_view name) {
 }
 inline int number(std::string_view s) {
     if (s == "ноль" || s == "0") return 0;
-    if (s == "одна") return 1;
-    if (s == "сто") return 100;
-    constexpr std::string_view tens[]{"шестьдесят","семьдесят","восемьдесят","девяносто"};
-    for (int i=0; i<4; ++i) {
-        auto rest = s;
-        if (take_prefix(rest,tens[i])) {
-            if (rest.empty()) return 60+10*i;
-            if (!take_prefix(rest," ")) return -1;
-            const int n = quick_duration_number(rest);
-            return n > 0 && n < 10 ? 60+10*i+n : -1;
-        }
-    }
     int n = quick_duration_number(s);
     return n > 0 ? n : -1;
 }
 inline int duration(std::string_view s) {
-    if (s == "полчаса") return 1800;
-    if (s == "полторы минуты") return 90;
-    if (s == "полтора часа") return 5400;
-    if (s == "минуту" || s == "минута") return 60;
-    if (s == "час") return 3600;
-    int unit = 0;
-    if (take_suffix(s," секунд") || take_suffix(s," секунды") || take_suffix(s," секунду") || take_suffix(s," секунда")) unit=1;
-    else if (take_suffix(s," минут") || take_suffix(s," минуты") || take_suffix(s," минуту") || take_suffix(s," минута")) unit=60;
-    else if (take_suffix(s," часов") || take_suffix(s," часа") || take_suffix(s," час")) unit=3600;
-    if (!unit) return -1;
-    const int n = number(s);
-    return n > 0 && n <= 86400/unit ? n*unit : -1;
+    const int seconds = quick_duration_seconds(s, 86400);
+    return seconds > 0 ? seconds : -1;
+}
+
+// An unhandled alarm request must not be reinterpreted as a Zigbee
+// device name. Device matching further down normalizes away punctuation.
+inline bool single_device_target(std::string_view s) {
+    if (!quick_single_target(s, 120) || s.find_first_of("\"'") != s.npos ||
+        s.find("«") != s.npos || s.find("»") != s.npos || s.find("“") != s.npos ||
+        s.find("”") != s.npos || s.find("„") != s.npos) return false;
+    while (!s.empty()) {
+        const auto pos = s.find_first_of(" ,.:;!?()-");
+        const auto word = s.substr(0, pos);
+        if (word == "не" || word == "нет" || word == "если" || word == "когда" ||
+            word == "таймер" || word == "таймеры" || word == "таймера" || word == "таймеров" ||
+            word == "будильник" || word == "будильники" || word == "будильника" || word == "будильников")
+            return false;
+        if (pos == s.npos) break;
+        s.remove_prefix(pos+1);
+    }
+    return true;
 }
 
 // Arguments are normalized to lower case by the ASR/text entry point.
@@ -70,37 +67,72 @@ inline int duration(std::string_view s) {
 inline Intent parse(std::string_view text, std::string_view name = {}) {
     auto s = strip_name(text, name);
     if (s.empty()) return {};
+    // Notes are verbatim. Do not remove polite endings or normalize internal
+    // whitespace here: AssistantManager restores their original letter case.
+    auto note = s;
+    if (take_prefix(note,"запомни ") || take_prefix(note,"запомни,")) {
+        note = clean(note);
+        return !note.empty() && note.size() <= 240 ? Intent{Kind::Remember,0,std::string(note)} :
+            Intent{Kind::Invalid,0,"Продиктуйте одну короткую заметку."};
+    }
+    std::string normalized;
+    if (s.find("  ") != s.npos || s.find('\t') != s.npos) {
+        normalized.reserve(s.size());
+        for (char c : s) {
+            if (c == '\t') c = ' ';
+            if (c != ' ' || normalized.empty() || normalized.back() != ' ') normalized += c;
+        }
+        s = normalized;
+    }
+    s = quick_request(s);
+    // ASR may punctuate "поставь, пожалуйста, таймер" in either form.
+    const auto verb_end = s.find_first_of(" ,");
+    if (verb_end != s.npos) {
+        auto tail = s.substr(verb_end);
+        if (take_prefix(tail, ", пожалуйста, ") || take_prefix(tail, " пожалуйста ")) {
+            normalized = std::string(s.substr(0, verb_end)) + " " + std::string(tail);
+            s = normalized;
+        }
+    }
     if (s == "который час" || s == "сколько времени" || s == "сколько сейчас времени") return {Kind::Time};
-    if (s == "сколько осталось" || s == "сколько осталось на таймере" || s == "сколько осталось до таймера")
+    if (s == "сколько осталось" || s == "сколько осталось на таймере" || s == "сколько осталось до таймера" ||
+        s == "сколько времени осталось на таймере" || s == "сколько осталось по таймеру")
         return {Kind::Remaining};
+    // clean() strips final punctuation for read-only queries. A question
+    // such as "отмени таймер?" is not an unambiguous request to act.
+    if (text.find('?') != text.npos) return {};
     if (s == "отмени таймер" || s == "отмени последний таймер" || s == "выключи таймер" ||
-        s == "останови таймер" || s == "сбрось таймер") return {Kind::CancelTimer};
+        s == "останови таймер" || s == "сбрось таймер" || s == "отключи таймер" ||
+        s == "убери таймер") return {Kind::CancelTimer};
+    if (s == "таймер" || s == "поставь таймер" || s == "заведи таймер" ||
+        s == "установи таймер" || s == "запусти таймер" || s == "включи таймер")
+        return {Kind::Invalid,0,"Уточните длительность таймера."};
     auto q = s;
     if (take_prefix(q,"поставь таймер ") || take_prefix(q,"таймер ") ||
-        take_prefix(q,"заведи таймер ") || take_prefix(q,"установи таймер ")) {
+        take_prefix(q,"заведи таймер ") || take_prefix(q,"установи таймер ") ||
+        take_prefix(q,"запусти таймер ") || take_prefix(q,"включи таймер ")) {
         take_prefix(q,"на ");
         const int seconds = duration(q);
         return seconds > 0 ? Intent{Kind::Timer,seconds} : Intent{Kind::Invalid,0,"Уточните длительность таймера."};
     }
     q = s;
-    if (take_prefix(q,"громкость ") || take_prefix(q,"поставь громкость ") ||
-        take_prefix(q,"установи громкость ") || take_prefix(q,"сделай громкость ")) {
-        take_prefix(q,"на ");
+    const bool sound = take_prefix(q,"сделай звук на ") || take_prefix(q,"поставь звук на ");
+    if (sound || take_prefix(q,"громкость ") || take_prefix(q,"поставь громкость ") ||
+        take_prefix(q,"установи громкость ") || take_prefix(q,"сделай громкость ") ||
+        take_prefix(q,"выставь громкость ")) {
+        if (!sound && !take_prefix(q,"на ")) take_prefix(q,"до ");
         if (!take_suffix(q," процентов") && !take_suffix(q," процента") && !take_suffix(q," процент")) take_suffix(q,"%");
         const int pct = number(clean(q));
         return pct >= 0 && pct <= 100 ? Intent{Kind::Volume,pct} : Intent{Kind::Invalid,0,"Назовите громкость от 0 до 100 процентов."};
     }
-    q = s;
-    if (take_prefix(q,"запомни ") || take_prefix(q,"запомни,")) {
-        q = clean(q);
-        return !q.empty() && q.size() <= 240 ? Intent{Kind::Remember,0,std::string(q)} :
-            Intent{Kind::Invalid,0,"Продиктуйте одну короткую заметку."};
-    }
     for (auto prefix : {"включи местную музыку","включи мою музыку","включи музыку с колонки",
                         "включи локальную музыку","включи музыку с диска","включи из библиотеки"}) {
         q=s;
-        if (take_prefix(q,prefix) && (q.empty() || q.front()==' '))
-            return {Kind::Library,0,std::string(clean(q))};
+        if (take_prefix(q,prefix) && (q.empty() || q.front()==' ')) {
+            q = clean(q);
+            if (!q.empty() && !quick_single_target(q, 240)) return {};
+            return {Kind::Library,0,std::string(q)};
+        }
     }
     q = s;
     if (take_prefix(q,"запусти сценарий ") || take_prefix(q,"включи сценарий ") || take_prefix(q,"сценарий ")) {
@@ -112,7 +144,7 @@ inline Intent parse(std::string_view text, std::string_view name = {}) {
     if (action.command != QuickCommand::None) return {Kind::Media,0,{},action};
     q = s;
     const bool on = take_prefix(q,"включи ");
-    if ((on || take_prefix(q,"выключи ")) && !q.empty() && q.size() <= 120)
+    if ((on || take_prefix(q,"выключи ")) && single_device_target(q))
         return {on ? Kind::ZigbeeOn : Kind::ZigbeeOff,0,std::string(q)};
     return {};
 }

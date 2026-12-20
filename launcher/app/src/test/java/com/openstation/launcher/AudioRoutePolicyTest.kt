@@ -4,6 +4,19 @@ import org.junit.Assert.assertEquals
 import org.junit.Test
 
 class AudioRoutePolicyTest {
+    @Test fun hdmiCompensationIsMonotonicAndNeverChangesMuteOrClips() {
+        assertEquals(0, AudioRoutePolicy.hdmiIndex(0, 100))
+        assertEquals(1, AudioRoutePolicy.hdmiIndex(1, 100))
+        assertEquals(29, AudioRoutePolicy.hdmiIndex(20, 100))
+        assertEquals(100, AudioRoutePolicy.hdmiIndex(100, 100))
+        for (i in 0..99) {
+            val pcm = AudioRoutePolicy.hdmiIndex(i, 100)
+            check(pcm in i..minOf(i + 12, 100))
+            check(pcm <= AudioRoutePolicy.hdmiIndex(i + 1, 100))
+        }
+        for (i in 0..15) assertEquals(i, AudioRoutePolicy.hdmiIndex(i, 15))
+    }
+
     @Test fun hdmiTracksMuteAndPositiveVolumeWithoutEnablingSpeakers() {
         assertEquals("Audio hdmi-out mute=1;speaker_mute=1", AudioRoutePolicy.halParameters("hdmi", true, 0))
         for (percent in listOf(1, 5, 50, 100)) {

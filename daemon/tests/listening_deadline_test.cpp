@@ -2,7 +2,21 @@
 #include <cassert>
 using namespace std::chrono_literals;
 int main() {
+    using openstation::finishing_live_input;
     using openstation::listening_deadline_expired;
+    // 1 s follow-up; server end silence is longer than the idle window.
+    assert(finishing_live_input(true,false,true,0,1100,800,900,2530,2000,1950,1));
+    assert(!finishing_live_input(true,false,true,0,1100,800,900,2720,2000,2140,1));
+    assert(finishing_live_input(false,false,false,0,1100,800,900,3720,2650,2800,1));
+    assert(!finishing_live_input(false,false,false,0,1100,1100,900,1150,2650,1200,1));
+    assert(!finishing_live_input(false,false,false,0,1100,800,1100,1150,2650,1200,1));
+    assert(!finishing_live_input(true,true,true,0,1100,800,900,1120,1800,1020,1));
+    assert(finishing_live_input(true,false,false,2,2980,800,900,3010,1200,3010,3));
+    assert(!finishing_live_input(true,false,false,2,3250,800,900,3260,1200,3260,3));
+    assert(!openstation::openai_listening_deadline_expired(1250ms,2200ms,1,true,true,true));
+    assert(openstation::openai_listening_deadline_expired(1250ms,30s,1,true,true,true));
+    assert(!openstation::listening_deadline_expired_with_speech_grace(2500ms,3300ms,1,true,true,2500,1500,true));
+    assert(openstation::listening_deadline_expired_with_speech_grace(2500ms,18s,1,true,true,2500,1500,true));
     using openstation::openai_listening_deadline_expired;
     // Requested 3-second follow-up; an empty/echo turn must keep the original
     // elapsed anchor even when idle is refreshed by microphone noise.

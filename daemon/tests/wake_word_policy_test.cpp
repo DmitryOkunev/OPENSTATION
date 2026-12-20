@@ -7,6 +7,11 @@
 int main() {
     using namespace openstation;
 
+    assert(idle_name_score("▁а ли са @алиса",85) == .05f);
+    assert(idle_name_score("▁а ли са @алиса\n",100) == .05f);
+    assert(idle_name_score("▁а ли са @алиса",75) == .5f);
+    assert(idle_name_score("▁я н де к с @яндекс",85) == .5f);
+    assert(idle_name_score("▁а ли са :0.75 @алиса",85) == .5f);
     using Decision = WakeAddressHistory::Decision;
     WakeAddressHistory h;
     auto frames = [&](int n, float rms, bool voice) {
@@ -25,6 +30,30 @@ int main() {
     assert(h.check(480, false) == Decision::Mention);
     assert(h.check(480, true) == Decision::Accept);
     assert(h.check(-1, false) == Decision::Accept);
+    assert(h.check(480, true, 85) == Decision::Mention);
+    assert(h.check(480, true, 79) == Decision::Accept);
+    // A name in a TV sentence can have only a few loud preceding vowels
+    // while the same voice is continuous at a similar average level.
+    WakeAddressHistory phrase;
+    for (int i = 0; i < 21; ++i) phrase.push(i % 4 == 0 ? 1100 : 360, 40, true);
+    for (int i = 0; i < 18; ++i) phrase.push(1100, 40, true);
+    assert(phrase.check(480, true, 85) == Decision::Mention);
+    assert(phrase.check(480, true, 70) == Decision::Accept);
+    for (int i = 0; i < 18; ++i) phrase.push(2600, 40, true);
+    assert(phrase.check(480, true, 85) == Decision::Accept);
+    phrase.reset();
+    for (int i = 0; i < 21; ++i) phrase.push(i == 9 ? 30000 : 130, 40, true);
+    for (int i = 0; i < 18; ++i) phrase.push(650, 40, true);
+    assert(phrase.check(480, true, 85) == Decision::Accept);
+    WakeAddressHistory tv;
+    for (int i=0; i<70; ++i) tv.push(560, 40, true);
+    assert(tv.check(-1, true, 85) == Decision::Mention);
+    assert(tv.check(-1, false, 85) == Decision::Mention);
+    for (int i=0; i<15; ++i) tv.push(1200, 40, true);
+    assert(tv.check(480, true, 85) == Decision::Accept);
+    for (int i=0; i<12; ++i) tv.push(40, 40, false);
+    for (int i=0; i<15; ++i) tv.push(550, 40, false);
+    assert(tv.check(480, true, 85) == Decision::Accept);
     frames(18, 1700, true);
     assert(h.check(480, false) == Decision::Accept);
     frames(10, 40, false);

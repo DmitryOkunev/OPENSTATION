@@ -55,5 +55,49 @@ int main(){
  rejected=true;dislike=feedback_router.execute(command,nullptr);
  assert(!success(dislike)&&!field(dislike,"silent").as_bool()&&str(dislike,"confirmationText").empty());
  rejected=true;command["action"]=Value::make_str("like");auto denied=feedback_router.execute(command,nullptr);assert(!success(denied)&&!field(denied,"silent").as_bool()&&str(denied,"confirmationText").empty());
- std::cout<<"PASS routing, ambiguity, disabled service, cancellation, no fallback, confirmed silence\n";
+ // Forced/locked default music provider ignores explicit service on start actions unless fromUi is set.
+#ifdef _WIN32
+ const std::string lock_path="openstation-router-lock-test.json";
+#else
+ const std::string lock_path="/tmp/openstation-router-lock-test.json";
+#endif
+ std::remove(lock_path.c_str());
+ {
+  std::string lerr;
+  assert(choose(services,states,"spotify","yandex","play_query",lerr,true)=="spotify");
+  assert(choose(services,states,"spotify","yandex","play_my_wave",lerr,true)=="spotify");
+  assert(choose(services,states,"spotify","yandex","next",lerr,true)=="yandex");
+  int lcalls[2]={};
+  Service ym, sc;
+  ym.id="yandex"; ym.name="Yandex"; ym.actions={"play_query","play_my_wave","next"};
+  sc.id="soundcloud"; sc.name="SoundCloud"; sc.actions={"play_query","play_my_wave","next"};
+  ym.status=[](auto){return state("idle","y1");};
+  sc.status=[](auto){return state("idle","s1");};
+  ym.execute=[&](auto,const Value&,auto){++lcalls[0];auto v=state("playing","y2");v["confirmed"]=Value::make_bool(true);return v;};
+  sc.execute=[&](auto,const Value&,auto){++lcalls[1];auto v=state("playing","s2");v["confirmed"]=Value::make_bool(true);return v;};
+  auto reg=[&]{return std::vector<Service>{ym,sc};};
+  Router lr(lock_path,"yandex",reg);
+  auto saved=lr.select_config("soundcloud",true,true,true);
+  assert(success(saved)&&str(saved,"provider")=="soundcloud"&&field(saved,"locked").as_bool());
+  assert(lr.selected()=="soundcloud"&&lr.is_locked());
+  Value play=Value::make_obj(); play["action"]=Value::make_str("play_query"); play["service"]=Value::make_str("yandex"); play["query"]=Value::make_str("det");
+  auto r1=lr.execute(play,nullptr);
+  assert(success(r1)&&str(r1,"service")=="soundcloud"&&lcalls[0]==0&&lcalls[1]==1);
+  play["fromUi"]=Value::make_bool(true);
+  auto r2=lr.execute(play,nullptr);
+  assert(success(r2)&&str(r2,"service")=="yandex"&&lcalls[0]==1&&lcalls[1]==1);
+  // Reload from JSON to verify persistence of locked flag.
+  Router lr2(lock_path,"yandex",reg);
+  assert(lr2.selected()=="soundcloud"&&lr2.is_locked());
+  assert(lr2.instructions().find("ПРИНУДИТЕЛЬНЫЙ")!=std::string::npos);
+  auto unlocked=lr2.select_config("",false,true,false);
+  assert(success(unlocked)&&str(unlocked,"provider")=="soundcloud"&&!field(unlocked,"locked").as_bool());
+  Router lr3(lock_path,"yandex",reg);
+  assert(lr3.selected()=="soundcloud"&&!lr3.is_locked());
+  // Unlocked select(id) preserves locked=false; explicit re-lock then select(id) preserves locked=true.
+  assert(success(lr3.select_config("",false,true,true)));
+  assert(success(lr3.select("yandex"))&&lr3.selected()=="yandex"&&lr3.is_locked());
+ }
+ std::remove(lock_path.c_str());
+ std::cout<<"PASS routing, ambiguity, disabled service, cancellation, no fallback, confirmed silence, locked provider\n";
 }

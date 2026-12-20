@@ -1,25 +1,12 @@
 #include "assistant/timer_manager.hpp"
 #include "utils/logger.hpp"
+#include "system/alert_request.hpp"
 
 #include <algorithm>
 #include <cctype>
 #include <cstdlib>
 
 namespace openstation {
-
-namespace {
-
-bool contains_ci(const std::string& hay, const std::string& needle) {
-    if (needle.empty()) return false;
-    auto it = std::search(hay.begin(), hay.end(), needle.begin(), needle.end(),
-                          [](char a, char b) {
-                              return std::tolower(static_cast<unsigned char>(a)) ==
-                                     std::tolower(static_cast<unsigned char>(b));
-                          });
-    return it != hay.end();
-}
-
-} // namespace
 
 TimerManager::~TimerManager() {
     stop();
@@ -64,11 +51,8 @@ int TimerManager::cancel_timer(const std::string& id_or_label) {
     std::lock_guard<std::mutex> lk(mu_);
     if (timers_.empty()) return 0;
 
-    std::string q = id_or_label;
-    while (!q.empty() && std::isspace(static_cast<unsigned char>(q.front()))) q.erase(q.begin());
-    while (!q.empty() && std::isspace(static_cast<unsigned char>(q.back()))) q.pop_back();
-
-    if (q == "all" || q == "все" || q == "*") {
+    const auto q = alarm_utf8_lower(alarm_trim_copy(id_or_label));
+    if (q == "all" || q == "все" || q == "*" || q == "все таймеры") {
         int n = static_cast<int>(timers_.size());
         timers_.clear();
         cv_.notify_all();
@@ -81,27 +65,11 @@ int TimerManager::cancel_timer(const std::string& id_or_label) {
         return 1;
     }
 
-    bool all_digits = true;
-    for (unsigned char c : q) {
-        if (!std::isdigit(c)) { all_digits = false; break; }
-    }
-    if (all_digits) {
-        int id = std::atoi(q.c_str());
-        auto it = std::remove_if(timers_.begin(), timers_.end(),
-                                 [id](const TimerEntry& t) { return t.id == id; });
-        int removed = static_cast<int>(std::distance(it, timers_.end()));
-        timers_.erase(it, timers_.end());
-        if (removed > 0) {
-            cv_.notify_all();
-            return removed;
-        }
-    }
-
-    auto it = std::remove_if(timers_.begin(), timers_.end(),
-                             [&](const TimerEntry& t) { return contains_ci(t.label, q); });
-    int removed = static_cast<int>(std::distance(it, timers_.end()));
-    timers_.erase(it, timers_.end());
-    if (removed > 0) cv_.notify_all();
+    const int removed = erase_unique_alert(timers_, [&](const TimerEntry& item) -> int {
+        if (alert_digits(q)) return std::to_string(item.id) == q ? 1 : 0;
+        return alert_label_rank(item.label, q);
+    });
+    if (removed) cv_.notify_all();
     return removed;
 }
 
@@ -129,7 +97,7 @@ json::Value TimerManager::list_timers_json() {
     auto now = std::chrono::steady_clock::now();
     std::lock_guard<std::mutex> lk(mu_);
     for (const auto& t : timers_) {
-        auto rem = std::chrono::duration_cast<std::chrono::seconds>(t.fire_tp - now).count();
+        auto rem = std::chrono::ceil<std::chrono::seconds>(t.fire_tp - now).count();
         Value o = Value::make_obj();
         o["id"] = Value::make_int(t.id);
         o["label"] = Value::make_str(t.label);

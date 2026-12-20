@@ -203,6 +203,19 @@
           <button class="seg" type="button" data-provider="spotify" aria-pressed="false">Spotify</button>
           <button class="seg" type="button" data-provider="radio" aria-pressed="false">Радио</button>
         </div>
+        <div class="music-voice-row" id="musicVoiceDefaultRow">
+          <label class="music-voice-label" for="musicVoiceDefault">Сервис для голосовых команд</label>
+          <div class="music-voice-controls">
+            <select id="musicVoiceDefault" aria-label="Сервис для голосовых команд">
+              <option value="yandex">Яндекс Музыка</option>
+            </select>
+            <label class="music-voice-lock">
+              <input type="checkbox" id="musicVoiceLock" />
+              <span>Закрепить</span>
+            </label>
+          </div>
+          <p class="hint" id="musicVoiceHint">По команде «включи трек» запустится выбранный сервис. Переключение вкладок выше его не меняет.</p>
+        </div>
         <div id="musicYandexLogin">
         <div class="card login-card" id="musicLoginCard" hidden style="margin-bottom:18px;">
           <div class="login-ico"><svg class="ico" width="30" height="30" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 18V5l11-2v13"/><circle cx="6" cy="18" r="3"/><circle cx="17" cy="16" r="3"/></svg></div>
@@ -986,12 +999,14 @@
             <div class="form-row">
               <label>Выход звука</label>
               <div class="seg-group" id="audioRoutes">
+                <button class="seg" data-route="speakers">Колонка</button>
                 <button class="seg" data-route="auto">Авто</button>
-                <button class="seg" data-route="speakers">Динамики</button>
                 <button class="seg" data-route="headphones">Наушники</button>
                 <button class="seg" data-route="both">Вместе</button>
                 <button class="seg" data-route="hdmi">HDMI ТВ</button>
               </div>
+              <p class="hint" id="routeNow" role="status"></p>
+              <p class="hint">В режиме «Авто» звук идёт на включённый ТВ по HDMI, при выключении возвращается на колонку. В режимах «Колонка» и «Авто» подключённый джек 3,5 мм имеет приоритет.</p>
             </div>
 
             <div class="form-row">
@@ -1809,7 +1824,7 @@
             </div>
           </div>
           <div class="wizard-header-actions">
-            <span class="badge ok" id="wizFwBadge">v2.0.9</span>
+            <span class="badge ok" id="wizFwBadge">v2.0.13</span>
             <button class="btn btn-sm" id="btnWizClose" type="button" title="Свернуть мастер" aria-label="Свернуть мастер"><img class="sp-ico sp-ico-btn" src="/sprites/close.svg" alt="" aria-hidden="true" /></button>
           </div>
         </div>
@@ -2027,8 +2042,8 @@
               <div class="form-row">
                 <label>Выход звука</label>
                 <select id="wizAudioRoute">
-                  <option value="auto">Авто</option>
-                  <option value="speakers">Динамики станции</option>
+                  <option value="speakers">Колонка · джек при подключении</option>
+                  <option value="auto">Авто · джек → ТВ → колонка</option>
                   <option value="headphones">Наушники (3.5 мм)</option>
                   <option value="both">Вместе</option>
                   <option value="hdmi">Только HDMI (ТВ)</option>

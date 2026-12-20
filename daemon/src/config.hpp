@@ -70,10 +70,13 @@ struct AudioConfig {
     // The preference remains serializable; CEC state is shared by runtime copies only.
     inline static bool hdmi_max = false;  // set once before worker threads start
     inline static std::atomic<bool> tv_on{false};
+    inline static std::atomic<bool> jack_inserted{false};
     std::string effective_route() const {
-        return hdmi_max && output_route == "auto" ? (tv_on.load() ? "hdmi" : "speakers") : output_route;
+        if (output_route != "auto" && output_route != "speakers") return output_route;
+        if (jack_inserted.load()) return "headphones";
+        return output_route == "auto" && tv_on.load() ? "hdmi" : "speakers";
     }
-    std::string output_route = "auto"; // auto, speakers, headphones, both, hdmi
+    std::string output_route = "speakers"; // auto, speakers, headphones, both, hdmi
     int woofer_volume = 169;           // live mirror of current SY6045S 2-002b register (0..255)
     int tweeters_volume = 169;         // live mirror of current SY6045S 2-002a register (0..255)
     int headphone_volume = 180;        // live mirror of current ES8156 DAC register (0..255)

@@ -23,6 +23,7 @@
 #include <string>
 #include <utility>
 #include <vector>
+#include <unordered_set>
 
 namespace openstation {
 namespace openai_rt {
@@ -187,6 +188,7 @@ private:
                                                  std::vector<std::string>& tx);
     std::vector<std::string> truncate_ledger(uint64_t written_r, const std::vector<ItemLedger>& ledger);
     void roll_ledger();
+    void discard_gated_input(std::vector<std::string>& tx);
 
     SessionParams params_;
     Resampler16kTo24k resampler_;
@@ -196,7 +198,6 @@ private:
     bool response_active_ = false;
     bool cancel_pending_ = false;
     bool defer_create_ = false;
-    bool drop_until_done_ = false;
     bool appended_ = false;
     int64_t appended_ms_ = 0;   // audio appended since the last commit/clear
     bool tools_running_ = false;
@@ -204,6 +205,17 @@ private:
     std::string response_id_;
     std::string cancelled_id_;
     std::string committed_user_item_id_;
+    // Provider identities are scoped to this realtime session, not to
+    // the lifetime of the daemon or to the spoken text of a request.
+    std::string awaiting_input_commit_;
+    // In manual mode committed acknowledgements arrive in send order. If a
+    // gated input expires first, discard its eventual item instead of binding
+    // it to the next utterance. Rejections are matched by client event ID.
+    std::vector<std::string> discarded_commits_;
+    std::unordered_set<std::string> seen_input_items_;
+    std::unordered_set<std::string> seen_calls_;
+    std::unordered_set<std::string> started_responses_;
+    std::unordered_set<std::string> finished_responses_;
     std::string last_cancel_evt_;
     std::string last_create_evt_;
     uint64_t create_seq_ = 0;
@@ -220,7 +232,6 @@ private:
     bool transcript_gate_ = false;
     std::string dropped_user_item_id_; // ignore late transcription of a deleted turn
     std::string gated_item_id_;
-    std::string gated_text_;       // streamed deltas of the gated item, withheld until accepted
     int64_t gate_commit_ms_ = 0;
     // Transcripts of the current and the previous response: an echo of the reply transcribes
     // to these words.

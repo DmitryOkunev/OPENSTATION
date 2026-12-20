@@ -341,7 +341,7 @@ json::Value WakeWordEngine::get_status_json() {
         obj["idleGuard"] = Value::make_bool(settings_.idle_guard);
         obj["effectiveThreshold"] = Value::make_num(wake_threshold(
             calibrated ? .3065f : settings_.threshold, settings_.mic_sensitivity));
-        obj["idleScore"] = Value::make_num(calibrated ? .5f : settings_.score);
+        obj["idleScore"] = Value::make_num(calibrated ? idle_name_score(settings_.keywords, settings_.mic_sensitivity) : settings_.score);
     }
     {
         std::lock_guard<std::mutex> lk(stat_mu_);
@@ -455,6 +455,7 @@ void WakeWordEngine::worker_loop() {
         const float sens_norm = std::clamp(cur.mic_sensitivity, 10, 100) / 100.0f;
         const float vad_thr = std::clamp(0.32f - sens_norm * 0.20f, 0.10f, 0.35f);
         const bool calibrated = use_idle_calibration(cur.idle_guard, cur.threshold, cur.score);
+        const float name_score = idle_name_score(cur.keywords, cur.mic_sensitivity);
         const float eff_kws_thr = wake_threshold(calibrated ? .3065f : cur.threshold, cur.mic_sensitivity);
 
         SherpaOnnxVadModelConfig vad_cfg {};
@@ -493,7 +494,7 @@ void WakeWordEngine::worker_loop() {
                 std::istringstream input(normal_keywords);
                 std::string line;
                 char modifiers[64];
-                std::snprintf(modifiers,sizeof(modifiers)," :0.5 #%.4f",eff_kws_thr);
+                std::snprintf(modifiers,sizeof(modifiers)," :%.2f #%.4f",name_score,eff_kws_thr);
                 while (std::getline(input,line)) {
                     if (line.empty()) continue;
                     if (line.find_first_of(":#") == std::string::npos) {
@@ -526,7 +527,7 @@ void WakeWordEngine::worker_loop() {
             kws_cfg.model_config.debug = 0;
             kws_cfg.max_active_paths = 4;
             kws_cfg.num_trailing_blanks = 1;
-            kws_cfg.keywords_score = calibrated && !has_stop_graph ? .5f : cur.score;
+            kws_cfg.keywords_score = calibrated && !has_stop_graph ? name_score : cur.score;
             kws_cfg.keywords_threshold = has_stop_graph ?
                 wake_threshold(cur.threshold, cur.mic_sensitivity) : eff_kws_thr;
             kws_cfg.keywords_file = nullptr;
@@ -956,7 +957,8 @@ void WakeWordEngine::worker_loop() {
             const float mean_sq = (rms_i16 * kInvI16) * (rms_i16 * kInvI16);
             const float cur_noise_rms = noise_rms_.load(std::memory_order_relaxed);
             const bool collect_commands = cur_cfg.quick_commands && quick_cb_;
-            const bool need_voicing = collect_commands || music_active;
+            const bool need_voicing = collect_commands || music_active ||
+                (cur_cfg.idle_guard && cur_cfg.mic_sensitivity >= 80);
 
             // Adaptive idle energy gate: bypass Silero VAD ONNX on stationary room noise
             // while keeping 512ms wake + quick-command pre-roll rings continuously filled.
@@ -1003,7 +1005,7 @@ void WakeWordEngine::worker_loop() {
                 // During active speaker playback, never let Silero VAD suppress wake words
                 // (music residuals/harmonics pull Silero below threshold even at loud SNRs).
                 // Keep VAD running for short local commands over music. Wake-name
-                // detection still bypasses VAD; only command capture consumes voiced.
+                // detection still bypasses VAD. High-gain mention filtering uses history.
                 if (!need_voicing && vad_had_speech) g_sherpa.vadReset(vad);
                 vad_had_speech = voiced;
                 vad_speech_active_.store(voiced);
@@ -1107,7 +1109,7 @@ void WakeWordEngine::worker_loop() {
                                     if (std::isfinite(start) && start >= 0 && start <= submitted/16000.f)
                                         ago = static_cast<int>(submitted/16) - int(start*1000.f);
                                 }
-                                const auto decision = address.check(ago,speaker_playing);
+                                const auto decision = address.check(ago, speaker_playing, cur_cfg.mic_sensitivity);
                                 if (decision != WakeAddressHistory::Decision::Accept) {
                                     if (decision == WakeAddressHistory::Decision::Mention) ++ignored_mentions_;
                                     else ++ignored_noise_;

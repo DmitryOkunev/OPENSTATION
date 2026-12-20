@@ -4,6 +4,10 @@
 
 int main() {
     using namespace openstation;
+    assert(stale_volume_event(1000, 1002, 1020));
+    assert(!stale_volume_event(0, 1002, 1020));
+    assert(!stale_volume_event(1002, 1002, 1020));
+    assert(!stale_volume_event(1005, 1002, 1020));
 
     assert(!saved_volume_percent(""));
     assert(!saved_volume_percent("invalid"));

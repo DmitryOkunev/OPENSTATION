@@ -1,4 +1,5 @@
 #include "system/alarm_schedule.hpp"
+#include "assistant/assistant_intents.hpp"
 
 #include <cassert>
 #include <ctime>
@@ -88,9 +89,30 @@ int main() {
 
     // 6. Days parsing, deduplicating upsert, and Cyrillic/time cancel matching.
     {
-        const auto wd = parse_alarm_days_csv("1,2,3,4,5");
+        bool valid = false;
+        const auto wd = parse_alarm_days_csv("1,2,3,4,5", valid);
+        assert(valid);
         assert(wd[0] && wd[4] && !wd[5] && !wd[6]);
-        assert(parse_alarm_days_csv("будни") == wd);
+        assert(parse_alarm_days_csv("будни", valid) == wd && valid);
+        assert(parse_alarm_days_csv("по будням", valid) == wd && valid);
+        assert(parse_alarm_days_csv("ПН–ПТ", valid) == wd && valid);
+        assert(parse_alarm_days_csv("Понедельник, Вт, среда, четверг, пятница", valid) == wd && valid);
+        const auto weekend = parse_alarm_days_csv("по выходным", valid);
+        assert(valid && weekend[5] && weekend[6] && !weekend[4]);
+        assert(parse_alarm_days_csv("суббота, воскресенье", valid) == weekend && valid);
+        const std::array<bool, 7> none{};
+        for (auto bad : {"1,8", "будни,завтра", "пн,,вт", ",", "1,", ",1", "все кроме пятницы"})
+            assert(parse_alarm_days_csv(bad, valid) == none && !valid);
+        assert(parse_alarm_days_csv("", valid) == none && valid);
+        auto n = json::Value::make_num(7.5);
+        assert(alarm_clock_field(&n, 23) == -1);
+        n = json::Value::make_num(-0.2);
+        assert(alarm_clock_field(&n, 59) == -1);
+        n = json::Value::make_int(59);
+        assert(alarm_clock_field(&n, 59) == 59 && alarm_clock_field(&n, 23) == -1);
+        assert(alarm_clock_field(nullptr, 59) == -1);
+        n = json::Value::make_str("8");
+        assert(alarm_clock_field(&n, 23) == -1);
 
         std::vector<AlarmEntry> list;
         AlarmEntry saved;
@@ -111,6 +133,70 @@ int main() {
         // Case-insensitive Cyrillic label match removes only Yoga alarm.
         assert(cancel_matching_alarms(list, "йога") == 1 && list.size() == 1);
         assert(cancel_matching_alarms(list, "7:05") == 1 && list.empty());
+    }
+    {
+        const auto timer = alert_request("Алиса, выключи таймер", "", true);
+        const auto alarm = alert_request("Останови будильник!", "", true);
+        assert(timer.matches_ring(true, 1, "Чай", ""));
+        assert(!timer.matches_ring(false, 1, "Работа", "07:00"));
+        assert(!alarm.matches_ring(true, 1, "Чай", ""));
+        assert(alarm.matches_ring(false, 1, "Работа", "07:00"));
+        assert(alert_request("Стоп", "", true).matches_ring(true, 4, "Кухня", ""));
+        assert(alert_request("Стоп", "", true).matches_ring(false, 4, "Подъём", "08:00"));
+        assert(!alert_request("Выключи таймер", "2", true).matches_ring(true, 1, "Чай", ""));
+        assert(alert_request("Выключи таймер", "чай", true).matches_ring(true, 1, "ЧАЙ", ""));
+        assert(!alert_request("Отмени таймер", "все будильники", false).valid);
+        assert(!alert_request("Отмени будильник", "all", false).valid);
+        assert(!alert_request("Не отменяй все будильники", "all", false).valid);
+        assert(!alert_request("Как отменить все таймеры?", "all", false).valid);
+        assert(!alert_request("Отмени все таймеры", "", false).valid);
+        for (auto text : {"Все будильники включены?", "Удали все будильники кроме семи",
+                          "Удали все будильники на семь", "Скажи удали все будильники",
+                          "Что произойдёт если удалить все таймеры", "«Отмени все таймеры»",
+                          "Удалить все таймеры?", "Проверь все таймеры", "Отключи все таймеры на кухне"})
+            assert(!alert_request(text, "all", false).valid);
+        assert(!alert_request("Выключи музыку", "alarm", false).valid);
+        assert(!alert_request("Покажи таймер на кухне", "кухня", false).valid);
+        assert(alert_request("Алиса, отмени, пожалуйста, все будильники!", "all", false).valid);
+        assert(alert_request("Лада, все таймеры удали", "all", false, "Лада").valid);
+        assert(alert_request("Cancel all alarms", "all", false).kind == AlarmTarget::Alarm);
+        assert(alert_request("Отмени таймер на кухне", "кухня", false).valid);
+        assert(!alert_request("Отмени таймер на кухне", "", false).valid);
+        assert(!alert_request("Отмени будильник на семь", "alarm", false).valid);
+        assert(!alert_request("Отмени последний таймер", "1", false).valid);
+        assert(!alert_request("Отмени будильник на 7:00", "08:00", false).valid);
+        assert(!alert_request("Отмени будильник на 7:00", "73", false).valid);
+        assert(!alert_request("Отмени будильники на 7:00 и 9:00", "7:00", false).valid);
+        assert(alert_request("Алиса, отмени будильник на 7:00!", "07:00", false).valid);
+        assert(alert_request("Отмени будильник на семь", "7:00", false).valid);
+        assert(alert_request("Отмени последний таймер", "", false).valid);
+        assert(alert_request("Алиса, отключи будильник", "", false).valid);
+        assert(!alert_request("Поставь музыку на паузу", "", true).valid);
+        assert(alert_request("Хватит", "", true).valid);
+        const auto all_timers = alert_request("Отмени все таймеры", "all", false);
+        assert(all_timers.valid && all_timers.kind == AlarmTarget::Timer);
+        const auto all_alarms = alert_request("Удали все будильники", "все", false);
+        assert(all_alarms.valid && all_alarms.kind == AlarmTarget::Alarm);
+        assert(alert_request("Отмени будильник на семь", "7:00", false).kind == AlarmTarget::Alarm);
+        assert(alert_request("Отмени последний таймер", "", false).kind == AlarmTarget::Timer);
+        assert(!alert_request("Останови таймер", "будильник", true).valid);
+    }
+    {
+        AlarmEntry a, b;
+        a.id=1; a.enabled=true; a.time="00:00"; a.label="Работа";
+        b.id=2; b.enabled=true; b.time="07:00"; b.label="Работа 1";
+        std::vector<AlarmEntry> list{a,b};
+        assert(cancel_matching_alarms(list,"") == 0 && list.size() == 2);
+        assert(cancel_matching_alarms(list,"рабо") == 0 && list.size() == 2);
+        assert(cancel_matching_alarms(list,"0:xx") == 0 && list.size() == 2);
+        assert(cancel_matching_alarms(list,"7:0x") == 0 && list.size() == 2);
+        assert(cancel_matching_alarms(list,"работа") == 1 && list.front().id == 2);
+        assert(cancel_matching_alarms(list,"1") == 0 && list.front().id == 2);
+        assert(cancel_matching_alarms(list,"7:00") == 1 && list.empty());
+        a.time=b.time;
+        list={a,b};
+        assert(cancel_matching_alarms(list,"7:00") == 0 && list.size() == 2);
+        assert(cancel_matching_alarms(list,"all") == 2 && list.empty());
     }
     return 0;
 }
