@@ -222,6 +222,9 @@ if (!c.memory_notes.empty()) {
           "next/prev переключают станции, stop останавливает радио, open открывает его экран.\n"
           "- Home Assistant: сначала ha_get_states для реальных устройств и состояний, затем ha_call_service для управления. "
           "Встроенный Zigbee: zigbee_list_devices, zigbee_control и zigbee_permit_join для сопряжения.\n"
+          "Для цветного света Zigbee выбери устройство с supportsColor и передай command=color и rgb в формате #RRGGBB. "
+          "Для тёплого или холодного белого используй color_temp на устройствах с supportsColorTemp. "
+          "Если имя неоднозначно, уточни устройство.\n"
           "- Spotify: при явно названном сервисе service=spotify. kind задаёт track/album/playlist; "
           "queue_query добавляет в очередь; podcast=true выбирает подкаст; trackTitle и artist сохраняют точные названия. "
           "Ссылку передавай в query целиком; сохраняй слова «мой плейлист» для личных плейлистов. "
@@ -810,7 +813,8 @@ json::Value build_tool_decls(const AssistantConfig& c, const char* provider, con
     {
         Value p = Value::make_obj();
         p["device"] = make_prop("STRING", "Friendly device name or IEEE address (e.g. 'Лампа', 'Термостат', '0x00158d...')");
-        p["command"] = make_enum_prop("Action to perform", {"on", "off", "toggle", "brightness", "color_temp", "target_temp", "hvac_mode", "identify", "refresh"});
+        p["command"] = make_enum_prop("Action to perform", {"on", "off", "toggle", "brightness", "color", "color_temp", "target_temp", "hvac_mode", "identify", "refresh"});
+        p["rgb"] = make_prop("STRING", "Required for color only. RGB hex #RRGGBB, e.g. #FF0000 red, #00FF00 green or #0000FF blue. #000000 turns the light off.");
         p["value"] = make_prop("INTEGER", "Brightness 0..100 for brightness, mireds 153..500 for color_temp, target_temp in degrees C (5..45) or tenths (50..450, e.g. 225 for 22.5C; YNDX-00518 is 5..30C), or hvac_mode (0=off, 1=auto, 3=cool, 4=heat)");
         decls.push(make_func_decl(
             "zigbee_control",

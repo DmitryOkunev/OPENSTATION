@@ -226,23 +226,13 @@
     ["vol_up", "Громче"],
     ["vol_down", "Тише"],
     ["launcher", "Домой (ТВ-экран)"],
+    ["setup_wizard", "Мастер установки"],
     ["none", "Ничего"]
   ];
   document.querySelectorAll(".js-input-act").forEach((sel) => {
     const allowPtt = sel.dataset.allowPtt === "1";
-    const list = allowPtt
-      ? [
-          ["next", "Следующий трек"],
-          ["prev", "Предыдущий трек"],
-          ["play_pause", "Пауза / Воспроизведение"],
-          ["push_to_talk", "Рация — говорить, пока держат"],
-          ["stop_alarm", "Стоп таймера / будильника"],
-          ["mic_mute", "Микрофон вкл / выкл"],
-          ["led_cycle", "Сменить подсветку"],
-          ["bt_toggle", "Bluetooth колонка вкл / выкл"],
-          ["none", "Ничего"]
-        ]
-      : INPUT_ACTION_OPTIONS;
+    const list = INPUT_ACTION_OPTIONS.slice();
+    if (allowPtt) list.splice(list.length - 1, 0, ["push_to_talk", "Рация — говорить, пока держат"]);
     sel.innerHTML = "";
     list.forEach(([val, lbl]) => {
       const opt = document.createElement("option");
@@ -1764,7 +1754,7 @@
       if (d.ota?.state === "error") {
         showToast("Откат OTA: " + (d.ota.error || d.ota.lastError || "ошибка обновления"), true);
       } else {
-        showToast("Прошивка OpenStation Max v" + (d.firmwareVersion || "2.0.13") + " активна!");
+        showToast("Прошивка OpenStation Max v" + (d.firmwareVersion || "2.0.14") + " активна!");
         if (isPostOtaValid(d) && $("wizardModal")?.style.display !== "flex") {
           openWizard(1);
         }
@@ -1872,9 +1862,9 @@
       }
 
       if ($("actShort")) $("actShort").value = cfg.input?.actionShort || "assistant";
-      if ($("actLong")) $("actLong").value = cfg.input?.actionLong || "led_cycle";
+      if ($("actLong")) $("actLong").value = cfg.input?.actionLong || "setup_wizard";
       if ($("remoteShort")) $("remoteShort").value = cfg.input?.remoteShort || "assistant";
-      if ($("remoteLong")) $("remoteLong").value = cfg.input?.remoteLong || "next";
+      if ($("remoteLong")) $("remoteLong").value = cfg.input?.remoteLong || "setup_wizard";
       if ($("remoteDouble")) $("remoteDouble").value = cfg.input?.remoteDouble || "play_pause";
       if ($("remoteLeftLong")) $("remoteLeftLong").value = cfg.input?.remoteLeftLong || "prev";
       if ($("remoteRightLong")) $("remoteRightLong").value = cfg.input?.remoteRightLong || "next";
@@ -3512,7 +3502,7 @@
             applyOtaState(msg.data, state?.firmwareVersion);
             if (msg.data?.state === "up_to_date" && msg.data?.progressPct === 100 && !msg.data?.updateAvailable && otaPendingRestart) {
               otaPendingRestart = false;
-              showToast("Прошивка обновлена до v" + (msg.data.installedVersion || "2.0.13"));
+              showToast("Прошивка обновлена до v" + (msg.data.installedVersion || "2.0.14"));
               if (isPostOtaValid(state) && $("wizardModal")?.style.display !== "flex") {
                 openWizard(1);
               }
@@ -4016,7 +4006,7 @@
     const ast = d.assistant || {};
     const ww = ast.wakeWord || {};
     const m = d.music || {};
-    const fw = d.firmwareVersion || "2.0.13";
+    const fw = d.firmwareVersion || "2.0.14";
 
     if ($("wizFwBadge")) {
       $("wizFwBadge").textContent = `v${fw}`;
@@ -4707,7 +4697,7 @@
     });
   }
   async function triggerOtaInstall(force) {
-    const ver = state?.ota?.latestVersion || state?.firmwareVersion || "2.0.13";
+    const ver = state?.ota?.latestVersion || state?.firmwareVersion || "2.0.14";
     const msg = force
       ? `Скачать и переустановить OpenStation Max v${ver}? Все ваши ключи и настройки сохранятся.`
       : `Установить обновление OpenStation Max v${ver}? Все ваши ключи и настройки сохранятся.`;
@@ -5003,12 +4993,15 @@
 
   let localHaTimer;
   let localHaRequest = false;
+  let localHaSerial = 0;
 
   function renderLocalHa(result) {
     $("haLocalCard").hidden = false;
+    const damaged = result.state === "not_installed" && !!result.installedVersion;
     const texts = {
-      not_installed: result.installerAvailable ?
-        "Home Assistant можно установить на колонку." :
+      not_installed: damaged ? "Установка Home Assistant повреждена. Попробуйте переустановить приложение." : result.installerAvailable ?
+        (result.configSaved ? "Настройки и история сохранены. При установке Home Assistant использует их снова." :
+          "Home Assistant можно установить на колонку.") :
         "Установка Home Assistant недоступна в этой сборке OpenStation.",
       stopped: "Home Assistant остановлен.",
       starting: "Home Assistant запускается…",
@@ -5019,6 +5012,8 @@
     const operations = {
       checking: "Проверяем последнюю стабильную версию…",
       downloading: "Скачиваем и распаковываем официальный ARM64-образ… Это может занять до часа.",
+      reinstalling: "Скачиваем Home Assistant заново. Это может занять до часа.",
+      uninstalling: "Удаляем Home Assistant. Настройки и история останутся на колонке.",
       switching: "Переключаем версию Home Assistant и проверяем запуск…",
       rolling_back: "Возвращаем предыдущую версию и её настройки…",
       starting: "Home Assistant запускается…",
@@ -5027,11 +5022,16 @@
       installer_unavailable: "Загрузчик Home Assistant недоступен в этой сборке.",
       installer_download_failed: "Не удалось скачать загрузчик Home Assistant. Проверьте интернет и повторите.",
       directory_failed: "Не удалось открыть каталог Home Assistant.",
-      disk_full: "Для установки или обновления требуется 4 ГиБ свободного места.",
+      disk_full: "Для установки, переустановки или обновления требуется 4 ГиБ свободного места.",
       check_failed: "Не удалось проверить последнюю версию.",
       download_failed: "Не удалось скачать или распаковать образ.",
       version_unknown: "Не удалось определить версию Home Assistant.",
-      stop_failed: "Не удалось остановить текущий Home Assistant. Обновление не применено.",
+      stop_failed: "Не удалось остановить Home Assistant. Действие отменено.",
+      autostart_failed: "Не удалось изменить настройку автозапуска Home Assistant.",
+      uninstall_failed: "Не удалось удалить Home Assistant. Настройки и история сохранены.",
+      uninstall_cleanup_failed: "Home Assistant удалён частично. Нажмите «Завершить удаление».",
+      downgrade_blocked: "Доступная версия старее той, в которой сохранены настройки. Дождитесь следующего выпуска.",
+      config_restored: "Home Assistant не запустился. Сохранённые данные восстановлены. Повторите установку.",
       start_failed: "Не удалось запустить Home Assistant.",
       reverted: "Новая версия не запустилась. Возвращены предыдущая версия и настройки.",
       recovery_failed: "Не удалось восстановить предыдущий запуск.",
@@ -5040,11 +5040,13 @@
     };
     const actions = {
       not_installed: result.installerAvailable ? ["install", "Установить"] : null,
+      starting: result.managed ? ["stop", "Остановить"] : null,
       stopped: ["start", "Запустить"],
       start_failed: ["start", "Повторить запуск"],
       running: result.managed ? ["stop", "Остановить"] : null,
     };
     const busy = localHaRequest || !!result.operation || ["starting", "stopping"].includes(result.state);
+    const external = result.state === "running" && !result.managed;
     $("haLocalStatus").textContent = operations[result.operation] || texts[result.state] || "";
     $("haLocalError").textContent = errors[result.error] || "";
     const versions = [];
@@ -5062,16 +5064,22 @@
 
     const button = $("haLocalAction");
     const action = actions[result.state];
-    button.hidden = !action;
-    button.disabled = busy;
+    button.hidden = !action || !!result.removalPending || damaged;
+    // Let the owner stop a hung standalone start, but not interrupt a switch.
+    button.disabled = localHaRequest || !!result.operation || result.state === "stopping";
     if (action) {
       button.dataset.action = action[0];
       button.textContent = action[1];
     }
     $("haLocalCheck").hidden = !result.installerAvailable;
     $("haLocalCheck").disabled = busy;
-    $("haLocalUpdate").hidden = !result.installerAvailable || !result.installedVersion;
+    $("haLocalUpdate").hidden = damaged || external || !result.installerAvailable || !result.installedVersion;
     $("haLocalUpdate").disabled = busy || !result.updateAvailable;
+    $("haLocalReinstall").hidden = external || !result.installerAvailable || !result.installedVersion;
+    $("haLocalReinstall").disabled = busy;
+    $("haLocalUninstall").hidden = external || !result.canUninstall;
+    $("haLocalUninstall").disabled = busy;
+    $("haLocalUninstall").textContent = result.removalPending ? "Завершить удаление" : "Удалить";
     const setup = $("haLocalSetup");
     const setupUrl = new URL("/", location.href);
     setupUrl.protocol = "http:";
@@ -5084,29 +5092,52 @@
     renderLocalHa(result);
     clearTimeout(localHaTimer);
     if (result.operation || ["starting", "stopping"].includes(result.state)) {
-      localHaTimer = setTimeout(() => loadLocalHa().catch(() => {}), 2500);
+      localHaTimer = setTimeout(loadLocalHa, 2500);
     }
   }
 
   async function loadLocalHa() {
-    displayLocalHa(await api("/api/ha/local"));
+    if (localHaRequest) return;
+    clearTimeout(localHaTimer);
+    const serial = ++localHaSerial;
+    try {
+      const result = await api("/api/ha/local");
+      if (serial === localHaSerial) displayLocalHa(result);
+    } catch (error) {
+      if (serial !== localHaSerial || $("haLocalCard").hidden) return;
+      $("haLocalStatus").textContent = "Не удалось получить статус Home Assistant. Повторяем запрос…";
+      localHaTimer = setTimeout(loadLocalHa, 10000);
+    }
   }
 
-  for (const id of ["haLocalAction", "haLocalCheck", "haLocalUpdate"]) {
+  const localHaButtons = ["haLocalAction", "haLocalCheck", "haLocalUpdate", "haLocalReinstall", "haLocalUninstall"];
+  for (const id of localHaButtons) {
     $(id)?.addEventListener("click", async (event) => {
-      if (localHaRequest) return;
-      localHaRequest = true;
       const button = event.currentTarget;
-      button.disabled = true;
+      if (localHaRequest || button.disabled || button.hidden) return;
+      const action = button.dataset.action;
+      const body = { action };
+      if (action === "reinstall" || action === "uninstall") {
+        const prompt = action === "reinstall" ?
+          "Переустановить Home Assistant? Станция скачает последнюю стабильную версию и запустит её. Потребуется 4 ГиБ свободного места. Настройки и история сохранятся." :
+          "Удалить Home Assistant с колонки? Автозапуск отключится. Настройки и история останутся на колонке и будут доступны после повторной установки.";
+        if (!confirm(prompt)) return;
+        body.confirm = true;
+      }
+      localHaRequest = true;
+      ++localHaSerial;
+      const enabled = localHaButtons.map(key => $(key)).filter(el => el && !el.disabled);
+      enabled.forEach(el => { el.disabled = true; });
       clearTimeout(localHaTimer);
       try {
-        const result = await api("/api/ha/local", "POST", { action: button.dataset.action });
+        const result = await api("/api/ha/local", "POST", body);
         localHaRequest = false;
         displayLocalHa(result);
       } catch (error) {
         localHaRequest = false;
-        button.disabled = false;
+        enabled.forEach(el => { el.disabled = false; });
         showToast(error.message, true);
+        loadLocalHa().catch(() => {});
       }
     });
   }
@@ -5252,8 +5283,91 @@
   // ===================== Встроенный Zigbee 3.0 Хаб =====================
   let lastZigbeeSig = "";
 
+  function zigbeeLightControls(d, ready) {
+    if (!d.supportsColor && !d.supportsColorTemp) return null;
+    const st = d.state || {};
+    const group = document.createElement("fieldset");
+    group.className = "zb-light";
+    group.setAttribute("aria-label", "Освещение · " + (d.name || d.ieee));
+    group.disabled = !ready;
+    const send = async (command, value) => {
+      if (group.disabled) return;
+      group.disabled = true;
+      const body = {ieee:d.ieee, command};
+      if (command === "color") body.rgb = value;
+      else body.value = value;
+      try {
+        const r = await api("/api/zigbee/device/control", "POST", body);
+        if (state) state.zigbee = r;
+        lastZigbeeSig = "";
+        applyZigbeeState(r);
+      } catch (e) {
+        const errors = {
+          unsupported_color:"Устройство не поддерживает RGB.",
+          unsupported_color_temp:"Устройство не поддерживает настройку белого света.",
+          zigbee_not_ready:"Модуль Zigbee ещё запускается.",
+          unknown_or_ambiguous_device:"Не удалось найти устройство Zigbee."
+        };
+        showToast(errors[e.message] || "Zigbee: " + e.message, true);
+        if (state?.zigbee) {
+          lastZigbeeSig = "";
+          applyZigbeeState(state.zigbee);
+        }
+      } finally {
+        group.disabled = !ready;
+      }
+    };
+    if (d.supportsColor) {
+      const row = document.createElement("label");
+      row.className = "row-between";
+      const picker = document.createElement("input");
+      picker.type = "color";
+      picker.value = /^#[0-9a-f]{6}$/i.test(st.color) ? st.color : "#ffffff";
+      picker.setAttribute("aria-label", "Выбрать цвет RGB");
+      picker.title = "Выбрать оттенок. Чёрный выключает свет.";
+      picker.addEventListener("change", () => send("color", picker.value));
+      row.append("Цвет", picker);
+      const presets = document.createElement("div");
+      presets.className = "zb-palette";
+      for (const [label, color] of [
+        ["Красный","#ff0000"], ["Оранжевый","#ff8000"], ["Зелёный","#00ff00"],
+        ["Синий","#0000ff"], ["Фиолетовый","#8000ff"], ["Белый","#ffffff"]
+      ]) {
+        const swatch = document.createElement("button");
+        swatch.type = "button";
+        swatch.title = label;
+        swatch.style.setProperty("--swatch", color);
+        swatch.setAttribute("aria-label", label);
+        swatch.setAttribute("aria-pressed", String(st.on !== false && st.colorMode !== "color_temp" &&
+          typeof st.color === "string" && st.color.toLowerCase() === color));
+        swatch.addEventListener("click", () => send("color", color));
+        presets.append(swatch);
+      }
+      group.append(row, presets);
+    }
+    if (d.supportsColorTemp) {
+      const label = document.createElement("label");
+      const caption = document.createElement("span");
+      const kelvin = document.createElement("input");
+      kelvin.type = "range";
+      kelvin.min = "2000";
+      kelvin.max = "6500";
+      kelvin.step = "50";
+      kelvin.value = String(st.colorTemp > 0 ? 50*Math.round(20000/st.colorTemp) : 4000);
+      kelvin.setAttribute("aria-label", "Температура белого света, К");
+      const display = () => { caption.textContent = "Белый свет · " + kelvin.value + " К"; };
+      if (st.colorTemp > 0 && st.colorMode !== "rgb") display();
+      else caption.textContent = "Белый свет";
+      kelvin.addEventListener("input", display);
+      kelvin.addEventListener("change", () => send("color_temp", Math.round(1000000/Number(kelvin.value))));
+      label.append(caption, kelvin);
+      group.append(label);
+    }
+    return group;
+  }
+
   function applyZigbeeState(zb) {
-    house.zigbee(zb);
+    house.zigbee(zb || {});
     const card = $("zigbeeCard");
     if (!card) return;
     if (!zb || !zb.hardwarePresent) {
@@ -5269,6 +5383,7 @@
       }
       if ($("zbControlsRow")) $("zbControlsRow").hidden = true;
       if ($("zbDevicesGrid")) $("zbDevicesGrid").innerHTML = "";
+      lastZigbeeSig = "";
       if ($("zbEmptyHint")) $("zbEmptyHint").hidden = true;
       return;
     }
@@ -5307,7 +5422,7 @@
         /^(INPUT|SELECT|TEXTAREA)$/.test(document.activeElement.tagName)) {
       return;
     }
-    const sig = JSON.stringify(devs);
+    const sig = JSON.stringify([ready, devs]);
     if (sig === lastZigbeeSig) return;
     lastZigbeeSig = sig;
     grid.innerHTML = "";
@@ -5440,31 +5555,36 @@
         tg.className = "btn btn-sm " + (st.on ? "btn-accent" : "");
         tg.textContent = st.on ? "Выключить" : "Включить";
         tg.addEventListener("click", () => {
-          api("/api/zigbee/device/control", "POST", { ieee: d.ieee, command: "toggle" })
+          api("/api/zigbee/device/control", "POST", { ieee: d.ieee, command: st.on ? "off" : "on" })
             .then((r) => applyZigbeeState(r))
             .catch((e) => showToast("Zigbee: " + e.message, true));
         });
         act.appendChild(tg);
       }
-      if (d.category === "light" && typeof st.brightness === "number") {
+      if (d.category === "light" && (d.supportsBrightness || typeof st.brightness === "number")) {
         const sl = document.createElement("input");
         sl.type = "range";
         sl.min = "1";
         sl.max = "100";
-        sl.value = String(st.brightness);
-        sl.style.width = "88px";
+        sl.value = String(st.brightness ?? 100);
+        sl.setAttribute("aria-label", "Яркость лампы, %");
+        sl.style.cssText = "flex:1;min-width:76px;width:88px;margin:0 6px";
+        const pct = document.createElement("span");
+        pct.className = "d-state";
+        pct.textContent = st.brightness == null ? "—" : st.brightness + "%";
+        sl.addEventListener("input", () => { pct.textContent = sl.value + "%"; });
         sl.addEventListener("change", () => {
           api("/api/zigbee/device/control", "POST", { ieee: d.ieee, command: "brightness", value: parseInt(sl.value, 10) })
             .then((r) => applyZigbeeState(r))
             .catch((e) => showToast("Zigbee: " + e.message, true));
         });
-        act.appendChild(sl);
+        act.append(sl, pct);
       }
 
       const ren = document.createElement("button");
       ren.type = "button";
       ren.className = "btn btn-sm";
-      ren.textContent = "Имя";
+      ren.textContent = "Переименовать";
       ren.addEventListener("click", () => {
         const nextName = prompt("Новое имя Zigbee-устройства:", d.name || "");
         if (!nextName || !nextName.trim()) return;
@@ -5478,6 +5598,7 @@
       del.className = "btn btn-sm";
       del.textContent = "Удалить";
       del.addEventListener("click", () => {
+        if (!confirm("Удалить «" + (d.name || d.ieee) + "» из Zigbee? Для повторного подключения потребуется сопряжение.")) return;
         api("/api/zigbee/device/remove", "POST", { ieee: d.ieee })
           .then((r) => { lastZigbeeSig = ""; applyZigbeeState(r); })
           .catch((e) => showToast("Zigbee: " + e.message, true));
@@ -5501,8 +5622,14 @@
         });
         act.appendChild(setup);
       }
-      act.append(ren, del);
-      box.append(top, sub, act);
+      box.append(top, sub);
+      if (act.childElementCount) box.append(act);
+      const light = zigbeeLightControls(d, ready);
+      if (light) box.append(light);
+      const manage = document.createElement("div");
+      manage.className = "zb-manage";
+      manage.append(ren, del);
+      box.append(manage);
       grid.appendChild(box);
     });
   }

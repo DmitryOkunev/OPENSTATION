@@ -3,6 +3,11 @@
 
 int main() {
     using openstation::allow_remote_track_shortcut;
+    using openstation::reserved_remote_arrows;
+    assert(reserved_remote_arrows("mCurrentFocus=Window{123 u0 com.openstation.launcher/.ZigbeeActivity}"));
+    assert(reserved_remote_arrows("mCurrentFocus=Window{123 u0 com.openstation.launcher/com.openstation.launcher.SetupWizardActivity}"));
+    assert(!reserved_remote_arrows("mCurrentFocus=Window{123 u0 com.openstation.launcher/.MainActivity}"));
+    assert(!reserved_remote_arrows("mCurrentFocus=Window{123 u0 org.browser/.ZigbeeActivity}"));
     assert(allow_remote_track_shortcut("  mCurrentFocus=Window{ad6d322 u0 com.openstation.launcher/.MainActivity}"));
     assert(allow_remote_track_shortcut("mCurrentFocus=null"));
     assert(!allow_remote_track_shortcut("mCurrentFocus=Window{123 u0 org.browser/.Browser}"));
@@ -23,8 +28,12 @@ int main() {
     assert(press.event(0, t + milliseconds(300)) == RemoteAssistantGesture::Short);
     assert(!press.pressed());
     assert(press.event(1, t) == RemoteAssistantGesture::None);
+    assert(press.event(1, t + milliseconds(710)) == RemoteAssistantGesture::None);
+    assert(press.tick(t + milliseconds(799)) == RemoteAssistantGesture::None);
     assert(press.tick(t + milliseconds(800)) == RemoteAssistantGesture::Long);
     assert(press.long_active());
+    assert(press.event(1, t + milliseconds(810)) == RemoteAssistantGesture::None);
+    assert(press.event(2, t + milliseconds(820)) == RemoteAssistantGesture::None);
     assert(press.tick(t + milliseconds(900)) == RemoteAssistantGesture::None);
     assert(press.event(0, t + milliseconds(1000)) == RemoteAssistantGesture::None);
     assert(!press.long_active());
@@ -53,6 +62,16 @@ int main() {
     assert(gk.event(2, t + seconds(3) + milliseconds(400), true) == RemoteGesture::None);
     assert(gk.tick(t + seconds(3) + milliseconds(650)) == RemoteGesture::Long);
     assert(gk.event(0, t + seconds(3) + milliseconds(900), true) == RemoteGesture::None);
+
+    // Holding Alice with double tap enabled must neither start the wizard twice
+    // nor wake the assistant when the button is released.
+    const auto held = t + seconds(5);
+    assert(gk.event(1, held, true, 800) == RemoteGesture::None);
+    assert(gk.tick(held + milliseconds(799), 800) == RemoteGesture::None);
+    assert(gk.tick(held + milliseconds(800), 800) == RemoteGesture::Long);
+    assert(gk.event(2, held + milliseconds(900), true, 800) == RemoteGesture::None);
+    assert(gk.event(0, held + seconds(2), true, 800) == RemoteGesture::None);
+    assert(gk.tick(held + seconds(3), 800) == RemoteGesture::None);
 
     // Physical Mute latching switch: value=1 (latched IN) -> MuteOn, value=0 (popped OUT) -> MuteOff;
     // 5 rapid clicks (alternating 1/0 within 900ms, e.g. ~600ms hardware clicks) -> BluetoothToggle

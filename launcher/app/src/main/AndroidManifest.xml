@@ -70,6 +70,12 @@
             android:launchMode="singleTask" />
 
         <activity
+            android:name=".ZigbeeActivity"
+            android:configChanges="keyboard|keyboardHidden|navigation|orientation|screenSize|uiMode"
+            android:exported="false"
+            android:launchMode="singleTop" />
+
+        <activity
             android:name=".SetupWizardActivity"
             android:configChanges="keyboard|keyboardHidden|navigation|orientation|screenSize|uiMode"
             android:exported="false"

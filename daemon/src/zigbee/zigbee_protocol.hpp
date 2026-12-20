@@ -1,5 +1,7 @@
 #pragma once
 
+#include "zigbee_color.hpp"
+
 #include <mbedtls/aes.h>
 #include <mbedtls/ccm.h>
 
@@ -1288,8 +1290,20 @@ inline std::vector<ZclAttrUpdate> decode_zcl_frame(uint16_t cluster_id,
             } else if (attr_id == 0x0029) {
                 updates.push_back({cluster_id, src_ep, "hvac_running", true, false, false, (uv & 0x03u) != 0, 0.0, ""});
             }
-        } else if (cluster_id == 0x0300 && attr_id == 0x0007) {
-            updates.push_back({cluster_id, src_ep, "color_temp", false, true, false, false, static_cast<double>(uv), ""});
+        } else if (cluster_id == 0x0300 && (fc & 0x0F) == 0x08) {
+            // Only standard server reports/read responses, never commands from
+            // color remotes or the ZCL invalid-value markers (FF / FFFF).
+            const char* key = nullptr;
+            if (attr_id == 0x400A && (dtype == 0x19 || dtype == 0x21) && uv != 0xFFFF)
+                key = "color_caps";
+            if (attr_id == 0x0008 && (dtype == 0x30 || dtype == 0x20) && uv <= 2)
+                key = "color_mode";
+            if (attr_id == 0x0007 && dtype == 0x21 && uv > 0 && uv < 0xFFFF) key = "color_temp";
+            if (attr_id == 0x0000 && dtype == 0x20 && uv <= 254) key = "color_hue";
+            if (attr_id == 0x0001 && dtype == 0x20 && uv <= 254) key = "color_sat";
+            if (attr_id == 0x0003 && dtype == 0x21 && uv <= 0xFEFF) key = "color_x";
+            if (attr_id == 0x0004 && dtype == 0x21 && uv > 0 && uv <= 0xFEFF) key = "color_y";
+            if (key) updates.push_back({cluster_id, src_ep, key, false, true, false, false, static_cast<double>(uv), ""});
         } else if (cluster_id == 0x0400 && attr_id == 0x0000) {
             const double lux = (uv > 0) ? std::pow(10.0, (static_cast<double>(uv) - 1.0) / 10000.0) : 0.0;
             updates.push_back({cluster_id, src_ep, "illuminance", false, true, false, false, lux, ""});
@@ -1379,6 +1393,24 @@ inline std::vector<uint8_t> build_zcl_write_thermostat_setpoint_payload(double t
     const int16_t cc = static_cast<int16_t>(std::llround(temp_c * 100.0));
     std::vector<uint8_t> pl{0x12, 0x00, 0x29};
     write_le16(pl, static_cast<uint16_t>(cc));
+    return pl;
+}
+
+inline std::vector<uint8_t> build_zcl_configure_reporting_color_payload(int caps) {
+    std::vector<uint8_t> pl;
+    auto add = [&](uint16_t attr, uint8_t type) {
+        pl.push_back(0); // received by the coordinator
+        write_le16(pl, attr);
+        pl.push_back(type);
+        write_le16(pl, 1);     // no more than one report/s through a color transition
+        write_le16(pl, 1800);
+        if (type == 0x20) pl.push_back(1);
+        if (type == 0x21) write_le16(pl, 1);
+    };
+    add(0x0008, 0x30); // ColorMode, enum8, no change threshold
+    if (caps & kColorHS) { add(0x0000, 0x20); add(0x0001, 0x20); }
+    if (caps & kColorXY) { add(0x0003, 0x21); add(0x0004, 0x21); }
+    if (caps & kColorCT) add(0x0007, 0x21);
     return pl;
 }
 

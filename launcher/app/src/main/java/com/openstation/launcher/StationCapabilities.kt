@@ -27,8 +27,8 @@ object StationCapabilities {
         private set
 
     @Volatile var inputActions: List<String> = listOf(
-        "play_pause", "next", "prev", "assistant", "stop_alarm",
-        "mic_mute", "led_cycle", "bt_toggle", "vol_up", "vol_down", "launcher", "none"
+        "assistant", "wyoming", "play_pause", "next", "prev", "mic_mute", "led_cycle",
+        "bt_toggle", "launcher", "setup_wizard", "stop_alarm", "vol_up", "vol_down", "none"
     )
         private set
 

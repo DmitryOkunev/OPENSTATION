@@ -295,6 +295,7 @@ class MainActivity : Activity() {
     private lateinit var tvStatusLine: TextView
     private val pageTabViews = HashMap<Int, TextView>()
     private lateinit var btnStationSettings: LinearLayout
+    private lateinit var btnSmartHome: LinearLayout
     private var openStationSettingsPanel: LinearLayout? = null
     private var pluginsList: LinearLayout? = null
     private val pluginItemsById = HashMap<String, PluginItem>()
@@ -348,7 +349,8 @@ class MainActivity : Activity() {
     private var astVoiceBargeInMode = "commands"
     private var remoteShortState = "assistant"
     private var remoteDoubleState = "play_pause"
-    private var remoteLongState = "next"
+    private var actionLongState = "setup_wizard"
+    private var remoteLongState = "setup_wizard"
     private var remoteLeftLongState = "prev"
     private var remoteRightLongState = "next"
     private var remoteBackLongState = "stop_alarm"
@@ -2182,7 +2184,7 @@ class MainActivity : Activity() {
                 ViewGroup.LayoutParams.WRAP_CONTENT
             ).apply { topMargin = dp(18) }
         }
-        btnStationSettings = makeTextIconPill(R.drawable.ic_settings, "Настройки OpenStation", gold = true) {
+        btnStationSettings = makeTextIconPill(R.drawable.ic_settings, "Настройки", gold = true) {
             showOpenStationSettings()
         }.apply {
             id = View.generateViewId()
@@ -2192,6 +2194,16 @@ class MainActivity : Activity() {
         }
         applyFocusScale(btnStationSettings)
         actions.addView(btnStationSettings)
+        btnSmartHome = makeTextIconPill(R.drawable.ic_home, "Умный дом", gold = false) {
+            startActivity(Intent(this, ZigbeeActivity::class.java))
+        }.apply {
+            id = View.generateViewId()
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(38)).apply {
+                marginEnd = dp(10)
+            }
+        }
+        applyFocusScale(btnSmartHome)
+        actions.addView(btnSmartHome)
         btnOtaUpdate = TextView(this).apply {
             id = View.generateViewId()
             text = "OTA"
@@ -2265,14 +2277,17 @@ class MainActivity : Activity() {
         row.addView(qrCol)
 
         btnStationSettings.nextFocusUpId = btnStationSettings.id
-        btnStationSettings.nextFocusRightId = btnOtaUpdate.id
+        btnStationSettings.nextFocusRightId = btnSmartHome.id
+        btnSmartHome.nextFocusUpId = btnSmartHome.id
+        btnSmartHome.nextFocusLeftId = btnStationSettings.id
+        btnSmartHome.nextFocusRightId = btnOtaUpdate.id
         btnOtaUpdate.nextFocusUpId = btnOtaUpdate.id
-        btnOtaUpdate.nextFocusLeftId = btnStationSettings.id
+        btnOtaUpdate.nextFocusLeftId = btnSmartHome.id
         btnOtaUpdate.nextFocusRightId = qrCol.id
         qrCol.nextFocusUpId = qrCol.id
         qrCol.nextFocusLeftId = btnOtaUpdate.id
 
-        for (heroBtn in arrayOf<View>(btnStationSettings, btnOtaUpdate, qrCol)) {
+        for (heroBtn in arrayOf<View>(btnStationSettings, btnSmartHome, btnOtaUpdate, qrCol)) {
             val prevFocusListener = heroBtn.onFocusChangeListener
             heroBtn.onFocusChangeListener = View.OnFocusChangeListener { v, hasFocus ->
                 prevFocusListener?.onFocusChange(v, hasFocus)
@@ -3425,6 +3440,8 @@ class MainActivity : Activity() {
             if (idx < STATION_GRID_COLUMNS && idx < appsGrid.childCount) {
                 val upId = if (idx < 2 && ::btnStationSettings.isInitialized) {
                     btnStationSettings.id
+                } else if (idx == 2 && ::btnSmartHome.isInitialized) {
+                    btnSmartHome.id
                 } else if (::btnOtaUpdate.isInitialized) {
                     btnOtaUpdate.id
                 } else {
@@ -3870,7 +3887,8 @@ class MainActivity : Activity() {
                     if (inpCfg != null) {
                         remoteShortState = inpCfg.optString("remoteShort", "assistant").ifBlank { "assistant" }
                         remoteDoubleState = inpCfg.optString("remoteDouble", "play_pause").ifBlank { "play_pause" }
-                        remoteLongState = inpCfg.optString("remoteLong", "next").ifBlank { "next" }
+                        actionLongState = inpCfg.optString("actionLong").ifBlank { "setup_wizard" }
+                        remoteLongState = inpCfg.optString("remoteLong").ifBlank { "setup_wizard" }
                         remoteLeftLongState = inpCfg.optString("remoteLeftLong", "prev").ifBlank { "prev" }
                         remoteRightLongState = inpCfg.optString("remoteRightLong", "next").ifBlank { "next" }
                         remoteBackLongState = inpCfg.optString("remoteBackLong", "stop_alarm").ifBlank { "stop_alarm" }
@@ -6091,6 +6109,8 @@ class MainActivity : Activity() {
 
         val actionLabels = mapOf(
             "assistant" to "Алиса",
+            "wyoming" to "Home Assistant (Wyoming)",
+            "setup_wizard" to "Мастер установки",
             "play_pause" to "Пауза / Воспроизведение",
             "next" to "Следующий трек",
             "prev" to "Предыдущий трек",
@@ -6104,11 +6124,11 @@ class MainActivity : Activity() {
             "launcher" to "Домой (ТВ)",
             "none" to "Ничего"
         )
-        val baseCycle = StationCapabilities.inputActions
-        val longCycle = (StationCapabilities.inputActions.filter { it != "none" } + listOf("push_to_talk", "none")).distinct()
+        val actions = StationCapabilities.inputActions
+        val remoteHoldActions = (actions.filter { it != "none" } + listOf("push_to_talk", "none")).distinct()
 
         lateinit var pillEcho: TextView
-        fun addCycleRow(title: CharSequence, getter: () -> String, setter: (String) -> Unit, field: String, allowPtt: Boolean = false) {
+        fun addActionRow(title: CharSequence, getter: () -> String, setter: (String) -> Unit, field: String, allowPtt: Boolean = false) {
             val row = LinearLayout(this).apply {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
@@ -6122,17 +6142,26 @@ class MainActivity : Activity() {
                 textSize = 12.5f
                 layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
             })
-            val opts = if (allowPtt) longCycle else baseCycle
+            val opts = if (allowPtt) remoteHoldActions else actions
             lateinit var pill: TextView
             pill = makeModalChoicePill(actionLabels[getter()] ?: getter(), true) {
-                val cur = getter()
-                val next = opts[(opts.indexOf(cur) + 1) % opts.size]
-                setter(next)
-                pill.text = actionLabels[next] ?: next
-                postAsync(
-                    "http://127.0.0.1:8080/api/config",
-                    JSONObject().put("input", JSONObject().put(field, next)).toString()
-                )
+                val labels = opts.map { actionLabels[it] ?: it }.toTypedArray()
+                AlertDialog.Builder(this)
+                    .setTitle(title)
+                    .setSingleChoiceItems(labels, opts.indexOf(getter())) { dialog, index ->
+                        val action = opts[index]
+                        if (action != getter()) {
+                            setter(action)
+                            postAsync(
+                                "http://127.0.0.1:8080/api/config",
+                                JSONObject().put("input", JSONObject().put(field, action)).toString()
+                            )
+                        }
+                        pill.text = labels[index]
+                        dialog.dismiss()
+                    }
+                    .setNegativeButton("Отмена", null)
+                    .show()
             }
             row.addView(pill)
             panel.addView(row)
@@ -6198,23 +6227,24 @@ class MainActivity : Activity() {
         bargeRow.addView(pillBarge)
         panel.addView(bargeRow)
 
-        addCycleRow("Пульт: Алиса (1 нажатие)", { remoteShortState }, { remoteShortState = it }, "remoteShort")
-        addCycleRow("Пульт: Алиса (2x тап)", { remoteDoubleState }, { remoteDoubleState = it }, "remoteDouble")
-        addCycleRow("Пульт: Алиса (удержание)", { remoteLongState }, { remoteLongState = it }, "remoteLong", allowPtt = true)
-        addCycleRow("Пульт: Play/Pause (2x тап)", { remotePlayDoubleState }, { remotePlayDoubleState = it }, "remotePlayDouble")
-        addCycleRow(
+        addActionRow("Станция: Алиса (удержание)", { actionLongState }, { actionLongState = it }, "actionLong")
+        addActionRow("Пульт: Алиса (1 нажатие)", { remoteShortState }, { remoteShortState = it }, "remoteShort")
+        addActionRow("Пульт: Алиса (2x тап)", { remoteDoubleState }, { remoteDoubleState = it }, "remoteDouble")
+        addActionRow("Пульт: Алиса (удержание)", { remoteLongState }, { remoteLongState = it }, "remoteLong", allowPtt = true)
+        addActionRow("Пульт: Play/Pause (2x тап)", { remotePlayDoubleState }, { remotePlayDoubleState = it }, "remotePlayDouble")
+        addActionRow(
             SpriteIcons.makeInlineText(this, listOf(0 to "Пульт: ", R.drawable.ic_sp_arrow_left to " (удержание)"), 13),
             { remoteLeftLongState },
             { remoteLeftLongState = it },
             "remoteLeftLong"
         )
-        addCycleRow(
+        addActionRow(
             SpriteIcons.makeInlineText(this, listOf(0 to "Пульт: ", R.drawable.ic_sp_arrow_right to " (удержание)"), 13),
             { remoteRightLongState },
             { remoteRightLongState = it },
             "remoteRightLong"
         )
-        addCycleRow("Пульт: Назад (удержание)", { remoteBackLongState }, { remoteBackLongState = it }, "remoteBackLong")
+        addActionRow("Пульт: Назад (удержание)", { remoteBackLongState }, { remoteBackLongState = it }, "remoteBackLong")
 
         val footer = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL

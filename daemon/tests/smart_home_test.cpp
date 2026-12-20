@@ -1,5 +1,6 @@
 #include "system/smart_home.hpp"
 #include "assistant/local_commands.hpp"
+#include "net/zigbee_control.hpp"
 #include <cassert>
 #include <cstdio>
 #include <ctime>
@@ -13,11 +14,34 @@ V parse(const std::string& line) {
     return v;
 }
 int main(){
+    {
+        std::string cmd="COLOR";
+        int value=-1;
+        assert(zigbee::control_value(parse(R"({"rgb":"#00FfaA"})"),cmd,value) && cmd=="color" && value==0xffaa);
+        assert(zigbee::control_value(parse(R"({"value":"#000000"})"),cmd,value) && value==0);
+        assert(zigbee::control_value(parse(R"({"value":16777215})"),cmd,value) && value==0xffffff);
+        for (auto s : {"{}",R"({"rgb":"#FFF"})",R"({"rgb":"red"})",R"({"rgb":false})",R"({"value":-1})",
+                       R"({"value":16777216})",R"({"value":0.1})",R"({"value":0,"rgb":"#0000FF"})"})
+            assert(!zigbee::control_value(parse(s),cmd,value));
+        cmd="color_temp";
+        assert(!zigbee::control_value(parse("{}"),cmd,value));
+        assert(zigbee::control_value(parse(R"({"value":250})"),cmd,value) && value==250);
+        cmd="target_temp";
+        assert(zigbee::control_value(parse(R"({"value":22.5})"),cmd,value) && value==225);
+    }
     const int64_t now=time(nullptr);
     const string key="zb:0x0011223344556677/temperature";
     auto rule=parse(R"({"id":"hot","name":"Жарко","enabled":true,"trigger":"above","source":"zb:0x0011223344556677/temperature","threshold":25,"actions":[{"op":"matrix","text":"Тепло"},{"op":"off","target":"zb:0x0011223344556677"}]})");
     assert(valid_rule(rule));
     auto bad=rule;
+    bad["actions"].arr_val[0]=parse(R"({"op":"color","target":"zb:0x0011223344556677","value":16711680})");
+    assert(valid_rule(bad));
+    for (auto invalid : {"-1","1.5","16777216","null","true","\"red\""}) {
+        bad["actions"].arr_val[0]["value"]=parse(invalid);
+        assert(!valid_rule(bad));
+    }
+    bad["actions"].arr_val[0]=parse(R"({"op":"color","target":"ha:light.living","value":255})");
+    assert(!valid_rule(bad));
     bad["actions"].arr_val[0]=parse(R"({"op":"volume","value":101})");
     assert(!valid_rule(bad));
     bad["actions"].arr_val[0]=parse(R"({"op":"off","target":"ha:light.all"})");

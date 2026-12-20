@@ -156,9 +156,7 @@ void InputMonitor::stop() {
 
 void InputMonitor::poll_loop() {
     using clock = std::chrono::steady_clock;
-    bool action_down = false;
-    bool action_long_fired = false;
-    clock::time_point action_down_tp;
+    RemoteAssistantPress action_press;
 
     MuteButtonTracker mute_tracker;
     if (has_initial_mute_state_.load()) {
@@ -187,9 +185,7 @@ void InputMonitor::poll_loop() {
         int ret = pfds.empty() ? (usleep(60000), 0) : poll(pfds.data(), pfds.size(), 60);
         now = clock::now();
 
-        if (action_down && !action_long_fired &&
-            now - action_down_tp >= std::chrono::milliseconds(800)) {
-            action_long_fired = true;
+        if (action_press.tick(now) == RemoteAssistantGesture::Long) {
             LOGI("InputMonitor", "Action button long press");
             if (cb_) cb_(HwEventType::ActionLong);
         }
@@ -266,16 +262,13 @@ void InputMonitor::poll_loop() {
                             if (cb_) cb_(HwEventType::BluetoothToggle);
                         }
                     } else if (ev.code == kKeyAction) {
-                        if (ev.value == 1) {
-                            action_down = true;
-                            action_long_fired = false;
-                            action_down_tp = clock::now();
-                        } else if (ev.value == 0 && action_down) {
-                            action_down = false;
-                            if (!action_long_fired) {
-                                LOGI("InputMonitor", "Action button short press");
-                                if (cb_) cb_(HwEventType::ActionShort);
-                            }
+                        const auto gesture = action_press.event(ev.value, clock::now());
+                        if (gesture == RemoteAssistantGesture::Short) {
+                            LOGI("InputMonitor", "Action button short press");
+                            if (cb_) cb_(HwEventType::ActionShort);
+                        } else if (gesture == RemoteAssistantGesture::Long) {
+                            LOGI("InputMonitor", "Action button long press on release");
+                            if (cb_) cb_(HwEventType::ActionLong);
                         }
                     }
                 } else if (fds_[i].role == DevRole::HeadphoneJack && ev.type == EV_SW &&

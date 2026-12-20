@@ -4,7 +4,9 @@
 #include <array>
 #include <cmath>
 #include <cstdint>
+#include <functional>
 #include <mutex>
+#include <utility>
 #include <vector>
 
 namespace openstation {
@@ -29,22 +31,53 @@ public:
         return samples;
     }
 
-    bool begin(int64_t now) {
+    // The usual AAudio input cancels our speaker in the vendor DSP. Reserve
+    // the measurement before switching inputs, but do not count any samples
+    // (or start the test tone) until a live, unprocessed input is ready.
+    bool begin(int64_t now, std::function<bool()> output_allowed = {}) {
         std::lock_guard<std::mutex> lk(mu_);
-        if ((running_ && now < started_ + 6500) || (started_ >= 0 && now < started_ + 5000)) return false;
+        if (active_locked(now) || (started_ >= 0 && now < started_ + 5000)) return false;
+        if (output_allowed && !output_allowed()) return false;
+        output_allowed_ = std::move(output_allowed);
         running_ = true;
         started_ = now;
+        capture_started_ = -1;
         count_ = 0;
         clipped_ = 0;
+        weak_hz_ = 0;
         first_ = second_ = {};
         state_ = "measuring";
         for (int i = 0; i < 3; ++i) coeff_[i] = 2 * std::cos(tau * hz[i] / rate);
         return true;
     }
 
-    bool active() {
+    bool active(int64_t now) {
         std::lock_guard<std::mutex> lk(mu_);
-        return running_;
+        return active_locked(now);
+    }
+
+    bool preparing(int64_t now) {
+        std::lock_guard<std::mutex> lk(mu_);
+        return active_locked(now) && capture_started_ < 0;
+    }
+
+    // Use the reservation timestamp to keep delayed playback from a previous
+    // request out of the next one, even across a stream disconnect.
+    int64_t start_capture(int64_t now) {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (!active_locked(now) || capture_started_ >= 0) return -1;
+        capture_started_ = now;
+        return started_;
+    }
+
+    bool may_play(int64_t session, int64_t now) {
+        std::lock_guard<std::mutex> lk(mu_);
+        return started_ == session && capture_started_ >= 0 && active_locked(now);
+    }
+
+    void input_failed() {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (running_) finish("input_unavailable");
     }
 
     void cancel() {
@@ -56,7 +89,7 @@ public:
     bool feed(const float* pcm, size_t frames, int64_t now) {
         std::lock_guard<std::mutex> lk(mu_);
         if (!running_) return false;
-        if (now >= started_ + 6500) { finish("timeout"); return false; }
+        if (!active_locked(now) || capture_started_ < 0) return true;
         for (size_t n = 0; n < frames; ++n) {
             if (!std::isfinite(pcm[n]) || std::abs(pcm[n]) >= 32000) ++clipped_;
             for (int b = 0; b < 3; ++b) {
@@ -77,10 +110,14 @@ public:
 
     json::Value status(int64_t now) {
         std::lock_guard<std::mutex> lk(mu_);
-        if (running_ && now >= started_ + 6500) finish("timeout");
+        active_locked(now);
         auto out = json::Value::make_obj();
         out["state"] = json::Value::make_str(state_);
-        if (running_) out["progress"] = json::Value::make_int(count_ / window);
+        if (running_) {
+            out["progress"] = json::Value::make_int(count_ / window);
+            out["preparing"] = json::Value::make_bool(capture_started_ < 0);
+        }
+        if (state_ == "weak" && weak_hz_) out["weakHz"] = json::Value::make_int(weak_hz_);
         if (state_ == "ready") {
             out["roomLowDb"] = json::Value::make_num(cut_[0]);
             out["roomMidDb"] = json::Value::make_num(cut_[1]);
@@ -89,9 +126,19 @@ public:
     }
 
 private:
+    bool active_locked(int64_t now) {
+        if (!running_) return false;
+        if (output_allowed_ && !output_allowed_()) finish("cancelled");
+        else if (capture_started_ < 0) {
+            if (now - started_ >= 2000) finish("input_unavailable");
+        } else if (now - capture_started_ >= 6500) finish("timeout");
+        return running_;
+    }
+
     void finish(const char* state) {
         state_ = state;
         running_ = false;
+        output_allowed_ = {};
         energy_ = {};
         first_ = second_ = {};
     }
@@ -112,15 +159,22 @@ private:
         }
         double tails[2][3]{};
         for (int b = 0; b < 3; ++b) {
-            const double noise = std::max(1., mean(b,0,7));
+            const double noise = mean(b,0,7);
             const double a = mean(b,start+3,9), c = mean(b,start+33,9);
-            if (std::min(a,c) < 225) return finish("weak");
+            // Goertzel energies are squared amplitudes. Clean, low-gain
+            // microphones need not exceed 15 PCM units in every band. Keep
+            // a 3-unit floor, 15 dB SNR and both independent repetitions.
+            if (std::min(a,c) < 9.) {
+                weak_hz_ = static_cast<int>(hz[b]);
+                return finish("weak");
+            }
             if (std::min(a,c) < 32*noise || std::max(a,c) > 2.5*std::min(a,c)) return finish("noisy");
             for (int k = 0; k < 2; ++k) {
                 const int onset = start + 30*k;
                 const double level = k ? c : a;
                 if (mean(b,onset+24,4) > level * 0.08) return finish("noisy");
-                const double tail = std::max(0., mean(b,onset+17,3) - noise);
+                const double residual = mean(b,onset+17,3);
+                const double tail = residual > 3*noise ? residual - noise : 0.;
                 tails[k][b] = 10*std::log10(std::max(0.0001, tail / level));
             }
             if (std::max(tails[0][b],tails[1][b]) > -24 &&
@@ -136,9 +190,10 @@ private:
     }
 
     std::mutex mu_;
+    std::function<bool()> output_allowed_;
     bool running_ = false;
-    int64_t started_ = -1;
-    int count_ = 0, clipped_ = 0;
+    int64_t started_ = -1, capture_started_ = -1;
+    int count_ = 0, clipped_ = 0, weak_hz_ = 0;
     std::string state_ = "idle";
     Bands first_{}, second_{}, coeff_{}, cut_{};
     std::array<Bands,windows> energy_{};

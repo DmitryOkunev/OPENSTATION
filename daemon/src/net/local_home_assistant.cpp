@@ -64,9 +64,39 @@ set -eu
 cd /data/local/tmp/openstation-home-assistant
 rm -rf -- runtime.next
 )SH";
+// Runs as shell, never root. Preserve the release marker so a later install
+// cannot migrate the retained config backwards. The rename is the point of
+// no return; interrupted cleanup may be retried without touching ha-config.
+constexpr char kUninstall[] = R"SH(
+set -eu
+umask 077
+cd /data/local/tmp/openstation-home-assistant
+for p in runtime runtime.removing runtime.previous ha-config ha-config.snapshot saved-release.json; do
+    test ! -L "$p"
+done
+test ! -e runtime.previous
+test ! -e ha-config.snapshot
+if [ -d runtime ]; then
+    test ! -e runtime.removing
+    test -f runtime/release.json && test ! -L runtime/release.json || exit 1
+    test ! -d saved-release.json
+    rm -f -- saved-release.tmp
+    cp -- runtime/release.json saved-release.tmp
+    mv -- saved-release.tmp saved-release.json
+    mv -- runtime runtime.removing
+else
+    test -f saved-release.json
+    test -d runtime.removing
+fi
+rm -rf -- runtime.removing
+)SH";
 constexpr char kSwitch[] = R"SH(
 set -eu
 cd /data/local/tmp/openstation-home-assistant
+test ! -L runtime && test ! -L ha-config || exit 1
+# After uninstall there is config to snapshot, but no image to roll back to.
+# An empty previous directory keeps the same atomic rollback protocol.
+if [ -f saved-release.json ] && [ ! -e runtime ]; then mkdir runtime; fi
 if [ -d runtime ]; then
     test ! -e runtime.previous
     test ! -e ha-config.snapshot
@@ -95,6 +125,7 @@ if [ -d runtime.previous ]; then
     mv -- runtime.previous runtime.retired
 fi
 rm -rf -- runtime.retired ha-config.snapshot
+rm -f -- saved-release.json
 )SH";
 constexpr char kPrepare[] = R"SH(
 set -eu
@@ -175,6 +206,11 @@ bool package_ready() {
            available("/runtime/ha-root/usr/local/bin/python3", X_OK);
 }
 
+bool removal_pending() {
+    return !available("/runtime", F_OK) && available("/runtime.removing", F_OK) &&
+           available("/saved-release.json", F_OK);
+}
+
 bool prepare_directory() {
     if (mkdir(kStaging, 0700) == 0) return chown(kStaging, kShellId, kShellId) == 0;
     struct stat info{};
@@ -201,13 +237,14 @@ bool autostart_enabled() {
     return access(kAutostart, F_OK) == 0;
 }
 
-void set_autostart(bool enabled) {
+bool set_autostart(bool enabled) {
     if (!enabled) {
-        unlink(kAutostart);
-        return;
+        return unlink(kAutostart) == 0 || errno == ENOENT;
     }
     const int fd = open(kAutostart, O_WRONLY | O_CREAT | O_CLOEXEC, 0600);
-    if (fd >= 0) close(fd);
+    if (fd < 0) return false;
+    close(fd);
+    return true;
 }
 
 bool android_boot_completed() {
@@ -245,6 +282,11 @@ std::string version_from_file(const char* file) {
     if (!json::Parser::parse(body, value) || !value.is_obj()) return {};
     const auto* field = value.get("version");
     return field ? field->as_str() : "";
+}
+
+bool can_uninstall() {
+    return !available("/runtime.previous", F_OK) && !available("/ha-config.snapshot", F_OK) &&
+           (removal_pending() || !version_from_file("/runtime/release.json").empty());
 }
 
 std::string installed_version() {
@@ -568,6 +610,21 @@ std::string LocalHomeAssistant::ensure_installer() {
 }
 
 std::string LocalHomeAssistant::perform(const std::string& action) {
+    if (action == "uninstall") {
+        if (!can_uninstall()) return "uninstall_failed";
+        const bool autostart = autostart_enabled();
+        if (!quiesce()) return "stop_failed";
+        // operation_ excludes watchdog launches until the rename and cleanup finish.
+        if (!set_autostart(false)) return "uninstall_failed";
+        if (!run_job_shell(kUninstall)) {
+            if (autostart && package_ready()) set_autostart(true);
+            return removal_pending() ? "uninstall_cleanup_failed" : "uninstall_failed";
+        }
+        std::lock_guard<std::mutex> lock(mutex_);
+        failed_ = onboarding_pending_ = false;
+        crash_count_ = 0;
+        return {};
+    }
     if (action == "start") {
         if (!run_job_shell(kRecover) || !package_ready() || !run_job_shell(kPrepare) || !start_process()) {
             return "start_failed";
@@ -579,10 +636,12 @@ std::string LocalHomeAssistant::perform(const std::string& action) {
 
     if (available("/runtime.previous", F_OK) && !quiesce()) return "stop_failed";
     if (!run_job_shell(kRecover)) return "recovery_failed";
-    const bool had_runtime = package_ready();
-    const auto current = installed_version();
+    const auto installed = installed_version();
+    const bool had_runtime = package_ready() || !installed.empty();
+    const bool restoring = !had_runtime && available("/saved-release.json", F_OK);
+    const auto current = restoring ? version_from_file("/saved-release.json") : installed;
+    if ((had_runtime || restoring || action == "reinstall") && current.empty()) return "version_unknown";
     if (action == "update") {
-        if (current.empty()) return "version_unknown";
         if (!run_job_shell(kCheck)) return "check_failed";
         const auto latest = version_from_file("/latest-release.json");
         if (latest.empty()) return "version_unknown";
@@ -590,13 +649,16 @@ std::string LocalHomeAssistant::perform(const std::string& action) {
     }
     if (!run_job_shell(kStage)) return "download_failed";
     const auto staged = version_from_file("/runtime.next/release.json");
-    if (staged.empty() || (had_runtime && current.empty())) {
+    if (staged.empty()) {
         run_job_shell(kDiscard);
         return "version_unknown";
     }
-    if (had_runtime && OtaManager::compare_semver(staged, current) <= 0) {
+    // Reinstall must replace even a current image. Never roll a newer DB back to
+    // an older HA release, including a DB preserved by an earlier uninstall.
+    const int comparison = current.empty() ? 1 : OtaManager::compare_semver(staged, current);
+    if (comparison < 0 || (comparison == 0 && had_runtime && action != "reinstall")) {
         run_job_shell(kDiscard);
-        return {};
+        return comparison < 0 ? "downgrade_blocked" : "";
     }
     {
         std::lock_guard<std::mutex> lock(mutex_);
@@ -608,7 +670,7 @@ std::string LocalHomeAssistant::perform(const std::string& action) {
     const auto ready_limit = std::chrono::minutes(had_runtime ? 5 : 10);
     if (!run_job_shell(kPrepare) || !run_job_shell(kSwitch) || !start_process() || !wait_ready(ready_limit)) {
         if (shutdown_.load()) return "start_failed";
-        if (!had_runtime) {
+        if (!had_runtime && !restoring) {
             // Nothing to roll back to: keep the fresh installation (no 700 MB download again) and
             // let the panel offer to retry the start.
             quiesce();
@@ -620,6 +682,7 @@ std::string LocalHomeAssistant::perform(const std::string& action) {
             operation_ = "rolling_back";
         }
         if (!quiesce() || !run_job_shell(kRecover)) return "recovery_failed";
+        if (restoring) return "config_restored";
         return start_process() && wait_ready(std::chrono::minutes(10)) ? "reverted" : "recovery_failed";
     }
 
@@ -630,13 +693,18 @@ std::string LocalHomeAssistant::perform(const std::string& action) {
 bool LocalHomeAssistant::launch_job(const std::string& action) {
     if (!operation_.empty() || shutdown_.load()) return false;
     if (job_.joinable()) job_.join();  // previous job already left its final critical section
-    operation_ = action == "check" ? "checking" : (action == "start" ? "starting" : "downloading");
+    if (action == "check") operation_ = "checking";
+    else if (action == "start") operation_ = "starting";
+    else if (action == "uninstall") operation_ = "uninstalling";
+    else if (action == "reinstall") operation_ = "reinstalling";
+    else operation_ = "downloading";
     error_.clear();
     job_ = std::thread([this, action] {
         auto error = perform(action);
         std::lock_guard<std::mutex> lock(mutex_);
         // Starting or installing means "keep it running"; it comes back after reboots.
-        if (error.empty() && (action == "start" || action == "install")) set_autostart(true);
+        if (error.empty() && (action == "start" || action == "install") && !set_autostart(true))
+            error = "autostart_failed";
         error_ = std::move(error);
         operation_.clear();
     });
@@ -709,6 +777,9 @@ HttpResponse LocalHomeAssistant::status(const char* override_state, int code) {
     out["error"] = json::Value::make_str(error_);
     out["installerAvailable"] = json::Value::make_bool(installer_supported());
     out["installedVersion"] = json::Value::make_str(installed);
+    out["canUninstall"] = json::Value::make_bool(can_uninstall());
+    out["removalPending"] = json::Value::make_bool(removal_pending());
+    out["configSaved"] = json::Value::make_bool(installed.empty() && available("/saved-release.json", F_OK));
     out["latestVersion"] = json::Value::make_str(latest);
     out["updateAvailable"] = json::Value::make_bool(!installed.empty() && !latest.empty() &&
             OtaManager::compare_semver(latest, installed) > 0);
@@ -732,19 +803,34 @@ HttpResponse LocalHomeAssistant::handle(const HttpRequest& request) {
     if (!json::Parser::parse(request.body, input) || !input.is_obj()) return status("invalid_request", 400);
     const auto* value = input.get("action");
     const auto action = value ? value->as_str() : "";
-    if (!operation_.empty()) return status();
+    const bool uninstall = action == "uninstall";
+    const bool reinstall = action == "reinstall";
+    if (reinstall || uninstall) {
+        const auto* confirm = input.get("confirm");
+        if (!confirm || !confirm->is_bool() || !confirm->as_bool())
+            return HttpResponse::json(R"({"error":"confirmation_required"})", 400);
+    }
+    if (!operation_.empty() || stopping_) return status();
     if (action == "stop") {
         if (pid_ <= 0) return status("not_managed", 409);
-        set_autostart(false);  // the user wants it off: no restart after reboot
+        if (!set_autostart(false)) {
+            error_ = "autostart_failed";
+            return status();
+        }
+        error_.clear();
         stop();
         return status(nullptr, 202);
     }
-    if (action != "check" && action != "install" && action != "update" && action != "start")
+    const bool needs_image = action == "install" || action == "update" || reinstall;
+    if (action != "check" && !needs_image && !uninstall && action != "start")
         return status("invalid_request", 400);
     const bool installed = package_ready();
-    if ((action == "install" && installed) || (action == "update" && !installed) ||
+    if ((uninstall && !can_uninstall()) || (reinstall && installed_version().empty()))
+        return status("not_managed", 409);
+    if ((action == "install" && (installed || !installed_version().empty() || removal_pending())) ||
+        (action == "update" && !installed) ||
         (action == "start" && !installed && !available("/runtime.previous", F_OK))) return status();
-    if ((action == "install" || action == "update") && pid_ <= 0 && listening()) {
+    if ((needs_image || uninstall) && pid_ <= 0 && listening()) {
         error_ = "external_instance";
         return status();
     }
@@ -753,11 +839,11 @@ HttpResponse LocalHomeAssistant::handle(const HttpRequest& request) {
         error_ = "directory_failed";
         return status();
     }
-    if ((action == "install" || action == "update") && !enough_storage()) {
+    if (needs_image && !enough_storage()) {
         error_ = "disk_full";
         return status();
     }
-    if (action != "start" && !installer_supported()) {
+    if (!uninstall && action != "start" && !installer_supported()) {
         error_ = "installer_unavailable";
         return status();
     }

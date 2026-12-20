@@ -16,6 +16,59 @@ int main() {
     MqttConfig cfg;
     cfg.base_topic = "room";
     cfg.enabled = true;
+    {
+        struct Radio {
+            std::vector<std::pair<std::string, int>> sent;
+            void control_device(const std::string&, const std::string& command, int n = -1) {
+                sent.emplace_back(command, n);
+            }
+        } radio;
+        auto send = [&](const char* json) { handle_mqtt_command("zigbee/abcd/set", json, radio); };
+        send(R"({"state":"ON","color":{"r":255,"g":100,"b":0},"brightness":127})");
+        send(R"({"color":"#0000ff"})");
+        send(R"({"color":{"hex":"#1200aa"}})");
+        send(R"({"color":{"r":0,"g":120,"b":255},"state":"OFF"})");
+        send(R"({"color":{"r":0,"g":120,"b":255},"brightness":0})");
+        send(R"({"state":"ON","color":{"r":1,"b":0}})");
+        send(R"({"color":{"r":1.1,"g":0,"b":0}})");
+        send(R"({"color":{"r":256,"g":0,"b":0}})");
+        send(R"({"state":"ON","color":"#rrggbb"})");
+        send(R"({"color_temp":300,"color_mode":"color_temp","color":"#44ff66"})");
+        assert((radio.sent == std::vector<std::pair<std::string, int>>{
+            {"color", 0xFF6400}, {"brightness", 50}, {"color", 255}, {"color", 0x1200AA},
+            {"off", -1}, {"brightness", 0}, {"color_temp", 300}}));
+        radio.sent.clear();
+        send(R"({"state":"OFF","color_mode":"color_temp","color_temp":300,"brightness":127})");
+        send(R"({"state":"off","brightness":200})");
+        send(R"({"state":"ON","color_temp":320,"brightness":0})");
+        assert((radio.sent == std::vector<std::pair<std::string, int>>{
+            {"off", -1}, {"off", -1}, {"brightness", 0}}));
+        ZigbeeDevice lamp;
+        lamp.ieee = 0x2334;
+        lamp.category = "light";
+        lamp.in_clusters = {0x0006, 0x0008, 0x0300};
+        const auto id = ieee_to_hex(lamp.ieee);
+        auto config = [&] {
+            return parse(make_topics(cfg, {lamp}, false).at(
+                "homeassistant/light/openstation_zb_" + id + "/config"));
+        };
+        assert(!config().get("supported_color_modes"));
+        lamp.color_device_type = 0x010C;
+        assert(!lamp.supports_color() && lamp.supports_color_temp());
+        assert(config()["supported_color_modes"].dump() == R"(["color_temp"])");
+        lamp.color_capabilities = kColorHS | kColorCT;
+        assert(config()["supported_color_modes"].dump() == R"(["rgb","color_temp"])");
+        lamp.color_mode = 0;
+        lamp.color_rgb = 0xFD04AA;
+        lamp.has_color_temp = true;
+        auto state = device_state(lamp);
+        assert(state["color_mode"].as_str() == "rgb" && !state.get("color_temp"));
+        assert(state["color"]["r"].as_int() == 253 && state["color"]["g"].as_int() == 4 &&
+               state["color"]["b"].as_int() == 170);
+        lamp.color_mode = 2;
+        state = device_state(lamp);
+        assert(state["color_mode"].as_str() == "color_temp" && state.get("color_temp") && !state.get("color"));
+    }
     ZigbeeDevice button;
     button.ieee = 0x1234;
     button.category = "button";

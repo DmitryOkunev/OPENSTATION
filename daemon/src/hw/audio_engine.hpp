@@ -99,7 +99,8 @@ public:
     void update_config(const AudioConfig& cfg);
     void set_mic_muted(bool muted);
     void set_capture_enabled(bool enabled);
-    bool start_room_measurement();
+    bool start_room_measurement(std::function<bool()> output_allowed);
+    void cancel_room_measurement() { room_.cancel(); }
     json::Value room_status();
     int64_t last_capture_ms() const { return last_capture_ms_.load(); }
     bool capture_enabled() const { return capture_enabled_.load(); }
@@ -122,7 +123,7 @@ public:
     // hold_id != 0 tags the chunk as belonging to one assistant response so the
     // caller can later ask how many 48k frames of it were already handed to the HAL.
     void play_pcm(const int16_t* samples, size_t frame_count, int sample_rate, int channels,
-                  bool hold, uint32_t hold_id, bool clocked = false);
+                  bool hold, uint32_t hold_id, bool clocked = false, int64_t room_session = -1);
     void play_pcm(const int16_t* samples, size_t frame_count, int sample_rate, int channels, bool clocked = false) {
         play_pcm(samples, frame_count, sample_rate, channels, false, 0, clocked);
     }
@@ -163,6 +164,7 @@ private:
         std::vector<int16_t> samples_48k_stereo;
         bool hold = false;
         uint32_t hold_id = 0;
+        int64_t room_session = -1;
     };
 
     // Records frames of a held chunk as written; remembers where each hold id started
@@ -170,6 +172,7 @@ private:
     void note_hold_written(uint32_t hold_id, size_t frames_48k);
 
     void capture_loop();
+    void start_room_tone();
     bool run_alsa_capture_session(int retry_after_seconds,
                                   int* out_errno = nullptr,
                                   const std::string& aaudio_err = "",
@@ -184,7 +187,7 @@ private:
     bool play_alsa_fallback(PlayChunk& chunk, bool& has_chunk, size_t& chunk_off, uint64_t active_epoch,
                             const std::string& aaudio_err = "");
     void process_frame(const int16_t* interleaved, size_t frames, int ch_count, int sample_rate,
-                       bool vqe_input);
+                       bool vqe_input, bool room_input = false);
 
     AudioConfig cfg_;
     mutable std::mutex cfg_mu_;

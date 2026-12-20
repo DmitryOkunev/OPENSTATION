@@ -238,11 +238,14 @@
 
   function roomProposal(result) {
     const errors = {
-      weak: "Сигнал слишком слабый. Проверьте микрофон и громкость.",
+      weak: [100, 225, 1000].includes(result.weakHz)
+        ? `Микрофон плохо слышит сигнал ${result.weakHz} Гц. Проверьте, что звук идёт из динамиков станции, и повторите тест в тишине. Достаточно 35% громкости.`
+        : "Микрофон плохо слышит сигнал. Выберите динамики станции и повторите тест в тишине при громкости до 35%.",
+      input_unavailable: "Не удалось получить сигнал с микрофона без эхоподавления. Проверьте микрофон и повторите замер.",
       clipping: "Перегрузка микрофона. Уменьшите громкость.",
       noisy: "Замеры не совпали. Повторите в тихой комнате.",
       timeout: "Не хватило аудиокадров. Проверьте микрофон.",
-      cancelled: "Замер прерван. Проверьте микрофон и источник звука."
+      cancelled: "Замер прерван. Оставьте микрофон включённым и не меняйте громкость или выход звука во время теста."
     };
     if (result.state !== "ready") throw new Error(errors[result.state] || "Нет результата замера");
     const { roomLowDb, roomMidDb } = result;
@@ -409,7 +412,7 @@
         <div class="dsp-subcard room-panel">
           <h3>Акустика комнаты · бета</h3>
           <div class="js-room-current"></div>
-          <p class="hint">Поставьте музыку на паузу и выберите громкость 10–35%. Станция дважды проиграет короткий сигнал и измерит затухание баса за 4 секунды. Аудио не сохраняется.</p>
+          <p class="hint">Поставьте музыку на паузу, выберите «Динамики» и установите громкость 10–35%. После подготовки микрофона станция за 4 секунды измерит затухание баса по двум сигналам. Аудио не сохраняется.</p>
           <div class="btn-row">
             <button type="button" class="btn btn-sm js-room-start">Измерить</button>
             <button type="button" class="btn btn-sm js-room-reset" hidden>Снять коррекцию</button>
@@ -487,8 +490,9 @@
       info.textContent = "Начинаем замер…";
       try {
         let result = await reqJson("/api/audio/room", "POST", {playTest:true});
-        for (let i=0; result.state === "measuring" && i<18; ++i) {
-          info.textContent = "Измеряем затухание · " + (Number(result.progress) || 0) + "%";
+        for (let i=0; result.state === "measuring" && i<24; ++i) {
+          info.textContent = result.preparing ? "Готовим микрофон…" :
+            "Измеряем затухание · " + (Number(result.progress) || 0) + "%";
           await new Promise(resolve => setTimeout(resolve, 400));
           result = await reqJson("/api/audio/room");
         }

@@ -35,6 +35,7 @@
 #include "net/media_receivers.hpp"
 #include "net/mqtt_client.hpp"
 #include "net/zigbee_mqtt.hpp"
+#include "net/zigbee_control.hpp"
 #include "net/spotify_music.hpp"
 #include "net/soundcloud_music.hpp"
 #include "net/timezone_db.hpp"
@@ -96,7 +97,7 @@
 
 namespace {
 
-constexpr const char* kFirmwareVersion = "2.0.13";
+constexpr const char* kFirmwareVersion = "2.0.14";
 constexpr const char* kPostOtaWizardPath = "/data/local/openstation/post_ota_wizard.ver";
 constexpr const char* kLastBootedFwPath = "/data/local/openstation/.last_booted_fw_ver";
 constexpr const char* kVolumeTargetPath = "/data/local/openstation/volume_target";
@@ -1239,6 +1240,7 @@ int main(int argc, char** argv) {
             cfg.audio.headphone_volume = hp;
             route_snap = cfg.audio.effective_route();
         }
+        if (route_snap != "speakers") audio.cancel_room_measurement();
         request_hdmi_route(uses_hdmi(route_snap));
         bool hp_plugged = inputs.headphone_plugged();
         bool want_muted = (p <= 0);
@@ -1371,6 +1373,7 @@ int main(int argc, char** argv) {
             cfg.audio.headphone_volume = exp_hp;
             route_snap = cfg.audio.effective_route();
         }
+        if (route_snap != "speakers") audio.cancel_room_measurement();
         const bool want_hdmi = uses_hdmi(route_snap);
         request_hdmi_route(want_hdmi);
         bool hp_plugged = inputs.headphone_plugged();
@@ -1999,6 +2002,19 @@ int main(int argc, char** argv) {
             toggle_bluetooth_mode();
         } else if (act == "launcher") {
             trigger_go_home();
+        } else if (act == "setup_wizard") {
+            // Same manual entry as the TV settings. Keep setupCompleted and the
+            // user's configuration intact. Android reuses the singleTask wizard.
+            {
+                std::lock_guard<std::mutex> lk(power_mu);
+                power_tracker.note_other_wake(steady_ms_now());
+            }
+            leds.set_sleep_mode(false);
+            if (!spawn_detached({"/system/bin/am", "start", "-n",
+                                 "com.openstation.launcher/.SetupWizardActivity",
+                                 "--ez", "manual", "true"})) {
+                LOGW("Main", "Could not start the setup wizard");
+            }
         } else if (act == "vol_up") {
             step_android_volume_pct(6, true);
         } else if (act == "vol_down") {
@@ -2166,12 +2182,13 @@ int main(int argc, char** argv) {
             case HwEventType::RemoteRightLong: {
                 const auto& action = ev == HwEventType::RemoteLeftLong
                     ? c.input.remote_left_long : c.input.remote_right_long;
-                if (action == "prev" || action == "next") {
-                    // Android also delivers DPAD repeats to the focused app (e.g. a browser).
-                    const auto focus = run_shell_with_timeout(
-                        "dumpsys window windows 2>/dev/null | grep -m1 mCurrentFocus", 1, 512);
-                    if (!allow_remote_track_shortcut(focus.output)) break;
-                }
+                if (action == "none") break;
+                // Holding an arrow adjusts a slider in the smart home and setup screens.
+                // Android delivers repeated DPAD events to the foreground window itself.
+                const auto focus = run_shell_with_timeout(
+                    "dumpsys window windows 2>/dev/null | grep -m1 mCurrentFocus", 1, 512);
+                if (reserved_remote_arrows(focus.output)) break;
+                if ((action == "prev" || action == "next") && !allow_remote_track_shortcut(focus.output)) break;
                 execute_input_action(action, c);
                 break;
             }
@@ -3823,6 +3840,20 @@ int main(int argc, char** argv) {
         }
         if (media_key) feedback(uinput.send_android_action(media_key));
     };
+    // Voice tools can send a spoken name or an IEEE ID. Do not select the
+    // first substring match when several lights have similar names.
+    auto light_target = [&](const std::string& name, std::string& target) {
+        const auto query=local_voice::light_name(PluginManager::normalize_voice_phrase(name));
+        if (query.empty()) return false;
+        const auto id=name.size()>=16 ? zigbee::hex_to_ieee(name) : std::nullopt;
+        for (const auto& dev : zigbee.list_devices()) {
+            if (id ? dev.ieee!=*id :
+                local_voice::light_name(PluginManager::normalize_voice_phrase(dev.name))!=query) continue;
+            if (!target.empty()) return false;
+            target=zigbee::ieee_to_hex(dev.ieee);
+        }
+        return !target.empty();
+    };
     acb.local_command = [&](const local_voice::Intent& intent) -> std::string {
         using local_voice::Kind;
         switch (intent.kind) {
@@ -3883,6 +3914,16 @@ int main(int argc, char** argv) {
                 }
                 assistant.update_config(next.assistant);
                 return "Запомнила";
+            }
+            case Kind::ZigbeeColor: {
+                std::string target, error;
+                if (!light_target(intent.text,target))
+                    return "Уточните имя одного устройства Zigbee из раздела «Дом».";
+                if (zigbee.control_device(target,"color",intent.number,&error))
+                    return "Команда Zigbee отправлена";
+                if (error=="unsupported_color")
+                    return "Это устройство не поддерживает выбор цвета.";
+                return "Не удалось изменить цвет. Проверьте подключение устройства Zigbee.";
             }
             case Kind::ZigbeeOn:
             case Kind::ZigbeeOff: {
@@ -5653,14 +5694,19 @@ int main(int argc, char** argv) {
             std::string target = args.get("device") ? args.get("device")->as_str() : "";
             std::string command = args.get("command") ? args.get("command")->as_str() : "";
             int value = -1;
-            if (const auto* val = args.get("value")) {
-                const double val_d = val->as_double(-1.0);
-                if ((command == "target_temp" || command == "setpoint" || command == "temperature") &&
-                    val_d >= 5.0 && val_d <= 45.0 && std::abs(val_d - std::round(val_d)) > 0.01) {
-                    value = static_cast<int>(std::llround(val_d * 10.0));
-                } else {
-                    value = val->as_int(static_cast<int>(std::llround(val_d)));
+            if (!zigbee::control_value(args,command,value)) {
+                res["ok"]=Value::make_bool(false);
+                res["error"]=Value::make_str("invalid_zigbee_value");
+                return res;
+            }
+            if (command=="color" || command=="color_temp") {
+                std::string id;
+                if (!light_target(target,id)) {
+                    res["ok"]=Value::make_bool(false);
+                    res["error"]=Value::make_str("unknown_or_ambiguous_device");
+                    return res;
                 }
+                target=id;
             }
             std::string err;
             bool ok = zigbee.control_device(target, command, value, &err);
@@ -6739,7 +6785,7 @@ fi
                 cap["screenModes"] = make_str_arr({"off", "clock", "face", "text", "spectrum", "snake"});
                 cap["clockStyles"] = make_str_arr({"classic", "minimal", "bold", "seconds", "binary", "neon", "retro", "matrix", "yandex1", "yandex2", "yandex3"});
                 cap["visualizerStyles"] = make_str_arr({"pulse_bars", "beat_wave", "bass_nova", "mirror_meter", "spark_burst", "vu_plasma", "track_title", "stock_wave", "stock_pads", "stock_bricks", "stock_fluid"});
-                cap["inputActions"] = make_str_arr({"assistant", "play_pause", "next", "prev", "mic_mute", "led_cycle", "bt_toggle", "launcher", "stop_alarm", "vol_up", "vol_down", "none"});
+                cap["inputActions"] = make_str_arr({"assistant", "wyoming", "play_pause", "next", "prev", "mic_mute", "led_cycle", "bt_toggle", "launcher", "setup_wizard", "stop_alarm", "vol_up", "vol_down", "none"});
                 return HttpResponse::json(cap.dump(-1));
             }
             if (req.path.rfind("/api/music/soundcloud/", 0) == 0) {
@@ -7544,13 +7590,20 @@ fi
                     return HttpResponse::json("{\"error\":\"Для замера выберите микрофонный массив или канал 0–6.\"}", 409);
                 if (ac.mic_muted || !audio.capture_enabled())
                     return HttpResponse::json("{\"error\":\"Микрофон выключен. Для замера нужен работающий микрофон.\"}", 409);
-                if (inputs.headphone_plugged() || (ac.output_route != "auto" && ac.output_route != "speakers"))
-                    return HttpResponse::json("{\"error\":\"Отключите наушники и выберите динамики станции.\"}", 409);
-                if (volume_osd_pct.load() < 10 || volume_osd_pct.load() > 35 || startup_ramp_pending.load())
-                    return HttpResponse::json("{\"error\":\"Установите громкость станции от 10 до 35% вручную.\"}", 409);
+                if (inputs.headphone_plugged() || ac.effective_route() != "speakers" ||
+                    hdmi_requested_state.load() == 1 || hdmi_policy_state.load() == 1)
+                    return HttpResponse::json("{\"error\":\"Отключите наушники и выберите «Динамики» вместо HDMI или «Авто».\"}", 409);
+                const int test_pct = volume_osd_pct.load();
+                if (test_pct < 10 || test_pct > 35 || startup_ramp_pending.load())
+                    return HttpResponse::json("{\"error\":\"Для замера вручную установите громкость от 10 до 35%. Более высокая громкость для теста не требуется.\"}", 409);
                 if (ota.is_busy() || media_in_use() || assistant.is_active() || wyoming.is_streaming() || dictation.capturing())
                     return HttpResponse::json("{\"error\":\"Остановите воспроизведение и дождитесь завершения активных задач.\"}", 409);
-                if (!audio.start_room_measurement())
+                // The input can take a moment to open. Recheck the effective
+                // output and volume before playback and throughout both bursts.
+                if (!audio.start_room_measurement([&inputs, &volume_osd_pct, ac, test_pct]() {
+                    return volume_osd_pct.load() == test_pct && !inputs.headphone_plugged() &&
+                           ac.effective_route() == "speakers";
+                }))
                     return HttpResponse::json("{\"error\":\"Проверьте поступление звука с микрофона и повторите через 5 секунд.\"}", 409);
                 return HttpResponse::json(audio.room_status().dump(-1));
             }
@@ -8912,7 +8965,15 @@ fi
                 std::string target = v.get("ieee") ? v.get("ieee")->as_str() : "";
                 if (target.empty() && v.get("name")) target = v.get("name")->as_str();
                 std::string command = v.get("command") ? v.get("command")->as_str() : "";
-                int value = v.get("value") ? v.get("value")->as_int(-1) : -1;
+                int value = -1;
+                if (!zigbee::control_value(v,command,value))
+                    return HttpResponse::json("{\"error\":\"invalid_zigbee_value\"}",400);
+                if (command=="color" || command=="color_temp") {
+                    std::string id;
+                    if (!light_target(target,id))
+                        return HttpResponse::json("{\"error\":\"unknown_or_ambiguous_device\"}",400);
+                    target=id;
+                }
                 std::string err;
                 bool ok = zigbee.control_device(target, command, value, &err);
                 json::Value out = zigbee.get_status_json();
@@ -9168,6 +9229,7 @@ fi
             const auto id=target.substr(3);
             for(const auto& d:zigbee.list_devices()){
                 if(zigbee::ieee_to_hex(d.ieee)!=id)continue;
+                if(op=="color")return d.supports_color() && zigbee.control_device(id,op,n);
                 if(op=="brightness"&&!d.has_brightness&&!d.has_cluster(0x0008))return false;
                 if(op!="brightness"&&!d.has_on&&!d.has_cluster(0x0006))return false;
                 return zigbee.control_device(id,op,n);

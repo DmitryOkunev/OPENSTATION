@@ -14,6 +14,12 @@
 #endif
 
 namespace openstation {
+inline bool reserved_remote_arrows(const std::string& focus) {
+    return focus.find(" com.openstation.launcher/") != std::string::npos &&
+           (focus.find(".ZigbeeActivity") != std::string::npos ||
+            focus.find(".SetupWizardActivity") != std::string::npos);
+}
+
 inline bool allow_remote_track_shortcut(const std::string& focus) {
     return focus.find(" com.openstation.launcher/") != std::string::npos ||
            focus.find("mCurrentFocus=null") != std::string::npos;

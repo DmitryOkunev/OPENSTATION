@@ -9,7 +9,7 @@
 #include <string_view>
 
 namespace openstation::local_voice {
-enum class Kind { Unknown, Media, Volume, Timer, Remaining, CancelTimer, ZigbeeOn, ZigbeeOff,
+enum class Kind { Unknown, Media, Volume, Timer, Remaining, CancelTimer, ZigbeeOn, ZigbeeOff, ZigbeeColor,
                   Library, Remember, Time, Invalid, Scene };
 struct Intent {
     Kind kind = Kind::Unknown;
@@ -60,6 +60,67 @@ inline bool single_device_target(std::string_view s) {
         s.remove_prefix(pos+1);
     }
     return true;
+}
+
+// Recognize a single colour word at a boundary of a complete command. Never
+// search the middle of a sentence or guess the lamp from the room alone.
+inline int light_color(std::string_view word) {
+    struct Color { std::string_view stem; int rgb; };
+    static constexpr Color palette[] = {
+        {"красн",0xff0000}, {"оранжев",0xff8000}, {"жёлт",0xffff00}, {"желт",0xffff00},
+        {"зелён",0x00ff00}, {"зелен",0x00ff00}, {"бирюзов",0x00ffcc}, {"голуб",0x00bfff},
+        {"син",0x0000ff}, {"фиолетов",0x8000ff}, {"сиренев",0xb266ff},
+        {"розов",0xff3399}, {"малинов",0xe60050}, {"бел",0xffffff}
+    };
+    for (const auto& c : palette) {
+        if (word.substr(0,c.stem.size()) != c.stem) continue;
+        const auto ending=word.substr(c.stem.size());
+        if (c.stem=="син") {
+            for (auto e : {"ий","яя","юю","ее","ей","им","ими","ие"})
+                if (ending==e) return c.rgb;
+        } else {
+            for (auto e : {"ый","ой","ая","ую","ое","ым","ыми","ые"})
+                if (ending==e) return c.rgb;
+        }
+    }
+    return -1;
+}
+
+inline Intent light_color_request(std::string_view q) {
+    if (!(take_prefix(q,"сделай ") || take_prefix(q,"включи ") || take_prefix(q,"установи ") ||
+          take_prefix(q,"поставь ") || take_prefix(q,"выставь ") || take_prefix(q,"поменяй "))) return {};
+    if (!single_device_target(q) || q.find_first_of(",;!")!=q.npos || q.find(" и ")!=q.npos) return {};
+    take_prefix(q,"цвет ");
+    take_suffix(q," цвет");
+    const auto split=q.rfind(' ');
+    if (split==q.npos) return {};
+    int rgb=light_color(q.substr(split+1));
+    if (rgb>=0) {
+        q=q.substr(0,split);
+        if (!take_suffix(q," на")) take_suffix(q," в");
+    } else {
+        const auto pos=q.find(' ');
+        rgb=light_color(q.substr(0,pos));
+        if (rgb<0) return {};
+        q.remove_prefix(pos+1);
+        if (!take_prefix(q,"цвет на ")) take_prefix(q,"на ");
+    }
+    if (!single_device_target(q) || q=="на" || q=="в" || q=="цвет") return {};
+    return {Kind::ZigbeeColor,rgb,std::string(q)};
+}
+
+// Both sides are compared after the same case/punctuation normalization.
+// Limit declension handling to a known head noun, preserving room and number.
+inline std::string light_name(std::string_view name) {
+    for (auto pair : {std::pair{"лампу","лампа"}, {"лампы","лампа"}, {"лампочку","лампочка"},
+                      {"лампочки","лампочка"}, {"ленту","лента"}, {"ленты","лента"},
+                      {"подсветку","подсветка"}, {"подсветки","подсветка"},
+                      {"светодиодную ленту","светодиодная лента"}, {"света","свет"}}) {
+        auto tail=name;
+        if (take_prefix(tail,pair.first) && (tail.empty() || tail.front()==' '))
+            return std::string(pair.second)+std::string(tail);
+    }
+    return std::string(name);
 }
 
 // Arguments are normalized to lower case by the ASR/text entry point.
@@ -142,6 +203,8 @@ inline Intent parse(std::string_view text, std::string_view name = {}) {
     if (s=="я дома" || s=="спокойной ночи" || s=="кино") return {Kind::Scene,0,std::string(s)};
     auto action = quick_command_from_transcript(s);
     if (action.command != QuickCommand::None) return {Kind::Media,0,{},action};
+    auto color=light_color_request(s);
+    if (color.kind==Kind::ZigbeeColor) return color;
     q = s;
     const bool on = take_prefix(q,"включи ");
     if ((on || take_prefix(q,"выключи ")) && single_device_target(q))

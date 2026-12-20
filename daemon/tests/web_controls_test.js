@@ -12,6 +12,31 @@ function fragment(file, start, end) {
   return src.slice(a, b);
 }
 
+test("Alice holds offer setup on the station and remote, preserving previous bindings", () => {
+  const options = fragment("app.js", "const INPUT_ACTION_OPTIONS", "function createSpriteImg");
+  const read = fragment("app.js", 'if ($("actShort"))', 'if ($("rotaryInvert"))');
+  const makeSelect = allowPtt => ({
+    dataset: {allowPtt}, options: [],
+    appendChild(o) { this.options.push(o.value); },
+    set value(v) { this.selected = this.options.includes(v) ? v : ""; }
+  });
+  const actLong = makeSelect("0"), remoteLong = makeSelect("1");
+  const nodes = {actLong, remoteLong};
+  const document = {querySelectorAll: () => Object.values(nodes), createElement: () => ({})};
+  vm.runInNewContext(options, {document});
+  assert.deepEqual(remoteLong.options.filter(a => a !== "push_to_talk"), actLong.options);
+  assert.ok(!actLong.options.includes("push_to_talk"));
+  const loadInput = input => vm.runInNewContext(read, {cfg: {input}, $: id => nodes[id]});
+  loadInput({});
+  assert.equal(actLong.selected, "setup_wizard");
+  assert.equal(remoteLong.selected, "setup_wizard");
+  for (const action of ["push_to_talk", "assistant", "next", "launcher", "vol_up", "none"]) {
+    loadInput({actionLong: "led_cycle", remoteLong: action});
+    assert.equal(actLong.selected, "led_cycle");
+    assert.equal(remoteLong.selected, action);
+  }
+});
+
 test("system panel keeps the JSON report and offers a separate log attachment", () => {
   const html = fs.readFileSync(path.join(__dirname, "../web_ui/index.html"), "utf8");
   assert.match(html, /id="healthDownload"/);
@@ -170,9 +195,12 @@ test("muted microphones are distinct from an unavailable capture device", () => 
 
 test("room recommendations require reliable data and can only trim bass", () => {
   const proposal = vm.runInNewContext(fragment("plugins.js", "function roomProposal", "function syncDspDomValues") + "\nroomProposal");
-  for (const state of ["timeout", "noisy", "weak", "clipping", "cancelled", "measuring"]) {
+  for (const state of ["timeout", "noisy", "weak", "clipping", "cancelled", "measuring", "input_unavailable"]) {
     assert.throws(() => proposal({state, roomLowDb:-2, roomMidDb:0}));
   }
+  assert.throws(() => proposal({state:"weak",weakHz:225}),/225 Гц/);
+  assert.throws(() => proposal({state:"weak"}),/35%/);
+  assert.throws(() => proposal({state:"input_unavailable"}),/без эхоподавления/);
   for (const value of [-4, 1, NaN, Infinity, "0", null]) {
     assert.throws(() => proposal({state:"ready", roomLowDb:value, roomMidDb:0}));
   }
@@ -202,6 +230,67 @@ test("dashboard handles old browser preferences and drops invalid entries", () =
   const widgets=restore([{id:"screen",hidden:true},null,{id:"screen"},{id:"bad"}]);
   assert.deepEqual(widgets.map(w=>w.id),["screen","music","volume"]);
   assert.equal(widgets[0].hidden,true);
+});
+
+test("Zigbee lights separate RGB, white and brightness and send only completed changes", async () => {
+  const calls=[], renders=[], errors=[];
+  function createElement(tag) {
+    return {tag, children:[], style:{setProperty(k,v){this[k]=v;}},
+      append(...items){this.children.push(...items);},
+      setAttribute(k,v){this[k]=v;},addEventListener(k,v){this[k]=v;}};
+  }
+  const draw=vm.runInNewContext('let lastZigbeeSig="";'+
+    fragment("app.js","function zigbeeLightControls(","function applyZigbeeState(")+"\nzigbeeLightControls", {
+      document:{createElement}, state:{}, applyZigbeeState:r=>renders.push(r),showToast:s=>errors.push(s),
+      api:async(path,method,payload)=>{
+        assert.equal(path,"/api/zigbee/device/control");assert.equal(method,"POST");
+        calls.push({...payload});
+        if(payload.rgb==="#0000ff")throw Error("unsupported_color");
+        return {ready:true,devices:[]};
+      }
+    });
+  const lamp={ieee:"0x0011223344556677",name:"Тест",state:{brightness:50,colorTemp:250,color:"#FF0000",colorMode:"rgb"}};
+  assert.equal(draw(lamp,true),null);
+  const white=draw({...lamp,supportsColorTemp:true},true);
+  assert.equal(white.children.length,1);
+  const slider=white.children[0].children[1];
+  assert.equal(slider.value,"4000");
+  slider.value="2500";slider.input();assert.equal(calls.length,0);
+  await slider.change();
+  assert.deepEqual(calls.shift(),{ieee:lamp.ieee,command:"color_temp",value:400});
+  const rgb=draw({...lamp,supportsColor:true},true);
+  const picker=rgb.children[0].children[1], presets=rgb.children[1].children;
+  assert.equal(picker.value,"#FF0000");
+  assert.equal(presets[0]["aria-pressed"],"true");
+  picker.value="#40c0ff";
+  await Promise.all([picker.change(),picker.change()]);
+  assert.deepEqual(calls,[{ieee:lamp.ieee,command:"color",rgb:"#40c0ff"}]);
+  assert.equal(renders.length,2);
+  await presets.find(b=>b.title==="Синий").click();
+  assert.match(errors[0],/не поддерживает RGB/);
+  assert.equal(rgb.disabled,false);
+  const offline=draw({...lamp,supportsColor:true,supportsColorTemp:true},false);
+  assert.equal(offline.children.length,3);
+  await offline.children[1].children[0].click();
+  assert.equal(calls.length,2);
+});
+
+test("Zigbee scene editor only offers RGB devices and roundtrips black and leading zeroes", () => {
+  const devices=[{ieee:"0011",supportsColor:true},{ieee:"0022",category:"light",supportsColorTemp:true}];
+  const root={children:[],append(a){this.children.push(a);}};
+  const el=tag=>({tag,children:[],append(...items){this.children.push(...items);},
+    replaceChildren(){this.children=[];},setAttribute(){},
+    querySelectorAll(){return this.children.flatMap(n=>[n,...n.querySelectorAll()]).filter(n=>n.name);}});
+  const api=vm.runInNewContext(fragment("house.js","const stepTypes=","for(const [i,d] of")+ "\n({targets,addStep})",{
+    el,button:()=>el("button"),devices,$:()=>root,home:{haDevices:[{id:"ha:light.spot"}]},
+    options:(select,rows,id)=>{select.value=id||rows[0][0];}
+  });
+  assert.deepEqual(Array.from(api.targets("color"),r=>r[0]),["zb:0011"]);
+  for(const value of [0,255,0xff0000,0x10ff]){
+    const scene={op:"color",target:"zb:0011",value};
+    api.addStep(scene);
+    assert.deepEqual({...root.children.at(-1).step()},scene);
+  }
 });
 
 test("Home readings distinguish power, energy and contact states", () => {

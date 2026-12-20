@@ -64,6 +64,7 @@ bool valid_step(const V& a) {
     if(target.size()>=4 && target.compare(target.size()-4,4,".all")==0)return false;
     if(op=="scene")return domain(target)=="scene";
     if(op=="brightness")return percent() && (zb_id(target)||domain(target)=="light");
+    if(op=="color")return zb_id(target) && n.is_num() && n.num_val>=0 && n.num_val<=0xffffff && n.num_val==n.as_int();
     return (op=="on"||op=="off") && (zb_id(target)||one(domain(target),{"light","switch","fan"}));
 }
 bool load(const string& path,V& out){

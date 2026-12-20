@@ -62,6 +62,31 @@ int main() {
         assert(json::Parser::parse(text, value));
         return value;
     };
+    {
+        DaemonConfig buttons, restored;
+        buttons.from_json(parse_patch(R"({"input":{"rotaryStep":2}})"));
+        buttons.sanitize_and_validate();
+        assert(buttons.input.action_short == "assistant");
+        assert(buttons.input.remote_short == "assistant");
+        assert(buttons.input.action_long == "setup_wizard");
+        assert(buttons.input.remote_long == "setup_wizard");
+        assert(buttons.input.remote_double == "play_pause");
+        buttons.from_json(parse_patch(R"({"input":{"actionLong":"led_cycle","remoteLong":"next"}})"));
+        buttons.sanitize_and_validate();
+        restored.from_json(buttons.to_json());
+        restored.sanitize_and_validate();
+        assert(restored.input.action_long == "led_cycle");
+        assert(restored.input.remote_long == "next");
+        restored.from_json(parse_patch(R"({"input":{"actionLong":"setup_wizard","remoteLong":"push_to_talk"}})"));
+        restored.sanitize_and_validate();
+        assert(restored.input.action_long == "setup_wizard");
+        assert(restored.input.remote_long == "push_to_talk");
+        restored.from_json(parse_patch(R"({"input":{"actionLong":"push_to_talk","remoteLong":"invalid","remoteDouble":"setup_wizard"}})"));
+        restored.sanitize_and_validate();
+        assert(restored.input.action_long == "setup_wizard");
+        assert(restored.input.remote_long == "setup_wizard");
+        assert(restored.input.remote_double == "setup_wizard");
+    }
     assert(defaults.assistant.quick_music_commands);
     defaults.from_json(parse_patch(R"({"assistant":{"quickMusicCommands":false}})"));
     DaemonConfig music_settings;

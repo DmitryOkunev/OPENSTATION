@@ -102,3 +102,25 @@
   #ruleDialog[open],#ruleForm {display:block}
   .rule-body {overflow:visible}
 }
+
+#zbDevicesGrid {grid-template-columns:repeat(auto-fill,minmax(min(100%,274px),1fr));align-items:start}
+#zbDevicesGrid .device {min-width:0;overflow-wrap:anywhere}
+#zbDevicesGrid .d-name {min-width:0}
+.zb-manage {display:flex;flex-wrap:wrap;gap:6px;border-top:1px solid var(--border);padding-top:10px;margin-top:3px}
+.zb-manage .btn {padding:8px 11px;font-size:.81rem}
+.zb-manage .btn:last-child {color:#ffb4b1}
+.zb-light {
+  display:grid;gap:8px;min-width:0;margin:3px 0 0;padding:10px 0 0;
+  border:0;border-top:1px solid var(--border);font-size:.87rem;font-weight:600;
+}
+.zb-light:disabled {opacity:.55}
+.zb-light input[type="color"] {width:64px;height:36px;border-radius:12px;padding:3px}
+.zb-light input[type="color"]::-webkit-color-swatch-wrapper {padding:0}
+.zb-light input[type="color"]::-webkit-color-swatch {border:0;border-radius:9px}
+.zb-light input[type="range"] {display:block;width:100%;margin:12px 0 10px;background:linear-gradient(90deg,#ffb355,#fff5df,#acd5ff)}
+.zb-palette {display:grid;grid-template-columns:repeat(6,minmax(0,1fr));gap:2px}
+.zb-palette button {display:grid;place-items:center;min-width:0;min-height:38px;border:0;background:transparent;padding:0;border-radius:12px;cursor:pointer}
+.zb-palette button::before {content:"";width:24px;height:24px;background:var(--swatch);border-radius:50%;box-shadow:inset 0 0 0 1px #ffffff42}
+.zb-palette button[aria-pressed="true"]::before {outline:2px solid var(--text);outline-offset:3px}
+.zb-palette button:focus-visible {outline:2px solid var(--accent)}
+@media(max-width:360px){.zb-palette {grid-template-columns:repeat(3,minmax(0,1fr))}}

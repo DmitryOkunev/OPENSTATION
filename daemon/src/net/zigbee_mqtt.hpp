@@ -12,6 +12,21 @@
 
 namespace openstation::zigbee {
 
+inline bool mqtt_rgb(const json::Value& color, int& rgb) {
+    if (color.is_str()) return parse_rgb(color.str_val, rgb);
+    if (!color.is_obj()) return false;
+    if (auto* hex = color.get("hex")) return hex->is_str() && parse_rgb(hex->str_val, rgb);
+    int packed = 0;
+    for (const char* key : {"r", "g", "b"}) {
+        const auto* part = color.get(key);
+        if (!part || !part->is_num() || part->num_val < 0 || part->num_val > 255 ||
+            part->num_val != part->as_int()) return false;
+        packed = (packed << 8) | part->as_int();
+    }
+    rgb = packed;
+    return true;
+}
+
 // Keep MQTT parsing independent of the radio and the daemon configuration lock.
 template <typename Controller>
 void handle_mqtt_command(const std::string& topic, const std::string& payload, Controller& controller) {
@@ -52,9 +67,34 @@ void handle_mqtt_command(const std::string& topic, const std::string& payload, C
         if (payload == "heat" || payload == "auto" || payload == "cool") return mode(payload);
         return number();
     }
-    if (auto* st = v.get("state"); st && st->is_str()) state(st->as_str());
-    if (auto* br = v.get("brightness"); br && br->is_num())
-        controller.control_device(ieee, "brightness", std::clamp(br->as_int(), 0, 254) * 100 / 254);
+    auto brightness = [&] {
+        const auto* br = v.get("brightness");
+        if (!br || !br->is_num() || br->num_val < 0 || br->num_val > 254 || br->as_int() != br->num_val) return -1;
+        const int level = br->as_int();
+        return level == 0 ? 0 : std::max(1, (level * 100 + 127) / 254);
+    }();
+    // HA may retain the last brightness or white point in an OFF payload.
+    // Sending either after OFF could immediately turn the lamp back on.
+    const auto* st = v.get("state");
+    if (st && (st->as_str() == "OFF" || st->as_str() == "off") &&
+        (v.get("brightness") || v.get("color") || v.get("color_temp"))) {
+        controller.control_device(ieee, "off");
+        return;
+    }
+    if (brightness == 0) {
+        controller.control_device(ieee, "brightness", 0);
+        return;
+    }
+    const auto* mode_name = v.get("color_mode");
+    if (const auto* color = v.get("color"); color && !(mode_name && mode_name->as_str() == "color_temp")) {
+        int rgb = 0;
+        if (!mqtt_rgb(*color, rgb) || (v.get("brightness") && brightness < 0)) return;
+        controller.control_device(ieee, "color", rgb);
+        if (rgb && brightness > 0) controller.control_device(ieee, "brightness", brightness);
+        return;
+    }
+    if (st && st->is_str()) state(st->as_str());
+    if (brightness >= 0) controller.control_device(ieee, "brightness", brightness);
     if (auto* ct = v.get("color_temp"); ct && ct->is_num())
         controller.control_device(ieee, "color_temp", ct->as_int());
     const auto* target = v.get("target_temperature");
@@ -158,7 +198,16 @@ inline json::Value device_state(const ZigbeeDevice& dev) {
     auto st = Value::make_obj();
     if (dev.has_on) st["state"] = Value::make_str(dev.on_state ? "ON" : "OFF");
     if (dev.has_brightness) st["brightness"] = Value::make_int(std::clamp(dev.brightness_pct * 254 / 100, 0, 254));
-    if (dev.has_color_temp) st["color_temp"] = Value::make_int(dev.color_temp_mireds);
+    if (const auto* mode = dev.active_color_mode()) st["color_mode"] = Value::make_str(mode);
+    if (dev.supports_color() && dev.color_rgb >= 0 && dev.color_mode != 2) {
+        auto rgb = Value::make_obj();
+        rgb["r"] = Value::make_int((dev.color_rgb >> 16) & 255);
+        rgb["g"] = Value::make_int((dev.color_rgb >> 8) & 255);
+        rgb["b"] = Value::make_int(dev.color_rgb & 255);
+        st["color"] = std::move(rgb);
+    }
+    if (dev.supports_color_temp() && dev.has_color_temp && (dev.color_mode < 0 || dev.color_mode == 2))
+        st["color_temp"] = Value::make_int(dev.color_temp_mireds);
     if (dev.has_temp) st["temperature"] = Value::make_num(dev.temperature_c);
     if (dev.has_target_temp) st["target_temperature"] = Value::make_num(dev.target_temp_c);
     if (dev.has_hvac_mode) st["hvac_mode"] = Value::make_str(dev.hvac_mode);
@@ -304,8 +353,12 @@ inline Topics make_topics(const MqttConfig& cfg, const std::vector<ZigbeeDevice>
                     cfg_j["cmd_t"] = Value::make_str(base_topic + "/zigbee/" + ieee_hex + "/set");
                     if (comp == "light") {
                         cfg_j["schema"] = Value::make_str("json");
-                        cfg_j["brightness"] = Value::make_bool(dev.has_brightness);
+                        cfg_j["brightness"] = Value::make_bool(dev.has_brightness || dev.has_cluster(0x0008));
                         cfg_j["brightness_scale"] = Value::make_int(254);
+                        auto modes = Value::make_arr();
+                        if (dev.supports_color()) modes.push(Value::make_str("rgb"));
+                        if (dev.supports_color_temp()) modes.push(Value::make_str("color_temp"));
+                        if (!modes.arr_val.empty()) cfg_j["supported_color_modes"] = std::move(modes);
                     } else {
                         cfg_j["val_tpl"] = Value::make_str("{{ value_json.state }}");
                     }

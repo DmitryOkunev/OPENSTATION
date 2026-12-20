@@ -1411,6 +1411,8 @@
             <button type="button" class="btn btn-sm" id="haLocalCheck" data-action="check" hidden>Проверить обновления</button>
             <button type="button" class="btn btn-sm" id="haLocalUpdate" data-action="update" hidden>Обновить</button>
             <a class="btn btn-sm" id="haLocalSetup" target="_blank" rel="noopener" hidden>Открыть Home Assistant</a>
+            <button type="button" class="btn btn-sm" id="haLocalReinstall" data-action="reinstall" hidden>Переустановить</button>
+            <button type="button" class="btn btn-sm btn-danger" id="haLocalUninstall" data-action="uninstall" hidden>Удалить</button>
           </div>
         </div>
 
@@ -1604,7 +1606,7 @@
                       <select id="actShort" class="js-input-act"></select>
                     </div>
                     <div class="form-row">
-                      <label for="actLong">Кнопка сверху (удержание)</label>
+                      <label for="actLong">Алиса на станции (удержание)</label>
                       <select id="actLong" class="js-input-act"></select>
                     </div>
                   </div>
@@ -1642,7 +1644,8 @@
                     <label for="remoteBackLong">Пульт: Назад (удержание)</label>
                     <select id="remoteBackLong" class="js-input-act"></select>
                   </div>
-                  <p class="hint">Удержания и двойные клики срабатывают в фоне даже при выключенном ТВ; любое нажатие также глушит звонящий таймер/будильник.</p>
+                  <p class="hint">По умолчанию удержание Алисы на станции или пульте в течение 0,8 секунды открывает мастер установки на ТВ. Настройки сохраняются.</p>
+                  <p class="hint">Жесты работают и при выключенном ТВ. Любое нажатие останавливает звонящий таймер или будильник.</p>
                   <div class="form-row toggle-row">
                     <label for="rotaryInvert">Инвертировать кольцо громкости</label>
                     <input type="checkbox" id="rotaryInvert" />
@@ -1824,7 +1827,7 @@
             </div>
           </div>
           <div class="wizard-header-actions">
-            <span class="badge ok" id="wizFwBadge">v2.0.13</span>
+            <span class="badge ok" id="wizFwBadge">v2.0.14</span>
             <button class="btn btn-sm" id="btnWizClose" type="button" title="Свернуть мастер" aria-label="Свернуть мастер"><img class="sp-ico sp-ico-btn" src="/sprites/close.svg" alt="" aria-hidden="true" /></button>
           </div>
         </div>

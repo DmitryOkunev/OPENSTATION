@@ -84,6 +84,20 @@ int main() {
     assert(parse("включи следующую песню").media.command == QuickCommand::Next);
     assert(parse("запомни  ответ  пожалуйста").text == "ответ  пожалуйста");
     assert(parse("выключи лампу").kind == Kind::ZigbeeOff);
+    {
+        auto red=parse("алиса, сделай ленту красной", "алиса");
+        assert(red.kind==Kind::ZigbeeColor && red.number==0xff0000 && light_name(red.text)=="лента");
+        auto blue=parse("сделай лампу в спальне синей, пожалуйста");
+        assert(blue.kind==Kind::ZigbeeColor && blue.number==0x0000ff && light_name(blue.text)=="лампа в спальне");
+        auto green=parse("поменяй цвет подсветки на зелёный");
+        assert(green.kind==Kind::ZigbeeColor && green.number==0x00ff00 && light_name(green.text)=="подсветка");
+        assert(parse("включи фиолетовый свет").number==0x8000ff);
+        assert(parse("сделай свет голубым").number==0x00bfff);
+        for (auto text : {"не включай красный свет", "сделай лампу синей?", "сделай ленту красной и выключи свет",
+                          "сделай лампу не синей", "сделай лампу красной если темно", "сделай синей", "сделай лампу тёплой",
+                          "сделай лампу синтетической", "установи цвет на красный"})
+            assert(parse(text).kind!=Kind::ZigbeeColor);
+    }
     assert(parse("не выключи лампу").kind == Kind::Unknown);
     assert(parse("включи музыку с колонки").kind == Kind::Library);
     assert(parse("включи из библиотеки кино").text == "кино");

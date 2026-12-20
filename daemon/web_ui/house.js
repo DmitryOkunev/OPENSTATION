@@ -336,6 +336,7 @@ window.createHouse = function({api,showToast,haCall,loadHome}) {
   }
 
   const stepTypes=[["on","Включить устройство"],["off","Выключить устройство"],["brightness","Яркость лампы"],
+    ["color","Цвет света Zigbee"],
     ["scene","Сцена Home Assistant"],["volume","Громкость станции"],["matrix","Текст на матрице"],
     ["read","Показание на матрице"],["animation","Анимация"],["say","Голосовое уведомление"]];
   const animations=[["face_cat","Кот"],["face_robot","Робот"],["face_classic","Классика"],["face_kawaii","Каваи"],["wind","Ветер"],["sea_storm","Волны"]];
@@ -343,11 +344,12 @@ window.createHouse = function({api,showToast,haCall,loadHome}) {
   function targets(op){
     const rows=[];
     if(op!=="scene")for(const d of devices) {
-      const capability=op==="brightness"?
+      const capability=op==="color"?d.supportsColor:op==="brightness"?
         d.state?.brightness!=null||d.category==="light":
         d.state?.on!=null||["light","switch","plug"].includes(d.category);
-      if(capability)rows.push(["zb:"+d.ieee,"Zigbee · "+d.name+" · "+d.ieee.slice(-4)]);
+      if(capability)rows.push(["zb:"+d.ieee,"Zigbee · "+(d.name||d.model||"Устройство")+" · "+d.ieee.slice(-4)]);
     }
+    if(op==="color")return rows;
     for(const d of home.haDevices){
       if(op==="scene"?!d.id.startsWith("ha:scene."):d.id.startsWith("ha:scene."))continue;
       if(op==="brightness"&&!d.id.startsWith("ha:light."))continue;
@@ -371,11 +373,17 @@ window.createHouse = function({api,showToast,haCall,loadHome}) {
     function update(step={}){
       params.replaceChildren();
       const op=type.value;
-      if(["on","off","brightness","scene","read","animation"].includes(op)){
+      if(["on","off","brightness","color","scene","read","animation"].includes(op)){
         const target=el("select");target.name="target";target.setAttribute("aria-label","Цель");
         fillRequired(target,op==="animation"?animations:op==="read"?sensorOptions():targets(op),step.target,
           op==="read"?"Пока нет показаний":"Нет подходящих устройств");
         params.append(target);
+      }
+      if(op==="color"){
+        const label=el("label","Цвет света"),input=el("input");
+        input.name="value";input.type="color";
+        input.value="#"+(step.value??0xff8000).toString(16).padStart(6,"0");
+        label.append(input);params.append(label,el("p","Чёрный цвет выключает свет.","hint"));
       }
       if(op==="volume"||op==="brightness"){
         const label=el("label","Проценты"),n=el("input");
@@ -402,7 +410,10 @@ window.createHouse = function({api,showToast,haCall,loadHome}) {
     type.onchange=()=>update();update(action);
     row.step=()=>{
       const a={op:type.value};
-      for(const field of params.querySelectorAll("[name]"))a[field.name]=field.name==="value"?Number(field.value):field.value.trim();
+      for(const field of params.querySelectorAll("[name]")){
+        a[field.name]=field.type==="color"?parseInt(field.value.slice(1),16):
+          field.name==="value"?Number(field.value):field.value.trim();
+      }
       return a;
     };
     root.append(row);$("stepAdd").disabled=root.children.length>=10;

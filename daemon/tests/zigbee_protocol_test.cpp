@@ -10,6 +10,45 @@
 int main() {
     using namespace openstation::zigbee;
     {
+        int rgb = -1;
+        assert(parse_rgb("#0f03aB", rgb) && rgb == 0x0F03AB && rgb_hex(rgb) == "#0F03AB");
+        for (auto bad : {"", "#123", "FF0000", "#-0ABCD", "#12GG56", "#0000000", "#001122 "})
+            assert(!parse_rgb(bad, rgb) && rgb == 0x0F03AB);
+        assert(parse_rgb("#000000", rgb) && rgb == 0);
+        assert(rgb_hex(-1).empty() && rgb_hex(0x1000000).empty());
+        auto red = rgb_to_xy(0xFF0000);
+        assert(std::abs(red.first - 41943) < 3 && std::abs(red.second - 21627) < 3);
+        assert(rgb_to_hs(0xFF0000).first == 0 && rgb_to_hs(0xFF0000).second == 254);
+        assert(rgb_to_hs(0xFFFFFF).second == 0);
+        assert(hs_to_rgb(0, 0) == 0xFFFFFF && hs_to_rgb(254, 254) == 0xFF0000);
+        assert(xy_to_rgb(0, 0) == -1 && xy_to_rgb(50000, 30000) == -1 && hs_to_rgb(255, 0) == -1);
+        for (int c : {0xFF0000, 0x00FF00, 0x0000FF, 0xFF00FF, 0xFFFFFF, 0xFF8040, 0x00FFFF}) {
+            auto [x, y] = rgb_to_xy(c);
+            auto [h, s] = rgb_to_hs(c);
+            for (int shift : {0, 8, 16}) {
+                const int expected = (c >> shift) & 255;
+                assert(std::abs(((xy_to_rgb(x, y) >> shift) & 255) - expected) <= 1);
+                assert(std::abs(((hs_to_rgb(h, s) >> shift) & 255) - expected) <= 4);
+            }
+        }
+        uint8_t cmd, tsn;
+        bool specific;
+        const auto report = decode_zcl_frame(0x0300, 11,
+            {0x18, 12, 0x01, 0x0A, 0x40, 0, 0x19, 0x19, 0, 8, 0, 0, 0x30, 1,
+             0, 0, 0x86, 3, 0, 0, 0x21, 0x55, 0x33, 4, 0, 0, 0x21, 0xAA, 0x44},
+            cmd, tsn, specific);
+        assert(report.size() == 4 && report[0].key == "color_caps" && report[0].num_val == 0x19);
+        assert(report[1].key == "color_mode" && report[1].num_val == 1);
+        assert(report[2].key == "color_x" && report[2].num_val == 0x3355);
+        assert(report[3].key == "color_y" && report[3].num_val == 0x44AA);
+        const auto config = build_zcl_configure_reporting_color_payload(kColorHS | kColorXY);
+        assert(config.size() == 8 + 9 * 2 + 10 * 2);
+        assert(config[1] == 8 && config[9] == 0 && config[18] == 1 && config[27] == 3 && config[37] == 4);
+        assert(decode_zcl_frame(0x0300, 1,
+            {0x18, 12, 0x0A, 0, 0, 0x20, 255, 1, 0, 0x20, 255, 7, 0, 0x21, 255, 255,
+             0x0A, 0x40, 0x19, 0xFF, 0xFF, 4, 0, 0x21, 1}, cmd, tsn, specific).empty());
+    }
+    {
         openstation::ZigbeeDevice trv;
         trv.model = "YNDX-00518";
         trv.in_clusters = {0x0006, 0x0201};

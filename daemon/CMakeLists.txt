@@ -32,6 +32,15 @@ add_subdirectory("${CMAKE_CURRENT_SOURCE_DIR}/third_party/webrtc_apm" "${CMAKE_C
 # for regression tests that explicitly enable assertions in their callers.
 target_sources(webrtc_apm PRIVATE src/hw/station_echo_control.cpp)
 
+# This distribution includes portable and ARM NEON WebRTC sources only.
+# Use the portable implementations for the Linux x86 CI tests and keep
+# the same inline definitions in the library and its test consumers.
+if(OPENSTATION_BUILD_TESTS AND CMAKE_SYSTEM_NAME STREQUAL "Linux"
+   AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|amd64|i.86)$")
+    target_compile_options(webrtc_apm PUBLIC
+        "-include" "${CMAKE_CURRENT_SOURCE_DIR}/tests/webrtc_portable.h")
+endif()
+
 if(ANDROID)
     # Generate embedded Web UI C++ header from daemon/web_ui/
     set(WEB_UI_DIR "${CMAKE_CURRENT_SOURCE_DIR}/web_ui")
@@ -267,6 +276,9 @@ if(OPENSTATION_BUILD_TESTS)
         add_test(NAME plugin_install_ui_test
             COMMAND "${OPENSTATION_NODE_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/plugin_install_ui_test.cjs")
         set_tests_properties(plugin_install_ui_test PROPERTIES WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/..")
+        add_test(NAME local_ha_test
+            COMMAND "${OPENSTATION_NODE_EXECUTABLE}" --test "${CMAKE_CURRENT_SOURCE_DIR}/tests/local_ha_test.js")
+        set_tests_properties(local_ha_test PROPERTIES WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/..")
     endif()
 
     openstation_add_test(room_measurement_test tests/room_measurement_test.cpp)
@@ -301,6 +313,8 @@ if(OPENSTATION_BUILD_TESTS)
     if(UNIX AND NOT APPLE)
         openstation_add_test(zigbee_button_test tests/zigbee_button_test.cpp src/zigbee/zigbee_manager.cpp)
         target_link_libraries(zigbee_button_test PRIVATE mbedcrypto m)
+        openstation_add_test(zigbee_color_test tests/zigbee_color_test.cpp src/zigbee/zigbee_manager.cpp)
+        target_link_libraries(zigbee_color_test PRIVATE mbedcrypto m)
         openstation_add_test(mqtt_bridge_test
             tests/mqtt_bridge_test.cpp
             src/net/mqtt_client.cpp

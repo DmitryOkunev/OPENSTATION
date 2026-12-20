@@ -49,6 +49,41 @@ struct AudioCaptureFixture {
         assert(engine.aec_active_.load() == active);
         if (!active) assert(engine.last_erle_db_.load() == 0.0f);
     }
+
+    void room_test(bool mute) {
+        // Simulate live input with no threads, output sink or station hardware.
+        auto now = [] { return std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()).count(); };
+        engine.running_.store(true);
+        engine.active_channels_.store(1);
+        engine.last_capture_ms_.store(now());
+        assert(engine.start_room_measurement([] {return true;}));
+        assert(engine.room_status()["preparing"].as_bool());
+        assert(engine.play_q_.empty());
+        std::vector<int16_t> samples(4*RoomMeasurement::rate);
+        const auto tone = RoomMeasurement::signal();
+        for (size_t i=0; i<tone.size(); ++i) samples[i]=std::lround(tone[i]*.008f);
+        engine.process_frame(samples.data(),320,1,16000,true);
+        assert(engine.room_status()["progress"].as_int(-1)==0);
+        engine.start_room_tone();
+        assert(engine.play_q_.size()==1);
+        const auto session=engine.play_q_.front().room_session;
+        assert(engine.room_.may_play(session,now()));
+        if (mute) {
+            engine.set_mic_muted(true);
+            assert(engine.room_status()["state"].as_str()=="cancelled");
+            assert(!engine.room_.may_play(session,now()));
+            assert(!engine.start_room_measurement([] {return true;}));
+        } else {
+            for(size_t i=0;i<samples.size();i+=320)
+                engine.process_frame(samples.data()+i,320,1,16000,false,true);
+            assert(engine.room_status()["state"].as_str()=="ready");
+            assert(!engine.room_.may_play(session,now()));
+        }
+        engine.process_frame(samples.data(),320,1,16000,false,true);
+        assert(delivered.empty() && engine.wav_filled_==0);
+        engine.stop();
+    }
 };
 } // namespace openstation
 
@@ -390,6 +425,8 @@ static void check_speech(const char* far_path, const char* near_path, Scene scen
 }
 
 int main(int argc, char** argv) {
+    AudioCaptureFixture(true, true).room_test(false);
+    AudioCaptureFixture(true, true).room_test(true);
     check_alignment();
     check_reference();
     check_noise();

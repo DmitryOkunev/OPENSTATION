@@ -135,6 +135,9 @@ constexpr const char* kIntentionalCapabilitiesAddition =
     "next/prev переключают станции, stop останавливает радио, open открывает его экран.\n"
     "- Home Assistant: сначала ha_get_states для реальных устройств и состояний, затем ha_call_service для управления. "
     "Встроенный Zigbee: zigbee_list_devices, zigbee_control и zigbee_permit_join для сопряжения.\n"
+    "Для цветного света Zigbee выбери устройство с supportsColor и передай command=color и rgb в формате #RRGGBB. "
+    "Для тёплого или холодного белого используй color_temp на устройствах с supportsColorTemp. "
+    "Если имя неоднозначно, уточни устройство.\n"
     "- Spotify: при явно названном сервисе service=spotify. kind задаёт track/album/playlist; "
     "queue_query добавляет в очередь; podcast=true выбирает подкаст; trackTitle и artist сохраняют точные названия. "
     "Ссылку передавай в query целиком; сохраняй слова «мой плейлист» для личных плейлистов. "
@@ -250,9 +253,9 @@ void assert_catalog_contract(const json::Value& decls, bool agent,
                       {"domain", "service", "entity_id"});
     assert(!catalog_function(decls, "zigbee_list_devices").get("parameters"));
     const auto& zigbee = catalog_function(decls, "zigbee_control");
-    expect_properties(zigbee, {{"device", "STRING"}, {"command", "STRING"}, {"value", "INTEGER"}},
+    expect_properties(zigbee, {{"device", "STRING"}, {"command", "STRING"}, {"value", "INTEGER"}, {"rgb", "STRING"}},
                       {"device", "command"});
-    expect_enum(catalog_properties(zigbee), "command", {"on", "off", "toggle", "brightness", "color_temp", "target_temp", "hvac_mode", "identify", "refresh"});
+    expect_enum(catalog_properties(zigbee), "command", {"on", "off", "toggle", "brightness", "color", "color_temp", "target_temp", "hvac_mode", "identify", "refresh"});
     expect_properties(catalog_function(decls, "zigbee_permit_join"), {{"seconds", "INTEGER"}}, {"seconds"});
     expect_properties(catalog_function(decls, "look_at_screen"), {{"reason", "STRING"}}, {});
     expect_enum(catalog_properties(catalog_function(decls, "set_led_screen")), "mode",

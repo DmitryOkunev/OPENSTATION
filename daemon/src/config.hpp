@@ -115,12 +115,13 @@ struct LocationConfig {
 };
 
 struct InputConfig {
+    static constexpr const char* kAliceHold = "setup_wizard";
     bool rotary_invert = false;
     int rotary_step = 1;                  // volume steps per detent
-    std::string action_short = "assistant"; // assistant, wyoming, play_pause, next, prev, mic_mute, led_cycle, bt_toggle, launcher, stop_alarm, vol_up, vol_down, none
-    std::string action_long = "led_cycle";
-    std::string remote_short = "assistant"; // assistant, play_pause, next, prev, mic_mute, led_cycle, bt_toggle, launcher, stop_alarm, vol_up, vol_down, none
-    std::string remote_long = "next";       // + push_to_talk
+    std::string action_short = "assistant";
+    std::string action_long = kAliceHold;
+    std::string remote_short = "assistant";
+    std::string remote_long = kAliceHold; // Also supports push_to_talk.
     std::string remote_double = "play_pause";
     std::string remote_left_long = "prev";
     std::string remote_right_long = "next";

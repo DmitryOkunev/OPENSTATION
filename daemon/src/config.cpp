@@ -255,7 +255,7 @@ void DaemonConfig::sanitize_and_validate() {
 
     auto norm_action = [](std::string& v, const char* def, bool allow_wyoming, bool allow_ptt) {
         if (is_one_of(v, {"assistant", "play_pause", "next", "prev", "mic_mute",
-                          "led_cycle", "bt_toggle", "launcher", "stop_alarm",
+                          "led_cycle", "bt_toggle", "launcher", "setup_wizard", "stop_alarm",
                           "vol_up", "vol_down", "none"})) {
             return;
         }
@@ -266,9 +266,9 @@ void DaemonConfig::sanitize_and_validate() {
 
     input.rotary_step = std::clamp(input.rotary_step, 1, 5);
     norm_action(input.action_short, "assistant", true, false);
-    norm_action(input.action_long, "led_cycle", true, false);
+    norm_action(input.action_long, InputConfig::kAliceHold, true, false);
     norm_action(input.remote_short, "assistant", true, false);
-    norm_action(input.remote_long, "next", true, true);
+    norm_action(input.remote_long, InputConfig::kAliceHold, true, true);
     norm_action(input.remote_double, "play_pause", true, false);
     norm_action(input.remote_left_long, "prev", true, false);
     norm_action(input.remote_right_long, "next", true, false);

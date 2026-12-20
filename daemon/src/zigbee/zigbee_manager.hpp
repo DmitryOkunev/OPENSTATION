@@ -47,6 +47,14 @@ struct ZigbeeDevice {
     int brightness_pct = 100;
     bool has_color_temp = false;
     int color_temp_mireds = 370;
+    uint8_t color_ep = 0;
+    uint16_t color_device_type = 0;
+    int color_capabilities = -1; // -1 when ColorCapabilities hasn't been read
+    int color_mode = -1; // ZCL ColorMode: 0=HS, 1=xy, 2=temperature
+    int color_hue = -1, color_sat = -1;
+    int color_x = -1, color_y = -1;
+    int color_rgb = -1;
+    bool color_reporting_pending = false;
     bool has_temp = false;
     double temperature_c = 0.0;
     bool has_target_temp = false;
@@ -103,7 +111,31 @@ struct ZigbeeDevice {
         on_state = mode != "off";
     }
 
-    bool has_cluster(uint16_t c) const;
+    bool has_cluster(uint16_t c) const {
+        return std::find(in_clusters.begin(), in_clusters.end(), c) != in_clusters.end();
+    }
+
+    // Both RGB and white-only bulbs expose Color Control. Prefer the actual
+    // bitmap. Older lights may only offer a descriptor or readable attributes.
+    int color_caps() const {
+        if (!has_cluster(0x0300)) return 0;
+        if (color_capabilities >= 0) return color_capabilities;
+        if (color_device_type == 0x010C) return zigbee::kColorCT;
+        int caps = has_color_temp || color_device_type == 0x010D ? zigbee::kColorCT : 0;
+        if (color_hue >= 0 && color_sat >= 0) caps |= zigbee::kColorHS;
+        if (color_x >= 0 && color_y > 0 && color_x + color_y <= 65536) caps |= zigbee::kColorXY;
+        if (!(caps & (zigbee::kColorHS | zigbee::kColorXY)) &&
+            (color_device_type == 0x0102 || color_device_type == 0x010D))
+            caps |= zigbee::kColorXY;
+        return caps;
+    }
+    bool supports_color() const { return (color_caps() & (zigbee::kColorHS | zigbee::kColorXY)) != 0; }
+    bool supports_color_temp() const { return (color_caps() & zigbee::kColorCT) != 0; }
+    const char* active_color_mode() const {
+        if (color_mode == 2 && supports_color_temp()) return "color_temp";
+        if ((color_mode == 0 || color_mode == 1) && supports_color()) return "rgb";
+        return nullptr;
+    }
 };
 
 struct ZigbeeCallbacks {
@@ -197,7 +229,9 @@ private:
     void handle_zdo_message(ZigbeeDevice& dev, uint16_t cluster_id, const std::vector<uint8_t>& zdo_pay);
     void handle_zcl_message(ZigbeeDevice& dev, uint16_t cluster_id, uint8_t src_ep, const std::vector<uint8_t>& zcl_pay);
     void configure_button_locked(ZigbeeDevice& dev, bool force = false);
+    void read_color_locked(ZigbeeDevice& dev, uint8_t ep);
     friend struct ZigbeeButtonTest;
+    friend struct ZigbeeColorTest;
 
     void send_nwk_aps_to_device(uint64_t ieee,
                                 const std::vector<uint8_t>& aps_payload,
