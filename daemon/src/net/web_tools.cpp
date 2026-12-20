@@ -196,7 +196,8 @@ std::vector<SearchItem> search_ddg_html(const std::string& query, int max_n, con
         size_t sn_pos = r.body.find("class=\"result__snippet\"", a_end);
         if (sn_pos != std::string::npos && (next_a == std::string::npos || sn_pos < next_a)) {
             size_t s_gt = r.body.find('>', sn_pos);
-            size_t s_end = (s_gt == std::string::npos) ? std::string::npos : r.body.find("</", s_gt + 1);
+            size_t s_end = (s_gt == std::string::npos) ? std::string::npos : r.body.find("</a>", s_gt + 1);
+            if (s_end == std::string::npos && s_gt != std::string::npos) s_end = r.body.find("</div>", s_gt + 1);
             if (s_gt != std::string::npos && s_end != std::string::npos) {
                 item.snippet = strip_tags_and_decode(r.body.substr(s_gt + 1, s_end - (s_gt + 1)));
             }
@@ -250,8 +251,8 @@ const char* translate_metno_symbol(const std::string& sym) {
     if (s.find("heavyrain") != std::string::npos) return "сильный дождь";
     if (s.find("rain") != std::string::npos) return "дождь";
     if (s.find("fog") != std::string::npos) return "туман";
-    if (s.find("cloudy") != std::string::npos) return "облачно";
     if (s.find("partlycloudy") != std::string::npos) return "переменная облачность";
+    if (s.find("cloudy") != std::string::npos) return "облачно";
     if (s.find("fair") != std::string::npos) return "малооблачно";
     if (s.find("clearsky") != std::string::npos) return "ясно";
     return sym.c_str();

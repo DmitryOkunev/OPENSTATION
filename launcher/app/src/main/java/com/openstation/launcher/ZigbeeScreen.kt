@@ -138,6 +138,10 @@ class ZigbeeScreen(context: Context, private val onClose: () -> Unit) : FrameLay
         if (key !in KeyEvent.KEYCODE_DPAD_UP..KeyEvent.KEYCODE_DPAD_RIGHT) return super.dispatchKeyEvent(event)
         if (event.action != KeyEvent.ACTION_DOWN) return true
         val current = findFocus()
+        if (current == null) {
+            focusFirst()
+            return true
+        }
         val horizontal = key == KeyEvent.KEYCODE_DPAD_LEFT || key == KeyEvent.KEYCODE_DPAD_RIGHT
         val delta = if (key == KeyEvent.KEYCODE_DPAD_UP || key == KeyEvent.KEYCODE_DPAD_LEFT) -1 else 1
         val actions = controls.filter { it.first().isShown }

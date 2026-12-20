@@ -1702,6 +1702,20 @@ void test_transcript_gate() {
         evs = f.feed(transcription("completed", "user_3", "Привет"));
         assert(signature(evs) == "user_text_delta" && evs[0].user_text_final);
     }
+    // Cyrillic uppercase Р–Я (0xD0 0xA0..0xAF -> 0xD1 0x80..0x8F) must match lowercase echo
+    {
+        Fixture f;
+        f.start_turn("resp_cyr");
+        f.feed(text_delta("response.output_audio_transcript.delta", "resp_cyr", "Свет рядом с тобой включён"));
+        f.feed(response_done("resp_cyr", "completed"));
+        f.sess.on_audio_16k(pcm.data(), pcm.size(), f.tx);
+        f.tx.clear();
+        assert(f.sess.end_turn(f.tx, /*gate_on_transcript=*/true));
+        f.tx.clear();
+        f.feed(input_committed("user_cyr"));
+        auto evs = f.feed(transcription("completed", "user_cyr", "СВЕТ РЯДОМ С ТОБОЙ ВКЛЮЧЁН"));
+        assert(signature(evs) == "turn_dropped" && evs[0].text.find("echo") != std::string::npos);
+    }
     // a fragment of the reply with a cut first word is still recognised as its echo
     {
         Fixture f;

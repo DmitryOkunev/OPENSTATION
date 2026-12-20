@@ -329,9 +329,14 @@ int SoundCloudMusic::api_method(const std::string& method,
         return status_code >= 200 && status_code < 300;
     };
 
-    const bool is_private_ep = (url_or_path.rfind("/me", 0) == 0 ||
-                                url_or_path.rfind("/users/", 0) == 0 ||
-                                url_or_path.rfind("/stream", 0) == 0);
+    std::string ep_path = url_or_path;
+    constexpr const char* kApiOrigin = "https://api-v2.soundcloud.com";
+    if (ep_path.rfind(kApiOrigin, 0) == 0) {
+        ep_path = ep_path.substr(std::strlen(kApiOrigin));
+    }
+    const bool is_private_ep = (ep_path.rfind("/me", 0) == 0 ||
+                                ep_path.rfind("/users/", 0) == 0 ||
+                                ep_path.rfind("/stream", 0) == 0);
 
     int code = 0;
     if (perform_once(code, send_oauth)) return code;
@@ -972,7 +977,8 @@ HttpResponse SoundCloudMusic::post_command(const Value& input) {
     return reply_json(std::move(out));
 }
 
-HttpResponse SoundCloudMusic::voice_command(const Value& args) {
+HttpResponse SoundCloudMusic::voice_command(const Value& args, const std::atomic<bool>* abort) {
+    if (shutdown_.load() || (abort && abort->load())) return error_json("Команда отменена", 499);
     std::string act = str_field(args, "action");
     std::string query = str_field(args, "query");
     const std::string title = str_field(args, "trackTitle");
@@ -1012,6 +1018,7 @@ HttpResponse SoundCloudMusic::voice_command(const Value& args) {
         if (first.is_null()) {
             return error_json("Найденные треки SoundCloud защищены DRM или недоступны.", 403);
         }
+        if (shutdown_.load() || (abort && abort->load())) return error_json("Команда отменена", 499);
         Value cmd_in = Value::make_obj();
         cmd_in["action"] = Value::make_str("play");
         cmd_in["track"] = first;
@@ -1044,6 +1051,7 @@ HttpResponse SoundCloudMusic::voice_command(const Value& args) {
             queue.push(item);
         }
         if (first.is_null()) return error_json("В ваших лайках SoundCloud нет воспроизводимых треков.", 404);
+        if (shutdown_.load() || (abort && abort->load())) return error_json("Команда отменена", 499);
         Value cmd_in = Value::make_obj();
         cmd_in["action"] = Value::make_str("play");
         cmd_in["track"] = first;
@@ -1077,6 +1085,7 @@ HttpResponse SoundCloudMusic::voice_command(const Value& args) {
             queue.push(item);
         }
         if (first.is_null()) return error_json("В ленте SoundCloud нет воспроизводимых треков.", 404);
+        if (shutdown_.load() || (abort && abort->load())) return error_json("Команда отменена", 499);
         Value cmd_in = Value::make_obj();
         cmd_in["action"] = Value::make_str("play");
         cmd_in["track"] = first;
@@ -1138,7 +1147,7 @@ Value SoundCloudMusic::music_command(const std::string& action, const Value& arg
     }
     Value input = args;
     input["action"] = Value::make_str(action);
-    const HttpResponse response = voice_command(input);
+    const HttpResponse response = voice_command(input, abort);
     Value result;
     if (!json::Parser::parse(std::string(response.body.begin(), response.body.end()), result) || !result.is_obj()) {
         Value err = Value::make_obj();

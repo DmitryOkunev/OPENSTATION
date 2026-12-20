@@ -154,7 +154,7 @@ class YandexMusicPlayer(private val context: Context) {
                     savedPausedPosMs = curPos
                     savedPausedTrackId = currentTrack?.id ?: ""
                     releaseMediaPlayerLocked()
-                    abandonFocusLocked()
+                    if (!pausedByTransientFocus) abandonFocusLocked()
                     updateMediaSessionLocked()
                     true
                 } else {
@@ -363,7 +363,7 @@ class YandexMusicPlayer(private val context: Context) {
                         pausedByTransientFocus = true
                         transientLossAtMs = SystemClock.elapsedRealtime()
                     }
-                    pauseInternal()
+                    pauseInternal(keepFocus = true)
                 }
             }
             AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK -> {
@@ -782,10 +782,10 @@ class YandexMusicPlayer(private val context: Context) {
     fun pause() {
         // An explicit pause (voice, remote, panel) wins over a pending auto-resume.
         synchronized(lock) { pausedByTransientFocus = false }
-        pauseInternal()
+        pauseInternal(keepFocus = false)
     }
 
-    private fun pauseInternal() {
+    private fun pauseInternal(keepFocus: Boolean = false) {
         submitWorker {
             val changed = synchronized(lock) {
                 val mp = mediaPlayer
@@ -793,7 +793,7 @@ class YandexMusicPlayer(private val context: Context) {
                     // Pause must also cancel a pending URL lookup or prepareAsync().
                     playTokenGen.incrementAndGet()
                     releaseMediaPlayerLocked()
-                    abandonFocusLocked()
+                    if (!keepFocus) abandonFocusLocked()
                     isBuffering = false
                     isPaused = true
                     updateMediaSessionLocked()

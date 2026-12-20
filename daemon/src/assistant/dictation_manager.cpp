@@ -278,6 +278,7 @@ void DictationManager::run_session(const std::string& session) {
     if (cb_.set_listening) cb_.set_listening(true);
     if (cb_.play_start_chime) cb_.play_start_chime();
     const int64_t t0 = mono_ms();
+    const int64_t chime_end_ms = t0 + static_cast<int64_t>((kChimeSkipSamples * 1000) / 16000);
     last_voice_ms_.store(0);
     level_.store(0.0f);
     capturing_.store(true);
@@ -309,6 +310,10 @@ void DictationManager::run_session(const std::string& session) {
             const size_t d = std::min(skip, chunk.size());
             chunk.erase(chunk.begin(), chunk.begin() + static_cast<std::ptrdiff_t>(d));
             skip -= d;
+            // Ignore wake-chime audio picked up by the mic while chime-skip is still active.
+            if (skip > 0 || mono_ms() <= chime_end_ms) {
+                last_voice_ms_.store(0, std::memory_order_relaxed);
+            }
         }
         if (!chunk.empty() && recorded.size() < kMaxRecordedSamples) {
             const size_t room = kMaxRecordedSamples - recorded.size();
@@ -367,6 +372,16 @@ void DictationManager::run_session(const std::string& session) {
             return;
         }
         final_text = dictation_clean_text(raw_text);
+    }
+
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (!running_ || cancel_requested_) cancelled = true;
+    }
+    if (cancelled) {
+        LOGI("Dictation", "Session %s cancelled during transcription", session.c_str());
+        publish_done(session, "");
+        return;
     }
 
     const char* reason = finished ? "user" : dictation_end_reason(end);

@@ -138,9 +138,11 @@ class AdtsAacStreamPlayer(
                 setRequestProperty("User-Agent", USER_AGENT)
                 setRequestProperty("Icy-MetaData", "1")
             }
+            connRef = conn
             val code = conn.responseCode
             if (code in 300..399) {
                 val loc = conn.getHeaderField("Location")?.trim()
+                connRef = null
                 conn.disconnect()
                 if (!loc.isNullOrEmpty()) {
                     cur = URI(cur).resolve(loc).toString()
@@ -148,6 +150,7 @@ class AdtsAacStreamPlayer(
                 }
             }
             if (code !in 200..299) {
+                connRef = null
                 conn.disconnect()
                 throw IllegalStateException("HTTP $code")
             }
@@ -211,10 +214,10 @@ class AdtsAacStreamPlayer(
                     .setTransferMode(AudioTrack.MODE_STREAM)
                     .setBufferSizeInBytes(targetBuf)
                     .build()
-                created.setVolume(currentVolume)
-                created.play()
                 track = created
                 audioTrackRef = created
+                created.setVolume(currentVolume)
+                created.play()
                 if (!preparedSignaled) {
                     preparedSignaled = true
                     onPrepared()
@@ -317,10 +320,10 @@ class AdtsAacStreamPlayer(
                         val csd = buildAudioSpecificConfig(hdr.profileMinus1, hdr.freqIdx, hdr.channelCount)
                         val fmt = MediaFormat.createAudioFormat(MediaFormat.MIMETYPE_AUDIO_AAC, hdr.sampleRate, hdr.channelCount)
                         fmt.setByteBuffer("csd-0", ByteBuffer.wrap(csd))
-                        codec = MediaCodec.createDecoderByType(MediaFormat.MIMETYPE_AUDIO_AAC).apply {
-                            configure(fmt, null, null, 0)
-                            start()
-                        }
+                        val createdCodec = MediaCodec.createDecoderByType(MediaFormat.MIMETYPE_AUDIO_AAC)
+                        codec = createdCodec
+                        createdCodec.configure(fmt, null, null, 0)
+                        createdCodec.start()
                     }
 
                     val mc = codec ?: break

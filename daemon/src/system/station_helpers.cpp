@@ -225,6 +225,10 @@ bool is_valid_package_name(const std::string& pkg) {
 
 bool spawn_detached(const std::vector<std::string>& args) {
     if (args.empty()) return false;
+    std::vector<char*> c_args;
+    c_args.reserve(args.size() + 1);
+    for (const auto& s : args) c_args.push_back(const_cast<char*>(s.c_str()));
+    c_args.push_back(nullptr);
     pid_t pid = fork();
     if (pid < 0) return false;
     if (pid == 0) {
@@ -240,10 +244,6 @@ bool spawn_detached(const std::vector<std::string>& args) {
                 if (nullfd > 2) ::close(nullfd);
             }
             for (int fd = 3; fd < 1024; ++fd) ::close(fd);
-            std::vector<char*> c_args;
-            c_args.reserve(args.size() + 1);
-            for (const auto& s : args) c_args.push_back(const_cast<char*>(s.c_str()));
-            c_args.push_back(nullptr);
             execvp(c_args[0], c_args.data());
             _exit(127);
         }
@@ -261,7 +261,9 @@ bool file_exists_plain(const char* path) {
 }
 
 bool write_text_file_atomic(const char* path, const std::string& content) {
-    std::string tmp = std::string(path) + ".tmp." + std::to_string(static_cast<long>(getpid()));
+    static std::atomic<uint64_t> tmp_seq{0};
+    std::string tmp = std::string(path) + ".tmp." + std::to_string(static_cast<long>(getpid())) +
+                      "." + std::to_string(tmp_seq.fetch_add(1, std::memory_order_relaxed) + 1);
     int fd = ::open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
     if (fd < 0) return false;
     size_t off = 0;
@@ -774,7 +776,7 @@ ShellResult run_argv_with_timeout(const std::vector<std::string>& args, int time
 }
 
 ShellResult run_shell_with_timeout(const std::string& command, int timeout_sec, size_t max_bytes) {
-    return run_argv_with_timeout({"/system/bin/sh", "-c", command}, std::clamp(timeout_sec, 1, 30), max_bytes);
+    return run_argv_with_timeout({"/system/bin/sh", "-c", command}, std::clamp(timeout_sec, 1, 300), max_bytes);
 }
 
 std::string run_cmd_capture(const char* cmd) {
@@ -1235,6 +1237,10 @@ bool run_binary_capture(const std::vector<std::string>& args, int timeout_sec, s
         out_err = std::string("pipe2 failed: ") + strerror(errno);
         return false;
     }
+    std::vector<char*> c_args;
+    c_args.reserve(args.size() + 1);
+    for (const auto& s : args) c_args.push_back(const_cast<char*>(s.c_str()));
+    c_args.push_back(nullptr);
     pid_t pid = fork();
     if (pid < 0) {
         out_err = std::string("fork failed: ") + strerror(errno);
@@ -1254,10 +1260,6 @@ bool run_binary_capture(const std::vector<std::string>& args, int timeout_sec, s
         ::close(pipefd[0]);
         ::close(pipefd[1]);
         for (int fd = 3; fd < 1024; ++fd) ::close(fd);
-        std::vector<char*> c_args;
-        c_args.reserve(args.size() + 1);
-        for (const auto& s : args) c_args.push_back(const_cast<char*>(s.c_str()));
-        c_args.push_back(nullptr);
         execvp(c_args[0], c_args.data());
         _exit(127);
     }
@@ -1268,6 +1270,7 @@ bool run_binary_capture(const std::vector<std::string>& args, int timeout_sec, s
     auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(std::clamp(timeout_sec, 1, 15));
     uint8_t buf[16384];
     bool timed_out = false;
+    bool hit_limit = false;
     while (!g_stop.load()) {
         auto left = std::chrono::duration_cast<std::chrono::milliseconds>(
             deadline - std::chrono::steady_clock::now()).count();
@@ -1283,7 +1286,10 @@ bool run_binary_capture(const std::vector<std::string>& args, int timeout_sec, s
                 size_t room = max_bytes > out_bytes.size() ? max_bytes - out_bytes.size() : 0;
                 size_t take = std::min(static_cast<size_t>(n), room);
                 if (take > 0) out_bytes.insert(out_bytes.end(), buf, buf + take);
-                if (out_bytes.size() >= max_bytes) break;
+                if (out_bytes.size() >= max_bytes) {
+                    hit_limit = true;
+                    break;
+                }
                 continue;
             }
             if (n == 0) break;
@@ -1294,12 +1300,16 @@ bool run_binary_capture(const std::vector<std::string>& args, int timeout_sec, s
     }
     ::close(pipefd[0]);
     int st = 0;
-    pid_t wp = waitpid(pid, &st, timed_out || g_stop.load() ? WNOHANG : 0);
+    const int wait_flags = (timed_out || hit_limit || g_stop.load()) ? WNOHANG : 0;
+    pid_t wp = -1;
+    do {
+        wp = waitpid(pid, &st, wait_flags);
+    } while (wp < 0 && errno == EINTR);
     if (wp == 0) {
         kill(-pid, SIGKILL);
         kill(pid, SIGKILL);
         while (waitpid(pid, &st, 0) < 0 && errno == EINTR) {}
-        timed_out = true;
+        if (!hit_limit) timed_out = true;
     }
     if (timed_out) {
         out_err = "screencap timed out";
@@ -1402,7 +1412,8 @@ TvScreenCapture capture_tv_screen_for_assistant(int max_width) {
 
     std::vector<uint8_t> raw;
     std::string bin_err;
-    if (!run_binary_capture({"/system/bin/screencap"}, 4, 16u * 1024u * 1024u, raw, bin_err)) {
+    // 4K RGBA8888 screencap is ~31.6 MiB (4096x4096x4 = 64 MiB); allow 68 MiB so 4K TVs never truncate.
+    if (!run_binary_capture({"/system/bin/screencap"}, 5, 68u * 1024u * 1024u, raw, bin_err)) {
         cap.error = bin_err.empty() ? "Не удалось снять скриншот экрана" : bin_err;
         return cap;
     }

@@ -273,6 +273,13 @@ int main() {
         assert(evs[4].text == "статус" && evs[5].text == "Ок");
     }
 
+    // --- inputTranscription with finished:true and omitted text must still emit UserTextDelta ---
+    {
+        auto evs = parse_gemini_server_json(R"({"serverContent":{"inputTranscription":{"finished":true}}})");
+        assert(signature(evs) == "user_text_delta");
+        assert(evs[0].text.empty() && evs[0].user_text_finished);
+    }
+
     // --- classify_gemini_close ---
     assert(classify_gemini_close(1007, "") == ErrorKind::GeoBlocked);
     assert(classify_gemini_close(1006, "") == ErrorKind::GeoBlocked);

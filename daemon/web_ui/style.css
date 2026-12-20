@@ -538,7 +538,7 @@ textarea { resize: vertical; line-height: 1.45; }
   padding: 0;
 }
 
-.input-send-row { display: flex; gap: 8px; }
+.input-send-row { display: flex; align-items: center; gap: 8px; }
 .input-send-row input { flex: 1; min-width: 0; }
 .input-send-row.with-actions { flex-wrap: wrap; }
 .input-send-row.with-actions input { flex: 1 1 12rem; }
@@ -1234,11 +1234,14 @@ textarea { resize: vertical; line-height: 1.45; }
   width: 100%;
 }
 .eq-col input[type="range"] {
-  writing-mode: bt-lr;
-  -webkit-appearance: slider-vertical;
-  width: 18px;
-  height: 100px;
+  writing-mode: vertical-lr;
+  direction: rtl;
+  -webkit-appearance: none;
+  appearance: none;
+  width: 7px;
+  height: 108px;
   padding: 0;
+  margin: 4px 0;
   cursor: pointer;
 }
 .eq-col .eq-lbl {
@@ -1879,9 +1882,10 @@ body.offline .content { opacity: 0.45; pointer-events: none; }
 .pl-hero-top h2 { margin: 0 0 4px; }
 .pl-root-mount { display: flex; flex-direction: column; gap: 16px; margin-top: 16px; }
 .pl-section-title { margin: 0 0 10px; font-size: 0.95rem; font-weight: 700; color: var(--muted); }
-.pl-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(290px, 1fr)); gap: 12px; }
+.pl-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(290px, 100%), 1fr)); gap: 12px; }
 .pl-card {
   display: flex; flex-direction: column; justify-content: space-between; gap: 12px;
+  min-width: 0;
   padding: 18px; border-radius: 22px; background: var(--card); border: 1px solid var(--border);
   backdrop-filter: blur(22px); -webkit-backdrop-filter: blur(22px);
   transition: border-color 0.2s ease, transform 0.2s ease;
@@ -1948,6 +1952,7 @@ body.offline .content { opacity: 0.45; pointer-events: none; }
 .dsp-presets-bar .seg { padding: 7px 12px; font-size: 0.8rem; }
 .dsp-cols { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; }
 .dsp-subcard {
+  min-width: 0;
   padding: 14px; border-radius: 16px;
   background: rgba(255, 255, 255, 0.03); border: 1px solid rgba(255, 255, 255, 0.08);
 }
@@ -1963,20 +1968,20 @@ body.offline .content { opacity: 0.45; pointer-events: none; }
   font-size: 0.78rem; color: #cbd5e1; line-height: 1.48;
 }
 @media (max-width: 780px) {
-  .dsp-cols { grid-template-columns: 1fr; }
+  .dsp-cols { grid-template-columns: minmax(0, 1fr); }
   .dsp-svg { height: 130px; }
 }
 
 /* --- Host API v3: live personas & alerts --- */
 .btn-xs { padding: 3px 8px; font-size: 0.72rem; border-radius: 8px; }
 .persona-current {
-  display: flex; align-items: center; justify-content: space-between; gap: 10px;
+  display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap;
   margin-top: 10px; padding: 9px 12px; border-radius: 12px;
   background: rgba(var(--accent-rgb), 0.08); border: 1px solid rgba(var(--accent-rgb), 0.22);
   font-size: 0.8rem; color: #cbd5e1;
 }
 .persona-grid {
-  display: grid; grid-template-columns: repeat(auto-fill, minmax(215px, 1fr));
+  display: grid; grid-template-columns: repeat(auto-fill, minmax(min(215px, 100%), 1fr));
   gap: 10px; margin: 12px 0;
 }
 /* Studio panels are full-width: the persona gallery and alert settings need room. */
@@ -2042,8 +2047,9 @@ body.offline .content { opacity: 0.45; pointer-events: none; }
 .alerts-status-title { font-weight: 800; font-size: 0.95rem; letter-spacing: 0.02em; color: #f8fafc; }
 .alerts-status-sub { font-size: 0.8rem; color: #cbd5e1; margin-top: 3px; }
 .alerts-status-meta { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 6px; font-size: 0.71rem; color: #94a3b8; }
-.alerts-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; margin-top: 12px; }
+.alerts-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; margin-top: 12px; }
 .alerts-subcard {
+  min-width: 0;
   padding: 11px 12px; border-radius: 12px;
   background: rgba(255, 255, 255, 0.03); border: 1px solid rgba(255, 255, 255, 0.07);
 }
@@ -2103,7 +2109,7 @@ body.os-alert-visible :is(.sidebar, .appbar), body.os-alert-visible .wizard-back
   touch-action: pan-y;
 }
 @media (max-width: 780px) {
-  .alerts-grid { grid-template-columns: 1fr; }
+  .alerts-grid { grid-template-columns: minmax(0, 1fr); }
   .persona-pause { margin-left: 0; }
   #tab-plugins { padding-inline: 10px; padding-bottom: 24px; }
   #tab-plugins .pl-card { padding: 16px; }

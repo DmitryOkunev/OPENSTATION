@@ -166,6 +166,15 @@ class WeatherOverlayView @JvmOverloads constructor(
         handler.postDelayed(r, 15_000L) // 15 seconds
     }
 
+    override fun onDetachedFromWindow() {
+        isShowing = false
+        dismissRunnable?.let { handler.removeCallbacks(it) }
+        dismissRunnable = null
+        animate().setListener(null).cancel()
+        particleCanvas.stop()
+        super.onDetachedFromWindow()
+    }
+
     fun dismiss() {
         if (!isShowing) return
         isShowing = false

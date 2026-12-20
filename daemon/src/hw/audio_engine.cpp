@@ -732,9 +732,18 @@ void AudioEngine::process_frame(const int16_t* interleaved, size_t frames, int c
             float speech_trig = is_vqe ? vqe_speech_trigger(agc_noise_floor_, sens_norm)
                                        : agc_noise_floor_ * (1.16f - sens_norm * 0.12f) + 5.0f;
             float peak_trig = std::max(speech_trig * 2.8f, 320.0f);
+            size_t raw_zcr = 0;
+            for (size_t i = 1; i < n16; ++i) {
+                raw_zcr += (f16_batch_buf_[i] < 0.0f) != (f16_batch_buf_[i - 1] < 0.0f);
+            }
+            // Whispered speech is unvoiced (WebRTC VAD returns false) but carries elevated
+            // high-frequency breathiness/sibilance above the stationary room floor.
+            const bool whisper_onset = (raw_zcr * 3 > n16) &&
+                                       raw_rms > speech_trig * 1.25f &&
+                                       raw_peak > std::max(speech_trig * 2.2f, 160.0f);
             // VAD only steers gain. Never gate mic samples on a VAD decision:
             // a quiet first consonant must reach the wake detector and ASR.
-            const bool onset = raw_rms > speech_trig * 1.6f && raw_peak > peak_trig;
+            const bool onset = (raw_rms > speech_trig * 1.6f && raw_peak > peak_trig) || whisper_onset;
             const bool speech_present = (!vad || voiced || onset) &&
                                         (raw_rms > speech_trig || raw_peak > peak_trig);
             if (vad && !voiced && !onset) {

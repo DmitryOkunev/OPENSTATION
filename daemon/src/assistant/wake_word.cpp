@@ -504,15 +504,25 @@ void WakeWordEngine::worker_loop() {
                     idle_keywords += line + "\n";
                 }
             }
-            // The base graph already recognizes stop. Add next only to an
-            // idle music stream, never to reply or playback-reference streams.
+            // The base graph already recognizes stop. Add short playback & volume commands
+            // ("дальше", "следующая", "пауза", "громче", "тише") ONLY to the idle music stream,
+            // never to reply or playback-reference streams, for instant (<150ms) offline control.
             music_keywords.clear();
             if (cur.quick_music_commands && !tokenizer.empty()) {
                 music_keywords = idle_keywords.empty() ? normal_keywords : idle_keywords;
-                for (const auto* phrase : {"следующая", "следующее"}) {
-                    const auto next = tokenizer.encode_phrase_line(std::string(phrase) + " :0.8 #0.20 @music_next");
-                    if (!next.empty()) music_keywords += next + "\n";
-                }
+                auto add_music_kw = [&](const char* phrase, const char* mod) {
+                    const auto enc = tokenizer.encode_phrase_line(std::string(phrase) + " " + mod);
+                    if (!enc.empty()) music_keywords += enc + "\n";
+                };
+                add_music_kw("дальше", ":0.8 #0.22 @music_next");
+                add_music_kw("следующая", ":0.8 #0.20 @music_next_s");
+                add_music_kw("следующее", ":0.8 #0.20 @music_next_s");
+                add_music_kw("следующий", ":0.8 #0.20 @music_next_s");
+                add_music_kw("пауза", ":0.8 #0.22 @music_pause");
+                add_music_kw("громче", ":0.8 #0.22 @music_louder");
+                add_music_kw("погромче", ":0.8 #0.20 @music_louder");
+                add_music_kw("тише", ":0.8 #0.22 @music_quieter");
+                add_music_kw("потише", ":0.8 #0.20 @music_quieter");
             }
             SherpaOnnxKeywordSpotterConfig kws_cfg {};
             memset(&kws_cfg, 0, sizeof(kws_cfg));
@@ -638,6 +648,8 @@ void WakeWordEngine::worker_loop() {
     bool prev_speaker_playing = false;
     int hangover_wins = 0;
     int active_energy_wins = 0;
+    int whisper_wins = 0;
+    int whisper_sibilant_wins = 0;
     int music_cont_wins = 0;
     float avg_music_sq = 1.0e-4f;
     uint32_t vad_clr_cnt = 0;
@@ -823,6 +835,8 @@ void WakeWordEngine::worker_loop() {
             prev_speaker_playing = false;
             hangover_wins = 0;
             active_energy_wins = 0;
+            whisper_wins = 0;
+            whisper_sibilant_wins = 0;
             music_cont_wins = 0;
             idle_gate.reset();
             address.reset();
@@ -842,6 +856,8 @@ void WakeWordEngine::worker_loop() {
             prev_speaker_playing = false;
             hangover_wins = 0;
             active_energy_wins = 0;
+            whisper_wins = 0;
+            whisper_sibilant_wins = 0;
             music_cont_wins = 0;
             idle_gate.reset();
             if (vad) g_sherpa.vadReset(vad);
@@ -971,6 +987,8 @@ void WakeWordEngine::worker_loop() {
                     vad_had_speech = false;
                 }
                 active_energy_wins = 0;
+                whisper_wins = 0;
+                whisper_sibilant_wins = 0;
                 music_cont_wins = 0;
                 vad_speech_active_.store(false);
                 address.push(rms_i16, cur_noise_rms, false);
@@ -1021,6 +1039,7 @@ void WakeWordEngine::worker_loop() {
                 }
 
                 // Fallback acoustic energy gate in case external TV/BT room sound confuses Silero.
+                const bool win_sibilant = WakeAddressHistory::has_sibilance(win, kVadWin);
                 const float fallback_rms = idle_gate.fallback_energy_rms(cur_cfg.mic_sensitivity, cur_noise_rms);
                 if (rms_i16 > fallback_rms) {
                     if (++active_energy_wins >= 3) {
@@ -1029,6 +1048,20 @@ void WakeWordEngine::worker_loop() {
                     }
                 } else {
                     active_energy_wins = 0;
+                }
+                // Unvoiced whisper gate: Silero VAD rejects whispered speech (no vocal-fold voicing),
+                // and whispers sit below the 380 loud-room fallback. Feed KWS when a sustained >=96ms
+                // burst rises above the adaptive whisper threshold with breathy/sibilant energy.
+                const float whisper_rms = idle_gate.whisper_energy_rms(cur_cfg.mic_sensitivity, cur_noise_rms);
+                if (!speech && rms_i16 > whisper_rms) {
+                    ++whisper_wins;
+                    if (win_sibilant) ++whisper_sibilant_wins;
+                    if (whisper_wins >= 3 && whisper_sibilant_wins >= 1) {
+                        speech = true;
+                    }
+                } else if (rms_i16 <= whisper_rms) {
+                    whisper_wins = 0;
+                    whisper_sibilant_wins = 0;
                 }
             }
 
@@ -1039,16 +1072,22 @@ void WakeWordEngine::worker_loop() {
             }
 
             address.push(rms_i16, cur_noise_rms, voiced,
-                         music_active && WakeAddressHistory::has_sibilance(win, kVadWin));
+                         WakeAddressHistory::has_sibilance(win, kVadWin));
             bool fed_current = false;
             bool expire_after_decode = false;
             if (kws && kws_stream) {
+                const bool reply = during_reply_.load();
                 if (speech) {
                     if (!kws_active) {
-                        const bool reply = during_reply_.load();
                         if (submitted || reply != mic_reply_graph) fresh_mic_stream(reply);
                         feed_lead_to_kws();
                         kws_active = true;
+                        music_cont_wins = 0;
+                    } else if (reply != mic_reply_graph) {
+                        // Reply state flipped during an active stream (e.g. speaker playback / continuous audio):
+                        // switch KWS graph immediately so barge-in / idle_guard never run on the stale graph.
+                        fresh_mic_stream(reply);
+                        feed_lead_to_kws();
                         music_cont_wins = 0;
                     }
                     hangover_wins = 30; // ~960 ms KWS tail across syllables ("а-ли-са") and playback stop
@@ -1088,15 +1127,29 @@ void WakeWordEngine::worker_loop() {
                         std::string hit;
                         if (res && res->keyword && res->keyword[0] != '\0') {
                             hit = res->keyword;
-                            const bool next = hit == "music_next";
-                            if (next || (music_active && hit == "стоп")) {
+                            const bool is_next_s = (hit == "music_next_s");
+                            const bool is_next = is_next_s || (hit == "music_next");
+                            const bool is_pause = (hit == "music_pause");
+                            const bool is_louder = (hit == "music_louder");
+                            const bool is_quieter = (hit == "music_quieter");
+                            const bool is_stop = (music_active && hit == "стоп");
+                            if (is_next || is_pause || is_louder || is_quieter || is_stop) {
+                                const bool is_vol = is_louder || is_quieter;
+                                const int64_t cooldown_ms = is_vol ? 700 : 1500;
+                                const int max_frames = is_next_s ? 35 : (is_stop ? 17 : 26);
+                                const std::string action = is_next ? "next"
+                                    : (is_pause ? "pause"
+                                    : (is_louder ? "louder"
+                                    : (is_quieter ? "quieter" : "stop")));
                                 if (cur_cfg.quick_music_commands && music_active && music_cb_ &&
                                     !mic_reply_graph && !during_reply_ && !stop_stream && lag < 1000 &&
-                                    now_ms - keyword_cooldown.name_ms >= 2400 && now_ms - last_music_ms >= 1500 &&
-                                    address.isolated_music_word(next) &&
+                                    now_ms - keyword_cooldown.name_ms >= 2400 &&
+                                    now_ms - last_music_ms >= cooldown_ms &&
+                                    address.isolated_music_word(is_next_s, max_frames) &&
                                     worker_generation == queue_generation_.load() && !paused_ && running_) {
                                     last_music_ms = now_ms;
-                                    music_cb_(next);
+                                    LOGI("WakeWord", "Quick music command: %s", action.c_str());
+                                    music_cb_(action);
                                 }
                                 // This result must never open the assistant, even if filtered.
                                 hit.clear();
@@ -1126,6 +1179,8 @@ void WakeWordEngine::worker_loop() {
                             kws_active = false;
                             hangover_wins = 0;
                             active_energy_wins = 0;
+                            whisper_wins = 0;
+                            whisper_sibilant_wins = 0;
                             music_cont_wins = 0;
                             lead_count = 0;
 

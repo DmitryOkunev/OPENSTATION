@@ -133,7 +133,10 @@ CmdResult run_sh_timeout(const std::string& script, int timeout_sec, size_t max_
     ::close(pipefd[0]);
 
     int st = 0;
-    pid_t wp = waitpid(pid, &st, res.timed_out ? WNOHANG : 0);
+    pid_t wp = -1;
+    do {
+        wp = waitpid(pid, &st, res.timed_out ? WNOHANG : 0);
+    } while (wp < 0 && errno == EINTR);
     if (wp == 0) {
         kill(-pid, SIGKILL);
         kill(pid, SIGKILL);
@@ -719,13 +722,17 @@ bool AdbManager::repair_now(const std::string& reason, bool force_restart) {
     }
     sync_disabled_marker(c.wifi_adb_enabled);
 
-    AdbLiveStatus cur;
-    cur.enabled = c.wifi_adb_enabled;
-    cur.port = c.wifi_adb_port;
-    cur.wifi_power_save_off = c.wifi_power_save_off;
-    poll_kernel_and_props(cur, c.wifi_adb_port);
-
     if (!force_restart) {
+        std::lock_guard<std::mutex> op_lk(op_mu_);
+        AdbLiveStatus cur;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            cur = st_;
+        }
+        cur.enabled = c.wifi_adb_enabled;
+        cur.port = c.wifi_adb_port;
+        cur.wifi_power_save_off = c.wifi_power_save_off;
+        poll_kernel_and_props(cur, c.wifi_adb_port);
         if (c.wifi_adb_enabled && cur.listening && cur.adbd_running && cur.usb_gadget_ok) {
             apply_enable_props_if_needed(cur, c.wifi_adb_port);
             check_and_fix_wifi_power_save(cur, c.wifi_power_save_off);
@@ -802,6 +809,13 @@ void AdbManager::worker_loop() {
 
         {
             std::lock_guard<std::mutex> lk(mu_);
+            // Preserve transition/repair metadata updated by concurrent perform_adbd_transition().
+            cur.busy = st_.busy;
+            cur.repair_count = st_.repair_count;
+            cur.last_repair_reason = st_.last_repair_reason;
+            cur.last_repair_epoch = st_.last_repair_epoch;
+            cur.last_repair_ok = st_.last_repair_ok;
+            cur.consecutive_failures = st_.consecutive_failures;
             st_ = cur;
         }
         notify_listener_if_changed(c.wifi_adb_enabled, c.wifi_adb_port, cur.listening);

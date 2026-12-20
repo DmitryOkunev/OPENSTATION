@@ -249,6 +249,7 @@ std::string normalize_word(const std::string& w) {
         } else if (c == 0xD0 && i + 1 < w.size()) {
             const unsigned char n = static_cast<unsigned char>(w[i + 1]);
             if (n >= 0x90 && n <= 0x9F) { out.push_back(static_cast<char>(0xD0)); out.push_back(static_cast<char>(n + 0x20)); }
+            else if (n >= 0xA0 && n <= 0xAF) { out.push_back(static_cast<char>(0xD1)); out.push_back(static_cast<char>(n - 0x20)); }
             else if (n == 0x81) { out.push_back(static_cast<char>(0xD1)); out.push_back(static_cast<char>(0x91)); }
             else { out.push_back(static_cast<char>(c)); out.push_back(static_cast<char>(n)); }
             ++i;
@@ -1387,10 +1388,10 @@ void Session::on_audio_16k(const int16_t* pcm, size_t n, std::vector<std::string
     appended_ms_ += static_cast<int64_t>(pcm24.size() / 24);
 }
 
-void Session::end_turn(std::vector<std::string>& tx, bool gate_on_transcript) {
+bool Session::end_turn(std::vector<std::string>& tx, bool gate_on_transcript) {
     // The server rejects a commit with less than 100 ms of audio (buffer too small):
     // a create after such a commit makes the model re-answer the previous turn.
-    if (!appended_ || appended_ms_ < 100) return;
+    if (!appended_ || appended_ms_ < 100) return false;
     // A replacement voice turn must still pass the echo check even if the
     // previous one has not received its final transcript yet.
     gate_on_transcript = gate_on_transcript || transcript_gate_;
@@ -1407,9 +1408,10 @@ void Session::end_turn(std::vector<std::string>& tx, bool gate_on_transcript) {
         gated_item_id_.clear();
         gate_commit_ms_ = 0;  // stamped by take_due
         ++diag_.gated_turns;
-        return;
+        return true;
     }
     request_response(tx);
+    return true;
 }
 
 void Session::restore_context(const std::vector<ContextTurn>& history, std::vector<std::string>& tx) {

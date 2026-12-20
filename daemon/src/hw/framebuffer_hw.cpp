@@ -3613,12 +3613,14 @@ void FramebufferHw::worker_loop() {
             bool music_active = (music_playing_ || now < music_stop_grace_until_) && scfg.auto_music_visualizer && scfg.mode != "off";
             bool timer_scr_active = (timer_remaining_sec_.load(std::memory_order_relaxed) >= 0) &&
                                     scfg.timer_countdown && scfg.mode != "off";
+            bool alert_scene_active = (!led_scene_kind_.empty() && now < led_scene_until_) ||
+                                      !led_indicator_kind_.empty();
             bool transient_active = (voice_state_ != VoiceVisualState::Idle) || mic_muted_ ||
                                     (now < osd_until_) || (now < flash_until_) ||
                                     (now < cal_until_) || (now < scr_text_until_) ||
                                     startup_active_lk || bt_active_lk || task_active_lk ||
                                     trans_active || weather_active || music_active || ota_active_ ||
-                                    timer_scr_active;
+                                    timer_scr_active || alert_scene_active || new_year_active_;
             bool ring_static = (rcfg.mode == "off" || rcfg.mode == "solid");
             bool scr_has = fb5_present_.load();
             // Every style with a breathing colon / moving element renders at full rate so the pulse is
@@ -3634,7 +3636,7 @@ void FramebufferHw::worker_loop() {
                                      bt_active_lk || task_active_lk || ota_active_ || continuous_anim ||
                                      clock_smooth || (voice_state_ != VoiceVisualState::Idle) ||
                                      (now < scr_text_until_) || (now < osd_until_) || bl_ramping || clock_flipping ||
-                                     timer_scr_active;
+                                     timer_scr_active || alert_scene_active || new_year_active_;
             int sleep_ms = active_scr_motion ? 20 : 55;
             if (!transient_active && ring_static && scr_static && !bl_ramping && !clock_flipping) {
                 sleep_ms = (scr_has && scfg.mode == "clock") ? 100 : 500;

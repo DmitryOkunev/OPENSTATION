@@ -62,6 +62,7 @@ public:
                                 std::map<std::string, json::Value>& io_settings) = 0;
     virtual json::Value get_runtime_json() const = 0;
     virtual void sync_runtime() {}
+    virtual void on_stop() {}
 };
 
 struct InstalledPluginRecord {

@@ -34,6 +34,7 @@ public:
                         std::map<std::string, json::Value>& io_settings) override;
     json::Value get_runtime_json() const override;
     void on_tick(int64_t now_ms) override;
+    void on_stop() override { stop_worker(); }
 
 private:
     void start_worker();

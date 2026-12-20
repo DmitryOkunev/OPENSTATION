@@ -61,6 +61,12 @@ struct WakeIdleGate {
         return std::max(380.0f, std::max(dialogue_activity_threshold(audio_noise_rms), wake_thr) * 1.30f);
     }
 
+    // Lower acoustic gate specifically for unvoiced breathy/sibilant whispers where Silero VAD
+    // stays below threshold and RMS sits well below the loud-room 380 fallback floor.
+    float whisper_energy_rms(int mic_sensitivity, float audio_noise_rms) const {
+        return std::max(60.0f, rms_wake_threshold(mic_sensitivity, audio_noise_rms) * 1.15f);
+    }
+
     bool should_bypass_vad(float rms_i16, float peak_i16,
                            float audio_noise_rms, int mic_sensitivity,
                            bool speaker_playing, bool kws_active,
@@ -140,10 +146,10 @@ struct WakeAddressHistory {
     const Frame& ago(int index) const {
         return frames[(head + capacity - 1 - index) % capacity];
     }
-    // Transport commands have no wake name. Require a short isolated speech
+    // Transport & volume commands have no wake name. Require a short isolated speech
     // burst even over music. Each frame is 32 ms, and one encoder chunk can
     // defer the hit by ~640 ms. Do not treat continuous vocals as commands.
-    bool isolated_music_word(bool next) const {
+    bool isolated_music_word(bool require_s_onset, int max_frames) const {
         // The music bed can remain well above the room noise floor in a
         // pause. Require foreground energy within 23 dB of the voice peak.
         float peak = 0;
@@ -155,7 +161,6 @@ struct WakeAddressHistory {
         while (begin < count && !foreground(ago(begin))) ++begin;
         if (begin < 3 || begin > 30 || begin == count) return false;
         int voiced = 0, gap = 0;
-        const int max_frames = next ? 35 : 17;
         for (int i = begin; i < count; ++i) {
             const auto& f = ago(i);
             if (!foreground(f)) {
@@ -165,7 +170,7 @@ struct WakeAddressHistory {
                 // >=96 ms before that consonant suggests a connected phrase.
                 // A band-limited microphone may miss /s/ altogether.
                 const int onset = i - gap;
-                if (next && onset - begin >= 6) {
+                if (require_s_onset && onset - begin >= 6) {
                     for (int j = 0; j < 6; ++j) {
                         const auto& frame = ago(onset - j);
                         if (foreground(frame) && frame.sibilant) return j < 3;
@@ -180,20 +185,27 @@ struct WakeAddressHistory {
         }
         return false;
     }
+    bool isolated_music_word(bool next) const {
+        return isolated_music_word(next, next ? 35 : 17);
+    }
 
     Decision check(int start_ago_ms, bool playback, int sensitivity = 0) const {
-        int audible = 0, voiced = 0;
+        int audible = 0, voiced = 0, whisper_sibilant = 0;
         const int span = std::clamp(start_ago_ms / 32 + 3, 38, capacity);
         float peak = 0;
         for (int i=0; i<std::min(span,count); ++i) {
             const auto& f = ago(i);
             audible += f.audible;
             voiced += f.voiced && f.audible;
+            whisper_sibilant += f.audible && f.sibilant;
             peak = std::max(peak, f.level);
         }
-        // Never accept a click or pure energy fallback as an idle name.
+        // Never accept a click or non-sibilant low-frequency thump as an idle name.
         // Over music the hardware VQE can confuse VAD, so use energy only.
-        if (audible < 3 || (!playback && voiced < 2)) return Decision::NoSpeech;
+        // For quiet unvoiced whispers ("Алиса" whispered), Silero VAD reports voiced=0,
+        // but a real whispered wake word produces sustained audible frames (>=160ms) with sibilance.
+        const bool whisper_ok = (audible >= 5 && whisper_sibilant >= 2);
+        if (audible < 3 || (!playback && voiced < 2 && !whisper_ok)) return Decision::NoSpeech;
         // At high gain the TV can be as loud as a distant caller. Require evidence
         // of a continuous voiced background before treating a name as a mention.
         // Missing timestamps only justify a veto with a full second of context.

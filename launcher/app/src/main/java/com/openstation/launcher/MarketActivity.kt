@@ -1129,14 +1129,16 @@ class MarketActivity : Activity() {
             )
             col.addView(rowHolder.root)
 
-            inspectExecutor.execute {
-                val info = MarketRepository.inspectLocalApk(applicationContext, apk)
-                if (info != null) {
-                    mainHandler.post {
-                        if (!rowHolder.root.isAttachedToWindow) return@post
-                        info.icon?.let { rowHolder.ivIcon.setImageDrawable(it) }
-                        rowHolder.tvTitle.text = info.label
-                        rowHolder.tvSub.text = "${info.packageName} · v${info.versionName} (${info.versionCode}) · ${MarketRepository.formatBytes(info.sizeBytes)}"
+            if (!inspectExecutor.isShutdown) {
+                inspectExecutor.execute {
+                    val info = MarketRepository.inspectLocalApk(applicationContext, apk)
+                    if (info != null) {
+                        mainHandler.post {
+                            if (isFinishing || isDestroyed || !rowHolder.root.isAttachedToWindow) return@post
+                            info.icon?.let { rowHolder.ivIcon.setImageDrawable(it) }
+                            rowHolder.tvTitle.text = info.label
+                            rowHolder.tvSub.text = "${info.packageName} · v${info.versionName} (${info.versionCode}) · ${MarketRepository.formatBytes(info.sizeBytes)}"
+                        }
                     }
                 }
             }
@@ -1541,7 +1543,11 @@ class MarketActivity : Activity() {
             if (li != null) {
                 btnRow.addView(MarketUiKit.createPill(this, "Открыть", PillStyle.CYAN) {
                     closeModal()
-                    startActivity(li.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+                    try {
+                        startActivity(li.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+                    } catch (_: Throwable) {
+                        Toast.makeText(this, "Не удалось открыть ${app.name}", Toast.LENGTH_SHORT).show()
+                    }
                 }.apply {
                     layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
                         marginEnd = dp(10)
@@ -1876,6 +1882,9 @@ class MarketActivity : Activity() {
         val (uiRoot, tvTitle, tvStage, pb, tvStats, btnAction) = buildProgressModalViews(label, cancelFlag)
         btnAction.text = "Закрыть"
         btnAction.setOnClickListener {
+            cancelFlag.set(true)
+            activeTaskRunning = false
+            activeTaskCancel = null
             MarketInstallReceiver.activeCallback = null
             closeModal()
         }

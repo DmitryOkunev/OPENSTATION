@@ -449,6 +449,7 @@ HttpResponse SpotifyMusic::status() {
     Value output = Value::make_obj();
     bool need_fetch = false;
     std::string cached_checked_track;
+    uint64_t epoch = 0;
     {
         std::lock_guard<std::mutex> lock(mutex_);
         output["clientConfigured"] = Value::make_bool(!client_.empty());
@@ -456,6 +457,7 @@ HttpResponse SpotifyMusic::status() {
         output["player"] = Value::make_str(player_);
         need_fetch = !refresh_.empty() && Clock::now() >= status_until_;
         cached_checked_track = checked_track_;
+        epoch = auth_epoch_;
         if (!need_fetch) {
             output["linked"] = Value::make_bool(!refresh_.empty());
             output["playback"] = playback_;
@@ -494,16 +496,18 @@ HttpResponse SpotifyMusic::status() {
     }
 
     std::lock_guard<std::mutex> lock(mutex_);
-    playback_status_ = pstatus;
-    playback_ = std::move(next_playback);
-    if (updated_saved) {
-        checked_track_ = std::move(next_checked_track);
-        saved_track_ = std::move(next_saved_track);
+    if (epoch == auth_epoch_) {
+        playback_status_ = pstatus;
+        playback_ = std::move(next_playback);
+        if (updated_saved) {
+            checked_track_ = std::move(next_checked_track);
+            saved_track_ = std::move(next_saved_track);
+        }
+        if (!playback_.is_null() && str(playback_, "kind") == "track" && checked_track_ == str(playback_, "id")) {
+            playback_["saved"] = Value::make_bool(saved_track_ == checked_track_);
+        }
+        status_until_ = Clock::now() + std::chrono::seconds(playback_status_ == 200 || playback_status_ == 204 ? 8 : 20);
     }
-    if (!playback_.is_null() && str(playback_, "kind") == "track" && checked_track_ == str(playback_, "id")) {
-        playback_["saved"] = Value::make_bool(saved_track_ == checked_track_);
-    }
-    status_until_ = Clock::now() + std::chrono::seconds(playback_status_ == 200 || playback_status_ == 204 ? 8 : 20);
     output["linked"] = Value::make_bool(!refresh_.empty());
     output["playback"] = playback_;
     if (!refresh_.empty() && playback_status_ != 200 && playback_status_ != 204)
@@ -699,24 +703,27 @@ SpotifyMusic::~SpotifyMusic() {
 
 void SpotifyMusic::pause_if_playing_async() {
     if (shutdown_.load()) return;
-    std::thread prev;
-    {
-        std::lock_guard<std::mutex> lock(pause_mu_);
+    std::unique_lock<std::mutex> lock(pause_mu_);
+    while (pause_thread_.joinable()) {
+        std::thread prev;
         prev.swap(pause_thread_);
+        lock.unlock();
+        prev.join();
+        lock.lock();
     }
-    if (prev.joinable()) prev.join();
     if (shutdown_.load()) return;
-    std::lock_guard<std::mutex> lock(pause_mu_);
     pause_thread_ = std::thread([this] { pause_if_playing(); });
 }
 
 void SpotifyMusic::pause_if_playing() {
     bool tv = false;
     bool connect_playing = false;
+    bool linked_stale = false;
     {
         std::lock_guard<std::mutex> lock(mutex_);
         tv = (player_ == "tv");
         connect_playing = field(playback_, "playing").as_bool();
+        linked_stale = !refresh_.empty() && Clock::now() >= status_until_;
     }
     if (tv) {
         const auto sessions = run_argv_with_timeout({"/system/bin/dumpsys", "media_session"}, 2, 65536);
@@ -726,9 +733,17 @@ void SpotifyMusic::pause_if_playing() {
         }
         return;
     }
-    if (!connect_playing) return;
+    if (!connect_playing && !linked_stale) return;
     const auto target = device_id();
     if (target.empty()) return;
+    if (!connect_playing) {
+        Value cur;
+        if (api("/me/player?additional_types=track%2Cepisode", cur) != 200 ||
+            str(field(cur, "device"), "id") != target ||
+            !field(cur, "is_playing").as_bool()) {
+            return;
+        }
+    }
     Value response;
     const int code = api("/me/player/pause?device_id=" + target, response, "PUT");
     if (code == 200 || code == 204) {
@@ -761,7 +776,11 @@ HttpResponse SpotifyMusic::voice_command(const Value& args, const std::atomic<bo
         constexpr std::string_view link_prefix = "https://open.spotify.com/";
         const bool link = query.compare(0, link_prefix.size(), link_prefix) == 0;
         if (action != "play_liked" && (uri || link)) {
-            const size_t start = uri ? 8 : link_prefix.size();
+            size_t start = uri ? 8 : link_prefix.size();
+            if (link && query.compare(start, 5, "intl-") == 0) {
+                const auto slash = query.find('/', start);
+                if (slash != std::string::npos) start = slash + 1;
+            }
             const auto separator = query.find(uri ? ':' : '/', start);
             if (separator == std::string::npos) return error("Некорректная ссылка Spotify.", 400);
             const auto end = query.find_first_of("?#", separator + 1);

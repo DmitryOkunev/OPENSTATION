@@ -380,7 +380,8 @@ bool validate_apk_file(const std::string& path, std::string& out_err) {
     return false;
 }
 
-bool run_shell_capture(const std::string& cmd, int timeout_sec, int& exit_code, std::string& output) {
+bool run_shell_capture(const std::string& cmd, int timeout_sec, int& exit_code, std::string& output,
+                       const std::atomic<bool>* abort_req = nullptr) {
     exit_code = -1;
     output.clear();
     int pfd[2];
@@ -414,6 +415,10 @@ bool run_shell_capture(const std::string& cmd, int timeout_sec, int& exit_code, 
     bool timed_out = false;
     char buf[2048];
     while (true) {
+        if (abort_req && abort_req->load()) {
+            timed_out = true;
+            break;
+        }
         int rem = static_cast<int>(std::chrono::duration_cast<std::chrono::milliseconds>(
                                        deadline - std::chrono::steady_clock::now())
                                        .count());
@@ -424,7 +429,7 @@ bool run_shell_capture(const std::string& cmd, int timeout_sec, int& exit_code, 
         struct pollfd p {};
         p.fd = pfd[0];
         p.events = POLLIN;
-        int pr = poll(&p, 1, std::min(rem, 500));
+        int pr = poll(&p, 1, std::min(rem, 200));
         if (pr > 0) {
             ssize_t n = read(pfd[0], buf, sizeof(buf));
             if (n > 0) {
@@ -1489,6 +1494,7 @@ void OtaManager::run_check_sync(bool auto_startup) {
 }
 
 bool OtaManager::check_now() {
+    if (apply_launched_.load() || access(kOtaApplyScriptPath, F_OK) == 0) return false;
     if (op_active_.exchange(true)) return false;
 
     std::thread prev;
@@ -1666,6 +1672,9 @@ void OtaManager::repair_mismatched_apks_on_boot() {
 }
 
 OtaInstallStartResult OtaManager::start_install(bool force) {
+    if (apply_launched_.load() || access(kOtaApplyScriptPath, F_OK) == 0) {
+        return {false, "Установка обновления уже запущена, дождитесь перезапуска станции"};
+    }
     if (access(kTrialPath, F_OK) == 0) {
         return {false, "Сначала перезагрузите станцию и дождитесь подтверждения предыдущего обновления"};
     }
@@ -1909,26 +1918,27 @@ void OtaManager::run_install_sync(bool force) {
         int brc = -1;
         std::string bout;
         const std::string cmd =
-            "mount -o rw,remount / 2>/dev/null || mount -o remount,rw / 2>/dev/null || true; "
-            "if [ ! -s /data/local/openstation/backup/bootlogod.stock ] && [ -f /sbin/bootlogod ]; then "
-            "  mkdir -p /data/local/openstation/backup && cp -f /sbin/bootlogod /data/local/openstation/backup/bootlogod.stock && chmod 755 /data/local/openstation/backup/bootlogod.stock; "
-            "fi; "
-            "cp -f " + escape_sh_single(bsrc) + " /sbin/bootlogod.tmp && "
-            "chown 0:0 /sbin/bootlogod.tmp 2>/dev/null || true; "
-            "chmod 755 /sbin/bootlogod.tmp && "
-            "chcon u:object_r:rootfs:s0 /sbin/bootlogod.tmp 2>/dev/null || true; "
-            "mv -f /sbin/bootlogod.tmp /sbin/bootlogod && "
-            "chown 0:0 /sbin/bootlogod 2>/dev/null || true; "
-            "chmod 755 /sbin/bootlogod && "
-            "chcon u:object_r:rootfs:s0 /sbin/bootlogod 2>/dev/null || true; "
-            "restorecon /sbin/bootlogod 2>/dev/null || true";
-        run_shell_capture(cmd, 15, brc, bout);
-        if (compute_file_sha256("/sbin/bootlogod") == rbl.sha256) {
+            "(mount -o rw,remount / 2>/dev/null || mount -o remount,rw / 2>/dev/null) && "
+            "{ if [ ! -s /data/local/openstation/backup/bootlogod.stock ] && [ -f /sbin/bootlogod ]; then "
+            "    mkdir -p /data/local/openstation/backup && cp -f /sbin/bootlogod /data/local/openstation/backup/bootlogod.stock && chmod 755 /data/local/openstation/backup/bootlogod.stock; "
+            "  fi; "
+            "  cp -f " + escape_sh_single(bsrc) + " /sbin/bootlogod.tmp && "
+            "  chmod 755 /sbin/bootlogod.tmp && "
+            "  { chown 0:0 /sbin/bootlogod.tmp 2>/dev/null || true; } && "
+            "  { chcon u:object_r:rootfs:s0 /sbin/bootlogod.tmp 2>/dev/null || true; } && "
+            "  mv -f /sbin/bootlogod.tmp /sbin/bootlogod && "
+            "  chmod 755 /sbin/bootlogod && "
+            "  { chown 0:0 /sbin/bootlogod 2>/dev/null || true; } && "
+            "  { chcon u:object_r:rootfs:s0 /sbin/bootlogod 2>/dev/null || true; } && "
+            "  { restorecon /sbin/bootlogod 2>/dev/null || true; }; "
+            "}; rc=$?; rm -f /sbin/bootlogod.tmp 2>/dev/null || true; "
+            "sync; mount -o ro,remount / 2>/dev/null || mount -o remount,ro / 2>/dev/null || true; exit $rc";
+        run_shell_capture(cmd, 15, brc, bout, &stop_req_);
+        if (brc == 0 && compute_file_sha256("/sbin/bootlogod") == rbl.sha256) {
             write_file_atomic("/data/local/openstation/bootlogod_openstation.sha256",
                               rbl.sha256.data(), rbl.sha256.size(), 0644);
             LOGI("OTA", "Updated /sbin/bootlogod (%s)", rbl.sha256.substr(0, 8).c_str());
         } else {
-            run_shell_capture("rm -f /sbin/bootlogod.tmp 2>/dev/null || true", 5, dummy_rc, dummy_out);
             LOGW("OTA", "Skipped /sbin/bootlogod update (rootfs not writable): %s", bout.c_str());
         }
     }
@@ -2291,9 +2301,11 @@ fi
     }
 
     if (!spawn_detached_script(kOtaApplyScriptPath)) {
+        unlink(kOtaApplyScriptPath);
         fail_ota("Не удалось запустить detached OTA скрипт");
         return;
     }
+    apply_launched_.store(true);
     LOGI("OTA", "Detached OTA script launched for v%s", target_ver.c_str());
 }
 

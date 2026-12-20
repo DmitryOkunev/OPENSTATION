@@ -35,10 +35,14 @@ public:
 private:
     const MediaReceiverSpec* find_spec(const std::string& id) const;
     json::Value receiver_status_locked(const MediaReceiverSpec& receiver) const;
+    json::Value build_receiver_status(const MediaReceiverSpec& receiver,
+                                      bool is_installing,
+                                      const std::string& err_msg) const;
     const char* install_receiver(const MediaReceiverSpec& receiver) const;
 
     const std::atomic<bool>& shutdown_;
     std::mutex mu_;
+    std::mutex spotify_runtime_mu_;
     std::string installing_receiver_;
     std::string busy_receiver_;
     bool spotify_runtime_synced_ = false;

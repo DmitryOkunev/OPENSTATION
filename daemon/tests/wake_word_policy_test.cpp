@@ -155,5 +155,46 @@ int main() {
     assert(plain_reset * 512 < 6u * 16000u && plain_reset * 512 >= 4u * 16000u);
     assert(wake_vad_reset_windows(true, 0) > 0);
 
+    // 5. Whispered wake word ("Алиса" whispered): unvoiced (Silero voiced=false) but sustained
+    // audible burst (>= 160ms) with sibilant frames must be accepted while short clicks stay rejected.
+    {
+        WakeAddressHistory wh;
+        for (int i = 0; i < 15; ++i) wh.push(35.0f, 35.0f, false, false);
+        // Short 3-frame rustle/click even with sibilance is still rejected
+        for (int i = 0; i < 3; ++i) wh.push(140.0f, 35.0f, false, true);
+        assert(wh.check(320, false) == Decision::NoSpeech);
+        // Full whispered "Алиса" (~256ms audible, 3 sibilant windows, voiced=false) is accepted
+        wh.reset();
+        for (int i = 0; i < 15; ++i) wh.push(35.0f, 35.0f, false, false);
+        wh.push(110.0f, 35.0f, false, false);
+        wh.push(125.0f, 35.0f, false, false);
+        wh.push(150.0f, 35.0f, false, true);
+        wh.push(165.0f, 35.0f, false, true);
+        wh.push(140.0f, 35.0f, false, true);
+        wh.push(115.0f, 35.0f, false, false);
+        assert(wh.check(320, false) == Decision::Accept);
+        WakeIdleGate quiet_gate;
+        for (int i = 0; i < 20; ++i) {
+            (void)quiet_gate.should_bypass_vad(35.0f, 95.0f, 35.0f, 80, false, false, 0, false);
+        }
+        assert(quiet_gate.whisper_energy_rms(80, 35.0f) < 120.0f);
+        assert(quiet_gate.whisper_energy_rms(80, 35.0f) < quiet_gate.fallback_energy_rms(80, 35.0f));
+    }
+
+    // 6. Short isolated music/volume commands ("тише", "громче", "дальше") fit within tighter
+    // max_frames (16) while longer continuous speech bursts are rejected.
+    {
+        WakeAddressHistory cmd;
+        for (int i = 0; i < 12; ++i) cmd.push(40.0f, 40.0f, false);
+        for (int i = 0; i < 10; ++i) cmd.push(600.0f, 40.0f, true);
+        for (int i = 0; i < 5; ++i) cmd.push(40.0f, 40.0f, false);
+        assert(cmd.isolated_music_word(false, 16));
+        cmd.reset();
+        for (int i = 0; i < 12; ++i) cmd.push(40.0f, 40.0f, false);
+        for (int i = 0; i < 22; ++i) cmd.push(600.0f, 40.0f, true);
+        for (int i = 0; i < 5; ++i) cmd.push(40.0f, 40.0f, false);
+        assert(!cmd.isolated_music_word(false, 16));
+    }
+
     return 0;
 }

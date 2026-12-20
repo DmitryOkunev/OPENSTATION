@@ -683,6 +683,7 @@ bool InternetRadio::remove_station(const std::string& id, std::string& out_err) 
         if (it->id == id) {
             custom_stations_.erase(it);
             if (last_station_id_ == id) last_station_id_.clear();
+            if (last_station_ && last_station_->id == id) last_station_.reset();
             if (!save_locked()) {
                 out_err = "Не удалось сохранить изменения";
                 return false;
@@ -696,6 +697,7 @@ bool InternetRadio::remove_station(const std::string& id, std::string& out_err) 
             hidden_presets_.insert(p.id);
             favorite_presets_.erase(p.id);
             if (last_station_id_ == id) last_station_id_.clear();
+            if (last_station_ && last_station_->id == id) last_station_.reset();
             if (!save_locked()) {
                 out_err = "Не удалось сохранить изменения";
                 return false;

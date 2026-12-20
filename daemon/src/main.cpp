@@ -82,6 +82,7 @@
 #include <malloc.h>
 #include <mbedtls/sha256.h>
 #include <mutex>
+#include <netdb.h>
 #include <netinet/in.h>
 #include <poll.h>
 #include <sys/socket.h>
@@ -97,7 +98,7 @@
 
 namespace {
 
-constexpr const char* kFirmwareVersion = "2.0.15";
+constexpr const char* kFirmwareVersion = "2.0.16";
 constexpr const char* kPostOtaWizardPath = "/data/local/openstation/post_ota_wizard.ver";
 constexpr const char* kLastBootedFwPath = "/data/local/openstation/.last_booted_fw_ver";
 constexpr const char* kVolumeTargetPath = "/data/local/openstation/volume_target";
@@ -842,6 +843,20 @@ int main(int argc, char** argv) {
         private_dns_mode_cache = std::move(m);
         private_dns_host_cache = std::move(h);
     };
+    auto verify_system_dns_resolves = []() -> bool {
+        for (const char* host : {"github.com", "ya.ru"}) {
+            struct addrinfo hints {};
+            hints.ai_family = AF_INET;
+            hints.ai_socktype = SOCK_STREAM;
+            struct addrinfo* res = nullptr;
+            if (::getaddrinfo(host, "443", &hints, &res) == 0 && res) {
+                ::freeaddrinfo(res);
+                return true;
+            }
+            if (res) ::freeaddrinfo(res);
+        }
+        return false;
+    };
     auto apply_private_dns_setting = [&](const std::string& mode, const std::string& host) -> json::Value {
         std::string cmd;
         if (mode == "hostname" && !host.empty()) {
@@ -1000,7 +1015,14 @@ int main(int argc, char** argv) {
                 cmd["asleep"] = json::Value::make_bool(true);
                 send_udp_json(8086, cmd.dump(-1));
             }
-            if (pause_sleep_media_cb) pause_sleep_media_cb();
+            {
+                std::function<void()> pause_cb;
+                {
+                    std::lock_guard<std::mutex> lk(power_mu);
+                    pause_cb = pause_sleep_media_cb;
+                }
+                if (pause_cb) pause_cb();
+            }
             leds.set_sleep_mode(true);
             if (send_cec) {
                 // Send HDMI-CEC Standby / PowerOff before KEY_SLEEP suspends Amlogic HDMI/CEC.
@@ -2754,6 +2776,10 @@ int main(int argc, char** argv) {
         }
     });
 
+    std::mutex alarm_worker_mu;
+    std::thread alarm_start_thread;
+    std::thread alarm_stop_thread;
+
     auto fire_alarm = [&](const AlarmEntry& a) {
         auto now = std::chrono::steady_clock::now();
         {
@@ -2781,9 +2807,16 @@ int main(int argc, char** argv) {
                 std::lock_guard<std::mutex> lk(alarm_mu);
                 start_cb = start_alarm_music_cb;
             }
-            std::thread([&, alarm_id, plan, start_cb]() {
+            std::thread prev_start;
+            {
+                std::lock_guard<std::mutex> wlk(alarm_worker_mu);
+                prev_start.swap(alarm_start_thread);
+            }
+            if (prev_start.joinable()) prev_start.join();
+            std::thread next_start([&, alarm_id, plan, start_cb]() {
+                if (g_stop.load()) return;
                 bool ok = start_cb ? start_cb(plan) : false;
-                if (!ok && (plan.kind == openstation::AlarmMusicKind::MyWave ||
+                if (!ok && !g_stop.load() && (plan.kind == openstation::AlarmMusicKind::MyWave ||
                             plan.kind == openstation::AlarmMusicKind::CalmWave)) {
                     json::Value p = json::Value::make_obj();
                     p["cmd"] = json::Value::make_str("play_my_wave");
@@ -2794,7 +2827,7 @@ int main(int argc, char** argv) {
                         ok = send_udp_json(8086, p.dump(-1));
                     }
                 }
-                if (!ok) {
+                if (!ok && !g_stop.load()) {
                     LOGW("Alarm", "Music alarm %d failed to start playback ('%s') -> falling back to station chime",
                          alarm_id, plan.query.c_str());
                     std::lock_guard<std::mutex> lk(alarm_mu);
@@ -2803,7 +2836,11 @@ int main(int argc, char** argv) {
                         ringing_alarm.next_beep = std::chrono::steady_clock::now();
                     }
                 }
-            }).detach();
+            });
+            {
+                std::lock_guard<std::mutex> wlk(alarm_worker_mu);
+                alarm_start_thread = std::move(next_start);
+            }
         }
         if (http.ws_client_count() > 0) {
             json::Value evt = json::Value::make_obj();
@@ -2833,8 +2870,20 @@ int main(int argc, char** argv) {
                 std::lock_guard<std::mutex> lk(alarm_mu);
                 pause_cb = pause_alarm_music_cb;
             }
-            if (pause_cb) {
-                std::thread([pause_cb]() { pause_cb(); }).detach();
+            if (pause_cb && !g_stop.load()) {
+                std::thread prev_stop;
+                {
+                    std::lock_guard<std::mutex> wlk(alarm_worker_mu);
+                    prev_stop.swap(alarm_stop_thread);
+                }
+                if (prev_stop.joinable()) prev_stop.join();
+                std::thread next_stop([pause_cb]() {
+                    if (!g_stop.load()) pause_cb();
+                });
+                {
+                    std::lock_guard<std::mutex> wlk(alarm_worker_mu);
+                    alarm_stop_thread = std::move(next_stop);
+                }
             }
             json::Value pr = json::Value::make_obj();
             pr["cmd"] = json::Value::make_str("radio_action");
@@ -3161,12 +3210,15 @@ int main(int argc, char** argv) {
     SpotifyMusic spotify_music(g_stop);
     SoundCloudMusic soundcloud_music(g_stop);
     InternetRadio internet_radio(g_stop);
-    pause_sleep_media_cb = [&]() {
-        audio.clear_playback_queue();
-        leds.set_music_playing(false);
-        uinput.send_android_action("pause");
-        spotify_music.pause_if_playing_async();
-    };
+    {
+        std::lock_guard<std::mutex> lk(power_mu);
+        pause_sleep_media_cb = [&]() {
+            audio.clear_playback_queue();
+            leds.set_music_playing(false);
+            uinput.send_android_action("pause");
+            spotify_music.pause_if_playing_async();
+        };
+    }
 
     auto current_radio_station_id = [&]() -> std::string {
         std::lock_guard<std::mutex> lk(music_mu);
@@ -6160,6 +6212,17 @@ int main(int argc, char** argv) {
         const bool any_proxy_worked = has_best && !results[best_idx].working_ip.empty();
         openstation::set_proxy_route_preferred(!direct_ok && any_proxy_worked);
 
+        // Android 9 Private DNS ("hostname" mode) uses DoT TCP/853 exclusively.
+        // Pick a host with verified dot_ok=true (preferring gemini_ok, then smart DNS, then public DoT)
+        // so we NEVER brick system DNS (OTA, GitHub, apps) on a DoH-only / port-853-dead server.
+        size_t priv_idx = openstation::pick_best_private_dns_index(results, require_gemini, false);
+        if (priv_idx == results.size()) {
+            priv_idx = openstation::pick_best_private_dns_index(results, false, true);
+        }
+        if (priv_idx == results.size()) {
+            priv_idx = openstation::pick_best_private_dns_index(results, false, false);
+        }
+
         json::Value arr = json::Value::make_arr();
         for (const auto& r : results) {
             json::Value item = json::Value::make_obj();
@@ -6169,9 +6232,43 @@ int main(int argc, char** argv) {
             item["pingMs"] = json::Value::make_int(r.ping_ms);
             item["tlsMs"] = json::Value::make_int(r.tls_ms);
             item["geminiOk"] = json::Value::make_bool(r.gemini_ok);
+            item["dotOk"] = json::Value::make_bool(r.dot_ok);
             item["workingIp"] = json::Value::make_str(r.working_ip);
             if (!r.error.empty()) item["error"] = json::Value::make_str(r.error);
             arr.push(std::move(item));
+        }
+
+        std::string cur_mode, cur_host;
+        {
+            std::lock_guard<std::mutex> lk(dns_mu);
+            cur_mode = private_dns_mode_cache;
+            cur_host = private_dns_host_cache;
+        }
+        bool switched = false;
+        std::string applied_priv_host;
+        if (force_switch || c.network.auto_dns) {
+            if (priv_idx < results.size()) {
+                const auto& priv = results[priv_idx];
+                applied_priv_host = priv.host;
+                const bool need_apply = (cur_mode != "hostname" || cur_host != priv.host);
+                if (need_apply) {
+                    json::Value applied = apply_private_dns_setting("hostname", priv.host);
+                    switched = applied.get("ok") && applied.get("ok")->as_bool(false);
+                    std::this_thread::sleep_for(std::chrono::milliseconds(350));
+                }
+                if (!verify_system_dns_resolves()) {
+                    LOGW("DNS", "System DNS failed validation with Private DNS '%s'; falling back to opportunistic",
+                         priv.host.c_str());
+                    json::Value rb = apply_private_dns_setting("opportunistic", "");
+                    switched = (rb.get("ok") && rb.get("ok")->as_bool(false)) || switched;
+                    applied_priv_host.clear();
+                }
+            } else if (cur_mode == "hostname" && !verify_system_dns_resolves()) {
+                LOGW("DNS", "No DoT/853 DNS server reachable and current '%s' fails resolution; restoring opportunistic",
+                     cur_host.c_str());
+                json::Value rb = apply_private_dns_setting("opportunistic", "");
+                switched = rb.get("ok") && rb.get("ok")->as_bool(false);
+            }
         }
 
         if (has_best) {
@@ -6179,31 +6276,21 @@ int main(int argc, char** argv) {
             if (!best.working_ip.empty() && c.assistant.gemini_proxy_host == "smart-auto") {
                 openstation::set_smart_auto_preferred_ip(best.working_ip);
             }
-            std::string cur_mode, cur_host;
+            const std::string& report_host = applied_priv_host.empty() ? best.host : applied_priv_host;
             {
                 std::lock_guard<std::mutex> lk(dns_mu);
-                cur_mode = private_dns_mode_cache;
-                cur_host = private_dns_host_cache;
-            }
-            bool switched = false;
-            if ((force_switch || c.network.auto_dns) &&
-                (cur_mode != "hostname" || cur_host != best.host)) {
-                json::Value applied = apply_private_dns_setting("hostname", best.host);
-                switched = applied.get("ok") && applied.get("ok")->as_bool(false);
-            }
-            {
-                std::lock_guard<std::mutex> lk(dns_mu);
-                dns_auto_best_host = best.host;
+                dns_auto_best_host = report_host;
                 dns_auto_working_ip = best.working_ip;
                 dns_auto_ping_ms = best.ping_ms;
                 dns_auto_gemini_ok = best.gemini_ok;
             }
-            LOGI("DNS", "Auto-selected '%s' (reason=%s, switched=%d, ping=%d ms, tls=%d ms, proxy=%s, gemini=%d, direct=%d)",
-                 best.host.c_str(), reason.c_str(), switched ? 1 : 0, best.ping_ms, best.tls_ms,
-                 best.working_ip.c_str(), best.gemini_ok ? 1 : 0, direct_ok ? 1 : 0);
+            LOGI("DNS", "Auto-selected proxy='%s' privateDns='%s' (reason=%s, switched=%d, ping=%d ms, tls=%d ms, proxyIp=%s, gemini=%d, dot=%d, direct=%d)",
+                 best.host.c_str(), applied_priv_host.empty() ? "opportunistic" : applied_priv_host.c_str(),
+                 reason.c_str(), switched ? 1 : 0, best.ping_ms, best.tls_ms,
+                 best.working_ip.c_str(), best.gemini_ok ? 1 : 0, best.dot_ok ? 1 : 0, direct_ok ? 1 : 0);
 
             out["ok"] = json::Value::make_bool(best.gemini_ok || !require_gemini);
-            out["selectedHost"] = json::Value::make_str(best.host);
+            out["selectedHost"] = json::Value::make_str(report_host);
             out["pingMs"] = json::Value::make_int(best.ping_ms);
             out["tlsMs"] = json::Value::make_int(best.tls_ms);
             out["workingIp"] = json::Value::make_str(best.working_ip);
@@ -8291,7 +8378,12 @@ fi
                 if (!awake) {
                     if (assistant.is_active()) assistant.stop_session("screen_off");
                     if (wyoming.is_streaming()) wyoming.stop_session();
-                    if (pause_sleep_media_cb) pause_sleep_media_cb();
+                    std::function<void()> pause_cb;
+                    {
+                        std::lock_guard<std::mutex> lk(power_mu);
+                        pause_cb = pause_sleep_media_cb;
+                    }
+                    if (pause_cb) pause_cb();
                 }
                 leds.set_sleep_mode(!awake);
                 json::Value out = json::Value::make_obj();
@@ -9766,14 +9858,24 @@ fi
     timers.stop();
     assistant.stop();
     ota.stop();
+    if (plugin_sched_thread.joinable()) plugin_sched_thread.join();
     plugins.stop();
+    {
+        std::thread st_th, sp_th;
+        {
+            std::lock_guard<std::mutex> wlk(alarm_worker_mu);
+            st_th.swap(alarm_start_thread);
+            sp_th.swap(alarm_stop_thread);
+        }
+        if (st_th.joinable()) st_th.join();
+        if (sp_th.joinable()) sp_th.join();
+    }
     hdmi_volume_worker.stop();
     hdmi_route_worker.stop();
     if (boot_volume_sync_thread.joinable()) boot_volume_sync_thread.join();
     if (power_sync_thread.joinable()) power_sync_thread.join();
     if (dns_init_thread.joinable()) dns_init_thread.join();
     if (dns_auto_thread.joinable()) dns_auto_thread.join();
-    if (plugin_sched_thread.joinable()) plugin_sched_thread.join();
     if (misc_late_thread.joinable()) misc_late_thread.join();
     if (misc_startup_thread.joinable()) misc_startup_thread.join();
     if (ensure_launcher_ble_perms.joinable()) ensure_launcher_ble_perms.join();

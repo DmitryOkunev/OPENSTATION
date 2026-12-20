@@ -36,7 +36,7 @@ public:
     using WakeCallback = std::function<void(const std::string& keyword, uint64_t end_sample)>;
     using QuickCallback = std::function<void(const std::vector<int16_t>&, uint64_t end_sample)>;
 
-    using MusicCallback = std::function<void(bool next)>;
+    using MusicCallback = std::function<void(const std::string& action)>;
 
     WakeWordEngine() = default;
     ~WakeWordEngine();

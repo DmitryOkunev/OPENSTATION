@@ -826,10 +826,22 @@ void PluginManager::stop() {
         if (w.th.joinable()) w.th.join();
     }
     // Wait for any detached plugin HTTP handlers to exit before tearing down native plugins.
-    std::unique_lock<std::mutex> ulk(http_handlers_mu_);
-    http_handlers_cv_.wait_for(ulk, std::chrono::seconds(5), [&] {
-        return http_handlers_in_flight_ <= 0;
-    });
+    {
+        std::unique_lock<std::mutex> ulk(http_handlers_mu_);
+        http_handlers_cv_.wait_for(ulk, std::chrono::seconds(5), [&] {
+            return http_handlers_in_flight_ <= 0;
+        });
+    }
+    std::vector<std::shared_ptr<INativePlugin>> natives;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        for (const auto& np : registered_natives_) {
+            if (np) natives.push_back(np);
+        }
+    }
+    for (const auto& np : natives) {
+        np->on_stop();
+    }
 }
 
 void PluginManager::set_callbacks(PluginCallbacks cb) {

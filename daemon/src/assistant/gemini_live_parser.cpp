@@ -88,16 +88,16 @@ static std::vector<live::LiveEvent> parse_frame(const std::string& raw,
         }
 
         if (const auto* it = sc->get("inputTranscription"); it && it->is_obj()) {
-            if (const auto* txt = it->get("text"); txt && txt->is_str()) {
-                const std::string& delta = txt->as_str();
-                if (!delta.empty() || (it->get("finished") && it->get("finished")->as_bool())) {
-                    live::LiveEvent ev;
-                    ev.kind = Kind::UserTextDelta;
-                    ev.text = delta;
-                    ev.user_text_is_late = false;
-                    ev.user_text_finished = it->get("finished") && it->get("finished")->as_bool();
-                    out.push_back(std::move(ev));
-                }
+            const auto* txt = it->get("text");
+            const std::string delta = (txt && txt->is_str()) ? txt->as_str() : std::string();
+            const bool finished = it->get("finished") && it->get("finished")->as_bool();
+            if (!delta.empty() || finished) {
+                live::LiveEvent ev;
+                ev.kind = Kind::UserTextDelta;
+                ev.text = delta;
+                ev.user_text_is_late = false;
+                ev.user_text_finished = finished;
+                out.push_back(std::move(ev));
             }
         }
 

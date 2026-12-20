@@ -118,7 +118,7 @@ class RadioPlayer(
                 val wasPlaying = synchronized(lock) { isPlaying && !isPaused }
                 if (wasPlaying) {
                     synchronized(lock) { pausedByTransientFocus = true }
-                    pause()
+                    pauseInternal(clearTransientFocus = false)
                 }
             }
             AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK -> {
@@ -410,7 +410,9 @@ class RadioPlayer(
         emitSnapshot(forceDaemon = true)
     }
 
-    fun pause() {
+    fun pause() = pauseInternal(clearTransientFocus = true)
+
+    private fun pauseInternal(clearTransientFocus: Boolean) {
         val hadStation = synchronized(lock) { currentStation != null && !yieldedToExternal }
         if (!hadStation) return
         playGen.incrementAndGet()
@@ -419,12 +421,14 @@ class RadioPlayer(
             synchronized(lock) {
                 userStoppedOrPaused = true
                 releaseMediaPlayerLocked()
-                abandonFocusLocked()
+                if (clearTransientFocus) {
+                    abandonFocusLocked()
+                    pausedByTransientFocus = false
+                }
                 proxy.invalidateStreams()
                 isPlaying = false
                 isBuffering = false
                 isPaused = currentStation != null
-                pausedByTransientFocus = false
                 if (liveTitle == "Подключение к эфиру..." || liveTitle == "Переподключение...") {
                     liveTitle = "На паузе"
                 }

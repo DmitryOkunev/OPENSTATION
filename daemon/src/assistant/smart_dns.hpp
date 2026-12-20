@@ -190,6 +190,7 @@ struct DnsProbeResult {
     bool gemini_ok = false;
     std::string working_ip;
     std::string error;
+    bool dot_ok = false; // DNS-over-TLS (TCP/853) verified — required for Android Private DNS hostname mode
 };
 
 inline int effective_dns_latency_ms(const DnsProbeResult& r) {
@@ -211,6 +212,42 @@ inline size_t pick_best_dns_index(const std::vector<DnsProbeResult>& results, bo
         const auto& b = results[best];
         if (r.gemini_ok != b.gemini_ok) {
             if (r.gemini_ok) best = i;
+            continue;
+        }
+        int r_lat = effective_dns_latency_ms(r);
+        int b_lat = effective_dns_latency_ms(b);
+        if (r_lat < b_lat) {
+            best = i;
+        } else if (r_lat == b_lat) {
+            if (r.tls_ms >= 0 && (b.tls_ms < 0 || r.tls_ms < b.tls_ms)) best = i;
+        }
+    }
+    return best;
+}
+
+// Android 9 Private DNS ("hostname" mode) speaks ONLY DNS-over-TLS on TCP/853.
+// Never pick a host whose DoT handshake failed, or every system DNS lookup (OTA, GitHub, apps) will fail.
+inline size_t pick_best_private_dns_index(const std::vector<DnsProbeResult>& results,
+                                          bool require_gemini = true,
+                                          bool smart_only = false) {
+    size_t best = results.size();
+    for (size_t i = 0; i < results.size(); ++i) {
+        const auto& r = results[i];
+        if (!r.dot_ok) continue;
+        if (require_gemini && !r.gemini_ok) continue;
+        if (smart_only && !r.is_smart_dns) continue;
+        if (!require_gemini && !r.gemini_ok && !smart_only && r.ping_ms < 0 && r.tls_ms < 0) continue;
+        if (best == results.size()) {
+            best = i;
+            continue;
+        }
+        const auto& b = results[best];
+        if (r.gemini_ok != b.gemini_ok) {
+            if (r.gemini_ok) best = i;
+            continue;
+        }
+        if (r.is_smart_dns != b.is_smart_dns) {
+            if (r.is_smart_dns) best = i;
             continue;
         }
         int r_lat = effective_dns_latency_ms(r);

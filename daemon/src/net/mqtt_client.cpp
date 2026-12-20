@@ -240,7 +240,11 @@ bool MqttClient::publish_raw(const std::string& topic, const std::string& payloa
     pkt.push_back(static_cast<uint8_t>(0x30 | (retain ? 0x01 : 0x00)));
     encode_varint(pkt, body.size());
     pkt.insert(pkt.end(), body.begin(), body.end());
-    return send_packet(pkt.data(), pkt.size());
+    if (!send_packet(pkt.data(), pkt.size())) {
+        disconnect_broker();
+        return false;
+    }
+    return true;
 }
 
 bool MqttClient::subscribe_raw(const std::string& topic) {
@@ -257,7 +261,11 @@ bool MqttClient::subscribe_raw(const std::string& topic) {
     pkt.push_back(0x82);
     encode_varint(pkt, body.size());
     pkt.insert(pkt.end(), body.begin(), body.end());
-    return send_packet(pkt.data(), pkt.size());
+    if (!send_packet(pkt.data(), pkt.size())) {
+        disconnect_broker();
+        return false;
+    }
+    return true;
 }
 
 void MqttClient::publish_discovery(const MqttConfig& c) {

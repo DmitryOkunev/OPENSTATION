@@ -373,11 +373,18 @@ bool AssistantManager::start(const AssistantConfig& cfg, AssistantCallbacks cb) 
             case WakeKeywordAction::Ignore:
                 break;
         }
-    }, {}, [this](bool next) {
+    }, {}, [this](const std::string& action) {
+        QuickCommand cmd = QuickCommand::None;
+        if (action == "next") cmd = QuickCommand::Next;
+        else if (action == "pause") cmd = QuickCommand::Pause;
+        else if (action == "stop") cmd = QuickCommand::Stop;
+        else if (action == "louder") cmd = QuickCommand::Louder;
+        else if (action == "quieter") cmd = QuickCommand::Quieter;
+        if (cmd == QuickCommand::None) return;
         {
             std::lock_guard<std::mutex> lock(quick_pcm_mu_);
             if (!running_ || mic_muted_ || is_active()) return;
-            quick_music_pending_ = next ? QuickCommand::Next : QuickCommand::Stop;
+            quick_music_pending_ = cmd;
             quick_music_epoch_ = quick_epoch_.load();
         }
         quick_pcm_cv_.notify_one();
@@ -464,8 +471,14 @@ void AssistantManager::start_voice_stop_worker() {
                     (!cb_.is_alarm_ringing || !cb_.is_alarm_ringing()) &&
                     (!cb_.is_playback_or_tail_active || !cb_.is_playback_or_tail_active()) &&
                     cb_.is_music_playing && cb_.is_music_playing() &&
-                    cb_.short_music_command && epoch == quick_epoch_.load()) {
-                    cb_.short_music_command(music == QuickCommand::Next ? "next" : "stop", false, nullptr);
+                    epoch == quick_epoch_.load()) {
+                    if (music == QuickCommand::Louder || music == QuickCommand::Quieter) {
+                        if (cb_.quick_command) cb_.quick_command({music, 0, {}});
+                    } else if (cb_.short_music_command) {
+                        const char* act = (music == QuickCommand::Next) ? "next"
+                            : ((music == QuickCommand::Pause) ? "pause" : "stop");
+                        cb_.short_music_command(act, false, nullptr);
+                    }
                 }
             } else if (stop_music) {
                 AssistantConfig c;
@@ -1093,7 +1106,7 @@ bool AssistantManager::send_text_prompt(const std::string& text, const std::stri
         stop_session("new_text");
         return start_session_internal(TriggerSource::Text, clean, "text", 0, nullptr, SessionStyle::Normal, 0, shown);
     }
-    if (is_active()) {
+    if (is_active() && !session_abort_.load()) {
         invalidate_full_barge();
         if (cb_.clear_playback) cb_.clear_playback();
         {
@@ -2098,18 +2111,27 @@ void AssistantManager::warm_gemini_loop() {
             std::lock_guard<std::mutex> lk(cfg_mu_);
             c = cfg_;
         }
-        const bool eligible =
+        const bool config_eligible =
             c.enabled && !uses_openai(c) && !c.gemini_api_key.empty() &&
-            c.wake_word_enabled && !mic_muted_.load() && c.routing == "live" &&
-            !is_active() && !warm_yield_.load();
+            c.wake_word_enabled && !mic_muted_.load() && c.routing == "live";
 
-        if (!eligible) {
-            if (warm_invalidate_req_.exchange(false) || true) {
-                close_standby(mic_muted_.load() ? "mic_muted" : "inactive_or_ineligible");
-            }
+        if (!config_eligible) {
+            warm_invalidate_req_.store(false);
+            close_standby(mic_muted_.load() ? "mic_muted" : "config_ineligible");
             std::unique_lock<std::mutex> lk(warm_mu_);
             warm_cv_.wait_for(lk, std::chrono::milliseconds(500), [this] {
                 return warm_stop_.load() || !running_.load() || warm_invalidate_req_.load();
+            });
+            continue;
+        }
+
+        // Never tear down a ready standby socket just because a session is starting/yielding —
+        // take_warm_gemini() needs to claim it right after warm_yield_ / Connecting is raised.
+        if (is_active() || warm_yield_.load()) {
+            std::unique_lock<std::mutex> lk(warm_mu_);
+            warm_cv_.wait_for(lk, std::chrono::milliseconds(250), [this] {
+                return warm_stop_.load() || !running_.load() ||
+                       (!is_active() && !warm_yield_.load());
             });
             continue;
         }
@@ -2270,6 +2292,7 @@ void AssistantManager::warm_gemini_loop() {
             std::lock_guard<std::mutex> lk(warm_mu_);
             if (!warm_stop_.load() && running_.load() && !warm_yield_.load() &&
                 !mic_muted_.load() && !is_active()) {
+                use_proxy_host_.store(use_proxy);
                 if (warm_.ws) warm_.ws->close();
                 warm_.ws = std::move(ws);
                 warm_.key = final_key;
@@ -2290,7 +2313,6 @@ void AssistantManager::warm_gemini_loop() {
             if (ws->is_connected()) ws->send_close(1000);
             ws->close();
         } else {
-            use_proxy_host_.store(use_proxy);
             LOGI("Assistant", "Gemini Live pre-warmed and ready (via=%s, total=%lldms)",
                  use_proxy ? c.gemini_proxy_host.c_str() : "direct",
                  static_cast<long long>(ready_ms - t0));
@@ -2574,7 +2596,8 @@ void AssistantManager::run_turn(uint64_t sid, TriggerSource src, std::string ini
     // Gemini Live keeps an automatic-VAD turn open indefinitely unless the client
     // explicitly ends the audio stream after silence. OpenAI manual turn mode:
     // commit the user's audio and ask for the response (deferred while one is active).
-    auto send_audio_stream_end = [&]() -> bool {
+    auto send_audio_stream_end = [&](bool* out_committed = nullptr) -> bool {
+        if (out_committed) *out_committed = false;
         if (openai) {
             if (!proto) return false;
             std::vector<std::string> tx;
@@ -2584,7 +2607,8 @@ void AssistantManager::run_turn(uint64_t sid, TriggerSource src, std::string ini
             LOGI("Assistant", "OpenAI voice commit: audio=%lldms gate=%d",
                  static_cast<long long>(proto->appended_ms()), gate ? 1 : 0);
             music_speech.reset();
-            proto->end_turn(tx, gate);
+            const bool committed = proto->end_turn(tx, gate);
+            if (out_committed) *out_committed = committed;
             for (const auto& frame : tx) {
                 json::Value msg;
                 if (json::Parser::parse(frame, msg) && msg.get("type") &&
@@ -2598,6 +2622,7 @@ void AssistantManager::run_turn(uint64_t sid, TriggerSource src, std::string ini
         begin_context_input();
         Value msg = Value::make_obj();
         msg["realtimeInput"] = std::move(ri);
+        if (out_committed) *out_committed = true;
         return ws.send_text(msg.dump(-1));
     };
 
@@ -2655,6 +2680,8 @@ void AssistantManager::run_turn(uint64_t sid, TriggerSource src, std::string ini
         const bool warm_active = used_warm && !retried_warm && !retried_route && !retried_search &&
                                  !command_error_mode && !announcement && style == SessionStyle::Normal &&
                                  src != TriggerSource::Remote && !openai;
+        // A pre-warmed socket can be consumed at most once; subsequent reconnect passes must open cold.
+        if (warm_active) used_warm = false;
         std::string setup_json_str;
         affective_in_setup = false;
         if (warm_active) {
@@ -4000,6 +4027,7 @@ void AssistantManager::run_turn(uint64_t sid, TriggerSource src, std::string ini
                                                      now_ms,
                                                      cfg_snap.vad_silence_ms, !openai)) {
                         const bool speech_evidence = !openai || uncommitted_speech_.load();
+                        bool end_committed = false;
                         if (!speech_evidence) {
                             if (proto && proto->appended_ms() > 2000) {
                                 std::vector<std::string> tx;
@@ -4009,26 +4037,30 @@ void AssistantManager::run_turn(uint64_t sid, TriggerSource src, std::string ini
                                     fatal_error = true;
                                     break;
                                 }
+                                audio_sent_since_end = false;
                             }
                             last_audio_end_ms = now_ms; // re-arm: no new end until fresh activity
-                        } else if (send_audio_stream_end()) {
+                        } else if (send_audio_stream_end(&end_committed)) {
                             full_protected_epoch_.store(0);
-                            if (openai && proto && proto->appended()) {
-                                std::vector<std::string> tx;
-                                proto->clear_input_buffer(tx);
-                                if (!send_frames(tx)) {
-                                    set_error(std::string("Ошибка очистки буфера ") + prov, src != TriggerSource::Text);
-                                    fatal_error = true;
-                                    break;
+                            if (openai && (!end_committed || (proto && proto->appended()))) {
+                                if (proto && proto->appended()) {
+                                    std::vector<std::string> tx;
+                                    proto->clear_input_buffer(tx);
+                                    if (!send_frames(tx)) {
+                                        set_error(std::string("Ошибка очистки буфера ") + prov, src != TriggerSource::Text);
+                                        fatal_error = true;
+                                        break;
+                                    }
                                 }
                                 last_audio_end_ms = now_ms;
+                                audio_sent_since_end = false;
                                 uncommitted_speech_.store(false);
                             } else {
                                 last_audio_end_ms = now_ms;
                                 turn_closed_ms = now_ms;
                                 audio_sent_since_end = false;
                                 uncommitted_speech_.store(false);
-                                if (openai) {
+                                if (openai && end_committed) {
                                     listen_unconfirmed_since = std::chrono::steady_clock::now();
                                     set_state(AssistantState::Thinking);
                                 }

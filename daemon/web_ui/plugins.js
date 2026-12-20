@@ -262,6 +262,8 @@
 
     const sw = card.querySelector(".js-dsp-enable");
     if (sw) sw.checked = Boolean(pl.enabled);
+    const stLbl = card.querySelector(".js-dsp-state-lbl");
+    if (stLbl) stLbl.textContent = pl.enabled ? "Активен" : "Байпас";
 
     card.querySelectorAll(".dsp-presets-bar .seg").forEach((b) => {
       b.classList.toggle("active", b.dataset.dspPreset === (s.preset || "studio"));
@@ -372,7 +374,7 @@
           </div>
         </div>
         <div style="display:flex; align-items:center; gap:10px;">
-          <span class="hint" style="margin:0;">${pl.enabled ? "Активен" : "Байпас"}</span>
+          <span class="hint js-dsp-state-lbl" style="margin:0;">${pl.enabled ? "Активен" : "Байпас"}</span>
           <label class="pl-switch" title="Включить / обойти DSP-обработку (A/B тест)">
             <input type="checkbox" class="js-dsp-enable" ${pl.enabled ? "checked" : ""} />
             <span class="pl-slider"></span>
@@ -840,7 +842,7 @@
       try {
         status.textContent = "Запрашиваю прослушивание…";
         const ctx = await refreshPersonaVoiceContext();
-        if (ctx.provider !== editorProvider || !ctx.voices.some((v) => v.id === p.voiceName))
+        if ((editorProvider && ctx.provider !== editorProvider) || !ctx.voices.some((v) => v.id === p.voiceName))
           throw new Error("Сервис ассистента изменился. Откройте редактор заново, чтобы выбрать его голос.");
         await reqJson("/api/plugins/action", "POST", { id: "live-personas", actionId: "preview", args: { voice: p.voiceName, text: p.greeting } });
         status.textContent = "Запрошено прослушивание: " + p.voiceName;

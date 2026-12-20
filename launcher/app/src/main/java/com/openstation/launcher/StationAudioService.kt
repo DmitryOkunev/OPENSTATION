@@ -158,6 +158,8 @@ class StationAudioService : Service() {
     private val volPushLock = Any()
     private var volPushThread: HandlerThread? = null
     private var volPushHandler: Handler? = null
+    @Volatile
+    private var volumeSyncThread: Thread? = null
 
     // There is only one volume. Replace a queued phone or Android callback when
     // a newer command arrives instead of replaying the previous level after it.
@@ -570,6 +572,8 @@ class StationAudioService : Service() {
 
     override fun onDestroy() {
         running = false
+        volumeSyncThread?.interrupt()
+        volumeSyncThread = null
         panel.close()
         localSpeech.close()
         dspHandler.removeCallbacksAndMessages(null)
@@ -1442,7 +1446,7 @@ class StationAudioService : Service() {
     }
 
     private fun startVolumeSyncLoop() {
-        thread(name = "VolumeStateSync", isDaemon = true) {
+        volumeSyncThread = thread(name = "VolumeStateSync", isDaemon = true) {
             while (running) {
                 val ok = pushVolumeStateToDaemon(showOsd = false)
                 if (ok) syncBluetoothAdapterState()

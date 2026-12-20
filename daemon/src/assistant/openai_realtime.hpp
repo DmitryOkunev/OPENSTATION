@@ -128,7 +128,7 @@ public:
     // response is only created once the server transcript proves the item is the user — an
     // empty transcript or the model's own last words is the station hearing itself; that item
     // is deleted and the host gets TurnDropped instead of a response. Needs params.transcription.
-    void end_turn(std::vector<std::string>& tx, bool gate_on_transcript = false);
+    bool end_turn(std::vector<std::string>& tx, bool gate_on_transcript = false);
     // Text user turn: conversation.item.create(message) + response.create. Clears defer_create_.
     void send_text(const std::string& text, std::vector<std::string>& tx);
     // Seed a new connection once, without response.create or replaying tools.

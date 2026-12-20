@@ -455,7 +455,8 @@ class MainActivity : Activity() {
     private val clockRunnable = object : Runnable {
         override fun run() {
             updateClock()
-            handler.postDelayed(this, 10_000L)
+            val delayMs = if (LiveOrbState.clockStyle == "seconds") 1_000L else 10_000L
+            handler.postDelayed(this, delayMs)
         }
     }
 
@@ -2310,7 +2311,7 @@ class MainActivity : Activity() {
     }
 
     private fun showWebRemoteQrModal() {
-        val ip = cachedLocalIp ?: detectLocalIp(force = true)
+        val ip = cachedLocalIp.takeIf { SetupAddress.isUsableIpv4(it) } ?: detectLocalIp(force = true)
         val url = SetupAddress.webUrl(ip)
         val panel = makeModalGlassPanel(440).apply {
             gravity = Gravity.CENTER_HORIZONTAL

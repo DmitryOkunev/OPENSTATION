@@ -85,6 +85,7 @@ private:
 
     std::atomic<bool> stop_req_{false};
     std::atomic<bool> op_active_{false};
+    std::atomic<bool> apply_launched_{false};
 
     std::mutex thread_mu_;
     std::thread auto_thread_;

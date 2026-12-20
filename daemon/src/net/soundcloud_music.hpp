@@ -15,7 +15,7 @@ public:
     explicit SoundCloudMusic(const std::atomic<bool>& shutdown);
 
     HttpResponse handle(const HttpRequest& request);
-    HttpResponse voice_command(const json::Value& args);
+    HttpResponse voice_command(const json::Value& args, const std::atomic<bool>* abort = nullptr);
     json::Value music_command(const std::string& action, const json::Value& args, const std::atomic<bool>* abort = nullptr);
     bool is_logged_in();
 

@@ -169,7 +169,18 @@ class MarketCatalogTest {
             "rustdesk",
             "kinotrend",
             "freezeyou",
-            "artemis"
+            "artemis",
+            "rustore_tv",
+            "kinopoisk_tv",
+            "okko_tv",
+            "ivi_tv",
+            "wink_tv",
+            "kion_tv",
+            "premier_tv",
+            "start_tv",
+            "vk_video_tv",
+            "rutube_tv",
+            "yandex_browser_tv"
         ).forEach { expectedId ->
             assertTrue("Missing expected catalog entry: $expectedId", ids.contains(expectedId))
         }

@@ -315,7 +315,7 @@ void HttpWsServer::broadcast_ws_frame(uint8_t opcode, const uint8_t* data, size_
     std::memcpy(pkt.data(), hdr, hlen);
     if (len > 0) std::memcpy(pkt.data() + hlen, data, len);
 
-    std::vector<int> failed_fds;
+    std::vector<const WsClient*> failed_clients;
     for (const auto& c : snap) {
         std::unique_lock<std::mutex> slk(c->send_mu, std::try_to_lock);
         if (!slk.owns_lock() || c->dead) continue;
@@ -339,16 +339,16 @@ void HttpWsServer::broadcast_ws_frame(uint8_t opcode, const uint8_t* data, size_
             }
             c->dead = true;
             shutdown(c->fd, SHUT_RDWR);
-            failed_fds.push_back(c->fd);
+            failed_clients.push_back(c.get());
             break;
         }
     }
-    if (!failed_fds.empty()) {
+    if (!failed_clients.empty()) {
         std::lock_guard<std::mutex> lk(ws_mu_);
         for (auto it = ws_clients_.begin(); it != ws_clients_.end();) {
             bool rem = false;
-            for (int ffd : failed_fds) {
-                if ((*it)->fd == ffd) {
+            for (const WsClient* fc : failed_clients) {
+                if (it->get() == fc) {
                     rem = true;
                     break;
                 }
@@ -670,10 +670,21 @@ void HttpWsServer::handle_connection(std::shared_ptr<ConnSlot> slot) {
         return;
     }
 
+    // Reject unauthorized cross-origin mutating API requests BEFORE reading or staging huge bodies to flash.
+    if (req.method != "OPTIONS" && req.path.rfind("/api/", 0) == 0 && api_cb_) {
+        const bool is_mutating = (req.method != "GET" && req.method != "HEAD");
+        if (is_mutating && !is_allowed_same_origin(req.origin, req.host)) {
+            LOGW("HttpServer", "Rejected %s %s: origin='%s' host='%s'",
+                 req.method.c_str(), req.path.c_str(), req.origin.c_str(), req.host.c_str());
+            write_http_response(HttpResponse::json("{\"error\":\"forbidden origin\"}", 403));
+            return;
+        }
+    }
+
     // Read remaining HTTP POST body with bounded reserve / temp-file streaming
-    const size_t max_body = (req.path == "/api/apps/install")
+    const size_t max_body = (req.method == "POST" && req.path == "/api/apps/install")
                                 ? (160ULL * 1024ULL * 1024ULL)
-                                : ((req.path == "/api/bootanim/upload")
+                                : ((req.method == "POST" && req.path == "/api/bootanim/upload")
                                        ? (24ULL * 1024ULL * 1024ULL)
                                        : 2097152ULL);
     if (content_length > max_body) {
@@ -687,7 +698,7 @@ void HttpWsServer::handle_connection(std::shared_ptr<ConnSlot> slot) {
                                std::chrono::seconds(content_length > 262144 ? 120 : 15);
     if (leftover.size() > content_length) leftover.resize(content_length);
 
-    if (req.path == "/api/apps/install" && content_length > 0) {
+    if (req.method == "POST" && req.path == "/api/apps/install" && content_length > 0) {
         static std::atomic<uint64_t> upload_seq{0};
         ::mkdir("/data/local/openstation/app_upload_tmp", 0755);
         std::string ufile = "/data/local/openstation/app_upload_tmp/upload_" +

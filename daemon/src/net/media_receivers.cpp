@@ -96,7 +96,9 @@ bool read_file_exact(const std::string& path, std::string& out, size_t max_bytes
 }
 
 bool write_file_mode_atomic(const std::string& path, const std::string& content, mode_t mode) {
-    const std::string tmp = path + ".tmp." + std::to_string(static_cast<long>(::getpid()));
+    static std::atomic<uint64_t> tmp_seq{0};
+    const std::string tmp = path + ".tmp." + std::to_string(static_cast<long>(::getpid())) +
+                            "." + std::to_string(tmp_seq.fetch_add(1, std::memory_order_relaxed) + 1);
     int fd = ::open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, mode);
     if (fd < 0) return false;
     ::fchmod(fd, mode);
@@ -209,7 +211,9 @@ const MediaReceiverSpec* MediaReceiverManager::find_spec(const std::string& id) 
     return nullptr;
 }
 
-json::Value MediaReceiverManager::receiver_status_locked(const MediaReceiverSpec& receiver) const {
+json::Value MediaReceiverManager::build_receiver_status(const MediaReceiverSpec& receiver,
+                                                        bool is_installing,
+                                                        const std::string& err_msg) const {
     auto value = json::Value::make_obj();
     const bool installed = trusted_receiver(receiver);
     value["installed"] = json::Value::make_bool(installed);
@@ -217,11 +221,11 @@ json::Value MediaReceiverManager::receiver_status_locked(const MediaReceiverSpec
     if (const char* unsupported = receiver_compatibility(receiver)) {
         state = "unsupported";
         value["message"] = json::Value::make_str(unsupported);
-    } else if (installing_receiver_ == receiver.id) {
+    } else if (is_installing) {
         state = "installing";
     } else {
-        if (auto error = errors_.find(receiver.id); error != errors_.end())
-            value["message"] = json::Value::make_str(error->second);
+        if (!err_msg.empty())
+            value["message"] = json::Value::make_str(err_msg);
         if (installed) {
             state = "error";
             const auto status = receiver_command(receiver, "status");
@@ -237,6 +241,12 @@ json::Value MediaReceiverManager::receiver_status_locked(const MediaReceiverSpec
     }
     value["state"] = json::Value::make_str(state);
     return value;
+}
+
+json::Value MediaReceiverManager::receiver_status_locked(const MediaReceiverSpec& receiver) const {
+    std::string err_msg;
+    if (auto error = errors_.find(receiver.id); error != errors_.end()) err_msg = error->second;
+    return build_receiver_status(receiver, installing_receiver_ == receiver.id, err_msg);
 }
 
 const char* MediaReceiverManager::install_receiver(const MediaReceiverSpec& receiver) const {
@@ -323,14 +333,26 @@ void MediaReceiverManager::sync_dns_and_runtime() {
         }
     }
     if (need_sync) {
+        std::lock_guard<std::mutex> rlk(spotify_runtime_mu_);
         prepare_spotify_runtime(to_sync, true);
     }
 }
 
 json::Value MediaReceiverManager::get_all_status() {
-    std::lock_guard<std::mutex> lock(mu_);
+    // Snapshot state under mu_, then run shell status commands WITHOUT holding mu_.
+    std::string installing_copy;
+    std::map<std::string, std::string> errors_copy;
+    {
+        std::lock_guard<std::mutex> lock(mu_);
+        installing_copy = installing_receiver_;
+        errors_copy = errors_;
+    }
     auto out = json::Value::make_obj();
-    for (const auto& receiver : kReceivers) out[receiver.id] = receiver_status_locked(receiver);
+    for (const auto& receiver : kReceivers) {
+        std::string err_msg;
+        if (auto it = errors_copy.find(receiver.id); it != errors_copy.end()) err_msg = it->second;
+        out[receiver.id] = build_receiver_status(receiver, installing_copy == receiver.id, err_msg);
+    }
     return out;
 }
 
@@ -394,6 +416,7 @@ HttpResponse MediaReceiverManager::handle_post(const HttpRequest& req, const std
 
     // Run potentially blocking shell/file work without holding mu_
     if (!is_airplay(spec_copy) && action == "start") {
+        std::lock_guard<std::mutex> rlk(spotify_runtime_mu_);
         prepare_spotify_runtime(spec_copy, false);
     }
     const auto result = receiver_command(spec_copy, action);

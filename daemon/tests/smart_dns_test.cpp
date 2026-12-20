@@ -37,16 +37,24 @@ int main() {
 
     // Pick lowest-ping DNS where Gemini works; never pick faster non-working DNS
     std::vector<openstation::DnsProbeResult> candidates = {
-        {"xbox-dns.ru", "Xbox DNS", true, 19, -1, false, "", "blocked"},
-        {"dns.comss.one", "Comss DNS", true, 32, 42, false, "", "1007"},
-        {"free.pereval.top", "Pereval", true, 89, 510, true, "153.80.200.170", ""},
-        {"dns.malw.link", "Malw DNS", true, 46, 300, true, "179.254.166.171", ""},
+        {"xbox-dns.ru", "Xbox DNS", true, 19, -1, false, "", "blocked", true},
+        {"dns.comss.one", "Comss DNS", true, 32, 42, false, "", "1007", false},
+        {"free.pereval.top", "Pereval", true, 89, 510, true, "153.80.200.170", "", true},
+        {"dns.malw.link", "Malw DNS", true, 46, 300, true, "179.254.166.171", "", false},
     };
-    assert(openstation::pick_best_dns_index(candidates, true) == 3); // 46ms malw wins over 89ms pereval when both work
+    assert(openstation::pick_best_dns_index(candidates, true) == 3); // 46ms malw wins for Gemini proxy IP
+    // Android Private DNS strictly requires DoT (TCP/853): must skip 46ms malw (dot_ok=false) and pick pereval!
+    assert(openstation::pick_best_private_dns_index(candidates, true) == 2);
     candidates[3].gemini_ok = false;
     assert(openstation::pick_best_dns_index(candidates, true) == 2); // 89ms pereval wins when others fail Gemini
     candidates[2].gemini_ok = false;
     assert(openstation::pick_best_dns_index(candidates, true) == candidates.size());
     assert(openstation::pick_best_dns_index(candidates, false) == 0); // fallback smart DNS ping when require_gemini=false
+    // Private DNS fallback picks dot_ok smart DNS (xbox-dns.ru) and never a dot_ok=false server
+    assert(openstation::pick_best_private_dns_index(candidates, true) == candidates.size());
+    assert(openstation::pick_best_private_dns_index(candidates, false, true) == 0);
+    candidates[0].dot_ok = false;
+    candidates[2].dot_ok = false;
+    assert(openstation::pick_best_private_dns_index(candidates, false, false) == candidates.size());
     return 0;
 }

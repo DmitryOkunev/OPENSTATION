@@ -379,7 +379,9 @@ std::vector<std::string> resolve_host_ips(const char* hostname, size_t max_ips =
 
 std::vector<std::string> query_single_dns_server(const DnsServerSpec& spec,
                                                  const std::string& ca_path,
-                                                 bool allow_system_resolve) {
+                                                 bool allow_system_resolve,
+                                                 bool* out_dot_ok = nullptr) {
+    if (out_dot_ok) *out_dot_ok = false;
     const std::vector<unsigned char> question = build_dns_a_question(kGeminiHost);
     const auto ticks = std::chrono::steady_clock::now().time_since_epoch().count();
     const uint16_t id = static_cast<uint16_t>((ticks ^ static_cast<decltype(ticks)>(getpid())) | 1);
@@ -405,12 +407,24 @@ std::vector<std::string> query_single_dns_server(const DnsServerSpec& spec,
     }
 
     // Try encrypted DNS first (DoH / DoT) so ISP/router port-53 drops do not block discovery.
+    // When out_dot_ok is requested (Android Private DNS selection), ALWAYS probe DoT TCP/853
+    // even if DoH succeeded, because Android 9 Private DNS uses DoT exclusively.
     std::vector<std::string> dns_answers;
-    if (spec.doh_url && *spec.doh_url) {
+    std::vector<std::string> dot_answers;
+    if (out_dot_ok) {
+        for (size_t i = 0; i < resolved_resolvers.size() && dot_answers.empty() && i < 2; ++i) {
+            dot_answers = query_dns_dot(resolved_resolvers[i], spec.host, pkt, id, question, ca_path, 2200);
+        }
+        *out_dot_ok = !dot_answers.empty();
+        for (const auto& ip : dot_answers) append_unique_ip(dns_answers, ip);
+    }
+    if (spec.doh_url && *spec.doh_url && dns_answers.empty()) {
         dns_answers = query_dns_doh(spec.doh_url, question, 2400);
     }
-    for (size_t i = 0; i < resolved_resolvers.size() && dns_answers.empty() && i < 2; ++i) {
-        dns_answers = query_dns_dot(resolved_resolvers[i], spec.host, pkt, id, question, ca_path, 2200);
+    if (!out_dot_ok) {
+        for (size_t i = 0; i < resolved_resolvers.size() && dns_answers.empty() && i < 2; ++i) {
+            dns_answers = query_dns_dot(resolved_resolvers[i], spec.host, pkt, id, question, ca_path, 2200);
+        }
     }
     if (dns_answers.empty() && !resolved_resolvers.empty()) {
         dns_answers = query_dns_udp(resolved_resolvers[0], pkt, id, question, 900);
@@ -773,7 +787,7 @@ std::vector<DnsProbeResult> probe_all_dns_for_gemini(const std::string& api_key,
             std::thread ping_t([&]() {
                 res.ping_ms = measure_ping_ms(spec.ping_target);
             });
-            candidates = query_single_dns_server(spec, ca_path, false);
+            candidates = query_single_dns_server(spec, ca_path, false, &res.dot_ok);
             ping_t.join();
 
             if (candidates.empty()) {

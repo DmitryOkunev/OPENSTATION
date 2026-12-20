@@ -668,6 +668,7 @@ class SoundCloudPlayer(private val context: Context) {
             submitNet {
                 if (playGen.get() != fetchGen || released || yieldedToExternal) return@submitNet
                 val related = fetchRelatedTracks(seedId)
+                if (playGen.get() != fetchGen || released || yieldedToExternal) return@submitNet
                 if (related.isEmpty()) {
                     stop()
                     return@submitNet
@@ -786,7 +787,7 @@ class SoundCloudPlayer(private val context: Context) {
                     savedPausedPosMs = fmp4.positionMs.coerceAtLeast(0L)
                     savedPausedTrackId = currentTrack?.id ?: ""
                     releaseMediaPlayerLocked()
-                    abandonFocusLocked()
+                    if (clearTransientFocus) abandonFocusLocked()
                     isPlaying = false
                     isPaused = true
                     isBuffering = false
@@ -807,8 +808,9 @@ class SoundCloudPlayer(private val context: Context) {
                     changed = true
                 } else if (isBuffering && !isPaused && currentTrack != null) {
                     playGen.incrementAndGet()
+                    savedPausedTrackId = currentTrack?.id ?: ""
                     releaseMediaPlayerLocked()
-                    abandonFocusLocked()
+                    if (clearTransientFocus) abandonFocusLocked()
                     isPlaying = false
                     isPaused = true
                     isBuffering = false
@@ -936,6 +938,7 @@ class SoundCloudPlayer(private val context: Context) {
                     val dur = lastReportedDurMs.coerceAtLeast(currentTrack?.durationMs ?: 0L)
                     val req = if (relative) savedPausedPosMs + posMs else posMs
                     savedPausedPosMs = if (dur > 0L) req.coerceIn(0L, dur) else req.coerceIn(0L, Int.MAX_VALUE.toLong())
+                    savedPausedTrackId = currentTrack?.id ?: ""
                     updateMediaSessionLocked()
                     updated = true
                 }

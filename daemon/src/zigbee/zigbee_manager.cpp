@@ -335,6 +335,7 @@ void ZigbeeManager::worker_loop() {
                     item = std::move(tx_queue_.front());
                     tx_queue_.pop_front();
                 }
+                if (!ready_.load()) continue;
                 if (item.delay_before_ms > 0) {
                     usleep(static_cast<useconds_t>(item.delay_before_ms) * 1000);
                     if (!running_.load()) break;
@@ -667,6 +668,10 @@ void ZigbeeManager::worker_loop() {
         session_alive.store(false);
         if (rx_thread.joinable()) rx_thread.join();
         close_uart();
+        {
+            std::lock_guard<std::mutex> tlk(tx_mu_);
+            tx_queue_.clear();
+        }
         if (running_.load() && !cfg_dirty_.load()) {
             LOGW("Zigbee", "Restarting Zigbee radio link in 2s...");
             sleep_interruptible_ms(2000);
@@ -907,9 +912,9 @@ void ZigbeeManager::handle_nwk_frame(const zigbee::MacFrame& mac, uint8_t lqi, i
                 std::vector<uint8_t> rsp_pay{0x07}; // Rejoin Response
                 zigbee::write_le16(rsp_pay, saddr);
                 rsp_pay.push_back(0x00); // Status = Success
-                // Reply at the address the button still polls with. The response
-                // payload tells it which assigned address to use afterwards.
-                const uint16_t dst = secured_button && zigbee::is_valid_device_short_addr(nwk.src_short)
+                // Always reply to the short address the device actually sent the Rejoin Request from
+                // (when valid), because sleepy devices poll using that address until they receive the response.
+                const uint16_t dst = zigbee::is_valid_device_short_addr(nwk.src_short)
                     ? nwk.src_short : saddr;
                 auto nwk_pkt = zigbee::build_nwk_frame(
                     1, dst, 0x0000, nseq, rsp_pay, nwk.security, key_snap, fc, cie, true, src_ieee, true);
@@ -968,7 +973,7 @@ void ZigbeeManager::handle_nwk_frame(const zigbee::MacFrame& mac, uint8_t lqi, i
         dev_copy = it->second;
         it->second.reported.clear();
         const bool became_interviewed = (!was_interviewed && it->second.interviewed);
-        notify = became_interviewed || (aps.frame_type == 0 && aps.profile_id == 0x0104);
+        notify = became_interviewed || (aps.frame_type == 0 && (aps.profile_id == 0x0104 || aps.profile_id == 0xC05E));
     }
 
     if (notify) {
@@ -996,7 +1001,7 @@ void ZigbeeManager::handle_aps_frame(ZigbeeDevice& dev,
 
     if (aps.profile_id == 0x0000) {
         handle_zdo_message(dev, aps.cluster_id, aps.payload);
-    } else if (aps.profile_id == 0x0104) {
+    } else if (aps.profile_id == 0x0104 || aps.profile_id == 0xC05E) {
         handle_zcl_message(dev, aps.cluster_id, aps.src_ep, aps.payload);
     }
 }
@@ -1189,7 +1194,8 @@ void ZigbeeManager::handle_zdo_message(ZigbeeDevice& dev,
                 for (uint8_t i = 0; i < in_cnt && off + 2 <= sd_len; ++i) {
                     const uint16_t cl = zigbee::read_le16(sd + off);
                     off += 2;
-                    if (cl == 0x0300 && zigbee::read_le16(sd + 1) == 0x0104 && (!dev.color_ep || dev.color_ep == ep)) {
+                    const uint16_t ep_profile = zigbee::read_le16(sd + 1);
+                    if (cl == 0x0300 && (ep_profile == 0x0104 || ep_profile == 0xC05E) && (!dev.color_ep || dev.color_ep == ep)) {
                         color_server = true;
                         dev.color_ep = ep;
                         dev.color_device_type = zigbee::read_le16(sd + 3);
@@ -1639,10 +1645,21 @@ void ZigbeeManager::send_nwk_aps_to_device(uint64_t ieee,
     if (indirect) {
         const int64_t now_ms = steady_ms_now();
         for (auto qit = indirect_queue_.begin(); qit != indirect_queue_.end();) {
-            if (qit->expires_steady_ms < now_ms) qit = indirect_queue_.erase(qit);
-            else ++qit;
+            if (qit->expires_steady_ms < now_ms) {
+                const uint64_t ex_ieee = qit->dst_ieee;
+                const uint16_t ex_short = qit->dst_short;
+                qit = indirect_queue_.erase(qit);
+                sync_src_match_locked(ex_ieee, ex_short);
+            } else {
+                ++qit;
+            }
         }
-        if (indirect_queue_.size() > 64) indirect_queue_.pop_front();
+        if (indirect_queue_.size() > 64) {
+            const uint64_t ev_ieee = indirect_queue_.front().dst_ieee;
+            const uint16_t ev_short = indirect_queue_.front().dst_short;
+            indirect_queue_.pop_front();
+            sync_src_match_locked(ev_ieee, ev_short);
+        }
         IndirectTxEntry entry{ieee, dst_short, std::move(mac_psdu), true, now_ms + 600000, false, now_ms, kind};
         if (prioritize) indirect_queue_.push_front(std::move(entry));
         else indirect_queue_.push_back(std::move(entry));
@@ -1785,10 +1802,15 @@ void ZigbeeManager::queue_rejoin_response(uint64_t ieee, uint16_t destination,
         zigbee::replace_pending_write(indirect_queue_, ieee, zigbee::PendingWrite::RejoinResponse);
         zigbee::replace_pending_write(indirect_queue_, ieee, zigbee::PendingWrite::AqaraEventMode);
     }
-    if (secured_button && dev.rx_on_when_idle) {
+    if (dev.rx_on_when_idle) {
         send_raw_mac_frame(psdu, true, 3, 0, true);
     } else {
-        if (indirect_queue_.size() > 64) indirect_queue_.pop_front();
+        if (indirect_queue_.size() > 64) {
+            const uint64_t ev_ieee = indirect_queue_.front().dst_ieee;
+            const uint16_t ev_short = indirect_queue_.front().dst_short;
+            indirect_queue_.pop_front();
+            sync_src_match_locked(ev_ieee, ev_short);
+        }
         IndirectTxEntry entry{ieee, destination, std::move(psdu), true, now + 12000,
                               false, now, zigbee::PendingWrite::RejoinResponse};
         if (secured_button) indirect_queue_.push_front(std::move(entry));
@@ -1834,6 +1856,20 @@ void ZigbeeManager::flush_indirect_for(uint64_t src_ext, uint16_t src_short) {
                     }
                 }
                 sync_src_match_locked(popped_ieee, popped_short, false);
+                // Set IEEE 802.15.4 MAC Frame Pending bit (bit 4 of FCF byte 0) when another
+                // non-expired frame remains queued for this device so sleepy devices poll again immediately.
+                if (!to_send.empty()) {
+                    bool more_pending = false;
+                    for (const auto& rem : indirect_queue_) {
+                        if (rem.expires_steady_ms < now) continue;
+                        if ((popped_ieee != 0 && rem.dst_ieee == popped_ieee) ||
+                            (popped_short != 0xFFFF && rem.dst_short == popped_short)) {
+                            more_pending = true;
+                            break;
+                        }
+                    }
+                    if (more_pending) to_send[0] |= 0x10u;
+                }
                 break;
             }
         }

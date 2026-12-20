@@ -291,6 +291,11 @@ class SetupWizardActivity : Activity() {
         waveView.stopAnimations()
         ledRingPreview.stopAnimations()
         spriteAnimators.forEach { it.cancel() }
+        remoteAutoSearching = false
+        try {
+            StationAudioService.instance?.bleRemoteManager?.stopScan()
+        } catch (_: Throwable) {
+        }
         miscRepairHelper.dismissIfShowing()
         super.onPause()
     }
@@ -1653,6 +1658,10 @@ class SetupWizardActivity : Activity() {
             }
         } else {
             remoteAutoSearching = false
+            try {
+                StationAudioService.instance?.bleRemoteManager?.stopScan()
+            } catch (_: Throwable) {
+            }
         }
     }
 
@@ -2005,6 +2014,7 @@ class SetupWizardActivity : Activity() {
                 val err = j.optString("error", "")
                 val kind = j.optString("kind", "")
                 handler.post {
+                    if (isFinishing || isDestroyed) return@post
                     if (ok) {
                         tvAliceStatus.maxLines = 1
                         tvAliceStatus.tag = "test_ok"
@@ -2024,6 +2034,7 @@ class SetupWizardActivity : Activity() {
                 }
             } catch (t: Throwable) {
                 handler.post {
+                    if (isFinishing || isDestroyed) return@post
                     tvAliceStatus.maxLines = 1
                     tvAliceStatus.tag = "test_err"
                     SpriteIcons.setBadge(tvAliceStatus, R.drawable.ic_sp_cross, "Ошибка теста: ${t.message}", 14, 6)
@@ -2352,6 +2363,7 @@ class SetupWizardActivity : Activity() {
             }
         SpriteIcons.setBadge(tvOtaStatus, otaIco, otaMsg, 15, 7)
         btnOtaInstall.visibility = if (curOtaUpdateAvailable && !curOtaBusy) View.VISIBLE else View.GONE
+        btnOtaInstall.isEnabled = !curOtaBusy
         btnOtaCheck.isEnabled = !curOtaBusy
         btnOtaCheck.alpha = if (curOtaBusy) 0.5f else 1f
 
@@ -2754,6 +2766,7 @@ class SetupWizardActivity : Activity() {
         }
         mgr.triggerBuzzer { ok, msg ->
             handler.post {
+                if (isFinishing || isDestroyed) return@post
                 Toast.makeText(this, msg, Toast.LENGTH_LONG).show()
                 SpriteIcons.setBadge(tvRemoteStatus, if (ok) R.drawable.ic_sp_bell else R.drawable.ic_sp_gamepad, msg, 15, 6)
             }
@@ -2845,6 +2858,8 @@ class SetupWizardActivity : Activity() {
         }
         progressAnim = null
         try {
+            if (::ivQrScreen1.isInitialized) ivQrScreen1.setImageDrawable(null)
+            if (::ivQrScreen2.isInitialized) ivQrScreen2.setImageDrawable(null)
             lastQrBitmap?.let { if (!it.isRecycled) it.recycle() }
         } catch (_: Throwable) {
         }

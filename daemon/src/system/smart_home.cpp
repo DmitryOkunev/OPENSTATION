@@ -191,7 +191,9 @@ Engine::Engine(string dir):rules_path_(dir+"/home_rules.json"),history_path_(dir
             if(p.arr_val.size()!=2)continue;
             int64_t at=p.arr_val[0].as_i64();
             double value=p.arr_val[1].as_double(NAN);
-            if(at<=now-week||at>now||!in_range(kind,value)||at<=s.last.at)continue;
+            // Before NTP sync on cold boot, system clock may sit at 1970/2019; do not wipe 7d history as "future".
+            const bool clock_sane = (now >= 1609459200);
+            if((clock_sane && (at<=now-week||at>now))||!in_range(kind,value)||at<=s.last.at)continue;
             s.last={key,str(item,"label"),value,at};
             s.points.push_back({at,value});
             if(s.points.size()>1008)s.points.pop_front();

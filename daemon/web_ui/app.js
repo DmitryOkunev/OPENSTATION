@@ -2727,10 +2727,40 @@
   ].forEach(([id, mood, label]) => {
     if ($(id)) $(id).addEventListener("click", () => sendMusicCmd({ cmd: "play_my_wave", mood, openUi: false }, `Запускаем волну: ${label}...`));
   });
-  if ($("btnMusicPrev")) $("btnMusicPrev").addEventListener("click", () => sendMusicCmd({ cmd: "music_action", action: "PREV" }));
-  if ($("btnMusicPlayPause")) $("btnMusicPlayPause").addEventListener("click", () => sendMusicCmd({ cmd: "music_action", action: "PLAY_PAUSE" }));
-  if ($("btnMusicNext")) $("btnMusicNext").addEventListener("click", () => sendMusicCmd({ cmd: "music_action", action: "NEXT" }));
-  if ($("btnMusicLike")) $("btnMusicLike").addEventListener("click", () => sendMusicCmd({ cmd: "music_action", action: "LIKE" }));
+  function dispatchActiveMusicAction(action) {
+    const m = state?.music || {};
+    const src = typeof m.sourceType === "string" ? m.sourceType : "";
+    const active = Boolean(m.playing || m.paused || m.buffering);
+    if (active && src === "radio") {
+      if (action === "PLAY_PAUSE") sendRadioCommand("toggle");
+      else if (action === "NEXT") sendRadioCommand("next");
+      else if (action === "PREV") sendRadioCommand("prev");
+      else if (action === "LIKE" && $("btnRadioFav")) $("btnRadioFav").click();
+      return;
+    }
+    if (active && src === "soundcloud") {
+      const scAct = { PLAY_PAUSE: "play_pause", NEXT: "next", PREV: "prev", LIKE: "like" }[action];
+      if (scAct) {
+        api("/api/music/soundcloud/command", "POST", { action: scAct })
+          .catch((e) => showToast("Ошибка SoundCloud: " + e.message, true));
+      }
+      return;
+    }
+    if ((active && (src === "spotify" || src.startsWith("plugin:"))) ||
+        (!active && (currentMusicProvider === "spotify" || (currentMusicProvider && currentMusicProvider.startsWith("plugin:"))))) {
+      const ctrlAct = { PLAY_PAUSE: "play_pause", NEXT: "next", PREV: "prev", LIKE: "like" }[action];
+      if (ctrlAct) {
+        api("/api/music/control", "POST", { action: ctrlAct, service: active ? src : currentMusicProvider, fromUi: true })
+          .catch((e) => showToast("Ошибка музыки: " + e.message, true));
+      }
+      return;
+    }
+    sendMusicCmd({ cmd: "music_action", action });
+  }
+  if ($("btnMusicPrev")) $("btnMusicPrev").addEventListener("click", () => dispatchActiveMusicAction("PREV"));
+  if ($("btnMusicPlayPause")) $("btnMusicPlayPause").addEventListener("click", () => dispatchActiveMusicAction("PLAY_PAUSE"));
+  if ($("btnMusicNext")) $("btnMusicNext").addEventListener("click", () => dispatchActiveMusicAction("NEXT"));
+  if ($("btnMusicLike")) $("btnMusicLike").addEventListener("click", () => dispatchActiveMusicAction("LIKE"));
   if ($("btnMusicShuffle")) $("btnMusicShuffle").addEventListener("click", () => sendMusicCmd({ cmd: "music_action", action: "SHUFFLE" }));
   if ($("btnMusicLikedList")) $("btnMusicLikedList").addEventListener("click", () => sendMusicCmd({ cmd: "music_action", action: "PLAY_LIKED" }, "Включаем «Мне нравится»..."));
 
@@ -4747,7 +4777,19 @@
     if ($("connBannerSub")) $("connBannerSub").textContent = `Переподключаемся… попытка ${connFails} · ${location.host}`;
     document.body.classList.toggle("offline", off);
   }
-  if ($("btnConnRetry")) $("btnConnRetry").addEventListener("click", () => { connectWs(); init(); });
+  if ($("btnConnRetry")) {
+    $("btnConnRetry").addEventListener("click", async () => {
+      connectWs();
+      try {
+        const s = await api("/api/status");
+        setConn(true);
+        applyTelemetry(s, true);
+      } catch {
+        setConn(false);
+        showToast("Нет связи со станцией, переподключение...", true);
+      }
+    });
+  }
 
   document.querySelectorAll("[data-mini-cmd]").forEach((b) => {
     b.addEventListener("click", () => {
@@ -6147,13 +6189,17 @@
           }
         };
       }
-      if (installing) mediaReceiverTimer = setTimeout(refreshMediaReceivers, 1500);
+      if (installing && $("tab-music")?.classList.contains("active") && !document.hidden) {
+        mediaReceiverTimer = setTimeout(refreshMediaReceivers, 1500);
+      }
     } catch (_) {
       for (const [, suffix] of mediaReceiverRows) {
         $("media" + suffix + "Status").textContent = "Статус недоступен";
         $("media" + suffix + "Toggle").hidden = true;
       }
-      mediaReceiverTimer = setTimeout(refreshMediaReceivers, 5000);
+      if ($("tab-music")?.classList.contains("active") && !document.hidden) {
+        mediaReceiverTimer = setTimeout(refreshMediaReceivers, 5000);
+      }
     } finally {
       mediaReceiverRefreshing = false;
     }
@@ -6489,7 +6535,16 @@
         ? m.trackId.slice(6)
         : radioLastStationId;
       const st = radioStations.find((s) => s.id === activeId);
-      if (st) toggleRadioStationFavorite(st, false);
+      if (st) {
+        toggleRadioStationFavorite(st, false);
+        return;
+      }
+      const onlineSt = radioOnlineStations.find((s) => s.id === activeId);
+      if (onlineSt) {
+        toggleRadioStationFavorite(onlineSt, true);
+      } else if (m.sourceType === "radio" && m.streamUrl) {
+        toggleRadioStationFavorite({ name: m.sourceLabel || m.artist || m.title || "Радио", url: m.streamUrl, genre: "Мир" }, true);
+      }
     });
   }
   if ($("radioGenreFilter")) {
