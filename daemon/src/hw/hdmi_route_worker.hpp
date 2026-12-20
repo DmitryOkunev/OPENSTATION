@@ -135,4 +135,115 @@ private:
     std::thread thread_;
 };
 
+// Serialize Android AudioPolicyService setStreamVolumeIndex(STREAM_MUSIC, idx, 0x400)
+// Binder calls off the volume/UI threads, coalescing rapid bursts and optionally
+// running a single delayed settle pass to win races with Android AudioService's async
+// stream-volume updates.
+class HdmiVolumeWorker {
+public:
+    using Apply = std::function<bool(int)>;
+
+    explicit HdmiVolumeWorker(Apply apply,
+                              std::chrono::milliseconds settle_delay = std::chrono::milliseconds(140))
+        : apply_(std::move(apply)),
+          settle_delay_(settle_delay),
+          thread_(&HdmiVolumeWorker::run, this) {}
+
+    ~HdmiVolumeWorker() { stop(); }
+    HdmiVolumeWorker(const HdmiVolumeWorker&) = delete;
+    HdmiVolumeWorker& operator=(const HdmiVolumeWorker&) = delete;
+
+    void request(int index, bool force = false, bool settle = false) {
+        std::lock_guard<std::mutex> lock(mu_);
+        if (!force && !settle && has_desired_ && desired_ == index) return;
+        has_desired_ = true;
+        desired_ = index;
+        ++revision_;
+        dirty_ = true;
+        if (force) force_pending_ = true;
+        if (settle) settle_pending_ = true;
+        cv_.notify_one();
+    }
+
+    void reset_cache() {
+        std::lock_guard<std::mutex> lock(mu_);
+        has_desired_ = false;
+        reset_requested_ = true;
+        cv_.notify_one();
+    }
+
+    void stop() {
+        {
+            std::lock_guard<std::mutex> lock(mu_);
+            stopping_ = true;
+            cv_.notify_one();
+        }
+        if (thread_.joinable()) thread_.join();
+    }
+
+private:
+    void run() {
+        int last_applied = -1;
+        for (;;) {
+            int idx = -1;
+            bool force = false;
+            bool settle = false;
+            unsigned long revision = 0;
+            {
+                std::unique_lock<std::mutex> lock(mu_);
+                cv_.wait(lock, [&] { return stopping_ || dirty_ || reset_requested_; });
+                if (stopping_) return;
+                if (reset_requested_) {
+                    reset_requested_ = false;
+                    last_applied = -1;
+                    if (!dirty_) continue;
+                }
+                if (!has_desired_) {
+                    dirty_ = false;
+                    continue;
+                }
+                idx = desired_;
+                force = force_pending_;
+                settle = settle_pending_;
+                revision = revision_;
+                dirty_ = false;
+                force_pending_ = false;
+                settle_pending_ = false;
+            }
+
+            if (force || settle || last_applied != idx) {
+                if (apply_(idx)) {
+                    last_applied = idx;
+                }
+            }
+
+            if (settle) {
+                std::unique_lock<std::mutex> lock(mu_);
+                const bool interrupted = cv_.wait_for(
+                    lock, settle_delay_, [&] { return stopping_ || dirty_ || revision != revision_; });
+                if (stopping_) return;
+                if (interrupted) continue;
+                lock.unlock();
+                if (apply_(idx)) {
+                    last_applied = idx;
+                }
+            }
+        }
+    }
+
+    Apply apply_;
+    std::chrono::milliseconds settle_delay_;
+    std::mutex mu_;
+    std::condition_variable cv_;
+    bool stopping_ = false;
+    bool has_desired_ = false;
+    int desired_ = -1;
+    bool dirty_ = false;
+    bool force_pending_ = false;
+    bool settle_pending_ = false;
+    bool reset_requested_ = false;
+    unsigned long revision_ = 0;
+    std::thread thread_;
+};
+
 } // namespace openstation

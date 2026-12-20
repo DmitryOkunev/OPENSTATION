@@ -335,4 +335,33 @@ inline std::string normalize_device_power_action(const std::string& raw) {
     return raw;
 }
 
+// If the user explicitly asked to turn the TV on or off (without asking to sleep the
+// speaker/station itself) and the model mistakenly chose device_power(screen_wake/sleep),
+// map it to the matching tv_hdmi_cec action so the station LED ring and music stay awake.
+inline std::string reroute_tv_power_tool(std::string_view speech,
+                                         const std::string& raw_action,
+                                         std::string_view wake_name = {}) {
+    const std::string act = normalize_device_power_action(raw_action);
+    if (act != "screen_wake" && act != "screen_sleep") return {};
+    std::string req = detail::direct_request(speech, wake_name);
+    if (req.empty()) req = detail::normalize_intent_text(speech);
+    if (req.empty()) return {};
+    const std::string padded = " " + req + " ";
+    const bool mentions_station =
+        padded.find(" колонк") != std::string::npos ||
+        padded.find(" станци") != std::string::npos ||
+        padded.find(" speaker") != std::string::npos ||
+        padded.find(" station") != std::string::npos;
+    if (mentions_station) return {};
+    const bool mentions_tv =
+        padded.find(" телевизор") != std::string::npos ||
+        padded.find(" телек") != std::string::npos ||
+        padded.find(" телик") != std::string::npos ||
+        padded.find(" тв ") != std::string::npos ||
+        padded.find(" tv ") != std::string::npos ||
+        padded.find(" hdmi") != std::string::npos;
+    if (!mentions_tv) return {};
+    return act == "screen_wake" ? "wake" : "standby";
+}
+
 } // namespace openstation

@@ -123,6 +123,38 @@ inline std::string light_name(std::string_view name) {
     return std::string(name);
 }
 
+// For power commands accept the accusative of a single device. Don't
+// collapse a plural ("включи лампы") into the name of a single lamp.
+inline std::string power_target(std::string_view name) {
+    for (auto pair : {std::pair{"лампу","лампа"}, {"лампочку","лампочка"},
+                      {"ленту","лента"}, {"подсветку","подсветка"},
+                      {"розетку","розетка"}, {"люстру","люстра"},
+                      {"светодиодную ленту","светодиодная лента"}}) {
+        auto tail=name;
+        if (take_prefix(tail,pair.first) && (tail.empty() || tail.front()==' '))
+            return std::string(pair.second)+std::string(tail);
+    }
+    return std::string(name);
+}
+
+// An exact user-given name wins. A tie must never choose the first device.
+template<class Devices, class Normalize>
+inline int power_device_index(const Devices& devices, const std::string& query, Normalize normalize) {
+    if (query.empty()) return -1;
+    const auto declined = power_target(query);
+    int exact = -1, fallback = -1;
+    for (size_t i = 0; i < devices.size(); ++i) {
+        const auto name = normalize(devices[i]);
+        if (name == query) {
+            if (exact >= 0) return -2;
+            exact = static_cast<int>(i);
+        } else if (name == declined) {
+            fallback = fallback == -1 ? static_cast<int>(i) : -2;
+        }
+    }
+    return exact >= 0 ? exact : fallback;
+}
+
 // Arguments are normalized to lower case by the ASR/text entry point.
 // Only exact, bounded commands may operate hardware. No partial ASR hypotheses.
 inline Intent parse(std::string_view text, std::string_view name = {}) {

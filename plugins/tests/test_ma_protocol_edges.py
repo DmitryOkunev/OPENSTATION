@@ -9,6 +9,9 @@ ROOT = pathlib.Path(__file__).resolve().parents[1] / 'music-assistant'
 RECORDS = {}
 
 class Fixture(http.server.BaseHTTPRequestHandler):
+    # Reuse the ADB tunnel for polling. Lost/slow cases still close it explicitly.
+    protocol_version = 'HTTP/1.1'
+
     def log_message(self, *args): pass
     def answer(self, value, status=200):
         body = json.dumps(value).encode()
@@ -205,9 +208,9 @@ class ProtocolEdgeTests(unittest.TestCase):
         for case in ('collection_canonical_other', 'collection_canonical_failure', 'collection_same_id_other_provider'):
             with self.subTest(case=case):
                 data, record = self.invoke(case)
-                self.assertFalse(data['ok']); self.assertFalse(data['confirmed']); self.assertFalse(data['retry_mutation'])
+                self.assertEqual(record['counts']['player_queues/play_media'], 1, (data, record['counts']))
+                self.assertFalse(data['ok']); self.assertIs(data.get('confirmed'), False, data); self.assertFalse(data['retry_mutation'])
                 self.assertEqual(data['code'], 'outcome_unconfirmed')
-                self.assertEqual(record['counts']['player_queues/play_media'], 1)
                 self.assertGreater(record['counts']['music/item_by_uri'], 0)
                 if case != 'collection_canonical_failure': self.assertEqual(record['counts']['music/item_by_uri'], 1)
 

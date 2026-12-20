@@ -433,9 +433,26 @@ void exec_hdmi_cec_action(const std::string& raw_act) {
         snprintf(cmd, sizeof(cmd), "%X0 8F", la);
         send_frame();
     } else if (act == "wake") {
+        // One Touch Play: send both Image View On (0x04) and Text View On (0x0D)
+        // followed by Active Source (0x82) using the live physical address so TVs
+        // that re-negotiate HPD during wakeup stay powered on and lock onto our input.
         snprintf(cmd, sizeof(cmd), "%X0 04", la);
         send_frame();
         usleep(80000);
+        snprintf(cmd, sizeof(cmd), "%X0 0D", la);
+        send_frame();
+        usleep(80000);
+        if (FILE* f = fopen("/sys/class/cec/physical_addr", "r")) {
+            unsigned int pa = 0x1000;
+            if (fscanf(f, "%x", &pa) == 1 && pa != 0xFFFF && pa != 0x0000) {
+                p0 = (pa >> 8) & 0xFF;
+                p1 = pa & 0xFF;
+            }
+            fclose(f);
+        }
+        snprintf(cmd, sizeof(cmd), "%XF 82 %02X %02X", la, p0, p1);
+        send_frame();
+    } else if (act == "active_source") {
         snprintf(cmd, sizeof(cmd), "%XF 82 %02X %02X", la, p0, p1);
         send_frame();
     } else if (act == "standby") {

@@ -61,10 +61,11 @@ int main() {
             assert(trv.has_hvac_mode && trv.hvac_mode == mode);
             assert(trv.has_on && trv.on_state == (trv.hvac_mode != "off"));
         }
-        trv.set_target(22.5, false);
-        assert(trv.has_target_temp && trv.target_temp_c == 22.5 && !trv.received_setpoint);
-        trv.set_target(21.0, true);
-        assert(trv.target_temp_c == 21.0 && trv.received_setpoint);
+        trv.set_target(22.5);
+        assert(trv.has_target_temp && trv.target_temp_c == 22.5 && trv.tuya_setpoint_dp == 2);
+        trv.set_target(21.0, 102, 100);
+        trv.set_target(22.0);
+        assert(trv.target_temp_c == 22.0 && trv.tuya_setpoint_dp == 102 && trv.tuya_setpoint_scale == 100);
         openstation::ZigbeeDevice other;
         other.in_clusters = trv.in_clusters;
         other.update_hvac("off", true);
@@ -301,6 +302,17 @@ int main() {
         const std::vector<uint8_t> on_rsp{0x18, 0x06, 0x01, 0x00, 0x00, 0x00, 0x10, 0x01};
         auto u2 = decode_zcl_frame(0x0006, 1, on_rsp, cmd, tsn, cls);
         assert(u2.size() == 1 && u2[0].key == "on" && u2[0].bool_val);
+        auto report = [&](uint16_t cluster, uint8_t attr, uint8_t dtype, uint8_t value) {
+            return decode_zcl_frame(cluster, 1, {0x18, 7, 0x0A, attr, 0, dtype, value}, cmd, tsn, cls);
+        };
+        assert(report(6, 0, 0x20, 1).at(0).bool_val);
+        assert(report(6, 0, 0x10, 255).empty());
+        assert(report(8, 0, 0x20, 255).empty());
+        assert(report(8, 0, 0x20, 1).at(0).num_val == 1);
+        assert(report(8, 0, 0x20, 0).at(0).num_val == 0);
+        assert(report(1, 0x21, 0x20, 255).empty());
+        assert(report(0x0201, 0x1C, 0x30, 255).empty());
+        assert(report(0x0406, 0, 0x18, 255).empty());
 
         // IAS Zone status change (alarm1 = bit0)
         const std::vector<uint8_t> ias_chg{0x19, 0x07, 0x00, 0x01, 0x00, 0x00};
@@ -401,6 +413,17 @@ int main() {
         assert(cspec && u2.size() == 2);
         assert(u2[0].key == "temperature" && std::abs(u2[0].num_val - 24.1) < 0.01);
         assert(u2[1].key == "target_temp" && std::abs(u2[1].num_val - 26.0) < 0.01);
+        assert(u2[1].tuya_dp == 16 && u2[1].tuya_scale == 10);
+        for (auto dp : {2, 16, 102}) {
+            for (auto scale : {1, 10, 100}) {
+                auto input = tuya_zcl;
+                input[13] = static_cast<uint8_t>(dp);
+                input[19] = static_cast<uint8_t>(22 * scale >> 8);
+                input[20] = static_cast<uint8_t>(22 * scale);
+                const auto value = decode_zcl_frame(0xEF00, 1, input, cmd, tsn, cspec).at(1);
+                assert(value.tuya_dp == dp && value.tuya_scale == scale && value.num_val == 22.0);
+            }
+        }
     }
 
     // 9. YNDX-00518 Thermostat Helpers, TCLK TransportKey & Short-Addr Validation

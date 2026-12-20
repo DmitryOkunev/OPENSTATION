@@ -1,5 +1,6 @@
 #include "../src/plugins/plugin_manager.hpp"
 
+#include "test_directory.hpp"
 #include <cassert>
 #include <cstdio>
 #include <cstdlib>
@@ -10,21 +11,6 @@
 #include <vector>
 
 namespace {
-
-std::string mkdtemp_dir(const char* prefix) {
-    std::string tmpl = std::string("/data/local/tmp/") + prefix + "_XXXXXX";
-    std::vector<char> buf(tmpl.begin(), tmpl.end());
-    buf.push_back('\0');
-    char* res = ::mkdtemp(buf.data());
-    if (!res) {
-        tmpl = std::string("/tmp/") + prefix + "_XXXXXX";
-        buf.assign(tmpl.begin(), tmpl.end());
-        buf.push_back('\0');
-        res = ::mkdtemp(buf.data());
-    }
-    assert(res != nullptr);
-    return std::string(res);
-}
 
 void write_raw_file(const std::string& path, const std::string& content) {
     FILE* f = std::fopen(path.c_str(), "wb");
@@ -136,7 +122,8 @@ bool ensure_sntp_time(int, bool) { return false; }
 
 int main() {
     using namespace openstation;
-    const std::string root = mkdtemp_dir("plugin_v2_test");
+    TestDirectory files("plugin_manager_test");
+    const std::string& root = files.path();
 
     // 1. Validation & template substitution safety
     assert(PluginManager::is_valid_plugin_id("dsp"));

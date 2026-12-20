@@ -392,6 +392,14 @@ json::Value project_known_additions(json::Value fresh) {
                 assert(fn["description"].as_str().find("TV power") != std::string::npos);
                 fn["description"] = json::Value::make_str("Switch audio output route between built-in speakers, 3.5mm jack headphones, HDMI, both, or auto.");
             }
+            if (name == "device_power") {
+                assert(fn["description"].as_str().find("tv_hdmi_cec") != std::string::npos);
+                fn["description"] = json::Value::make_str("Wake/sleep the TV/display (screen_wake, screen_sleep) or safely restart the openstationd daemon (restart_daemon). Always call action='restart_daemon' when the user asks to restart/reboot the daemon, voice assistant service, or openstationd; never kill openstationd via shell_exec/adb_exec.");
+            }
+            if (name == "tv_hdmi_cec") {
+                assert(fn["description"].as_str().find("without putting the speaker to sleep") != std::string::npos);
+                fn["description"] = json::Value::make_str("Power on/off connected TV or control TV volume via HDMI-CEC.");
+            }
             if (name == "manage_apps") {
                 auto& props = fn["parameters"]["properties"];
                 for (const char* action : {"open","play","search","inspect","select","type","key"})

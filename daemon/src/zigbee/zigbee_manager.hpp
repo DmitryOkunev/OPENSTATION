@@ -40,11 +40,13 @@ struct ZigbeeDevice {
     uint8_t nwk_seq = 1;
     uint32_t last_nwk_fc = 0;
 
-    // Live attribute state map (persisted as JSON scalars)
+    // Live state is read from the device after startup.
     bool has_on = false;
     bool on_state = false;
     bool has_brightness = false;
     int brightness_pct = 100;
+    uint8_t on_ep = 0, level_ep = 0;
+    bool on_reporting_pending = false, level_reporting_pending = false;
     bool has_color_temp = false;
     int color_temp_mireds = 370;
     uint8_t color_ep = 0;
@@ -59,7 +61,8 @@ struct ZigbeeDevice {
     double temperature_c = 0.0;
     bool has_target_temp = false;
     double target_temp_c = 22.0;
-    bool received_setpoint = false;
+    uint8_t tuya_ep = 0, tuya_setpoint_dp = 2, tuya_setpoint_scale = 10;
+    bool tuya_setpoint_known = false;
     bool ignore_trv_auto = false;
     bool has_hvac_mode = false;
     std::string hvac_mode = "heat";
@@ -91,10 +94,24 @@ struct ZigbeeDevice {
     int64_t button_setup_ms = -1;
     bool button_event_mode = false;
 
-    void set_target(double temp, bool report) {
+    void remember_tuya_setpoint(double dp, double scale) {
+        // Validate before narrowing. A damaged or partial record must not
+        // redirect writes, or set the divisor to zero.
+        if ((dp == 2 || dp == 16 || dp == 102) && (scale == 1 || scale == 10 || scale == 100)) {
+            tuya_setpoint_dp = static_cast<uint8_t>(dp);
+            tuya_setpoint_scale = static_cast<uint8_t>(scale);
+            tuya_setpoint_known = true;
+        }
+    }
+
+    uint8_t tuya_endpoint() const {
+        return tuya_ep ? tuya_ep : endpoints.empty() ? 1 : endpoints.front();
+    }
+
+    void set_target(double temp, uint8_t dp = 0, uint8_t scale = 0) {
         has_target_temp = true;
         target_temp_c = temp;
-        if (report) received_setpoint = true;
+        remember_tuya_setpoint(dp, scale);
     }
 
     void update_hvac(const std::string& mode, bool commanded) {
@@ -113,6 +130,13 @@ struct ZigbeeDevice {
 
     bool has_cluster(uint16_t c) const {
         return std::find(in_clusters.begin(), in_clusters.end(), c) != in_clusters.end();
+    }
+
+    uint8_t light_endpoint(uint16_t cluster) const {
+        if (cluster == 0x0006 && on_ep) return on_ep;
+        if (cluster == 0x0008 && level_ep) return level_ep;
+        if (color_ep && category == "light") return color_ep;
+        return endpoints.empty() ? 1 : endpoints.front();
     }
 
     // Both RGB and white-only bulbs expose Color Control. Prefer the actual
@@ -162,7 +186,7 @@ public:
     int permit_join_remaining_sec() const;
 
     bool set_permit_join(int seconds);
-    bool set_channel(int channel);
+    bool set_channel(int channel, const std::function<bool()>& persist = {});
     bool control_device(const std::string& id_or_name,
                         const std::string& command,
                         int value = -1,
@@ -230,6 +254,8 @@ private:
     void handle_zcl_message(ZigbeeDevice& dev, uint16_t cluster_id, uint8_t src_ep, const std::vector<uint8_t>& zcl_pay);
     void configure_button_locked(ZigbeeDevice& dev, bool force = false);
     void read_color_locked(ZigbeeDevice& dev, uint8_t ep);
+    void read_light_locked(ZigbeeDevice& dev, uint16_t cluster, bool configure);
+    void restore_reporting_locked(ZigbeeDevice& dev);
     friend struct ZigbeeButtonTest;
     friend struct ZigbeeColorTest;
 
@@ -291,6 +317,7 @@ private:
     int uart_fd_ = -1;
     std::mutex uart_write_mu_;
     std::mutex spinel_tx_mu_;
+    std::mutex channel_mu_;
     std::mutex db_save_mu_;
     zigbee::MuxParser mux_parser_;
     zigbee::HdlcParser hdlc_parser_;

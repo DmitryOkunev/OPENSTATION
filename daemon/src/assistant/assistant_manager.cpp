@@ -2887,8 +2887,21 @@ void AssistantManager::run_turn(uint64_t sid, TriggerSource src, std::string ini
                 bool tool_error_seen = false;
                 for (const auto& call : ev.calls) {
                     const std::string& id = call.id;
-                    const std::string& name = call.name;
+                    std::string name = call.name;
                     json::Value args = call.args;
+                    if (name == "device_power" && args.is_obj()) {
+                        const auto* dp_act = args.get("action");
+                        if (dp_act && dp_act->is_str()) {
+                            const std::string cec_act = reroute_tv_power_tool(request, dp_act->as_str(), wake_name);
+                            if (!cec_act.empty()) {
+                                LOGI("Assistant", "Rerouting device_power(%s) -> tv_hdmi_cec(%s) for TV request",
+                                     dp_act->as_str().c_str(), cec_act.c_str());
+                                name = "tv_hdmi_cec";
+                                args = json::Value::make_obj();
+                                args["action"] = json::Value::make_str(cec_act);
+                            }
+                        }
+                    }
                     if (name == "web_search" && !search_question.empty())
                         args["original_question"] = json::Value::make_str(search_question);
                     // Tool arguments can contain dictated messages, URLs and access tokens.

@@ -139,11 +139,58 @@ void test_superseded_revision_skips_stale_applied_callback() {
     worker.stop();
 }
 
+void test_hdmi_volume_worker_dedup_settle_and_reset() {
+    std::mutex mu;
+    std::condition_variable cv;
+    std::vector<int> applied;
+
+    openstation::HdmiVolumeWorker worker(
+        [&](int idx) {
+            {
+                std::lock_guard<std::mutex> lk(mu);
+                applied.push_back(idx);
+            }
+            cv.notify_all();
+            return true;
+        },
+        std::chrono::milliseconds(35));
+
+    // Initial request applies once, identical non-forced request deduplicates.
+    worker.request(58, false, false);
+    assert(wait_for_cond(mu, cv, [&] { return applied.size() == 1; }));
+    worker.request(58, false, false);
+    std::this_thread::sleep_for(std::chrono::milliseconds(40));
+    {
+        std::lock_guard<std::mutex> lk(mu);
+        assert(applied.size() == 1 && applied[0] == 58);
+    }
+
+    // Settle request applies immediately AND once more after settle delay.
+    worker.request(80, true, true);
+    assert(wait_for_cond(mu, cv, [&] { return applied.size() == 3; }));
+    {
+        std::lock_guard<std::mutex> lk(mu);
+        assert(applied[1] == 80 && applied[2] == 80);
+    }
+
+    // Reset cache allows same index to re-apply without force.
+    worker.reset_cache();
+    worker.request(80, false, false);
+    assert(wait_for_cond(mu, cv, [&] { return applied.size() == 4; }));
+    {
+        std::lock_guard<std::mutex> lk(mu);
+        assert(applied[3] == 80);
+    }
+
+    worker.stop();
+}
+
 } // namespace
 
 int main() {
     test_retry_and_audioserver_restart();
     test_superseded_revision_skips_stale_applied_callback();
+    test_hdmi_volume_worker_dedup_settle_and_reset();
     std::puts("hdmi_route_worker_test: ALL PASSED");
     return 0;
 }

@@ -5,6 +5,7 @@
 #include <cctype>
 #include <cstdint>
 #include <string>
+#include <string_view>
 
 #ifndef KEY_POWER2
 #define KEY_POWER2 356
@@ -168,8 +169,19 @@ public:
     };
 
     // A released switch at startup is not an explicit request to enable capture.
+    static constexpr bool effective_muted(bool requested, bool latched_down) {
+        return requested || latched_down;
+    }
+
     static constexpr bool initial_muted(bool saved_muted, bool latched_down) {
-        return saved_muted || latched_down;
+        return effective_muted(saved_muted, latched_down);
+    }
+
+    // Unknown or empty MQTT payloads must never enable capture.
+    static constexpr Action mqtt_action(std::string_view payload) {
+        if (payload == "ON" || payload == "true" || payload == "1") return Action::MuteOn;
+        if (payload == "OFF" || payload == "false" || payload == "0") return Action::MuteOff;
+        return Action::None;
     }
 
     void seed_state(bool latched_down) {
@@ -179,19 +191,12 @@ public:
         tap_count_ = 0;
     }
 
-    Result on_switch_event(int value,
-                           Clock::time_point now,
-                           int debounce_ms = 40,
-                           int bt_window_ms = 900) {
+    Result on_switch_event(int value, Clock::time_point now, int bt_window_ms = 900) {
         Result res;
         if (value != 0 && value != 1) return res;
         const bool down = (value == 1);
         // Only a transition out of a known latched state may unmute.
-        if (!down && (!has_state_ || !last_down_)) return res;
-        if (has_state_ && down == last_down_ && has_edge_ &&
-            (now - last_edge_tp_) < std::chrono::milliseconds(debounce_ms)) {
-            return res;
-        }
+        if ((!has_state_ && !down) || (has_state_ && down == last_down_)) return res;
         if (has_edge_ && (now - last_edge_tp_) <= std::chrono::milliseconds(bt_window_ms)) {
             ++tap_count_;
         } else {
@@ -251,7 +256,7 @@ public:
     }
 
     Decision on_remote_power_press(bool from_cec, int64_t now_ms) {
-        if (from_cec && last_cec_tx_ms_ > 0 && (now_ms - last_cec_tx_ms_) < 1600) {
+        if (from_cec && last_cec_tx_ms_ > 0 && (now_ms - last_cec_tx_ms_) < 4500) {
             return Decision::Ignore;
         }
         if (last_toggle_ms_ > 0 && (now_ms - last_toggle_ms_) < 850) {

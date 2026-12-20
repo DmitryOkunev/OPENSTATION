@@ -137,15 +137,22 @@ input { accent-color: var(--accent); }
   border: none;
   color: rgba(255, 255, 255, 0.85);
   cursor: pointer;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  padding: 10px;
+  display: grid;
+  place-items: center;
+  width: 42px;
+  height: 42px;
+  padding: 0;
+  flex: none;
   border-radius: 50%;
-  transition: all 0.2s cubic-bezier(0.175, 0.885, 0.32, 2.2);
+  transition: background 0.18s ease, color 0.18s ease, transform 0.18s ease;
+}
+.player__btn svg,
+.player__controls__play svg {
+  display: block;
 }
 .player__btn:hover {
   background: var(--surface-2);
+  color: #fff;
 }
 .player__btn.liked svg path {
   fill: var(--lg-red);
@@ -156,32 +163,27 @@ input { accent-color: var(--accent); }
 }
 
 .player__controls__play {
-  display: flex;
-  align-items: center;
-  justify-content: center;
+  display: grid;
+  place-items: center;
   width: 52px;
   height: 52px;
+  padding: 0;
+  flex: none;
   border-radius: 50%;
   background: var(--primary);
   color: var(--primary-ink);
   border: 0;
   cursor: pointer;
+  transition: background 0.18s ease, transform 0.18s ease;
 }
 .player__controls__play svg { fill: currentColor; }
 .player__controls__play:hover { background: #8358f4; }
 
 .player__controls__ff {
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  padding: 10px;
-  border-radius: 50%;
-  cursor: pointer;
-  transition: transform 0.2s cubic-bezier(0.175, 0.885, 0.32, 2.2);
+  /* Inherits circular sizing & centering from .player__btn */
 }
 .player__controls__ff:hover {
-  transform: scale(1.15);
-  background: rgba(255, 255, 255, 0.15);
+  background: var(--surface-2);
 }
 
 .badge {

@@ -50,6 +50,31 @@ struct AudioCaptureFixture {
         if (!active) assert(engine.last_erle_db_.load() == 0.0f);
     }
 
+    void mute_test() {
+        std::vector<int16_t> frames(960, 450);
+        int sent = 0;
+        engine.set_ws_audio_sink([&](const int16_t*, size_t) { ++sent; });
+        engine.process_frame(frames.data(),320,1,16000,true);
+        assert(sent == 1 && delivered.size() == 320 && engine.wav_filled_ == 320);
+        engine.set_hardware_mic_muted(true);
+        engine.update_config(AudioConfig{}); // stale "live" settings cannot undo hardware mute
+        engine.set_mic_muted(false);
+        engine.process_frame(frames.data(),960,1,16000,true);
+        assert(sent == 1 && delivered.size() == 320 && !engine.wav_filled_);
+        assert(engine.export_recent_wav(1).size() == 44);
+        engine.set_mic_muted(true);
+        engine.set_hardware_mic_muted(false);
+        engine.process_frame(frames.data(),320,1,16000,true);
+        assert(sent == 1 && delivered.size() == 320);
+        engine.set_mic_muted(false);
+        engine.reopen_capture_.store(false); // simulate capture restart
+        engine.pcm_cb_ = [&](const int16_t*,size_t,float,bool,float,float) {
+            engine.set_hardware_mic_muted(true);
+        };
+        engine.process_frame(frames.data(),960,1,16000,true);
+        assert(engine.mic_muted() && sent == 1 && !engine.wav_filled_);
+    }
+
     void room_test(bool mute) {
         // Simulate live input with no threads, output sink or station hardware.
         auto now = [] { return std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -427,6 +452,7 @@ static void check_speech(const char* far_path, const char* near_path, Scene scen
 int main(int argc, char** argv) {
     AudioCaptureFixture(true, true).room_test(false);
     AudioCaptureFixture(true, true).room_test(true);
+    AudioCaptureFixture(true, true).mute_test();
     check_alignment();
     check_reference();
     check_noise();

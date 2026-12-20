@@ -1,10 +1,28 @@
 package com.openstation.launcher
 
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class WizardLaunchPolicyTest {
+    @Test
+    fun `only manual setup asks the daemon to preserve a pending OTA notice`() {
+        assertEquals("""{"manual":true}""", WizardLaunchPolicy.completionPayload(manual = true))
+        assertEquals("{}", WizardLaunchPolicy.completionPayload(manual = false))
+    }
+
+    @Test
+    fun `web completion must not close a manual wizard or interrupt a local save`() {
+        assertTrue(WizardLaunchPolicy.shouldCloseAfterWebSetup(false, false, false, true, false))
+        assertFalse(WizardLaunchPolicy.shouldCloseAfterWebSetup(true, false, false, true, false))
+        assertFalse(WizardLaunchPolicy.shouldCloseAfterWebSetup(false, true, false, true, false))
+        assertFalse(WizardLaunchPolicy.shouldCloseAfterWebSetup(false, false, true, true, false))
+        assertFalse(WizardLaunchPolicy.shouldCloseAfterWebSetup(false, false, null, true, false))
+        assertFalse(WizardLaunchPolicy.shouldCloseAfterWebSetup(false, false, false, false, false))
+        assertFalse(WizardLaunchPolicy.shouldCloseAfterWebSetup(false, false, false, true, true))
+    }
+
     @Test
     fun `reinstall or reflash of launcher package forces setup wizard`() {
         assertTrue(WizardLaunchPolicy.shouldForceSetupAfterInstall(0L, 1_000L, postOtaPending = false))

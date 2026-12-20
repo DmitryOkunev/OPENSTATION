@@ -1,6 +1,7 @@
 #include "zigbee/zigbee_manager.hpp"
 #include "zigbee/zigbee_probe_policy.hpp"
 #include "utils/logger.hpp"
+#include "utils/text.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -81,13 +82,16 @@ bool hex_to_bytes(const std::string& hex, uint8_t* out, size_t expected_len) {
     return true;
 }
 
-std::string sanitize_ascii_str(const std::string& raw, size_t max_len = 64) {
+std::string sanitize_device_text(const std::string& raw, size_t max_len = 64) {
     std::string out;
     out.reserve(std::min(raw.size(), max_len));
-    for (unsigned char c : raw) {
-        if (c >= 0x20 && c < 0x7F) out.push_back(static_cast<char>(c));
-        else if ((c & 0x80) != 0) out.push_back(static_cast<char>(c));
-        if (out.size() >= max_len) break;
+    for (size_t i = 0; i < raw.size() && out.size() < max_len;) {
+        const auto n = utf8_valid_seq_len(raw, i);
+        const auto c = static_cast<unsigned char>(raw[i]);
+        if (!n || c < 0x20 || c == 0x7F) { ++i; continue; }
+        if (out.size() + n > max_len) break;
+        out.append(raw, i, n);
+        i += n;
     }
     while (!out.empty() && out.back() == ' ') out.pop_back();
     while (!out.empty() && out.front() == ' ') out.erase(out.begin());
@@ -189,13 +193,9 @@ void ZigbeeManager::update_config(const ZigbeeConfig& cfg) {
         ch_changed = (cfg_.channel != cfg.channel);
         en_changed = (cfg_.enabled != cfg.enabled);
         cfg_ = cfg;
-    }
-    if (!hw_present_.load()) return;
-    if (ch_changed && ready_.load() && !en_changed) {
-        set_channel(cfg.channel);
-    }
-    if (en_changed) {
-        cfg_dirty_.store(true);
+        // A restored configuration may arrive while the UART is starting.
+        // Re-open with the new channel rather than losing that update.
+        if (en_changed || ch_changed) cfg_dirty_.store(true);
     }
 }
 
@@ -399,8 +399,8 @@ void ZigbeeManager::worker_loop() {
         {
             std::lock_guard<std::mutex> lk(cfg_mu_);
             cfg_snap = cfg_;
+            cfg_dirty_.store(false);
         }
-        cfg_dirty_.store(false);
 
         if (!cfg_snap.enabled) {
             ready_.store(false);
@@ -620,23 +620,7 @@ void ZigbeeManager::worker_loop() {
 
             {
                 std::lock_guard<std::mutex> lk(state_mu_);
-                for (auto& kv : devices_) {
-                    auto& dev = kv.second;
-                    if (zigbee::is_aqara_t1_button(dev.model)) {
-                        if (!dev.button_event_mode) configure_button_locked(dev, true);
-                        continue;
-                    }
-                    const uint8_t ep = dev.endpoints.empty() ? 1 : dev.endpoints.front();
-                    if (dev.has_cluster(0x0300)) {
-                        // Pre-color databases only stored the union of clusters.
-                        // Recover the correct server endpoint on multi-EP lights.
-                        if (!dev.color_ep) queue_interview_steps(dev.ieee);
-                        dev.color_reporting_pending = true;
-                        read_color_locked(dev, dev.color_ep ? dev.color_ep : ep);
-                    }
-                    if (dev.has_cluster(0x0201))
-                        send_zcl_frame(dev, ep, 0x0201, 0x00, 0x00, {0x00, 0x00, 0x12, 0x00, 0x1C, 0x00});
-                }
+                for (auto& kv : devices_) restore_reporting_locked(kv.second);
             }
 
             // Periodic maintenance loop (DB flush, permit join expiry, offline detection)
@@ -1174,7 +1158,7 @@ void ZigbeeManager::handle_zdo_message(ZigbeeDevice& dev,
             dev.endpoints.clear();
             for (uint8_t i = 0; i < cnt && static_cast<size_t>(5 + i) < zdo_pay.size(); ++i) {
                 const uint8_t ep = zdo_pay[5 + i];
-                if (ep > 0) {
+                if (ep > 0 && ep <= 240) {
                     dev.endpoints.push_back(ep);
                     std::vector<uint8_t> sd_req;
                     zigbee::write_le16(sd_req, dev.short_addr);
@@ -1192,13 +1176,20 @@ void ZigbeeManager::handle_zdo_message(ZigbeeDevice& dev,
                 const uint8_t* sd = zdo_pay.data() + 5;
                 const uint8_t ep = sd[0];
                 const uint8_t in_cnt = sd[6];
+                if (!ep || ep > 240 || 8 + in_cnt * 2 > sd_len) return;
+                // Use this endpoint's server list for binding and setup, not
+                // the accumulated union of all preceding simple descriptors.
+                const auto serves = [&](uint16_t cluster) {
+                    for (size_t i = 0; i < in_cnt; ++i)
+                        if (zigbee::read_le16(sd + 7 + i * 2) == cluster) return true;
+                    return false;
+                };
                 bool color_server = false;
                 size_t off = 7;
                 for (uint8_t i = 0; i < in_cnt && off + 2 <= sd_len; ++i) {
                     const uint16_t cl = zigbee::read_le16(sd + off);
                     off += 2;
-                    if (cl == 0x0300 && ep >= 1 && ep <= 240 &&
-                        zigbee::read_le16(sd + 1) == 0x0104 && (!dev.color_ep || dev.color_ep == ep)) {
+                    if (cl == 0x0300 && zigbee::read_le16(sd + 1) == 0x0104 && (!dev.color_ep || dev.color_ep == ep)) {
                         color_server = true;
                         dev.color_ep = ep;
                         dev.color_device_type = zigbee::read_le16(sd + 3);
@@ -1215,6 +1206,8 @@ void ZigbeeManager::handle_zdo_message(ZigbeeDevice& dev,
                         }
                     }
                 }
+                if (serves(0x0006) && (!dev.on_ep || color_server)) dev.on_ep = ep;
+                if (serves(0x0008) && (!dev.level_ep || color_server)) dev.level_ep = ep;
                 update_device_category_locked(dev);
                 const bool tclk_busy = (tclk_pending_.count(dev.ieee) && tclk_pending_[dev.ieee]);
                 dev.interviewed = !tclk_busy;
@@ -1228,13 +1221,13 @@ void ZigbeeManager::handle_zdo_message(ZigbeeDevice& dev,
                 }
 
                 // Read Basic cluster Manufacturer & Model
-                if (dev.has_cluster(0x0000)) {
+                if (serves(0x0000)) {
                     send_zcl_frame(dev, ep, 0x0000, 0x00, 0x00, {0x04, 0x00, 0x05, 0x00});
                 }
                 // Bind key reporting clusters (including Thermostat 0x0201) to coordinator
                 for (uint16_t bcl : {0x0001u, 0x0006u, 0x0008u, 0x0201u, 0x0300u, 0x0402u, 0x0405u, 0x0406u, 0x0B04u}) {
                     if (bcl == 0x0300 && !color_server) continue;
-                    if (dev.has_cluster(bcl)) {
+                    if (serves(bcl)) {
                         std::vector<uint8_t> breq;
                         zigbee::write_le64(breq, dev.ieee);
                         breq.push_back(ep);
@@ -1245,12 +1238,16 @@ void ZigbeeManager::handle_zdo_message(ZigbeeDevice& dev,
                         send_zdo_request(dev.ieee, 0x0021, breq);
                     }
                 }
+                if (dev.category == "light" || dev.category == "switch" || dev.category == "plug") {
+                    if (dev.on_ep == ep && serves(0x0006)) read_light_locked(dev, 0x0006, true);
+                    if (dev.level_ep == ep && serves(0x0008)) read_light_locked(dev, 0x0008, true);
+                }
                 if (color_server) {
                     dev.color_reporting_pending = true;
                     read_color_locked(dev, ep);
                 }
                 // Configure Thermostat limits & attribute reporting BEFORE reading attributes
-                if (dev.has_cluster(0x0201)) {
+                if (serves(0x0201)) {
                     send_zcl_frame(dev, ep, 0x0201, 0x00, 0x02,
                                    zigbee::build_zcl_write_thermostat_limits_payload(500, 3000));
                     send_zcl_frame(dev, ep, 0x0201, 0x00, 0x06,
@@ -1258,11 +1255,12 @@ void ZigbeeManager::handle_zdo_message(ZigbeeDevice& dev,
                     send_zcl_frame(dev, ep, 0x0201, 0x00, 0x00, {0x00, 0x00, 0x12, 0x00, 0x1C, 0x00});
                 }
                 // Query Tuya MCU datapoints if device exposes 0xEF00
-                if (dev.has_cluster(0xEF00)) {
+                if (serves(0xEF00) && (!dev.tuya_ep || dev.tuya_ep == ep)) {
+                    dev.tuya_ep = ep;
                     send_zcl_frame(dev, ep, 0xEF00, 0x01, 0x03, {});
                 }
                 // Write CIE IEEE address + Enroll for IAS Zone sensors (door/motion/leak)
-                if (dev.has_cluster(0x0500)) {
+                if (serves(0x0500)) {
                     std::vector<uint8_t> cie_w{0x10, 0x00, 0xF0}; // WriteAttributes CIE addr (0x0010, type=IEEE 0xF0)
                     zigbee::write_le64(cie_w, coord_ieee_);
                     send_zcl_frame(dev, ep, 0x0500, 0x00, 0x02, cie_w);
@@ -1270,6 +1268,42 @@ void ZigbeeManager::handle_zdo_message(ZigbeeDevice& dev,
             }
         }
     }
+}
+
+void ZigbeeManager::restore_reporting_locked(ZigbeeDevice& dev) {
+    if (zigbee::is_aqara_t1_button(dev.model)) {
+        if (!dev.button_event_mode) configure_button_locked(dev, true);
+        return;
+    }
+    // Older databases only stored the union of clusters. One interview
+    // recovers all missing endpoint mappings.
+    const bool light = dev.category == "light" || dev.category == "switch" || dev.category == "plug";
+    const bool unknown_ep = (light && ((!dev.on_ep && dev.has_cluster(6)) ||
+                                        (!dev.level_ep && dev.has_cluster(8)))) ||
+                            (!dev.tuya_ep && dev.has_cluster(0xEF00));
+    if ((dev.endpoints.size() > 1 && unknown_ep) || (!dev.color_ep && dev.has_cluster(0x0300)))
+        queue_interview_steps(dev.ieee);
+    if (light && dev.has_cluster(0x0006)) read_light_locked(dev, 0x0006, true);
+    if (light && dev.has_cluster(0x0008)) read_light_locked(dev, 0x0008, true);
+    const uint8_t ep = dev.endpoints.empty() ? 1 : dev.endpoints.front();
+    if (dev.has_cluster(0x0300)) {
+        dev.color_reporting_pending = true;
+        read_color_locked(dev, dev.color_ep ? dev.color_ep : ep);
+    }
+    if (dev.has_cluster(0x0201))
+        send_zcl_frame(dev, ep, 0x0201, 0x00, 0x00, {0x00, 0x00, 0x12, 0x00, 0x1C, 0x00});
+    if (dev.has_cluster(0xEF00))
+        send_zcl_frame(dev, dev.tuya_endpoint(), 0xEF00, 0x01, 0x03, {});
+}
+
+void ZigbeeManager::read_light_locked(ZigbeeDevice& dev, uint16_t cluster, bool configure) {
+    // OnOff and CurrentLevel are both attribute 0. Defer reporting setup
+    // until the first valid response to avoid a burst of writes on startup.
+    if (configure) {
+        if (cluster == 0x0006) dev.on_reporting_pending = true;
+        else dev.level_reporting_pending = true;
+    }
+    send_zcl_frame(dev, dev.light_endpoint(cluster), cluster, 0x00, 0x00, {0, 0});
 }
 
 void ZigbeeManager::read_color_locked(ZigbeeDevice& dev, uint8_t ep) {
@@ -1303,17 +1337,20 @@ static void apply_color_report(ZigbeeDevice& d, uint8_t ep,
     hs = hs && (caps & zigbee::kColorHS);
     xy = xy && (caps & zigbee::kColorXY);
     ct = ct && (caps & zigbee::kColorCT);
-    if (mode >= 0) d.color_mode = mode;
+    if (mode >= 0 && (caps & (mode == 0 ? zigbee::kColorHS : mode == 1 ? zigbee::kColorXY : zigbee::kColorCT)))
+        d.color_mode = mode;
     else if (hs + xy + ct == 1) d.color_mode = ct ? 2 : xy ? 1 : 0;
     if (ct) d.reported.push_back("color_temp");
     if (!d.supports_color()) { d.color_rgb = -1; return; }
-    if ((d.color_mode == 1 && xy) || (d.color_mode == 0 && hs)) {
+    // ColorMode can arrive separately after a read containing all coordinates.
+    // Rebuild using the cached attributes for that mode, not the previous RGB.
+    if ((d.color_mode == 1 && (xy || mode == 1)) || (d.color_mode == 0 && (hs || mode == 0))) {
         const int rgb = d.color_mode == 1 ? zigbee::xy_to_rgb(d.color_x, d.color_y)
                                          : zigbee::hs_to_rgb(d.color_hue, d.color_sat);
         if (rgb >= 0) {
             d.color_rgb = rgb;
             d.reported.push_back("color");
-        }
+        } else d.color_rgb = -1;
     }
 }
 
@@ -1326,10 +1363,15 @@ void ZigbeeManager::handle_zcl_message(ZigbeeDevice& dev,
     const bool button = zigbee::is_aqara_t1_button(dev.model);
     auto updates = zigbee::decode_zcl_frame(cluster_id, src_ep, zcl_pay, cmd_id, tsn, cluster_spec, button);
 
-    if (std::find(dev.endpoints.begin(), dev.endpoints.end(), src_ep) == dev.endpoints.end() && src_ep > 0) {
+    if (!src_ep || src_ep > 240) return;
+    if (std::find(dev.endpoints.begin(), dev.endpoints.end(), src_ep) == dev.endpoints.end()) {
         dev.endpoints.push_back(src_ep);
     }
-    if (!dev.has_cluster(cluster_id) && !(button && cluster_id == 0x0006)) {
+    // A dimmer remote sending a command, or a failed Read Attributes reply,
+    // is not evidence that the sender exposes a lamp server.
+    const bool light_cluster = cluster_id == 6 || cluster_id == 8 || cluster_id == 0x0300;
+    if (!dev.has_cluster(cluster_id) && !(button && cluster_id == 0x0006) &&
+        (!light_cluster || (!cluster_spec && !updates.empty()))) {
         dev.in_clusters.push_back(cluster_id);
     }
 
@@ -1447,14 +1489,30 @@ void ZigbeeManager::handle_zcl_message(ZigbeeDevice& dev,
                            zigbee::build_zcl_configure_reporting_color_payload(dev.color_caps()));
         }
     } else for (const auto& u : updates) {
+        if ((cluster_id == 0x0006 && u.key == "on" && !button) ||
+            (cluster_id == 0x0008 && u.key == "brightness")) {
+            const bool level = cluster_id == 0x0008;
+            auto& ep = level ? dev.level_ep : dev.on_ep;
+            if (ep && ep != src_ep) continue;
+            ep = src_ep;
+            auto& pending = level ? dev.level_reporting_pending : dev.on_reporting_pending;
+            if (pending) {
+                pending = false;
+                // Configure Reporting, min 1s, max 1800s. Only CurrentLevel
+                // (uint8) has a change threshold. OnOff is discrete.
+                std::vector<uint8_t> setup{0, 0, 0, uint8_t(level ? 0x20 : 0x10), 1, 0, 8, 7};
+                if (level) setup.push_back(1);
+                send_zcl_frame(dev, ep, cluster_id, 0, 6, setup);
+            }
+        }
         if ((u.is_num || u.is_bool) && !(button && u.key == "on")) dev.reported.push_back(u.key);
         if (u.key == "manufacturer") {
-            dev.manufacturer = sanitize_ascii_str(u.str_val);
+            dev.manufacturer = sanitize_device_text(u.str_val);
             if (!dev.manufacturer.empty() && dev.name.rfind("Zigbee ", 0) == 0 && !dev.model.empty()) {
                 dev.name = dev.model;
             }
         } else if (u.key == "model") {
-            dev.model = sanitize_ascii_str(u.str_val);
+            dev.model = sanitize_device_text(u.str_val);
             if (dev.name.rfind("Zigbee ", 0) == 0 && !dev.model.empty()) {
                 dev.name = dev.model;
             }
@@ -1469,7 +1527,8 @@ void ZigbeeManager::handle_zcl_message(ZigbeeDevice& dev,
             dev.has_temp = true;
             dev.temperature_c = u.num_val;
         } else if (u.key == "target_temp" || (u.key == "cool_setpoint" && !dev.has_target_temp)) {
-            dev.set_target(u.num_val, true);
+            if (u.tuya_dp) dev.tuya_ep = src_ep;
+            dev.set_target(u.num_val, u.tuya_dp, u.tuya_scale);
         } else if (u.key == "hvac_mode") {
             dev.update_hvac(u.str_val, false);
         } else if (u.key == "humidity") {
@@ -1807,17 +1866,23 @@ ZigbeeDevice* ZigbeeManager::find_device_by_short_locked(uint16_t short_addr) {
 }
 
 ZigbeeDevice* ZigbeeManager::find_device_by_query_locked(const std::string& q) {
+    if (q.find_first_not_of(" \t\r\n") == std::string::npos) return nullptr;
     if (auto hex = zigbee::hex_to_ieee(q)) {
         auto it = devices_.find(*hex);
         if (it != devices_.end()) return &it->second;
+        if (q.size() >= 16 || q.rfind("0x", 0) == 0 || q.rfind("0X", 0) == 0) return nullptr;
     }
-    const std::string lq = normalize_ascii_lower(q);
-    for (auto& kv : devices_) {
-        if (normalize_ascii_lower(kv.second.name) == lq) return &kv.second;
-    }
-    for (auto& kv : devices_) {
-        const std::string ln = normalize_ascii_lower(kv.second.name);
-        if (!lq.empty() && ln.find(lq) != std::string::npos) return &kv.second;
+    const std::string lq = ascii_and_ru_lower(q);
+    // Neither duplicate names nor several partial matches are safe to act on.
+    for (bool exact : {true, false}) {
+        ZigbeeDevice* match = nullptr;
+        for (auto& kv : devices_) {
+            const auto name = ascii_and_ru_lower(kv.second.name);
+            if (exact ? name != lq : name.find(lq) == std::string::npos) continue;
+            if (match) return nullptr;
+            match = &kv.second;
+        }
+        if (match) return match;
     }
     return nullptr;
 }
@@ -1864,20 +1929,33 @@ bool ZigbeeManager::set_permit_join(int seconds) {
     return true;
 }
 
-bool ZigbeeManager::set_channel(int channel) {
-    const int ch = std::clamp(channel, 11, 26);
-    {
-        std::lock_guard<std::mutex> lk(cfg_mu_);
-        cfg_.channel = ch;
+bool ZigbeeManager::set_channel(int channel, const std::function<bool()>& persist) {
+    std::lock_guard<std::mutex> change(channel_mu_);
+    if (channel < 11 || channel > 26 || !hw_present_.load() ||
+        !ready_.load() || cfg_dirty_.load()) return false;
+    const auto ch = static_cast<uint8_t>(channel);
+    std::vector<uint8_t> reply;
+    // A matching transaction id alone also matches LAST_STATUS errors.
+    // Some radios reply with a status only, so request the property back.
+    auto matches = [&]() {
+        return reply.size() == 4 && reply[1] == 0x06 && reply[2] == kPropPhyChan && reply[3] == ch;
+    };
+    bool confirmed = send_mux_spinel_wait(
+        zigbee::build_spinel_prop_set(alloc_tid(), kPropPhyChan, {ch}), reply, 400) && matches();
+    if (!confirmed) confirmed = send_mux_spinel_wait(
+        zigbee::build_spinel_prop_get(alloc_tid(), kPropPhyChan), reply, 400) && matches();
+    if (!confirmed || !ready_.load() || cfg_dirty_.load() || (persist && !persist())) {
+        // The radio may have switched even if the acknowledgement was lost.
+        // Restore the previous persisted channel on the next initialization.
+        ready_.store(false);
+        cfg_dirty_.store(true);
+        return false;
     }
     {
-        std::lock_guard<std::mutex> lk(state_mu_);
+        std::scoped_lock lk(cfg_mu_, state_mu_);
+        cfg_.channel = ch;
         channel_ = ch;
         db_dirty_ = true;
-    }
-    if (ready_.load()) {
-        std::vector<uint8_t> r;
-        send_mux_spinel_wait(zigbee::build_spinel_prop_set(alloc_tid(), kPropPhyChan, {static_cast<uint8_t>(ch)}), r, 400);
     }
     save_network_db(true);
     emit_zigbee_event("channel_changed");
@@ -1900,26 +1978,38 @@ bool ZigbeeManager::control_device(const std::string& id_or_name,
             if (error_out) *error_out = "device_not_found";
             return false;
         }
-        const uint8_t ep = d->color_ep && d->category == "light" ? d->color_ep :
-                           d->endpoints.empty() ? 1 : d->endpoints.front();
+        const uint8_t ep = d->light_endpoint(0x0300);
+        const uint8_t on_ep = d->light_endpoint(0x0006);
+        auto turn_on_for_color = [&] {
+            if (!d->has_on || !d->on_state) send_zcl_frame(*d, on_ep, 0x0006, 0x01, 0x01, {});
+            d->has_on = d->on_state = true;
+        };
         const std::string cmd = normalize_ascii_lower(command);
         if (cmd == "on" || cmd == "turn_on") {
-            send_zcl_frame(*d, ep, 0x0006, 0x01, 0x01, {});
+            send_zcl_frame(*d, on_ep, 0x0006, 0x01, 0x01, {});
             d->has_on = true;
             d->on_state = true;
         } else if (cmd == "off" || cmd == "turn_off") {
-            send_zcl_frame(*d, ep, 0x0006, 0x01, 0x00, {});
+            send_zcl_frame(*d, on_ep, 0x0006, 0x01, 0x00, {});
             d->has_on = true;
             d->on_state = false;
         } else if (cmd == "toggle") {
-            send_zcl_frame(*d, ep, 0x0006, 0x01, 0x02, {});
+            send_zcl_frame(*d, on_ep, 0x0006, 0x01, 0x02, {});
             d->has_on = true;
             d->on_state = !d->on_state;
         } else if (cmd == "brightness") {
-            const int pct = std::clamp(value, 0, 100);
+            if (value < 0 || value > 100) {
+                if (error_out) *error_out = "invalid_brightness";
+                return false;
+            }
+            if (!d->has_cluster(0x0008) && !d->has_brightness) {
+                if (error_out) *error_out = "unsupported_brightness";
+                return false;
+            }
+            const int pct = value;
             const uint8_t lvl = static_cast<uint8_t>(std::clamp(pct * 254 / 100, 0, 254));
             std::vector<uint8_t> pl{lvl, 0x03, 0x00}; // MoveToLevelWithOnOff, 0.3s transition
-            send_zcl_frame(*d, ep, 0x0008, 0x01, 0x04, pl);
+            send_zcl_frame(*d, d->light_endpoint(0x0008), 0x0008, 0x01, 0x04, pl);
             d->has_brightness = true;
             d->brightness_pct = pct;
             d->has_on = true;
@@ -1935,9 +2025,11 @@ bool ZigbeeManager::control_device(const std::string& id_or_name,
             }
             if (!value) {
                 // Black has no chromaticity. Keep the last non-black shade.
-                send_zcl_frame(*d, ep, 0x0006, 0x01, 0x00, {});
+                send_zcl_frame(*d, on_ep, 0x0006, 0x01, 0x00, {});
+                d->has_on = true;
+                d->on_state = false;
             } else {
-                if (!d->has_on || !d->on_state) send_zcl_frame(*d, ep, 0x0006, 0x01, 0x01, {});
+                turn_on_for_color();
                 if (d->color_caps() & zigbee::kColorXY) {
                     const auto [x, y] = zigbee::rgb_to_xy(value);
                     std::vector<uint8_t> pl;
@@ -1957,14 +2049,17 @@ bool ZigbeeManager::control_device(const std::string& id_or_name,
                 }
                 d->color_rgb = value;
             }
-            d->has_on = true;
-            d->on_state = value != 0;
         } else if (cmd == "color_temp") {
+            if (value < 153 || value > 500) {
+                if (error_out) *error_out = "invalid_color_temp";
+                return false;
+            }
             if (!d->supports_color_temp() && (d->color_capabilities >= 0 || !d->has_cluster(0x0300))) {
                 if (error_out) *error_out = "unsupported_color_temp";
                 return false;
             }
-            const int mireds = std::clamp(value, 153, 500);
+            const int mireds = value;
+            turn_on_for_color();
             std::vector<uint8_t> pl;
             zigbee::write_le16(pl, static_cast<uint16_t>(mireds));
             zigbee::write_le16(pl, 3);
@@ -1976,8 +2071,12 @@ bool ZigbeeManager::control_device(const std::string& id_or_name,
             std::vector<uint8_t> pl{0x0A, 0x00}; // 10s
             send_zcl_frame(*d, ep, 0x0003, 0x01, 0x00, pl);
         } else if (cmd == "target_temp" || cmd == "setpoint" || cmd == "temperature") {
+            if (value < 5 || (value > 45 && value < 50) || value > 450) {
+                if (error_out) *error_out = "invalid_target_temp";
+                return false;
+            }
             const bool is_yndx = zigbee::is_yndx_00518_device(d->model, d->manufacturer, d->name);
-            const double temp_c = zigbee::normalize_thermostat_target_temp(value, is_yndx);
+            double temp_c = zigbee::normalize_thermostat_target_temp(value, is_yndx);
             constexpr auto kind = zigbee::PendingWrite::Setpoint;
             zigbee::replace_pending_write(indirect_queue_, d->ieee, kind);
             if (d->has_cluster(0x0201)) {
@@ -1988,21 +2087,19 @@ bool ZigbeeManager::control_device(const std::string& id_or_name,
                 send_zcl_frame(*d, ep, 0x0201, 0x00, 0x02,
                                zigbee::build_zcl_write_thermostat_setpoint_payload(temp_c), kind);
             } else if (d->has_cluster(0xEF00)) {
-                // Tuya DP 2 / DP 16 (32-bit BE x10 or degrees)
-                const int32_t v10 = static_cast<int32_t>(temp_c * 10.0 + 0.5);
-                // An optimistic setpoint is not evidence that the valve reported DP16.
-                const uint8_t dp_id = d->received_setpoint ? 16 : 2;
-                std::vector<uint8_t> pl{0x00, zcl_tsn_, dp_id, 0x02, 0x00, 0x04,
-                    static_cast<uint8_t>((v10 >> 24) & 0xFF),
-                    static_cast<uint8_t>((v10 >> 16) & 0xFF),
-                    static_cast<uint8_t>((v10 >> 8) & 0xFF),
-                    static_cast<uint8_t>(v10 & 0xFF)};
-                send_zcl_frame(*d, ep, 0xEF00, 0x01, 0x00, pl, kind);
+                const int32_t raw = static_cast<int32_t>(temp_c * d->tuya_setpoint_scale + 0.5);
+                temp_c = static_cast<double>(raw) / d->tuya_setpoint_scale;
+                std::vector<uint8_t> pl{0x00, zcl_tsn_, d->tuya_setpoint_dp, 0x02, 0x00, 0x04,
+                    static_cast<uint8_t>((raw >> 24) & 0xFF),
+                    static_cast<uint8_t>((raw >> 16) & 0xFF),
+                    static_cast<uint8_t>((raw >> 8) & 0xFF),
+                    static_cast<uint8_t>(raw & 0xFF)};
+                send_zcl_frame(*d, d->tuya_endpoint(), 0xEF00, 0x01, 0x00, pl, kind);
             } else {
                 if (error_out) *error_out = "unsupported_command";
                 return false;
             }
-            d->set_target(temp_c, false);
+            d->set_target(temp_c);
         } else if (cmd == "hvac_mode") {
             if (!zigbee::valid_hvac_mode(value)) {
                 if (error_out) *error_out = "invalid_hvac_mode";
@@ -2020,11 +2117,11 @@ bool ZigbeeManager::control_device(const std::string& id_or_name,
                 send_zcl_frame(*d, ep, 0x0201, 0x00, 0x02, {0x1C, 0x00, 0x30, mode_val}, kind);
                 if (yndx && d->has_cluster(0x0006) && (value == 0 || value == 4)) {
                     const uint8_t on = value == 4 ? 1 : 0;
-                    send_zcl_frame(*d, ep, 0x0006, 0x01, on, {}, kind);
+                    send_zcl_frame(*d, on_ep, 0x0006, 0x01, on, {}, kind);
                 }
             } else if (d->has_cluster(0xEF00)) {
                 const uint8_t on_b = (mode_val != 0) ? 1 : 0;
-                send_zcl_frame(*d, ep, 0xEF00, 0x01, 0x00, {0x00, zcl_tsn_, 0x01, 0x01, 0x00, 0x01, on_b}, kind);
+                send_zcl_frame(*d, d->tuya_endpoint(), 0xEF00, 0x01, 0x00, {0x00, zcl_tsn_, 0x01, 0x01, 0x00, 0x01, on_b}, kind);
             } else {
                 if (error_out) *error_out = "unsupported_command";
                 return false;
@@ -2033,13 +2130,13 @@ bool ZigbeeManager::control_device(const std::string& id_or_name,
                            mode_val == 3 ? "cool" : "heat", true);
         } else if (cmd == "refresh") {
             if (d->has_cluster(0x0300)) read_color_locked(*d, ep);
-            if (d->has_cluster(0x0006)) send_zcl_frame(*d, ep, 0x0006, 0x00, 0x00, {0x00, 0x00});
-            if (d->has_cluster(0x0008)) send_zcl_frame(*d, ep, 0x0008, 0x00, 0x00, {0x00, 0x00});
+            if (d->has_cluster(0x0006)) read_light_locked(*d, 0x0006, false);
+            if (d->has_cluster(0x0008)) read_light_locked(*d, 0x0008, false);
             if (d->has_cluster(0x0201)) send_zcl_frame(*d, ep, 0x0201, 0x00, 0x00, {0x00, 0x00, 0x12, 0x00, 0x1C, 0x00});
             if (d->has_cluster(0x0402)) send_zcl_frame(*d, ep, 0x0402, 0x00, 0x00, {0x00, 0x00});
             if (d->has_cluster(0x0405)) send_zcl_frame(*d, ep, 0x0405, 0x00, 0x00, {0x00, 0x00});
             if (d->has_cluster(0x0001)) send_zcl_frame(*d, ep, 0x0001, 0x00, 0x00, {0x21, 0x00});
-            if (d->has_cluster(0xEF00)) send_zcl_frame(*d, ep, 0xEF00, 0x01, 0x03, {});
+            if (d->has_cluster(0xEF00)) send_zcl_frame(*d, d->tuya_endpoint(), 0xEF00, 0x01, 0x03, {});
         } else {
             if (error_out) *error_out = "unsupported_command";
             return false;
@@ -2055,7 +2152,7 @@ bool ZigbeeManager::control_device(const std::string& id_or_name,
 bool ZigbeeManager::rename_device(const std::string& ieee_hex, const std::string& new_name) {
     const auto parsed = zigbee::hex_to_ieee(ieee_hex);
     if (!parsed) return false;
-    const std::string clean = sanitize_ascii_str(new_name, 64);
+    const std::string clean = sanitize_device_text(new_name);
     if (clean.empty()) return false;
     {
         std::lock_guard<std::mutex> lk(state_mu_);
@@ -2303,10 +2400,19 @@ bool ZigbeeManager::load_network_db() {
             ZigbeeDevice d;
             d.ieee = *parsed;
             if (auto* x = item.get("shortAddr"); x && x->is_num()) d.short_addr = static_cast<uint16_t>(x->as_int());
-            if (auto* x = item.get("name"); x && x->is_str()) d.name = x->as_str();
-            if (auto* x = item.get("manufacturer"); x && x->is_str()) d.manufacturer = x->as_str();
-            if (auto* x = item.get("model"); x && x->is_str()) d.model = x->as_str();
+            if (auto* x = item.get("name"); x && x->is_str()) d.name = sanitize_device_text(x->as_str());
+            if (auto* x = item.get("manufacturer"); x && x->is_str()) d.manufacturer = sanitize_device_text(x->as_str());
+            if (auto* x = item.get("model"); x && x->is_str()) d.model = sanitize_device_text(x->as_str());
             if (auto* x = item.get("category"); x && x->is_str()) d.category = x->as_str();
+            if (const auto* x = item.get("tuyaEp"); x && x->as_int() > 0 && x->as_int() <= 240 &&
+                x->as_double() == x->as_int()) d.tuya_ep = static_cast<uint8_t>(x->as_int());
+            const auto* dp = item.get("tuyaSetpointDp");
+            const auto* scale = item.get("tuyaSetpointScale");
+            if (dp && scale) d.remember_tuya_setpoint(dp->as_double(), scale->as_double());
+            if (auto* x = item.get("onEp"); x && x->as_int() > 0 && x->as_int() <= 240)
+                d.on_ep = static_cast<uint8_t>(x->as_int());
+            if (auto* x = item.get("levelEp"); x && x->as_int() > 0 && x->as_int() <= 240)
+                d.level_ep = static_cast<uint8_t>(x->as_int());
             if (auto* x = item.get("colorEp"); x && x->as_int() > 0 && x->as_int() <= 240)
                 d.color_ep = static_cast<uint8_t>(x->as_int());
             if (auto* x = item.get("colorDeviceType"); x && x->as_int() > 0 && x->as_int() <= 65535)
@@ -2335,6 +2441,9 @@ bool ZigbeeManager::load_network_db() {
 }
 
 bool ZigbeeManager::save_network_db(bool force) {
+    // Serialize the snapshot too, so a delayed flush cannot overwrite a
+    // more recent frame counter or device report on disk.
+    std::lock_guard<std::mutex> flk(db_save_mu_);
     std::string body;
     {
         std::lock_guard<std::mutex> lk(state_mu_);
@@ -2361,6 +2470,13 @@ bool ZigbeeManager::save_network_db(bool force) {
             o["manufacturer"] = Value::make_str(d.manufacturer);
             o["model"] = Value::make_str(d.model);
             o["category"] = Value::make_str(d.category);
+            if (d.tuya_ep) o["tuyaEp"] = Value::make_int(d.tuya_ep);
+            if (d.tuya_setpoint_known) {
+                o["tuyaSetpointDp"] = Value::make_int(d.tuya_setpoint_dp);
+                o["tuyaSetpointScale"] = Value::make_int(d.tuya_setpoint_scale);
+            }
+            if (d.on_ep) o["onEp"] = Value::make_int(d.on_ep);
+            if (d.level_ep) o["levelEp"] = Value::make_int(d.level_ep);
             if (d.color_ep) o["colorEp"] = Value::make_int(d.color_ep);
             if (d.color_device_type) o["colorDeviceType"] = Value::make_int(d.color_device_type);
             if (d.color_capabilities >= 0) o["colorCaps"] = Value::make_int(d.color_capabilities);
@@ -2382,19 +2498,23 @@ bool ZigbeeManager::save_network_db(bool force) {
         body = v.dump(2) + "\n";
     }
 
-    std::lock_guard<std::mutex> flk(db_save_mu_);
+    auto retry_later = [&] {
+        std::lock_guard<std::mutex> lk(state_mu_);
+        db_dirty_ = true;
+        return false;
+    };
     auto slash = db_path_.find_last_of('/');
     if (slash != std::string::npos) mkdir(db_path_.substr(0, slash).c_str(), 0755);
     std::string tmp = db_path_ + ".tmp";
     FILE* fp = fopen(tmp.c_str(), "wb");
-    if (!fp) return false;
+    if (!fp) return retry_later();
     bool ok = fwrite(body.data(), 1, body.size(), fp) == body.size();
     if (fflush(fp) != 0) ok = false;
-    fsync(fileno(fp));
+    if (fsync(fileno(fp)) != 0) ok = false;
     if (fclose(fp) != 0) ok = false;
     if (!ok || rename(tmp.c_str(), db_path_.c_str()) != 0) {
         unlink(tmp.c_str());
-        return false;
+        return retry_later();
     }
     return true;
 }

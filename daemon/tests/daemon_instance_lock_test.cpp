@@ -2,9 +2,18 @@
 #include <sys/wait.h>
 #include <cassert>
 #include <cstdio>
+#include <cstdlib>
 using openstation::DaemonInstanceLock;
 int main(int argc,char**argv){
- assert(argc==2); const char* path=argv[1];
+ assert(argc==1 || argc==2);
+ // CTest runs in a writable build directory. Never use a live daemon's lock.
+ char scratch[] = "./daemon-lock-XXXXXX";
+ const char* path = argc==2 ? argv[1] : scratch;
+ if (argc==1) {
+  int fd = mkstemp(scratch);
+  assert(fd>=0);
+  close(fd);
+ }
  {
   DaemonInstanceLock owner; assert(owner.acquire(path));
   pid_t child=fork(); assert(child>=0);

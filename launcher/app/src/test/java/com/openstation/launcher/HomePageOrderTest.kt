@@ -5,6 +5,17 @@ import org.junit.Assert.assertNull
 import org.junit.Test
 
 class HomePageOrderTest {
+    @Test fun dockArrowsStayWithinDockOrOpenTheAdjacentHomePage() {
+        for (page in 1..2) {
+            assertEquals(HomePageOrder.DockTarget.HOME_BUTTON, HomePageOrder.dockTarget(page, false, true))
+            assertEquals(HomePageOrder.DockTarget.BAR, HomePageOrder.dockTarget(page, true, false))
+        }
+        assertEquals(HomePageOrder.DockTarget.STAY, HomePageOrder.dockTarget(1, false, false))
+        assertEquals(HomePageOrder.DockTarget.HOME_PAGE, HomePageOrder.dockTarget(1, true, true))
+        assertEquals(HomePageOrder.DockTarget.HOME_PAGE, HomePageOrder.dockTarget(2, false, false))
+        assertEquals(HomePageOrder.DockTarget.STAY, HomePageOrder.dockTarget(2, true, true))
+    }
+
     @Test fun navigationKeepsHomeBetweenMusicAndStation() {
         assertEquals(0, HomePageOrder.position(1))
         assertEquals(1, HomePageOrder.position(0))

@@ -71,7 +71,7 @@ constexpr char kUninstall[] = R"SH(
 set -eu
 umask 077
 cd /data/local/tmp/openstation-home-assistant
-for p in runtime runtime.removing runtime.previous ha-config ha-config.snapshot saved-release.json; do
+for p in runtime runtime.removing runtime.previous runtime.next runtime.retired ha-config ha-config.snapshot saved-release.json; do
     test ! -L "$p"
 done
 test ! -e runtime.previous
@@ -88,7 +88,29 @@ else
     test -f saved-release.json
     test -d runtime.removing
 fi
+# A failed download or interrupted cleanup can leave another complete image.
+# Keep the removal marker until those images are gone so cleanup can retry.
+rm -rf -- runtime.next runtime.retired
 rm -rf -- runtime.removing
+)SH";
+// Runs as shell, never root. Removes both the runtime images and all saved
+// Home Assistant configuration/history inside the staging directory.
+constexpr char kUninstallPurge[] = R"SH(
+set -eu
+umask 077
+cd /data/local/tmp/openstation-home-assistant
+for p in runtime runtime.removing runtime.previous runtime.next runtime.retired ha-config ha-config.snapshot saved-release.json saved-release.tmp latest-release.json latest-release.tmp work ha.pid update.log; do
+    test ! -L "$p"
+done
+test ! -e runtime.previous
+test ! -e ha-config.snapshot
+if [ -d runtime ]; then
+    test ! -e runtime.removing
+    test -f runtime/release.json && test ! -L runtime/release.json || exit 1
+    mv -- runtime runtime.removing
+fi
+rm -rf -- runtime.next runtime.retired runtime.removing ha-config work
+rm -f -- saved-release.json saved-release.tmp latest-release.json latest-release.tmp ha.pid update.log
 )SH";
 constexpr char kSwitch[] = R"SH(
 set -eu
@@ -201,9 +223,17 @@ bool available(const char* component, int mode) {
     return access(location(component).c_str(), mode) == 0;
 }
 
-bool package_ready() {
-    return available("/runtime/proot", X_OK) && available("/runtime/loader", X_OK) &&
-           available("/runtime/ha-root/usr/local/bin/python3", X_OK);
+bool package_ready(const char* root = "/runtime") {
+    const auto path = location(root);
+    return access((path + "/proot").c_str(), X_OK) == 0 &&
+           access((path + "/loader").c_str(), X_OK) == 0 &&
+           access((path + "/ha-root/usr/local/bin/python3").c_str(), X_OK) == 0;
+}
+
+bool can_start() {
+    // Power loss between the two renames in kSwitch leaves only runtime.previous.
+    // kRecover can start it offline without a fresh download or 4 GiB of free space.
+    return package_ready() || package_ready("/runtime.previous");
 }
 
 bool removal_pending() {
@@ -287,6 +317,13 @@ std::string version_from_file(const char* file) {
 bool can_uninstall() {
     return !available("/runtime.previous", F_OK) && !available("/ha-config.snapshot", F_OK) &&
            (removal_pending() || !version_from_file("/runtime/release.json").empty());
+}
+
+bool can_purge_config() {
+    return !available("/runtime.previous", F_OK) && !available("/ha-config.snapshot", F_OK) &&
+           (can_uninstall() ||
+            (!available("/runtime", F_OK) &&
+             (available("/ha-config", F_OK) || available("/saved-release.json", F_OK))));
 }
 
 std::string installed_version() {
@@ -625,6 +662,20 @@ std::string LocalHomeAssistant::perform(const std::string& action) {
         crash_count_ = 0;
         return {};
     }
+    if (action == "uninstall_purge") {
+        if (!can_purge_config()) return "uninstall_failed";
+        const bool autostart = autostart_enabled();
+        if (!quiesce()) return "stop_failed";
+        if (!set_autostart(false)) return "uninstall_failed";
+        if (!run_job_shell(kUninstallPurge)) {
+            if (autostart && package_ready()) set_autostart(true);
+            return "uninstall_purge_failed";
+        }
+        std::lock_guard<std::mutex> lock(mutex_);
+        failed_ = onboarding_pending_ = false;
+        crash_count_ = 0;
+        return {};
+    }
     if (action == "start") {
         if (!run_job_shell(kRecover) || !package_ready() || !run_job_shell(kPrepare) || !start_process()) {
             return "start_failed";
@@ -696,6 +747,7 @@ bool LocalHomeAssistant::launch_job(const std::string& action) {
     if (action == "check") operation_ = "checking";
     else if (action == "start") operation_ = "starting";
     else if (action == "uninstall") operation_ = "uninstalling";
+    else if (action == "uninstall_purge") operation_ = "purging";
     else if (action == "reinstall") operation_ = "reinstalling";
     else operation_ = "downloading";
     error_.clear();
@@ -738,7 +790,7 @@ void LocalHomeAssistant::supervise() {
                 crash_count_ = 0;
             }
             if (pid_ <= 0 && operation_.empty() && autostart_enabled() && now >= next_autostart_ &&
-                package_ready() && !listening()) {
+                can_start() && !listening()) {
                 LOGI("HomeAssistant", "Starting Home Assistant (autostart)");
                 // A start that fails before the process runs (e.g. broken runtime) retries slowly.
                 next_autostart_ = now + std::chrono::minutes(2);
@@ -764,7 +816,7 @@ HttpResponse LocalHomeAssistant::status(const char* override_state, int code) {
     else if (stopping_) state = "stopping";
     else if (port_open) state = "running";
     else if (pid_ > 0) state = "starting";
-    else if (!package_ready()) state = "not_installed";
+    else if (!package_ready()) state = package_ready("/runtime.previous") ? "recovery_pending" : "not_installed";
     else if (failed_) state = "start_failed";
     else state = "stopped";
 
@@ -778,6 +830,7 @@ HttpResponse LocalHomeAssistant::status(const char* override_state, int code) {
     out["installerAvailable"] = json::Value::make_bool(installer_supported());
     out["installedVersion"] = json::Value::make_str(installed);
     out["canUninstall"] = json::Value::make_bool(can_uninstall());
+    out["canPurgeConfig"] = json::Value::make_bool(can_purge_config());
     out["removalPending"] = json::Value::make_bool(removal_pending());
     out["configSaved"] = json::Value::make_bool(installed.empty() && available("/saved-release.json", F_OK));
     out["latestVersion"] = json::Value::make_str(latest);
@@ -804,6 +857,8 @@ HttpResponse LocalHomeAssistant::handle(const HttpRequest& request) {
     const auto* value = input.get("action");
     const auto action = value ? value->as_str() : "";
     const bool uninstall = action == "uninstall";
+    const auto* purge_field = input.get("purgeConfig");
+    const bool uninstall_purge = uninstall && purge_field && purge_field->is_bool() && purge_field->as_bool();
     const bool reinstall = action == "reinstall";
     if (reinstall || uninstall) {
         const auto* confirm = input.get("confirm");
@@ -825,11 +880,12 @@ HttpResponse LocalHomeAssistant::handle(const HttpRequest& request) {
     if (action != "check" && !needs_image && !uninstall && action != "start")
         return status("invalid_request", 400);
     const bool installed = package_ready();
-    if ((uninstall && !can_uninstall()) || (reinstall && installed_version().empty()))
+    if ((uninstall && !(uninstall_purge ? can_purge_config() : can_uninstall())) ||
+        (reinstall && installed_version().empty()))
         return status("not_managed", 409);
-    if ((action == "install" && (installed || !installed_version().empty() || removal_pending())) ||
+    if ((action == "install" && (can_start() || !installed_version().empty() || removal_pending())) ||
         (action == "update" && !installed) ||
-        (action == "start" && !installed && !available("/runtime.previous", F_OK))) return status();
+        (action == "start" && !can_start())) return status();
     if ((needs_image || uninstall) && pid_ <= 0 && listening()) {
         error_ = "external_instance";
         return status();
@@ -851,7 +907,7 @@ HttpResponse LocalHomeAssistant::handle(const HttpRequest& request) {
         crash_count_ = 0;
         next_autostart_ = Clock::now();
     }
-    launch_job(action);
+    launch_job(uninstall_purge ? "uninstall_purge" : action);
     return status(nullptr, 202);
 }
 

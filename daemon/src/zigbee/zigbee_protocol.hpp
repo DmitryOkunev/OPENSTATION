@@ -1028,6 +1028,8 @@ struct ZclAttrUpdate {
     bool bool_val = false;
     double num_val = 0.0;
     std::string str_val;
+    uint8_t tuya_dp = 0;
+    uint8_t tuya_scale = 0;
 };
 
 // Advance cursor over a ZCL attribute value of `type` and optionally parse simple string/scalar.
@@ -1046,9 +1048,9 @@ inline bool skip_or_read_zcl_value(const uint8_t* p,
 
     if (type == 0x10) { // BOOLEAN
         if (off + 1 > len) return false;
-        bool_out = (p[off++] != 0);
-        uint_out = bool_out ? 1 : 0;
-        int_out = bool_out ? 1 : 0;
+        uint_out = p[off++];
+        int_out = static_cast<int64_t>(uint_out);
+        bool_out = uint_out == 1;
         return true;
     }
     if (type == 0x08 || type == 0x18 || type == 0x20 || type == 0x30) { // uint8/enum8/bitmap8
@@ -1223,7 +1225,11 @@ inline std::vector<ZclAttrUpdate> decode_zcl_frame(uint16_t cluster_id,
                         int raw = 0;
                         if (parse_be32(raw)) {
                             if (dp_id == 2 || dp_id == 16 || dp_id == 102) {
-                                updates.push_back({cluster_id, src_ep, "target_temp", false, true, false, false, norm_tuya_temp(raw), ""});
+                                // Keep the DP and units that the valve actually reported.
+                                const double temp = norm_tuya_temp(raw);
+                                const uint8_t scale = raw >= 500 ? 100 : raw >= 50 ? 10 : 1;
+                                if (temp >= 5 && temp <= 45)
+                                    updates.push_back({cluster_id, src_ep, "target_temp", false, true, false, false, temp, "", dp_id, scale});
                             } else if (dp_id == 3 || dp_id == 24 || dp_id == 103) {
                                 updates.push_back({cluster_id, src_ep, "temperature", false, true, false, false, norm_tuya_temp(raw), ""});
                             } else if ((dp_id == 15 || dp_id == 21 || dp_id == 35) && raw >= 0 && raw <= 100) {
@@ -1264,18 +1270,21 @@ inline std::vector<ZclAttrUpdate> decode_zcl_frame(uint16_t cluster_id,
             if (attr_id == 0x0004 && !sv.empty()) updates.push_back({cluster_id, src_ep, "manufacturer", false, false, true, false, 0.0, sv});
             if (attr_id == 0x0005 && !sv.empty()) updates.push_back({cluster_id, src_ep, "model", false, false, true, false, 0.0, sv});
         } else if (cluster_id == 0x0001) {
-            if (attr_id == 0x0021) updates.push_back({cluster_id, src_ep, "battery", false, true, false, false, static_cast<double>(uv) * 0.5, ""});
-            if (attr_id == 0x0020) updates.push_back({cluster_id, src_ep, "battery_voltage", false, true, false, false, static_cast<double>(uv) * 0.1, ""});
+            if (attr_id == 0x0021 && dtype == 0x20 && uv <= 200) updates.push_back({cluster_id, src_ep, "battery", false, true, false, false, static_cast<double>(uv) * 0.5, ""});
+            if (attr_id == 0x0020 && dtype == 0x20 && uv < 255) updates.push_back({cluster_id, src_ep, "battery_voltage", false, true, false, false, static_cast<double>(uv) * 0.1, ""});
         } else if (aqara_t1 && cluster_id == 0x0012 && src_ep == 1 && attr_id == 0x0055 &&
                    (fc & 0x03) == 0 && out_cmd_id == 0x0A &&
                    (dtype == 0x20 || dtype == 0x21 || dtype == 0x30 || dtype == 0x31)) {
             // Only live PresentValue reports. A Read Attributes response may be stale.
             if (const char* action = aqara_button_action(uv))
                 updates.push_back({cluster_id, src_ep, "action", false, false, true, false, 0.0, action});
-        } else if (cluster_id == 0x0006 && attr_id == 0x0000) {
-            updates.push_back({cluster_id, src_ep, "on", true, false, false, bv, 0.0, ""});
-        } else if (cluster_id == 0x0008 && attr_id == 0x0000) {
-            const double pct = std::clamp(static_cast<double>(uv) * 100.0 / 254.0, 0.0, 100.0);
+        } else if (cluster_id == 0x0006 && attr_id == 0x0000 && (fc & 0x0F) == 0x08 &&
+                   (dtype == 0x10 || dtype == 0x20) && uv <= 1) {
+            updates.push_back({cluster_id, src_ep, "on", true, false, false, uv == 1, 0.0, ""});
+        } else if (cluster_id == 0x0008 && attr_id == 0x0000 && (fc & 0x0F) == 0x08 &&
+                   dtype == 0x20 && uv <= 254) {
+            // Level 1 is visibly on. 255 is unknown, never maximum brightness.
+            const double pct = uv == 0 ? 0.0 : std::max(1.0, static_cast<double>(uv) * 100.0 / 254.0);
             updates.push_back({cluster_id, src_ep, "brightness", false, true, false, false, pct, ""});
         } else if (cluster_id == 0x0201) {
             if (attr_id == 0x0000 && iv != static_cast<int16_t>(0x8000)) {
@@ -1284,7 +1293,7 @@ inline std::vector<ZclAttrUpdate> decode_zcl_frame(uint16_t cluster_id,
                 updates.push_back({cluster_id, src_ep, "target_temp", false, true, false, false, static_cast<double>(iv) / 100.0, ""});
             } else if (attr_id == 0x0011 && iv != static_cast<int16_t>(0x8000)) {
                 updates.push_back({cluster_id, src_ep, "cool_setpoint", false, true, false, false, static_cast<double>(iv) / 100.0, ""});
-            } else if (attr_id == 0x001C) {
+            } else if (attr_id == 0x001C && (uv == 0 || uv == 1 || uv == 3 || uv == 4)) {
                 const char* m = (uv == 0) ? "off" : (uv == 1 ? "auto" : (uv == 3 ? "cool" : "heat"));
                 updates.push_back({cluster_id, src_ep, "hvac_mode", false, false, true, false, 0.0, m});
             } else if (attr_id == 0x0029) {
@@ -1304,16 +1313,16 @@ inline std::vector<ZclAttrUpdate> decode_zcl_frame(uint16_t cluster_id,
             if (attr_id == 0x0003 && dtype == 0x21 && uv <= 0xFEFF) key = "color_x";
             if (attr_id == 0x0004 && dtype == 0x21 && uv > 0 && uv <= 0xFEFF) key = "color_y";
             if (key) updates.push_back({cluster_id, src_ep, key, false, true, false, false, static_cast<double>(uv), ""});
-        } else if (cluster_id == 0x0400 && attr_id == 0x0000) {
+        } else if (cluster_id == 0x0400 && attr_id == 0x0000 && uv < 0xFFFF) {
             const double lux = (uv > 0) ? std::pow(10.0, (static_cast<double>(uv) - 1.0) / 10000.0) : 0.0;
             updates.push_back({cluster_id, src_ep, "illuminance", false, true, false, false, lux, ""});
         } else if (cluster_id == 0x0402 && attr_id == 0x0000 && iv != static_cast<int16_t>(0x8000)) {
             updates.push_back({cluster_id, src_ep, "temperature", false, true, false, false, static_cast<double>(iv) / 100.0, ""});
-        } else if (cluster_id == 0x0403 && attr_id == 0x0000) {
+        } else if (cluster_id == 0x0403 && attr_id == 0x0000 && iv != -32768) {
             updates.push_back({cluster_id, src_ep, "pressure", false, true, false, false, static_cast<double>(iv), ""});
-        } else if (cluster_id == 0x0405 && attr_id == 0x0000 && uv != 0xFFFF) {
+        } else if (cluster_id == 0x0405 && attr_id == 0x0000 && uv <= 10000) {
             updates.push_back({cluster_id, src_ep, "humidity", false, true, false, false, static_cast<double>(uv) / 100.0, ""});
-        } else if (cluster_id == 0x0406 && attr_id == 0x0000) {
+        } else if (cluster_id == 0x0406 && attr_id == 0x0000 && uv < 0xFF) {
             updates.push_back({cluster_id, src_ep, "occupancy", true, false, false, (uv & 1u) != 0, 0.0, ""});
         } else if (cluster_id == 0x0500 && attr_id == 0x0002) {
             updates.push_back({cluster_id, src_ep, "alarm", true, false, false, (uv & 3u) != 0, 0.0, ""});

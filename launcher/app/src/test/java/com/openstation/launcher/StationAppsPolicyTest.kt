@@ -6,6 +6,27 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class StationAppsPolicyTest {
+    @Test
+    fun updatesKeepTheFocusedAppOrUseItsNearestRemainingNeighbour() {
+        val visible = listOf("market", "music", "radio")
+        assertEquals("music", StationAppsPolicy.focusAfterRefresh("music", 5, visible))
+        assertEquals("music", StationAppsPolicy.focusAfterRefresh("removed", 1, visible))
+        assertEquals("radio", StationAppsPolicy.focusAfterRefresh("removed", 3, visible))
+        assertEquals(null, StationAppsPolicy.focusAfterRefresh(null, -1, visible))
+        assertEquals(null, StationAppsPolicy.focusAfterRefresh("old", 2, emptyList()))
+    }
+
+    @Test
+    fun movingAnAppRespectsThePinnedMarketAndLastRow() {
+        assertEquals(null, StationAppsPolicy.moveDestination(0, 1, 5))
+        assertEquals(null, StationAppsPolicy.moveDestination(1, -1, 5))
+        assertEquals(1, StationAppsPolicy.moveDestination(3, -4, 5))
+        assertEquals(4, StationAppsPolicy.moveDestination(1, 4, 5))
+        assertEquals(3, StationAppsPolicy.moveDestination(4, -1, 5))
+        assertEquals(null, StationAppsPolicy.moveDestination(-1, 1, 5))
+        assertEquals(null, StationAppsPolicy.moveDestination(4, 1, 5))
+    }
+
 
     private data class FakeApp(val pkg: String, val label: String)
 

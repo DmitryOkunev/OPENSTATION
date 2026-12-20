@@ -346,7 +346,17 @@
     let data = null;
     try { data = await res.json(); } catch {}
     if (!res.ok) {
+      if (path === "/api/ha/states" || path === "/api/ha/service") {
+        if (data?.error === "unauthorized") throw new Error("Сервер отклонил токен. Проверьте адрес и введите новый токен.");
+        if (data?.error === "network") throw new Error("Нет связи с Home Assistant. Проверьте адрес и дождитесь запуска сервера.");
+      }
       throw new Error((data && (data.message || data.error)) || `HTTP ${res.status}`);
+    }
+    if (path === "/api/config" && method === "POST" && (!data?.config || data.ok === false))
+      throw new Error("Станция не подтвердила сохранение настроек.");
+    if (path.startsWith("/api/zigbee/") && (!data || data.ok === false ||
+        (path.endsWith("/interview") ? data.ok !== true : typeof data.hardwarePresent !== "boolean"))) {
+      throw new Error(data?.error || "Нет подтверждения от модуля.");
     }
     return data || {};
   }
@@ -834,13 +844,10 @@
     const cov = $("playerCoverImg");
     const safeCov = safeMediaUrl(m.coverUrl) || (isRadio ? "/sprites/antenna.svg" : "/sprites/vinyl.png");
     if (cov && cov.getAttribute("src") !== safeCov) cov.src = safeCov;
+    const playPath = m.playing ? "M6.5 5h4v14h-4zM13.5 5h4v14h-4z" : "M8 5.14v13.72L19 12z";
     const pi = $("playerPlayIcon");
     if (pi) {
-      if (m.playing) {
-        pi.innerHTML = '<path fill="white" d="M144 479H48c-26.5 0-48-21.5-48-48V79c0-26.5 21.5-48 48-48h96c26.5 0 48 21.5 48 48v352c0 26.5-21.5 48-48 48zm304-48V79c0-26.5-21.5-48-48-48h-96c-26.5 0-48 21.5-48 48v352c0 26.5 21.5 48 48 48h96c26.5 0 48-21.5 48-48z"/>';
-      } else {
-        pi.innerHTML = '<path fill="white" d="M424.4 214.7L72.4 6.6C43.8-10.3 0 6.1 0 47.9V464c0 37.5 40.7 60.1 72.4 41.3l352-208c31.4-18.5 31.5-64.1 0-82.6z" />';
-      }
+      pi.innerHTML = `<path d="${playPath}"/>`;
     }
     const lk = $("btnMusicLike");
     if (lk) {
@@ -872,7 +879,6 @@
     document.querySelectorAll('[data-mini="cover"]').forEach((e) => {
       if (e.getAttribute("src") !== safeCov) e.src = safeCov;
     });
-    const playPath = m.playing ? "M6 5h4v14H6zM14 5h4v14h-4z" : "M7 4l13 8-13 8z";
     document.querySelectorAll('[data-mini="play"] path').forEach((e) => e.setAttribute("d", playPath));
     const pct = isRadio ? (m.playing ? 100 : 0) : (m.durationMs > 0 ? Math.min(100, (100 * (m.positionMs || 0)) / m.durationMs) : 0);
     document.querySelectorAll('[data-mini="progress"]').forEach((e) => { e.style.width = pct.toFixed(1) + "%"; });
@@ -1532,9 +1538,10 @@
       }
     }
 
-    const muted = cfg.audio?.micMuted;
+    const muted = au.micHardwareMuted || cfg.audio?.micMuted;
     if ($("btnQuickMute")) {
-      $("btnQuickMute").textContent = muted ? "Включить микрофон" : "Выключить микрофон";
+      $("btnQuickMute").textContent = au.micHardwareMuted ? "Микрофон выключен кнопкой" :
+        muted ? "Включить микрофон" : "Выключить микрофон";
       $("btnQuickMute").className = "btn btn-sm btn-danger" + (muted ? " active" : "");
     }
 
@@ -1921,14 +1928,14 @@
         }
       }
 
-      if (cfg.homeAssistant) {
-        if ($("haUrl") && document.activeElement !== $("haUrl") && cfg.homeAssistant.url) {
-          $("haUrl").value = cfg.homeAssistant.url;
+      if (cfg.homeAssistant && !haDraft) {
+        if ($("haUrl") && document.activeElement !== $("haUrl")) {
+          $("haUrl").value = cfg.homeAssistant.url || "";
         }
         if ($("haToken")) {
           $("haToken").value = "";
           $("haToken").placeholder = cfg.homeAssistant.tokenSet
-            ? "Токен сохранён; пустое поле оставляет его без изменений"
+            ? "Токен сохранён. Оставьте поле пустым, чтобы использовать его снова"
             : "eyJ…";
         }
       }
@@ -2753,6 +2760,10 @@
 
   if ($("btnQuickMute")) {
     $("btnQuickMute").addEventListener("click", async () => {
+      if (state?.audio?.micHardwareMuted) {
+        showToast("Микрофон выключен кнопкой на станции. Сначала отпустите её.");
+        return;
+      }
       if (ws && ws.readyState === 1) {
         ws.send(JSON.stringify({ cmd: "mute_toggle" }));
       } else {
@@ -3526,7 +3537,6 @@
               showToast("Алиса: " + msg.text, true);
             }
           } else if (msg.type === "zigbee" && msg.zigbee) {
-            if (state) state.zigbee = msg.zigbee;
             applyZigbeeState(msg.zigbee);
           }
         } catch {}
@@ -4480,7 +4490,7 @@
     $("btnWizTestGemini").addEventListener("click", async () => {
       const astPatch = buildWizAssistantPatch();
       const pid = providerOf({ mode: astPatch.mode });
-      await pushPartialConfig({ assistant: astPatch });
+      if (!await pushPartialConfig({ assistant: astPatch })) return;
       await runAssistantTest(pid, buildAssistantTestBody(pid, "wiz"), $("wizGeminiBanner"));
     });
   }
@@ -4576,28 +4586,35 @@
   }
   if ($("btnWizFinish")) {
     $("btnWizFinish").addEventListener("click", async () => {
-      await pushPartialConfig({
-        assistant: buildWizAssistantPatch(),
-        ledRing: {
-          mode: $("wizRingMode")?.value || "music",
-          color: $("wizRingColor")?.value || "#00d4ff",
-          autoBrightness: $("wizAutoBri") ? $("wizAutoBri").checked : true
-        },
-        audio: {
-          outputRoute: $("wizAudioRoute")?.value || "speakers",
-          eqPreset: $("wizEqPreset")?.value || "balanced"
-        },
-        input: {
-          actionShort: $("wizActShort")?.value || "assistant"
-        }
-      });
+      if ($("btnWizFinish").disabled) return;
+      if (configPushInFlight) return showToast("Дождитесь сохранения настроек.", true);
+      const buttons = ["btnWizFinish", "btnWizPrev", "btnWizSkip", "btnWizClose"].map($).filter(Boolean);
+      buttons.forEach(el => { el.disabled = true; });
       try {
+        const saved = await pushPartialConfig({
+          assistant: buildWizAssistantPatch(),
+          ledRing: {
+            mode: $("wizRingMode")?.value || "music",
+            color: $("wizRingColor")?.value || "#00d4ff",
+            autoBrightness: $("wizAutoBri") ? $("wizAutoBri").checked : true
+          },
+          audio: {
+            outputRoute: $("wizAudioRoute")?.value || "speakers",
+            eqPreset: $("wizEqPreset")?.value || "balanced"
+          },
+          input: { actionShort: $("wizActShort")?.value || "assistant" }
+        });
+        if (!saved) return;
         const next = await api("/api/setup/complete", "POST", {});
+        if (next.ok === false || next.config?.setupCompleted !== true)
+          throw Error("Станция не подтвердила завершение настройки.");
         applyTelemetry(next, true);
         closeWizard(true);
         showToast("Настройка завершена! Станция готова.");
       } catch (e) {
         showToast("Ошибка завершения: " + e.message, true);
+      } finally {
+        buttons.forEach(el => { el.disabled = false; });
       }
     });
   }
@@ -4981,19 +4998,28 @@
   const HA_ON = ["on", "open", "opening", "heat", "cool", "heat_cool", "auto", "dry", "fan_only", "cleaning", "playing"];
   let haEntities = [];
   let haRoom = "";
-  let haLoading = false;
+  let haLoadSerial = 0;
+  let haDraft = false;
 
   function haSetup(show, reason) {
     if ($("haSetupCard")) $("haSetupCard").hidden = !show;
     if ($("haMain")) $("haMain").hidden = show;
     const ha = state?.config?.homeAssistant || {};
-    if (show && $("haUrl") && !$("haUrl").value) $("haUrl").value = ha.url || "";
-    if (show && reason && reason !== "not_configured") showToast("Home Assistant: " + reason, true);
+    if (show && !haDraft) {
+      if ($("haUrl")) $("haUrl").value = ha.url || "";
+      if ($("haToken")) $("haToken").placeholder = ha.tokenSet
+        ? "Токен сохранён. Оставьте поле пустым, чтобы использовать его снова" : "eyJ…";
+    }
+    if ($("haConnectionStatus")) {
+      $("haConnectionStatus").textContent = show && reason && reason !== "not_configured" ? reason : "";
+    }
+    if ($("btnHaCancel")) $("btnHaCancel").hidden = true;
   }
 
   let localHaTimer;
   let localHaRequest = false;
   let localHaSerial = 0;
+  let localHaStarting = false;
 
   function renderLocalHa(result) {
     $("haLocalCard").hidden = false;
@@ -5007,6 +5033,7 @@
       starting: "Home Assistant запускается…",
       stopping: "Home Assistant останавливается…",
       start_failed: "Home Assistant завершился при запуске.",
+      recovery_pending: "Обновление Home Assistant прервалось. Можно запустить предыдущую версию с её настройками.",
       running: result.managed ? "Home Assistant работает." : "Home Assistant запущен отдельно.",
     };
     const operations = {
@@ -5014,6 +5041,7 @@
       downloading: "Скачиваем и распаковываем официальный ARM64-образ… Это может занять до часа.",
       reinstalling: "Скачиваем Home Assistant заново. Это может занять до часа.",
       uninstalling: "Удаляем Home Assistant. Настройки и история останутся на колонке.",
+      purging: "Удаляем Home Assistant вместе с настройками и историей…",
       switching: "Переключаем версию Home Assistant и проверяем запуск…",
       rolling_back: "Возвращаем предыдущую версию и её настройки…",
       starting: "Home Assistant запускается…",
@@ -5030,6 +5058,7 @@
       autostart_failed: "Не удалось изменить настройку автозапуска Home Assistant.",
       uninstall_failed: "Не удалось удалить Home Assistant. Настройки и история сохранены.",
       uninstall_cleanup_failed: "Home Assistant удалён частично. Нажмите «Завершить удаление».",
+      uninstall_purge_failed: "Не удалось полностью удалить Home Assistant и его настройки.",
       downgrade_blocked: "Доступная версия старее той, в которой сохранены настройки. Дождитесь следующего выпуска.",
       config_restored: "Home Assistant не запустился. Сохранённые данные восстановлены. Повторите установку.",
       start_failed: "Не удалось запустить Home Assistant.",
@@ -5043,6 +5072,7 @@
       starting: result.managed ? ["stop", "Остановить"] : null,
       stopped: ["start", "Запустить"],
       start_failed: ["start", "Повторить запуск"],
+      recovery_pending: ["start", "Восстановить и запустить"],
       running: result.managed ? ["stop", "Остановить"] : null,
     };
     const busy = localHaRequest || !!result.operation || ["starting", "stopping"].includes(result.state);
@@ -5058,7 +5088,8 @@
     $("haLocalVersion").textContent = versions.join(" · ");
     $("haLocalOnboarding").hidden = !result.onboardingPending;
     $("haLocalAuto").hidden = !(result.autostart && result.installedVersion);
-    $("haLocalNote").hidden = !!result.installedVersion && result.state !== "not_installed";
+    $("haLocalNote").hidden = result.state === "recovery_pending" ||
+      (!!result.installedVersion && result.state !== "not_installed");
     const free = Number(result.freeBytes || 0);
     $("haLocalFree").textContent = free > 0 ? " Сейчас свободно " + (free / 1073741824).toFixed(1) + " ГБ." : "";
 
@@ -5073,13 +5104,21 @@
     }
     $("haLocalCheck").hidden = !result.installerAvailable;
     $("haLocalCheck").disabled = busy;
-    $("haLocalUpdate").hidden = damaged || external || !result.installerAvailable || !result.installedVersion;
+    $("haLocalUpdate").hidden = result.state === "recovery_pending" || damaged || external || !result.installerAvailable || !result.installedVersion;
     $("haLocalUpdate").disabled = busy || !result.updateAvailable;
-    $("haLocalReinstall").hidden = external || !result.installerAvailable || !result.installedVersion;
+    $("haLocalReinstall").hidden = result.state === "recovery_pending" || external || !result.installerAvailable || !result.installedVersion;
     $("haLocalReinstall").disabled = busy;
     $("haLocalUninstall").hidden = external || !result.canUninstall;
     $("haLocalUninstall").disabled = busy;
     $("haLocalUninstall").textContent = result.removalPending ? "Завершить удаление" : "Удалить";
+    const purgeBtn = $("haLocalPurge");
+    if (purgeBtn) {
+      const canPurge = !external && result.state !== "recovery_pending" &&
+        (!!result.canPurgeConfig || (!!result.canUninstall && !result.removalPending) || (!!result.configSaved && !result.installedVersion));
+      purgeBtn.hidden = !canPurge;
+      purgeBtn.disabled = busy;
+      purgeBtn.textContent = result.canUninstall ? "Удалить с настройками" : "Удалить сохранённые настройки";
+    }
     const setup = $("haLocalSetup");
     const setupUrl = new URL("/", location.href);
     setupUrl.protocol = "http:";
@@ -5089,10 +5128,20 @@
   }
 
   function displayLocalHa(result) {
+    if (!result?.state) throw Error("Нет данных о состоянии Home Assistant.");
     renderLocalHa(result);
     clearTimeout(localHaTimer);
+    // The first /states request often predates the local server. Refresh
+    // devices once it comes up, even if the user did not change tabs.
+    const justStarted = localHaStarting && result.state === "running" && !result.operation;
+    localHaStarting = result.state === "starting" ||
+      ["starting", "switching", "rolling_back", "downloading", "reinstalling"].includes(result.operation);
+    if (justStarted) loadHaEntities();
     if (result.operation || ["starting", "stopping"].includes(result.state)) {
       localHaTimer = setTimeout(loadLocalHa, 2500);
+    } else if (result.autostart && ["stopped", "start_failed", "recovery_pending"].includes(result.state)) {
+      localHaStarting = true;
+      localHaTimer = setTimeout(loadLocalHa, 10000);
     }
   }
 
@@ -5104,23 +5153,29 @@
       const result = await api("/api/ha/local");
       if (serial === localHaSerial) displayLocalHa(result);
     } catch (error) {
-      if (serial !== localHaSerial || $("haLocalCard").hidden) return;
+      if (serial !== localHaSerial) return;
+      $("haLocalCard").hidden = false;
+      for (const id of localHaButtons) $(id).disabled = true;
       $("haLocalStatus").textContent = "Не удалось получить статус Home Assistant. Повторяем запрос…";
       localHaTimer = setTimeout(loadLocalHa, 10000);
     }
   }
 
-  const localHaButtons = ["haLocalAction", "haLocalCheck", "haLocalUpdate", "haLocalReinstall", "haLocalUninstall"];
+  const localHaButtons = ["haLocalAction", "haLocalCheck", "haLocalUpdate", "haLocalReinstall", "haLocalUninstall", "haLocalPurge"];
   for (const id of localHaButtons) {
     $(id)?.addEventListener("click", async (event) => {
       const button = event.currentTarget;
       if (localHaRequest || button.disabled || button.hidden) return;
       const action = button.dataset.action;
-      const body = { action };
-      if (action === "reinstall" || action === "uninstall") {
+      const body = action === "uninstall_purge" ? { action: "uninstall", purgeConfig: true } : { action };
+      if (action === "reinstall" || action === "uninstall" || action === "uninstall_purge") {
         const prompt = action === "reinstall" ?
           "Переустановить Home Assistant? Станция скачает последнюю стабильную версию и запустит её. Потребуется 4 ГиБ свободного места. Настройки и история сохранятся." :
-          "Удалить Home Assistant с колонки? Автозапуск отключится. Настройки и история останутся на колонке и будут доступны после повторной установки.";
+          action === "uninstall_purge" ?
+            (button.textContent === "Удалить сохранённые настройки" ?
+              "Удалить сохранённые настройки, учётную запись и историю Home Assistant с колонки? Это действие необратимо." :
+              "Удалить Home Assistant вместе со всеми настройками, учётной записью и историей? Автозапуск отключится, восстановить данные будет невозможно.") :
+            "Удалить Home Assistant с колонки? Автозапуск отключится. Настройки и история останутся на колонке и будут доступны после повторной установки.";
         if (!confirm(prompt)) return;
         body.confirm = true;
       }
@@ -5144,16 +5199,20 @@
 
   async function loadHome() {
     loadLocalHa().catch(() => {});
-    api("/api/zigbee/status").then((zb) => {
-      if (state) state.zigbee = zb;
-      applyZigbeeState(zb);
-    }).catch(() => {});
-    if (haLoading) return;
-    haLoading = true;
+    refreshZigbee().catch(() => {});
+    return loadHaEntities();
+  }
+
+  async function loadHaEntities() {
+    if (haDraft) return;
+    const serial = ++haLoadSerial;
     try {
       const r = await api("/api/ha/states");
+      if (serial !== haLoadSerial || haDraft) return;
       if (r.ok === false) { haSetup(true, r.error); return; }
-      haEntities = Array.isArray(r) ? r : (r.entities || r.states || []);
+      const entities = Array.isArray(r) ? r : (r.entities || r.states);
+      if (!Array.isArray(entities)) throw Error("Не удалось прочитать список устройств.");
+      haEntities = entities;
       haSetup(false);
       if ($("haStatus")) {
         $("haStatus").textContent = `Home Assistant · ${haEntities.length} объектов`;
@@ -5161,28 +5220,46 @@
       }
       renderHome();
     } catch (e) {
-      haSetup(true, e.message);
-    } finally {
-      haLoading = false;
+      if (serial === haLoadSerial && !haDraft) haSetup(true, e.message);
     }
   }
 
   function haStateText(e) {
     const s = e.state;
+    if (s === "unavailable") return "Недоступно";
+    if (!s || s === "unknown") return "Нет данных";
+    if (e.domain === "binary_sensor") {
+      if (s !== "on" && s !== "off") return "Нет данных";
+      if (e.device_class === "motion") return s === "on" ? "Движение" : "Тихо";
+      return s === "on" ? "Открыто" : "Закрыто";
+    }
+    if (e.domain === "sensor") return e.unit ? s + " " + e.unit : s;
     if (e.domain === "light" && s === "on") return e.brightness_pct != null ? `Вкл · ${e.brightness_pct}%` : "Вкл";
     if (e.domain === "cover") return { open: "Открыто", closed: "Закрыто", opening: "Открывается", closing: "Закрывается" }[s] || s;
     if (e.domain === "vacuum") return { cleaning: "Убирает", docked: "На базе", returning: "Едет на базу", paused: "Пауза", idle: "Ждёт" }[s] || s;
     if (e.domain === "climate") return s === "off" ? "Выкл" : s;
     if (e.domain === "media_player") return { playing: "Играет", paused: "Пауза", off: "Выкл", idle: "Ждёт" }[s] || s;
-    if (s === "unavailable") return "Недоступно";
     return s === "on" ? "Вкл" : s === "off" ? "Выкл" : s;
   }
 
-  function haCall(domain, service, entity_id, tile) {
-    if (tile) tile.classList.add("busy");
-    return api("/api/ha/service", "POST", { domain, service, entity_id })
-      .then(() => setTimeout(loadHome, 600))
-      .catch((err) => { showToast("Home Assistant: " + err.message, true); if (tile) tile.classList.remove("busy"); });
+  const haPending = new Set();
+  async function haCall(domain, service, entity_id, tile) {
+    if (haPending.has(entity_id)) return false;
+    haPending.add(entity_id);
+    if (tile) { tile.disabled = true; tile.classList.add("busy"); }
+    try {
+      const result = await api("/api/ha/service", "POST", { domain, service, entity_id });
+      if (result.ok !== true) throw Error(result.error === "not_configured"
+        ? "Проверьте адрес и токен." : result.error || "Команда не подтверждена.");
+      setTimeout(loadHome, 600);
+      return true;
+    } catch (err) {
+      showToast("Home Assistant: " + err.message, true);
+      return false;
+    } finally {
+      haPending.delete(entity_id);
+      if (tile) { tile.disabled = false; tile.classList.remove("busy"); }
+    }
   }
 
   function haToggle(e, tile) {
@@ -5221,7 +5298,10 @@
         const b = document.createElement("button");
         b.className = "seg";
         b.textContent = e.name || e.entity_id;
-        b.addEventListener("click", () => haCall(e.domain, "turn_on", e.entity_id).then(() => showToast("Сценарий: " + (e.name || e.entity_id))));
+        b.disabled = e.state === "unavailable";
+        b.addEventListener("click", async () => {
+          if (await haCall(e.domain, "turn_on", e.entity_id, b)) showToast("Сценарий: " + (e.name || e.entity_id));
+        });
         sc.appendChild(b);
       });
     }
@@ -5242,7 +5322,8 @@
         meta.append(n, st);
         if (e.area && !haRoom) { const ar = document.createElement("span"); ar.className = "d-area"; ar.textContent = e.area; meta.append(ar); }
         b.appendChild(meta);
-        if (e.state !== "unavailable") b.addEventListener("click", () => haToggle(e, b));
+        b.disabled = e.state === "unavailable";
+        if (!b.disabled) b.addEventListener("click", () => haToggle(e, b));
         grid.appendChild(b);
       });
       if (!grid.children.length) grid.innerHTML = '<div class="hint">Нет управляемых устройств' + (haRoom ? " в этой комнате" : "") + ".</div>";
@@ -5252,11 +5333,7 @@
     if (sens) {
       sens.innerHTML = "";
       haEntities.filter((e) => (e.domain === "sensor" || e.domain === "binary_sensor") && inRoom(e)).forEach((e) => {
-        let val = `${e.state}${e.unit ? " " + e.unit : ""}`;
-        if (e.domain === "binary_sensor") {
-          const on = e.state === "on";
-          val = e.device_class === "motion" ? (on ? "Движение" : "Тихо") : (on ? "Открыто" : "Закрыто");
-        }
+        const val = haStateText(e);
         const c = document.createElement("div");
         c.className = "sensor";
         const n = document.createElement("span"); n.className = "s-name"; n.textContent = e.name || e.entity_id;
@@ -5268,20 +5345,100 @@
   }
 
   if ($("btnHaSave")) {
+    for (const id of ["haUrl", "haToken"]) $(id).addEventListener("input", () => {
+      haDraft = true;
+      if ($("btnHaCancel")) $("btnHaCancel").hidden = false;
+    });
     $("btnHaSave").addEventListener("click", async () => {
-      const url = $("haUrl").value.trim().replace(/\/+$/, "");
+      if ($("btnHaSave").disabled) return;
+      const rawUrl = $("haUrl").value.trim();
       const token = $("haToken").value.trim();
-      if (!/^https?:\/\//.test(url)) { showToast("Адрес должен начинаться с http:// или https://", true); return; }
+      const saved = state?.config?.homeAssistant;
+      let endpoint;
+      try { endpoint = new URL(rawUrl); } catch {}
+      // The daemon only keeps printable ASCII. Normalize international hostnames
+      // before saving to avoid silently discarding part of the server address.
+      const url = endpoint?.href.replace(/\/+$/, "");
+      if (!endpoint || !/^https?:\/\//i.test(rawUrl) || endpoint.username || endpoint.password ||
+          /[?#\s]/.test(rawUrl) || url.length > 256) {
+        showToast("Проверьте адрес Home Assistant. Например, http://192.168.1.10:8123", true);
+        return;
+      }
+      if ((!token && !saved?.tokenSet) || /[^!-~]/.test(token) || token.length > 2048) {
+        showToast("Введите долгоживущий токен Home Assistant.", true);
+        return;
+      }
+      if (!token && url !== saved.url &&
+          !confirm("Использовать сохранённый токен Home Assistant для нового адреса " + url + "?")) return;
       const patch = { homeAssistant: { url } };
       if (token) patch.homeAssistant.token = token;
-      const r = await pushPartialConfig(patch, "Home Assistant сохранён");
-      if (r) { $("haToken").value = ""; loadHome(); }
+      const fields = [$("btnHaSave"), $("haUrl"), $("haToken"), $("btnHaCancel")].filter(Boolean);
+      fields.forEach(el => { el.disabled = true; });
+      try {
+        const r = await pushPartialConfig(patch);
+        if (!r) return;
+        if (!r.config?.homeAssistant?.tokenSet || r.config.homeAssistant.url !== url) {
+          showToast("Проверьте адрес и токен. Настройки не подтверждены станцией.", true);
+          return;
+        }
+        haDraft = false;
+        if ($("btnHaCancel")) $("btnHaCancel").hidden = true;
+        $("haUrl").value = url;
+        $("haToken").value = "";
+        $("haToken").placeholder = "Токен сохранён. Оставьте поле пустым, чтобы использовать его снова";
+        if ($("haConnectionStatus")) $("haConnectionStatus").textContent = "Проверяем подключение…";
+        await loadHome();
+      } finally {
+        fields.forEach(el => { el.disabled = false; });
+      }
     });
   }
-  if ($("btnHaReconfig")) $("btnHaReconfig").addEventListener("click", () => haSetup(true));
+  if ($("btnHaReconfig")) $("btnHaReconfig").addEventListener("click", () => {
+    ++haLoadSerial;
+    haSetup(true);
+    haDraft = true;
+    if ($("btnHaCancel")) $("btnHaCancel").hidden = false;
+  });
+  if ($("btnHaCancel")) $("btnHaCancel").addEventListener("click", () => {
+    haDraft = false;
+    $("haToken").value = "";
+    haSetup(true);
+    loadHaEntities();
+  });
 
   // ===================== Встроенный Zigbee 3.0 Хаб =====================
   let lastZigbeeSig = "";
+  let latestZigbee = null;
+  let zigbeeLoadSerial = 0;
+  let zigbeeEditPending = false;
+  let zigbeeChannelPending = false;
+  let zigbeePointer = null;
+
+  async function refreshZigbee() {
+    const serial = ++zigbeeLoadSerial;
+    const result = await api("/api/zigbee/status");
+    // A live update or a command response supersedes a slower status request.
+    if (serial !== zigbeeLoadSerial) return;
+    applyZigbeeState(result);
+  }
+
+  function flushZigbeeEdit() {
+    if (!zigbeeEditPending) return;
+    setTimeout(() => {
+      if (zigbeeEditPending && !zigbeeEditing()) applyZigbeeState(latestZigbee);
+    }, 0);
+  }
+  // Moving focus from a number field to its Apply button happens on pointerdown.
+  // Replacing the button before pointerup would swallow the click.
+  $("zbDevicesGrid")?.addEventListener("focusout", flushZigbeeEdit);
+  $("zbDevicesGrid")?.addEventListener("pointerdown", event => { zigbeePointer = event.pointerId; });
+  for (const type of ["pointerup", "pointercancel"]) {
+    document.addEventListener(type, event => {
+      if (zigbeePointer !== event.pointerId) return;
+      zigbeePointer = null;
+      flushZigbeeEdit();
+    }, true);
+  }
 
   function zigbeeLightControls(d, ready) {
     if (!d.supportsColor && !d.supportsColorTemp) return null;
@@ -5298,7 +5455,6 @@
       else body.value = value;
       try {
         const r = await api("/api/zigbee/device/control", "POST", body);
-        if (state) state.zigbee = r;
         lastZigbeeSig = "";
         applyZigbeeState(r);
       } catch (e) {
@@ -5366,10 +5522,21 @@
     return group;
   }
 
+  function zigbeeEditing() {
+    const active = document.activeElement;
+    return zigbeePointer !== null ||
+      (active && $("zbDevicesGrid")?.contains(active) && /^(INPUT|SELECT|TEXTAREA)$/.test(active.tagName));
+  }
+
   function applyZigbeeState(zb) {
+    ++zigbeeLoadSerial;
+    latestZigbee = zb;
+    if (state) state.zigbee = zb;
+    zigbeeEditPending = false;
     house.zigbee(zb || {});
     const card = $("zigbeeCard");
     if (!card) return;
+    if ($("zbChannelSelect")) $("zbChannelSelect").disabled = zigbeeChannelPending || !zb?.hardwarePresent || !zb.ready;
     if (!zb || !zb.hardwarePresent) {
       const expectedHw = !!(zb && zb.expectedByHardware);
       if ($("zbBadge")) {
@@ -5412,14 +5579,14 @@
       $("btnZbPermitJoin").textContent = pj ? `Идёт поиск (${rem}с) · Стоп` : "Поиск устройств (120с)";
       $("btnZbPermitJoin").className = "btn btn-sm " + (pj ? "btn-danger" : "btn-accent");
     }
-    if ($("zbChannelSelect") && document.activeElement !== $("zbChannelSelect")) {
+    if ($("zbChannelSelect") && !zigbeeChannelPending && document.activeElement !== $("zbChannelSelect")) {
       $("zbChannelSelect").value = String(ch);
     }
 
     const grid = $("zbDevicesGrid");
     if (!grid) return;
-    if (document.activeElement && grid.contains(document.activeElement) &&
-        /^(INPUT|SELECT|TEXTAREA)$/.test(document.activeElement.tagName)) {
+    if (ready && zigbeeEditing()) {
+      zigbeeEditPending = true;
       return;
     }
     const sig = JSON.stringify([ready, devs]);
@@ -5453,11 +5620,14 @@
       if (typeof st.targetTemperature === "number") parts.push(`🎯 ${st.targetTemperature.toFixed(1)}°C`);
       if (st.hvacMode) parts.push(st.hvacMode === "heat" ? "Нагрев" : (st.hvacMode === "off" ? "Выкл" : st.hvacMode));
       if (typeof st.humidity === "number") parts.push(`${Math.round(st.humidity)}%`);
+      if (typeof st.illuminance === "number") parts.push(Math.round(st.illuminance)+" лк");
+      if (typeof st.pressure === "number") parts.push(Math.round(st.pressure)+" гПа");
+      if (st.alarm === true) parts.push("Тревога");
       if (typeof st.voltage === "number") parts.push(Math.round(st.voltage)+" В");
       if (typeof st.power === "number") parts.push(`${Math.round(st.power)} Вт`);
       if (typeof st.battery === "number") parts.push(`🔋${st.battery}%`);
       if (typeof st.contact === "boolean") parts.push(st.contact ? "Закрыто" : "Открыто");
-      if (typeof st.occupancy === "boolean" && st.occupancy) parts.push("Движение");
+      if (typeof st.occupancy === "boolean") parts.push(st.occupancy ? "Движение" : "Нет движения");
       if (st.action) {
         const labels = {single:"Одно нажатие", double:"Два нажатия", triple:"Три нажатия",
           quadruple:"Четыре нажатия", quintuple:"Пять нажатий", many:"Несколько нажатий",
@@ -5564,7 +5734,7 @@
       if (d.category === "light" && (d.supportsBrightness || typeof st.brightness === "number")) {
         const sl = document.createElement("input");
         sl.type = "range";
-        sl.min = "1";
+        sl.min = "0";
         sl.max = "100";
         sl.value = String(st.brightness ?? 100);
         sl.setAttribute("aria-label", "Яркость лампы, %");
@@ -5573,10 +5743,19 @@
         pct.className = "d-state";
         pct.textContent = st.brightness == null ? "—" : st.brightness + "%";
         sl.addEventListener("input", () => { pct.textContent = sl.value + "%"; });
-        sl.addEventListener("change", () => {
-          api("/api/zigbee/device/control", "POST", { ieee: d.ieee, command: "brightness", value: parseInt(sl.value, 10) })
-            .then((r) => applyZigbeeState(r))
-            .catch((e) => showToast("Zigbee: " + e.message, true));
+        sl.addEventListener("change", async () => {
+          if (sl.disabled) return;
+          sl.disabled = true;
+          try {
+            const r = await api("/api/zigbee/device/control", "POST", { ieee: d.ieee, command: "brightness", value: Number(sl.value) });
+            applyZigbeeState(r);
+          } catch (e) {
+            sl.value = String(st.brightness ?? 100);
+            pct.textContent = st.brightness == null ? "—" : st.brightness + "%";
+            showToast("Zigbee: " + e.message, true);
+          } finally {
+            sl.disabled = false;
+          }
         });
         act.append(sl, pct);
       }
@@ -5623,6 +5802,7 @@
         act.appendChild(setup);
       }
       box.append(top, sub);
+      if (!ready) act.querySelectorAll("button,input,select").forEach(control => { control.disabled = true; });
       if (act.childElementCount) box.append(act);
       const light = zigbeeLightControls(d, ready);
       if (light) box.append(light);
@@ -5636,10 +5816,9 @@
 
   if ($("btnZbPermitJoin")) {
     $("btnZbPermitJoin").addEventListener("click", () => {
-      const active = !!(state?.zigbee?.permitJoin);
+      const active = !!latestZigbee?.permitJoin;
       api("/api/zigbee/permit_join", "POST", { seconds: active ? 0 : 120 })
         .then((r) => {
-          if (state) state.zigbee = r;
           applyZigbeeState(r);
           showToast(active ? "Поиск Zigbee остановлен" : "Режим сопряжения Zigbee включён на 2 мин");
         })
@@ -5647,22 +5826,29 @@
     });
   }
   if ($("zbChannelSelect")) {
-    $("zbChannelSelect").addEventListener("change", () => {
-      const ch = parseInt($("zbChannelSelect").value, 10) || 15;
-      api("/api/zigbee/channel", "POST", { channel: ch })
-        .then((r) => {
-          if (state) state.zigbee = r;
-          applyZigbeeState(r);
-          showToast("Канал Zigbee изменён на " + ch);
-        })
-        .catch((e) => showToast("Zigbee: " + e.message, true));
+    $("zbChannelSelect").addEventListener("change", async () => {
+      const select = $("zbChannelSelect");
+      const ch = Number(select.value);
+      if (select.disabled || !latestZigbee?.ready || !Number.isInteger(ch) || ch < 11 || ch > 26) return;
+      zigbeeChannelPending = true;
+      select.disabled = true;
+      try {
+        const r = await api("/api/zigbee/channel", "POST", { channel: ch });
+        if (r.ok !== true || r.channel !== ch) throw Error("Станция не подтвердила смену канала.");
+        applyZigbeeState(r);
+        showToast("Канал Zigbee изменён на " + ch);
+      } catch (e) {
+        showToast("Zigbee: " + e.message, true);
+      } finally {
+        zigbeeChannelPending = false;
+        select.value = String(latestZigbee?.channel || 15);
+        select.disabled = !latestZigbee?.hardwarePresent || !latestZigbee.ready;
+      }
     });
   }
   if ($("btnZbRefresh")) {
     $("btnZbRefresh").addEventListener("click", () => {
-      api("/api/zigbee/status")
-        .then((r) => { lastZigbeeSig = ""; applyZigbeeState(r); })
-        .catch((e) => showToast("Zigbee: " + e.message, true));
+      refreshZigbee().catch((e) => showToast("Zigbee: " + e.message, true));
     });
   }
 

@@ -168,54 +168,7 @@ class StationAudioService : Service() {
     @Volatile private var manualVolumeUptime = 0L
     private var lastManualVolumeMs = -1L
     private var lastManualPushMs = -1L
-    private var hdmiOutput = false
-    private var hdmiCompensate = false
-    // On the Max an Android volume-key adjustment can update MUSIC's default
-    // device without touching AUX_DIGITAL. Pin the device index explicitly.
-    // AudioSystem is optional on vendor builds. Never change MUSIC to the
-    // compensated index, or the next broadcast would amplify it again.
-    private val setDeviceIndex by lazy {
-        runCatching {
-            Class.forName("android.media.AudioSystem").getMethod("setStreamVolumeIndex",
-                Integer.TYPE, Integer.TYPE, Integer.TYPE)
-        }.getOrNull()
-    }
-
-    private fun applyHdmiIndex(index: Int, maxV: Int, muted: Boolean) {
-        if (!hdmiOutput || android.os.Build.VERSION.SDK_INT != 28) return
-        val level = when {
-            muted -> 0
-            hdmiCompensate -> AudioRoutePolicy.hdmiIndex(index, maxV)
-            else -> index
-        }
-        try {
-            val fn = setDeviceIndex ?: return
-            val result = fn.invoke(null, AudioManager.STREAM_MUSIC, level, 0x400)
-            if (result != 0 && !hdmiIndexFailed) {
-                Log.w(TAG, "HDMI volume index unavailable ($result), using system level")
-                hdmiIndexFailed = true
-            }
-        } catch (e: Exception) {
-            if (!hdmiIndexFailed) Log.w(TAG, "Using system HDMI volume", e)
-            hdmiIndexFailed = true
-        }
-    }
-
-    private var hdmiIndexFailed = false
-    private val hdmiSettle = Runnable {
-        if (running && hdmiOutput) {
-            applyHdmiIndex(audioManager.getStreamVolume(AudioManager.STREAM_MUSIC),
-                audioManager.getStreamMaxVolume(AudioManager.STREAM_MUSIC),
-                audioManager.isStreamMute(AudioManager.STREAM_MUSIC))
-        }
-    }
-    private fun syncHdmiIndex(index: Int, maxV: Int, muted: Boolean) {
-        if (!hdmiOutput) return
-        applyHdmiIndex(index, maxV, muted)
-        // Android AudioService applies stream changes on its own handler.
-        handler.removeCallbacks(hdmiSettle)
-        handler.postDelayed(hdmiSettle, 110L)
-    }
+    @Volatile private var hdmiOutput = false
 
     private fun scheduleVolumePush() {
         manualVolumeUptime = SystemClock.uptimeMillis()
@@ -286,7 +239,6 @@ class StationAudioService : Service() {
             audioManager.adjustStreamVolume(AudioManager.STREAM_MUSIC, AudioManager.ADJUST_UNMUTE, 0)
         }
         val mutedNow = targetIdx <= 0 && audioManager.isStreamMute(AudioManager.STREAM_MUSIC)
-        syncHdmiIndex(targetIdx, maxV, targetIdx <= 0 || mutedNow)
         if (!mutedNow) {
             ensureSystemStreamMatchesMusic(targetIdx, maxV, muted = false)
         } else {
@@ -469,10 +421,26 @@ class StationAudioService : Service() {
             if (stream == AudioManager.STREAM_MUSIC || stream == -1 ||
                 (hdmiOutput && stream == AudioManager.STREAM_SYSTEM)) {
                 val nowMs = SystemClock.elapsedRealtime()
-                val cur = audioManager.getStreamVolume(AudioManager.STREAM_MUSIC)
+                var cur = audioManager.getStreamVolume(AudioManager.STREAM_MUSIC)
                 val maxV = max(1, audioManager.getStreamMaxVolume(AudioManager.STREAM_MUSIC))
-                val muted = audioManager.isStreamMute(AudioManager.STREAM_MUSIC)
-                syncHdmiIndex(cur, maxV, muted)
+                var muted = audioManager.isStreamMute(AudioManager.STREAM_MUSIC)
+                if (hdmiOutput && stream == AudioManager.STREAM_SYSTEM &&
+                    intent?.action == ACTION_VOLUME_CHANGED
+                ) {
+                    val sysCur = audioManager.getStreamVolume(AudioManager.STREAM_SYSTEM)
+                    val sysMax = max(1, audioManager.getStreamMaxVolume(AudioManager.STREAM_SYSTEM))
+                    val mapped = BtVolumeSyncPolicy.scaleStreamIndex(sysCur, sysMax, maxV)
+                    if ((sysCur > 0 || !muted) && mapped != cur) {
+                        cur = mapped
+                        try {
+                            audioManager.setStreamVolume(AudioManager.STREAM_MUSIC, cur, 0)
+                            if (cur > 0 && muted) {
+                                audioManager.adjustStreamVolume(AudioManager.STREAM_MUSIC, AudioManager.ADJUST_UNMUTE, 0)
+                                muted = false
+                            }
+                        } catch (_: Throwable) {}
+                    }
+                }
                 if (BtVolumeSyncPolicy.acknowledgesChange(cur, muted, lastStationVolIdx, nowMs - lastStationVolChangeMs)) return
                 recordStationVolumeChange(if (muted) 0 else cur)
                 ensureSystemStreamMatchesMusic(cur, maxV, muted)
@@ -562,9 +530,14 @@ class StationAudioService : Service() {
         } catch (t: Throwable) {
             Log.w(TAG, "register screenStateReceiver failed: ${t.message}")
         }
-        initEqualizer()
-        applyEqPreset(currentPreset)
         startUdpCommandLoop()
+        dspHandler.post {
+            if (!running) return@post
+            synchronized(dspGuard) {
+                initEqualizer()
+            }
+            applyEqPreset(currentPreset)
+        }
         startVisualizerLoop()
         startVolumeSyncLoop()
     }
@@ -615,7 +588,6 @@ class StationAudioService : Service() {
         try { unregisterReceiver(btEventReceiver) } catch (_: Throwable) {}
         try { unregisterReceiver(btVolumeReceiver) } catch (_: Throwable) {}
         try { unregisterReceiver(screenStateReceiver) } catch (_: Throwable) {}
-        handler.removeCallbacks(hdmiSettle)
         try { volPushHandler?.removeCallbacks(pendingVolPush) } catch (_: Throwable) {}
         try { volPushThread?.quitSafely() } catch (_: Throwable) {}
         volPushHandler = null
@@ -908,21 +880,20 @@ class StationAudioService : Service() {
                     lastRemoteVolCmdMs = SystemClock.elapsedRealtime()
                     if (showOsd) showCurrentVolumeOverlay()
                 }
-                "audio_route" -> handler.post {
-                    if (!running) return@post
+                "audio_route" -> {
                     val route = obj.optString("route", "speakers")
-                    hdmiOutput = obj.optBoolean("hdmiActive", route == "hdmi")
-                    hdmiCompensate = route == "hdmi" && obj.optBoolean("hdmiCompensate", false)
-                    handler.removeCallbacks(hdmiSettle)
-                    if (hdmiOutput) handler.postDelayed(hdmiSettle, 175L)
-                    val params = AudioRoutePolicy.halParameters(
-                        route, obj.optBoolean("hdmiActive", route == "hdmi"), obj.optInt("percent", 100)
-                    )
-                    try {
-                        audioManager.setParameters(params)
-                        Log.i(TAG, "Synced Android audio HAL route=$route, $params")
-                    } catch (t: Throwable) {
-                        Log.w(TAG, "Audio route parameters failed: ${t.message}")
+                    val hdmiActive = obj.optBoolean("hdmiActive", route == "hdmi")
+                    val pct = obj.optInt("percent", 100)
+                    hdmiOutput = hdmiActive
+                    val params = AudioRoutePolicy.halParameters(route, hdmiActive, pct)
+                    dspHandler.post {
+                        if (!running) return@post
+                        try {
+                            audioManager.setParameters(params)
+                            Log.i(TAG, "Synced Android audio HAL route=$route, $params")
+                        } catch (t: Throwable) {
+                            Log.w(TAG, "Audio route parameters failed: ${t.message}")
+                        }
                     }
                 }
                 "volume_set" -> queueVolumeCommand(obj) {

@@ -455,7 +455,6 @@ void WakeWordEngine::worker_loop() {
         const float sens_norm = std::clamp(cur.mic_sensitivity, 10, 100) / 100.0f;
         const float vad_thr = std::clamp(0.32f - sens_norm * 0.20f, 0.10f, 0.35f);
         const bool calibrated = use_idle_calibration(cur.idle_guard, cur.threshold, cur.score);
-        const float name_score = idle_name_score(cur.keywords, cur.mic_sensitivity);
         const float eff_kws_thr = wake_threshold(calibrated ? .3065f : cur.threshold, cur.mic_sensitivity);
 
         SherpaOnnxVadModelConfig vad_cfg {};
@@ -481,6 +480,7 @@ void WakeWordEngine::worker_loop() {
         if (cur.kws_enabled) {
             has_stop_graph = !cur.stop_keywords.empty();
             normal_keywords = cur.keywords.empty() ? "" : normalize_keywords_buf(cur.keywords, &tokenizer);
+            const float name_score = idle_name_score(normal_keywords, cur.mic_sensitivity);
             // The base graph is stop-only. Normal and reference streams merge in
             // the selected name; the brief continuation reuses the same model.
             std::string kw_buf = normalize_keywords_buf(has_stop_graph ? cur.stop_keywords : cur.keywords, &tokenizer);

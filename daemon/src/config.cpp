@@ -1025,6 +1025,12 @@ bool DaemonConfig::load() {
     return true;
 }
 
+bool DaemonConfig::commit(const DaemonConfig& next) {
+    if (path != next.path || !next.save()) return false;
+    *this = next;
+    return true;
+}
+
 bool DaemonConfig::save() const {
     auto slash = path.find_last_of('/');
     if (slash != std::string::npos) {
@@ -1059,6 +1065,7 @@ bool DaemonConfig::save() const {
     }
     if (rename(tmp.c_str(), path.c_str()) != 0) {
         LOGE("Config", "Failed to rename %s -> %s: %s", tmp.c_str(), path.c_str(), strerror(errno));
+        unlink(tmp.c_str());
         return false;
     }
     return true;

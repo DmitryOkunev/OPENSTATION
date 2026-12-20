@@ -29,6 +29,17 @@ object StationAppsPolicy {
         return trimmed == PKG_RADIO || trimmed == PKG_VIRTUAL_RADIO_API
     }
 
+    /** Restore the same tile after a package change, or the nearest remaining slot after uninstall. */
+    internal fun focusAfterRefresh(previousPkg: String?, previousIndex: Int, visible: List<String>): String? {
+        if (previousPkg == null || previousIndex < 0 || visible.isEmpty()) return null
+        return if (previousPkg in visible) previousPkg else visible[previousIndex.coerceAtMost(visible.lastIndex)]
+    }
+
+    internal fun moveDestination(index: Int, delta: Int, size: Int): Int? {
+        if (index !in 1 until size) return null // slot zero belongs to the market
+        return (index + delta).coerceIn(1, size - 1).takeIf { it != index }
+    }
+
     fun shouldSkipDiscoveredPackage(pkg: String?, launcherPackage: String): Boolean {
         if (pkg.isNullOrBlank()) return true
         val trimmed = pkg.trim()

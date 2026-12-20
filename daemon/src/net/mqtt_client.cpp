@@ -571,7 +571,10 @@ void MqttClient::worker_loop() {
                     if (cmd_cb_ && topic.rfind(prefix, 0) == 0) {
                         const auto suffix = topic.substr(prefix.size());
                         if (suffix == "zigbee/permit_join/set" && !c.zigbee_pairing) continue;
-                        if (retained && suffix.rfind("zigbee/", 0) == 0) continue;
+                        // A retained OFF from an earlier session must not
+                        // reopen the microphone when subscriptions resume.
+                        if (retained && (suffix == "mute/set" || suffix.rfind("zigbee/", 0) == 0 ||
+                                         suffix.rfind("zigbee2mqtt/", 0) == 0)) continue;
                         cmd_cb_(suffix, payload);
                     } else if (cmd_cb_ && !retained && c.zigbee_mirror &&
                                topic.rfind("zigbee2mqtt/", 0) == 0) {

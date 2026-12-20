@@ -1,4 +1,4 @@
-#include "hw/remote_keys.hpp"
+#include "hw/input_monitor.hpp"
 #include <cassert>
 
 int main() {
@@ -76,6 +76,20 @@ int main() {
     // Physical Mute latching switch: value=1 (latched IN) -> MuteOn, value=0 (popped OUT) -> MuteOff;
     // 5 rapid clicks (alternating 1/0 within 900ms, e.g. ~600ms hardware clicks) -> BluetoothToggle
     using openstation::MuteButtonTracker;
+    using openstation::HwEventType;
+    static_assert(openstation::is_mute_switch(HwEventType::MuteSyncOn));
+    static_assert(openstation::is_mute_switch(HwEventType::MuteSyncOff));
+    static_assert(openstation::is_mute_switch(HwEventType::MuteOn));
+    static_assert(openstation::is_mute_switch(HwEventType::MuteOff));
+    static_assert(!openstation::is_mute_switch(HwEventType::ActionShort));
+    static_assert(MuteButtonTracker::effective_muted(false, true));
+    static_assert(!MuteButtonTracker::effective_muted(false, false));
+    for (auto v : {"ON", "true", "1"})
+        assert(MuteButtonTracker::mqtt_action(v) == MuteButtonTracker::Action::MuteOn);
+    for (auto v : {"OFF", "false", "0"})
+        assert(MuteButtonTracker::mqtt_action(v) == MuteButtonTracker::Action::MuteOff);
+    for (auto v : {"", " ", "OFFLINE", "no", "2"})
+        assert(MuteButtonTracker::mqtt_action(v) == MuteButtonTracker::Action::None);
     static_assert(MuteButtonTracker::initial_muted(true, false));
     static_assert(MuteButtonTracker::initial_muted(true, true));
     static_assert(MuteButtonTracker::initial_muted(false, true));
@@ -89,6 +103,10 @@ int main() {
     assert(r1.mute == MuteButtonTracker::Action::MuteOn && !r1.bluetooth_toggle);
     auto rb = mute.on_switch_event(1, t + milliseconds(15));
     assert(rb.mute == MuteButtonTracker::Action::None && !rb.bluetooth_toggle);
+    for (int ms : {65, 145, 300, 450}) {
+        auto duplicate = mute.on_switch_event(1, t + milliseconds(ms));
+        assert(duplicate.mute == MuteButtonTracker::Action::None && !duplicate.bluetooth_toggle);
+    }
     // EV_KEY repeat (value=2) is ignored
     auto rr = mute.on_switch_event(2, t + milliseconds(100));
     assert(rr.mute == MuteButtonTracker::Action::None && !rr.bluetooth_toggle);
@@ -140,18 +158,19 @@ int main() {
     assert(pwr.on_remote_power_press(false, 12000) == PowerTracker::Decision::EnterSleep);
     // 3. Direct wake when screen_state still reports asleep
     assert(pwr.on_remote_power_press(false, 13000) == PowerTracker::Decision::CompleteWake);
-    // 4. CEC echo suppression within 1600ms of daemon CEC standby/wake
+    // 4. CEC echo suppression within 4500ms of daemon CEC standby/wake
     pwr.note_cec_power_tx(15000);
     assert(pwr.on_remote_power_press(true, 15500) == PowerTracker::Decision::Ignore);
-    assert(pwr.on_remote_power_press(true, 17000) == PowerTracker::Decision::EnterSleep);
+    assert(pwr.on_remote_power_press(true, 18500) == PowerTracker::Decision::Ignore);
+    assert(pwr.on_remote_power_press(true, 19600) == PowerTracker::Decision::EnterSleep);
     // 5. While awake, if Android handles hardware KEY_POWER first and fires ACTION_SCREEN_OFF 40ms
     // before InputMonitor sees KEY_POWER, complete sleep instead of immediately waking HDMI back up.
-    pwr.on_screen_state_reported(true, 20000);
+    pwr.on_screen_state_reported(true, 22000);
     assert(pwr.is_awake());
-    pwr.on_screen_state_reported(false, 22000);
-    assert(pwr.on_remote_power_press(false, 22040) == PowerTracker::Decision::EnterSleep);
+    pwr.on_screen_state_reported(false, 24000);
+    assert(pwr.on_remote_power_press(false, 24040) == PowerTracker::Decision::EnterSleep);
     assert(!pwr.is_awake());
     // Subsequent genuine press >850ms later wakes normally
-    assert(pwr.on_remote_power_press(false, 23500) == PowerTracker::Decision::CompleteWake);
+    assert(pwr.on_remote_power_press(false, 25500) == PowerTracker::Decision::CompleteWake);
     return 0;
 }

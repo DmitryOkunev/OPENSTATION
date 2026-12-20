@@ -56,6 +56,72 @@ class ZigbeeTvDeviceTest {
         assertNull(light.copy(on = false).activeColor)
     }
 
+    @Test fun pollingReflectsVoiceAndWebChangesUntilUserEdits() {
+        val editor = ZigbeeTvEditor()
+        editor.sync(light, 180, 100)
+        val external = light.copy(brightness = 84, colorTemp = 400)
+        editor.sync(external, 240, 90)
+        assertEquals(84, editor.brightness)
+        assertEquals(2500, editor.kelvin)
+        assertEquals(240, editor.hue)
+        assertEquals(90, editor.saturation)
+
+        editor.adjust(ZigbeeTvEditor.Control.BRIGHTNESS, -1, 0)
+        editor.adjust(ZigbeeTvEditor.Control.HUE, 1, 8)
+        editor.sync(light, 180, 100)
+        assertEquals(83, editor.brightness)
+        assertEquals(245, editor.hue)
+        assertEquals(90, editor.saturation)
+        assertEquals(4000, editor.kelvin)
+        editor.sync(light, 180, 100, confirmedCommand = "brightness")
+        assertEquals(37, editor.brightness)
+        assertEquals(245, editor.hue)
+        editor.sync(light, 182, 91, confirmedCommand = "color")
+        assertEquals(182, editor.hue)
+        assertEquals(91, editor.saturation)
+    }
+
+    @Test fun clampedAndRevertedEditsDoNotBlockWebOrVoiceUpdates() {
+        val editor = ZigbeeTvEditor()
+        editor.sync(light.copy(brightness = 100, colorTemp = 500), 20, 100)
+        editor.adjust(ZigbeeTvEditor.Control.BRIGHTNESS, 1, 0)
+        editor.adjust(ZigbeeTvEditor.Control.TEMPERATURE, -1, 0)
+        editor.adjust(ZigbeeTvEditor.Control.SATURATION, 1, 0)
+        editor.sync(light, 30, 60)
+        assertEquals(37, editor.brightness)
+        assertEquals(4000, editor.kelvin)
+        assertEquals(30, editor.hue)
+        assertEquals(60, editor.saturation)
+
+        editor.adjust(ZigbeeTvEditor.Control.BRIGHTNESS, -1, 0)
+        editor.adjust(ZigbeeTvEditor.Control.BRIGHTNESS, 1, 0)
+        editor.adjust(ZigbeeTvEditor.Control.HUE, 1, 0)
+        editor.adjust(ZigbeeTvEditor.Control.HUE, -1, 0)
+        editor.sync(light.copy(brightness = 48), 70, 28)
+        assertEquals(48, editor.brightness)
+        assertEquals(70, editor.hue)
+        assertEquals(28, editor.saturation)
+    }
+
+    @Test fun editsNeverSurviveDisconnectionOrSwitchToAnotherLight() {
+        val editor = ZigbeeTvEditor()
+        editor.sync(light, 0, 0)
+        editor.adjust(ZigbeeTvEditor.Control.HUE, -1, 0)
+        assertEquals(359, editor.hue)
+        assertEquals(100, editor.saturation)
+        editor.sync(light.copy(online = false), 0, 0)
+        editor.sync(light, 17, 65)
+        assertEquals(17, editor.hue)
+        assertEquals(65, editor.saturation)
+        editor.adjust(ZigbeeTvEditor.Control.TEMPERATURE, 1, 8)
+        assertEquals(4250, editor.kelvin)
+        editor.sync(light.copy(ieee = "0x1100000000000000"), 50, 70)
+        assertEquals(4000, editor.kelvin)
+        editor.adjust(ZigbeeTvEditor.Control.SATURATION, 1, 0)
+        editor.sync(light.copy(ieee = "0x1100000000000000"), 50, 70, reset = true)
+        assertEquals(70, editor.saturation)
+    }
+
     @Test fun boundedWhiteScaleRoundTripsInFiftyKelvinSteps() {
         assertEquals(500, ZigbeeTvDevice.mireds(2000))
         assertEquals(250, ZigbeeTvDevice.mireds(4000))

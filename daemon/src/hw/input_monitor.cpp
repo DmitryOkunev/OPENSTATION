@@ -35,6 +35,25 @@ InputMonitor::~InputMonitor() {
     stop();
 }
 
+void InputMonitor::sync_switches(int fd, DevRole role) {
+    if (role == DevRole::Keypad) {
+        unsigned char key_bits[KEY_MAX / 8 + 1] = {};
+        if (ioctl(fd, EVIOCGKEY(sizeof(key_bits)), key_bits) < 0) return;
+        const bool latched = (key_bits[kKeyMute / 8] & (1 << (kKeyMute % 8))) != 0;
+        mute_latched_.store(latched);
+        mute_tracker_.seed_state(latched);
+        if (cb_) cb_(latched ? HwEventType::MuteSyncOn : HwEventType::MuteSyncOff);
+        LOGI("InputMonitor", "Physical Mute switch: %s", latched ? "latched" : "released");
+    } else if (role == DevRole::HeadphoneJack) {
+        uint8_t sw_bits[16] = {};
+        if (ioctl(fd, EVIOCGSW(sizeof(sw_bits)), sw_bits) < 0) return;
+        const bool inserted = (sw_bits[kSwHeadphone / 8] & (1 << (kSwHeadphone % 8))) != 0;
+        if (hp_plugged_.exchange(inserted) != inserted && running_.load() && cb_)
+            cb_(inserted ? HwEventType::JackPlugged : HwEventType::JackUnplugged);
+        LOGI("InputMonitor", "3.5mm jack: %s", inserted ? "plugged" : "unplugged");
+    }
+}
+
 void InputMonitor::scan_devices() {
     DIR* dir = opendir("/dev/input");
     if (!dir) {
@@ -75,14 +94,7 @@ void InputMonitor::scan_devices() {
         if (sname.find("gpio_keypad") != std::string::npos) {
             role = DevRole::Keypad;
             match = true;
-            unsigned char key_bits[(KEY_MAX + 7) / 8] = {};
-            if (ioctl(fd, EVIOCGKEY(sizeof(key_bits)), key_bits) >= 0) {
-                const bool latched = (key_bits[kKeyMute / 8] & (1 << (kKeyMute % 8))) != 0;
-                mute_latched_.store(latched);
-                has_initial_mute_state_.store(true);
-                LOGI("InputMonitor", "Initial physical Mute switch state: %s",
-                     latched ? "latched (MUTED)" : "released (LIVE)");
-            }
+            sync_switches(fd, role);
         } else if (sname.find("rotary-volume") != std::string::npos) {
             role = DevRole::Rotary;
             match = true;
@@ -93,13 +105,7 @@ void InputMonitor::scan_devices() {
         } else if (sname.find("Headphones") != std::string::npos) {
             role = DevRole::HeadphoneJack;
             match = true;
-            // Read initial SW state
-            uint8_t sw_bits[16] = {0};
-            if (ioctl(fd, EVIOCGSW(sizeof(sw_bits)), sw_bits) >= 0) {
-                bool inserted = (sw_bits[kSwHeadphone / 8] & (1 << (kSwHeadphone % 8))) != 0;
-                hp_plugged_.store(inserted);
-                LOGI("InputMonitor", "Initial 3.5mm jack state: %s", inserted ? "plugged" : "unplugged");
-            }
+            sync_switches(fd, role);
         } else if (sname.find("Remote") != std::string::npos ||
                    sname.find("remote") != std::string::npos ||
                    sname.find("YNDX") != std::string::npos ||
@@ -131,7 +137,7 @@ void InputMonitor::scan_devices() {
 bool InputMonitor::start(Callback cb) {
     if (running_.load()) stop();
     cb_ = std::move(cb);
-    has_initial_mute_state_.store(false);
+    mute_tracker_ = {};
     scan_devices();
     running_.store(true);
     worker_ = std::thread(&InputMonitor::poll_loop, this);
@@ -156,14 +162,6 @@ void InputMonitor::stop() {
 
 void InputMonitor::poll_loop() {
     using clock = std::chrono::steady_clock;
-    RemoteAssistantPress action_press;
-
-    MuteButtonTracker mute_tracker;
-    if (has_initial_mute_state_.load()) {
-        const bool init_latched = mute_latched_.load();
-        mute_tracker.seed_state(init_latched);
-        if (cb_) cb_(init_latched ? HwEventType::MuteSyncOn : HwEventType::MuteSyncOff);
-    }
     clock::time_point last_home_press_tp{};
     clock::time_point last_power_press_tp{};
     clock::time_point last_rescan_tp = clock::now();
@@ -185,11 +183,6 @@ void InputMonitor::poll_loop() {
         int ret = pfds.empty() ? (usleep(60000), 0) : poll(pfds.data(), pfds.size(), 60);
         now = clock::now();
 
-        if (action_press.tick(now) == RemoteAssistantGesture::Long) {
-            LOGI("InputMonitor", "Action button long press");
-            if (cb_) cb_(HwEventType::ActionLong);
-        }
-
         if (ret < 0) {
             if (errno == EINTR) continue;
             usleep(50000);
@@ -199,7 +192,7 @@ void InputMonitor::poll_loop() {
         for (size_t i = 0; i < pfds.size(); ++i) {
             short evm = pfds[i].revents;
             if (evm & (POLLERR | POLLHUP | POLLNVAL)) {
-                if (fds_[i].assistant_press.pressed() && cb_) cb_(HwEventType::RemoteAssistantRelease);
+                if (fds_[i].role == DevRole::RemoteControl && fds_[i].assistant_press.pressed() && cb_) cb_(HwEventType::RemoteAssistantRelease);
                 LOGW("InputMonitor", "Closing dead input fd %s (%s)",
                      fds_[i].path.c_str(), fds_[i].name.c_str());
                 ::close(fds_[i].fd);
@@ -212,7 +205,7 @@ void InputMonitor::poll_loop() {
             while (true) {
                 ssize_t nr = read(fds_[i].fd, &ev, sizeof(ev));
                 if (nr == 0) {
-                    if (fds_[i].assistant_press.pressed() && cb_) cb_(HwEventType::RemoteAssistantRelease);
+                    if (fds_[i].role == DevRole::RemoteControl && fds_[i].assistant_press.pressed() && cb_) cb_(HwEventType::RemoteAssistantRelease);
                     LOGW("InputMonitor", "EOF on input %s", fds_[i].path.c_str());
                     ::close(fds_[i].fd);
                     fds_[i].fd = -1;
@@ -222,7 +215,7 @@ void InputMonitor::poll_loop() {
                 if (nr < 0) {
                     if (errno == EINTR) continue;
                     if (errno == EAGAIN || errno == EWOULDBLOCK) break;
-                    if (fds_[i].assistant_press.pressed() && cb_) cb_(HwEventType::RemoteAssistantRelease);
+                    if (fds_[i].role == DevRole::RemoteControl && fds_[i].assistant_press.pressed() && cb_) cb_(HwEventType::RemoteAssistantRelease);
                     LOGW("InputMonitor", "Read error on %s: %s", fds_[i].path.c_str(), strerror(errno));
                     ::close(fds_[i].fd);
                     fds_[i].fd = -1;
@@ -230,6 +223,27 @@ void InputMonitor::poll_loop() {
                     break;
                 }
                 if (nr != sizeof(ev)) break;
+                auto& w = fds_[i];
+                // After evdev overflow the queue contains an incomplete gesture.
+                // Ignore it through SYN_REPORT and read the actual switch states.
+                if (ev.type == EV_SYN && ev.code == SYN_DROPPED) {
+                    w.sync_lost = true;
+                    if (w.role == DevRole::RemoteControl && w.assistant_press.pressed() && cb_)
+                        cb_(HwEventType::RemoteAssistantRelease);
+                    w.assistant_press = {};
+                    w.assistant_gesture.reset();
+                    w.left_gesture.reset();
+                    w.right_gesture.reset();
+                    w.back_gesture.reset();
+                    w.play_gesture.reset();
+                }
+                if (w.sync_lost) {
+                    if (ev.type == EV_SYN && ev.code == SYN_REPORT) {
+                        w.sync_lost = false;
+                        sync_switches(w.fd, w.role);
+                    }
+                    continue;
+                }
                 // Some boards expose remote Power through gpio_keypad, not the BLE input node.
                 if (ev.type == EV_KEY && ev.value == 1 && is_remote_power_key(ev.code) &&
                     (fds_[i].role == DevRole::RemoteControl || fds_[i].role == DevRole::Keypad)) {
@@ -249,7 +263,9 @@ void InputMonitor::poll_loop() {
                     }
                 } else if (fds_[i].role == DevRole::Keypad && ev.type == EV_KEY) {
                     if (ev.code == kKeyMute && (ev.value == 0 || ev.value == 1)) {
-                        const auto mres = mute_tracker.on_switch_event(ev.value, now);
+                        const auto mres = mute_tracker_.on_switch_event(ev.value, now);
+                        if (mres.mute != MuteButtonTracker::Action::None)
+                            mute_latched_.store(mres.mute == MuteButtonTracker::Action::MuteOn);
                         if (mres.mute == MuteButtonTracker::Action::MuteOn) {
                             LOGI("InputMonitor", "Hardware Mute switch latched IN (val=1) -> MuteOn");
                             if (cb_) cb_(HwEventType::MuteOn);
@@ -262,7 +278,7 @@ void InputMonitor::poll_loop() {
                             if (cb_) cb_(HwEventType::BluetoothToggle);
                         }
                     } else if (ev.code == kKeyAction) {
-                        const auto gesture = action_press.event(ev.value, clock::now());
+                        const auto gesture = fds_[i].assistant_press.event(ev.value, clock::now());
                         if (gesture == RemoteAssistantGesture::Short) {
                             LOGI("InputMonitor", "Action button short press");
                             if (cb_) cb_(HwEventType::ActionShort);
@@ -334,6 +350,10 @@ void InputMonitor::poll_loop() {
         }
         auto tick_now = clock::now();
         for (auto& w : fds_) {
+            if (w.role == DevRole::Keypad && w.assistant_press.tick(tick_now) == RemoteAssistantGesture::Long) {
+                LOGI("InputMonitor", "Action button long press");
+                if (cb_) cb_(HwEventType::ActionLong);
+            }
             if (w.role == DevRole::RemoteControl && w.fd >= 0) {
                 if (remote_assistant_double_.load()) {
                     const auto g = w.assistant_gesture.tick(tick_now, 800, 340);
@@ -342,9 +362,9 @@ void InputMonitor::poll_loop() {
                         LOGI("InputMonitor", "Yandex remote assistant long press");
                         cb_(HwEventType::RemoteAssistantLong);
                     }
-                } else if (w.assistant_press.tick(tick_now) == RemoteAssistantGesture::Long) {
-                    LOGI("InputMonitor", "Yandex remote assistant long press");
-                    if (cb_) cb_(HwEventType::RemoteAssistantLong);
+                } else {
+                    // Pending taps must not fire after switching to PTT and back.
+                    w.assistant_gesture.reset();
                 }
                 if (w.left_gesture.tick(tick_now, 650) == RemoteGesture::Long && cb_) cb_(HwEventType::RemoteLeftLong);
                 if (w.right_gesture.tick(tick_now, 650) == RemoteGesture::Long && cb_) cb_(HwEventType::RemoteRightLong);

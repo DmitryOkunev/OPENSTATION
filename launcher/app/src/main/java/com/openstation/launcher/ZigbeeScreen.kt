@@ -42,10 +42,11 @@ class ZigbeeScreen(context: Context, private val onClose: () -> Unit) : FrameLay
     private val title = label("Устройства Zigbee", 19, true)
     private val state = label("", 14)
     private val power = button("") { selected?.let { send(it.powerCommand) } }
-    private val brightness = button("") { send("brightness", level) }
+    private val editor = ZigbeeTvEditor()
+    private val brightness = button("") { send("brightness", editor.brightness) }
     private val hue = button("") { send("color", rgb = previewColor()) }
     private val saturation = button("") { send("color", rgb = previewColor()) }
-    private val temperature = button("") { send("color_temp", ZigbeeTvDevice.mireds(kelvin)) }
+    private val temperature = button("") { send("color_temp", ZigbeeTvDevice.mireds(editor.kelvin)) }
     private val palette = LinearLayout(context)
     private val colors = linkedMapOf(
         "#FF0000" to "Красный", "#FF8000" to "Оранжевый", "#FFDF00" to "Жёлтый",
@@ -61,10 +62,6 @@ class ZigbeeScreen(context: Context, private val onClose: () -> Unit) : FrameLay
     }
     private val controls = listOf(listOf(power), listOf(brightness), swatches,
         listOf(hue), listOf(saturation), listOf(temperature))
-    private var level = 100
-    private var degrees = 0
-    private var percent = 100
-    private var kelvin = 4000
 
     init {
         val root = column().apply { setPadding(dp(22), dp(16), dp(22), dp(14)) }
@@ -172,35 +169,32 @@ class ZigbeeScreen(context: Context, private val onClose: () -> Unit) : FrameLay
 
     private fun adjust(current: View?, delta: Int, repeat: Int) {
         if (sending) return
-        val step = if (repeat >= 6) delta * 5 else delta
-        when (current) {
-            brightness -> level = (level + step).coerceIn(1, 100)
-            temperature -> kelvin = (kelvin + step * 50).coerceIn(2000, 6500)
-            hue -> {
-                degrees = (degrees + step + 360) % 360
-                if (percent == 0) percent = 100
-            }
-            saturation -> percent = (percent + step).coerceIn(0, 100)
+        val control = when (current) {
+            brightness -> ZigbeeTvEditor.Control.BRIGHTNESS
+            temperature -> ZigbeeTvEditor.Control.TEMPERATURE
+            hue -> ZigbeeTvEditor.Control.HUE
+            saturation -> ZigbeeTvEditor.Control.SATURATION
             else -> return
         }
+        editor.adjust(control, delta, repeat)
         drawPreview()
     }
 
     private fun previewColor(): String {
-        val rgb = Color.HSVToColor(floatArrayOf(degrees.toFloat(), percent / 100f, 1f))
+        val rgb = Color.HSVToColor(floatArrayOf(editor.hue.toFloat(), editor.saturation / 100f, 1f))
         return String.format(Locale.US, "#%06X", rgb and 0xffffff)
     }
 
     private fun drawPreview() {
-        brightness.text = "Яркость     ‹   $level %   ›"
-        temperature.text = "Белый свет     ‹   $kelvin К   ›"
+        brightness.text = "Яркость     ‹   ${editor.brightness} %   ›"
+        temperature.text = "Белый свет     ‹   ${editor.kelvin} К   ›"
         val rgb = previewColor()
-        hue.text = "Оттенок     ‹   $degrees°   ›      $rgb"
+        hue.text = "Оттенок     ‹   ${editor.hue}°   ›      $rgb"
         hue.setCompoundDrawables(dot(rgb, 21), null, null, null)
-        saturation.text = "Насыщенность     ‹   $percent %   ›"
+        saturation.text = "Насыщенность     ‹   ${editor.saturation} %   ›"
     }
 
-    private fun showDevice(device: ZigbeeTvDevice?, reset: Boolean = true) {
+    private fun showDevice(device: ZigbeeTvDevice?, reset: Boolean = true, confirmedCommand: String? = null) {
         selected = device
         rows.forEach { (id, row) -> row.isSelected = id == device?.ieee }
         power.visibility = if (device?.canSwitch == true) VISIBLE else GONE
@@ -226,15 +220,9 @@ class ZigbeeScreen(context: Context, private val onClose: () -> Unit) : FrameLay
         swatches.forEachIndexed { i, swatch ->
             swatch.isSelected = colors.keys.elementAt(i) == device.activeColor
         }
-        // Keep local edits while polling, discard them on a device change or after an answer.
-        if (reset || !brightness.hasFocus()) level = (device.brightness ?: 100).coerceIn(1, 100)
-        if (reset || !temperature.hasFocus()) kelvin = device.colorTemp?.let { ZigbeeTvDevice.kelvin(it) } ?: 4000
-        if (reset || (!hue.hasFocus() && !saturation.hasFocus())) {
-            val hsv = FloatArray(3)
-            Color.colorToHSV(Color.parseColor(device.color ?: "#FF0000"), hsv)
-            degrees = hsv[0].roundToInt() % 360
-            percent = (hsv[1] * 100).roundToInt()
-        }
+        val hsv = FloatArray(3)
+        Color.colorToHSV(Color.parseColor(device.color ?: "#FF0000"), hsv)
+        editor.sync(device, hsv[0].roundToInt(), (hsv[1] * 100).roundToInt(), reset, confirmedCommand)
         drawPreview()
     }
 
@@ -248,7 +236,7 @@ class ZigbeeScreen(context: Context, private val onClose: () -> Unit) : FrameLay
         ).joinToString("   ·   ").ifEmpty { "В сети" }
     }
 
-    private fun applyStatus(status: JSONObject, reset: Boolean) {
+    private fun applyStatus(status: JSONObject, confirmed: JSONObject? = null) {
         val ready = status.optBoolean("ready")
         val array = status.getJSONArray("devices")
         devices = (0 until array.length()).mapNotNull { index ->
@@ -292,7 +280,8 @@ class ZigbeeScreen(context: Context, private val onClose: () -> Unit) : FrameLay
             val text = "${d.name.take(28)}\n${d.summary()}"
             if (row.text.toString() != text) row.text = text
         }
-        showDevice(current, reset || previousId != current?.ieee)
+        showDevice(current, reset = previousId != current?.ieee,
+            confirmedCommand = confirmed?.takeIf { it.optString("ieee") == current?.ieee }?.optString("command"))
         if (current == null) {
             state.text = when {
                 !ready -> "Проверьте доступность Zigbee в веб-панели станции."
@@ -342,9 +331,9 @@ class ZigbeeScreen(context: Context, private val onClose: () -> Unit) : FrameLay
                 reading = false
                 sending = false
                 if (result?.optJSONArray("devices") != null) {
-                    applyStatus(result, reset = body != null)
+                    applyStatus(result, body?.takeIf { result.optBoolean("ok") })
                 } else {
-                    applyStatus(JSONObject("""{"devices":[]}"""), reset = true)
+                    applyStatus(JSONObject("""{"devices":[]}"""))
                     network.text = "Нет связи со станцией"
                     state.text = "Проверьте подключение и нажмите «Обновить»."
                 }
@@ -387,6 +376,7 @@ class ZigbeeScreen(context: Context, private val onClose: () -> Unit) : FrameLay
             }
             number("temperature", "°C")
             number("humidity", "%")
+            number("pressure", "гПа")
             number("illuminance", "лк")
             number("power", "Вт")
             number("voltage", "В")

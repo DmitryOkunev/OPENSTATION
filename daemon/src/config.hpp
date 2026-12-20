@@ -288,6 +288,8 @@ struct DaemonConfig {
     void sanitize_and_validate();
     bool load();
     bool save() const;
+    // Call while holding the live configuration and persistence locks.
+    bool commit(const DaemonConfig& next);
 };
 
 } // namespace openstation

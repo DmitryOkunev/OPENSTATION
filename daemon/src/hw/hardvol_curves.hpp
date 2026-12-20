@@ -55,6 +55,22 @@ inline int curve_base_headphone_reg(int pct) {
     return interpolate_piecewise(std::clamp(pct, 0, 100), kCurve, sizeof(kCurve) / sizeof(kCurve[0]));
 }
 
+// Android 9's DEFAULT_MEDIA_VOLUME_CURVE for AUDIO_DEVICE_OUT_AUX_DIGITAL (0x400)
+// drops steeply: (1, -58 dB), (20, -40 dB), (60, -17 dB), (100, 0 dB).
+// When routing exclusively over HDMI, lift the low/mid range smoothly so TV volume
+// matches standard HDMI sources without cranking the TV above 50%, while keeping
+// 0% muted, 100% at unity (0 dB), and strictly monotonic steps throughout.
+inline int hdmi_volume_index_for_pct(int pct, bool compensate) {
+    const int p = std::clamp(pct, 0, 100);
+    if (p <= 0) return 0;
+    if (!compensate) return p;
+    static constexpr int kHdmiCurve[][2] = {
+        {0, 0}, {1, 24}, {5, 36}, {10, 46}, {20, 58},
+        {35, 70}, {50, 80}, {70, 90}, {85, 96}, {100, 100}
+    };
+    return interpolate_piecewise(p, kHdmiCurve, sizeof(kHdmiCurve) / sizeof(kHdmiCurve[0]));
+}
+
 inline void compute_amp_curve_regs(int pct, int woofer_trim, int tweeters_trim, int headphone_trim,
                                    int& out_woo, int& out_twe, int& out_hp,
                                    int extra_spk_steps = 0, int extra_hp_steps = 0) {

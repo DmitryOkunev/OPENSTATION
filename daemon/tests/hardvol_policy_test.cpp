@@ -63,5 +63,19 @@ int main() {
         "<point>20,-4125</point><point>100,-425</point></reference></volumes>";
     assert(!is_openstation_flat_volume_tables(stock_xml));
 
+    // HDMI AudioPolicy volume curve: aligned for TV level when compensating, pass-through otherwise.
+    assert(hdmi_volume_index_for_pct(0, true) == 0);
+    assert(hdmi_volume_index_for_pct(0, false) == 0);
+    assert(hdmi_volume_index_for_pct(1, true) == 24);
+    assert(hdmi_volume_index_for_pct(20, true) == 58);
+    assert(hdmi_volume_index_for_pct(50, true) == 80);
+    assert(hdmi_volume_index_for_pct(100, true) == 100);
+    for (int p = 1; p <= 100; ++p) {
+        const int comp = hdmi_volume_index_for_pct(p, true);
+        assert(comp >= p && comp <= 100);
+        assert(comp >= hdmi_volume_index_for_pct(p - 1, true));
+        assert(hdmi_volume_index_for_pct(p, false) == p);
+    }
+
     return 0;
 }

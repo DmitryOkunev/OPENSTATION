@@ -7,6 +7,18 @@ package com.openstation.launcher
 internal object WizardLaunchPolicy {
     const val KEY_SEEN_UPDATE_TIME = "launcher_seen_update_time"
 
+    // Completing a manually opened wizard must leave the pending OTA notification intact.
+    fun completionPayload(manual: Boolean): String = if (manual) """{"manual":true}""" else "{}"
+
+    /** Only the first-run wizard follows a setup finished remotely. Local saves own their result. */
+    fun shouldCloseAfterWebSetup(
+        manual: Boolean,
+        saving: Boolean,
+        initiallyComplete: Boolean?,
+        complete: Boolean,
+        postOtaPending: Boolean,
+    ): Boolean = !manual && !saving && initiallyComplete == false && complete && !postOtaPending
+
     /** A newer wizard layout opens once for users who already dismissed an older one. */
     fun shouldOpenWizard(
         dismissedWizardVersion: Int,

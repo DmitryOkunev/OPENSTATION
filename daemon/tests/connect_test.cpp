@@ -50,12 +50,18 @@ int main(){
     DaemonConfig cfg;
     cfg.from_json(read(R"({"night":{"enabled":true,"start":1380,"end":420,"light":-4,"volume":24},"alarms":[{"time":"07:25","morning":true}]})"));
     assert(cfg.night.active(1380)&&cfg.night.active(419)&&!cfg.night.active(420)&&!cfg.night.active(1379));
-    assert(cfg.night.light==1&&cfg.alarms[0].morning);
+    // Zero fully extinguishes the clock and ring while idle at night.
+    assert(cfg.night.light==0);
+    assert(cfg.alarms.size()==1 && cfg.alarms[0].morning);
     cfg.led_screen.pixel_frames=std::string(3200,'1');
     cfg.led_screen.face_style="pixels";
     DaemonConfig next;
     next.from_json(cfg.to_json());
-    assert(next.alarms[0].morning&&next.led_screen.pixel_frames.size()==3200&&next.night.volume==24);
+    assert(next.alarms.size()==1 && next.alarms[0].morning);
+    assert(next.led_screen.pixel_frames.size()==3200 && next.night.volume==24 && next.night.light==0);
+    next.night.light=101;
+    next.sanitize_and_validate();
+    assert(next.night.light==100);
     next.led_screen.pixel_frames[0]='x';next.sanitize_and_validate();
     assert(next.led_screen.pixel_frames.empty()&&next.led_screen.face_style=="auto");
     puts("CONNECT_ROOM_OK");

@@ -382,7 +382,9 @@ window.createStationPanel = function({api, switchTab, showToast, pushSystemVolum
         $("dashArt").hidden=!src;
         if(src)$("dashArt").src=src;else $("dashArt").removeAttribute("src");
       }
-      updateToggle("dashMic",!cfg.audio?.micMuted,cfg.audio?.micMuted?"Выключен":"Включён");
+      const hardwareMuted=!!d.audio?.micHardwareMuted;
+      updateToggle("dashMic",!hardwareMuted&&!cfg.audio?.micMuted,
+        hardwareMuted?"Выкл. кнопкой":cfg.audio?.micMuted?"Выключен":"Включён");
       updateToggle("dashBt",!!(d.bluetooth?.discoverable||d.bluetooth?.enabled),
         d.bluetooth?.discoverable?"Поиск пары":d.bluetooth?.enabled?"Включён":"Выключен");
       updateToggle("dashTalk",!!d.assistant?.active,d.assistant?.active?"Остановить":"Спросить");

@@ -50,12 +50,9 @@ void handle_mqtt_command(const std::string& topic, const std::string& payload, C
         const double value = std::strtod(payload.c_str(), &end);
         if (end != payload.c_str() && end == payload.c_str() + payload.size()) temperature(value);
     };
-    auto state = [&](const std::string& s) {
-        if (s == "ON" || s == "on") controller.control_device(ieee, "on");
-        else if (s == "OFF" || s == "off") controller.control_device(ieee, "off");
-        else if (s == "TOGGLE" || s == "toggle") controller.control_device(ieee, "toggle");
-        else return false;
-        return true;
+    auto state_command = [](std::string s) {
+        for (auto& ch : s) if (ch >= 'A' && ch <= 'Z') ch += 'a' - 'A';
+        return s == "on" || s == "off" || s == "toggle" ? s : std::string{};
     };
 
     if (command == "set_mode") return mode(payload);
@@ -63,7 +60,8 @@ void handle_mqtt_command(const std::string& topic, const std::string& payload, C
     if (command != "set") return;
     json::Value v;
     if (!json::Parser::parse(payload, v) || !v.is_obj()) {
-        if (state(payload)) return;
+        if (const auto op = state_command(payload); !op.empty())
+            return (void)controller.control_device(ieee, op);
         if (payload == "heat" || payload == "auto" || payload == "cool") return mode(payload);
         return number();
     }
@@ -76,27 +74,33 @@ void handle_mqtt_command(const std::string& topic, const std::string& payload, C
     // HA may retain the last brightness or white point in an OFF payload.
     // Sending either after OFF could immediately turn the lamp back on.
     const auto* st = v.get("state");
-    if (st && (st->as_str() == "OFF" || st->as_str() == "off") &&
+    const auto op = st ? state_command(st->as_str()) : std::string{};
+    if (st && op.empty()) return;
+    if ((op == "off" || op == "toggle") &&
         (v.get("brightness") || v.get("color") || v.get("color_temp"))) {
-        controller.control_device(ieee, "off");
+        controller.control_device(ieee, op);
         return;
     }
+    if (v.get("brightness") && brightness < 0) return;
     if (brightness == 0) {
         controller.control_device(ieee, "brightness", 0);
         return;
     }
     const auto* mode_name = v.get("color_mode");
-    if (const auto* color = v.get("color"); color && !(mode_name && mode_name->as_str() == "color_temp")) {
+    const bool white = mode_name && mode_name->as_str() == "color_temp";
+    if (const auto* color = v.get("color"); color && !white) {
         int rgb = 0;
-        if (!mqtt_rgb(*color, rgb) || (v.get("brightness") && brightness < 0)) return;
+        if (!mqtt_rgb(*color, rgb)) return;
         controller.control_device(ieee, "color", rgb);
         if (rgb && brightness > 0) controller.control_device(ieee, "brightness", brightness);
         return;
     }
-    if (st && st->is_str()) state(st->as_str());
+    const auto* ct = v.get("color_temp");
+    if ((white && !ct) || (ct && (!ct->is_num() || ct->num_val < 153 ||
+                                   ct->num_val > 500 || ct->as_int() != ct->num_val))) return;
+    if (st) controller.control_device(ieee, op);
     if (brightness >= 0) controller.control_device(ieee, "brightness", brightness);
-    if (auto* ct = v.get("color_temp"); ct && ct->is_num())
-        controller.control_device(ieee, "color_temp", ct->as_int());
+    if (ct) controller.control_device(ieee, "color_temp", ct->as_int());
     const auto* target = v.get("target_temperature");
     if (!target) target = v.get("temperature");
     if (target && target->is_num()) temperature(target->as_double());
@@ -314,21 +318,37 @@ inline Topics make_topics(const MqttConfig& cfg, const std::vector<ZigbeeDevice>
                 // Upgrade the pre-existing generic sensor in place. It remains
                 // diagnostic only, never the source of a button automation.
                 const auto id = "openstation_zb_" + ieee_hex;
+                const auto action_topic = base_topic + "/zigbee/" + ieee_hex + "/action";
                 cfg_j["device"] = button_device(dev, id);
                 cfg_j["name"] = Value::make_str("Link quality");
                 cfg_j["entity_category"] = Value::make_str("diagnostic");
                 cfg_j["stat_t"] = Value::make_str(state_topic);
                 cfg_j["val_tpl"] = Value::make_str("{{ value_json.linkquality }}");
+                // Modern Home Assistant MQTT Event entity (HA 2024.8+ / 2026 standard):
+                // publishes a first-class event.<name>_action entity alongside legacy
+                // device_automation triggers so both automation styles work out of the box.
+                Value evt = Value::make_obj();
+                evt["name"] = Value::make_str("Action");
+                evt["unique_id"] = Value::make_str(id + "_action");
+                evt["device_class"] = Value::make_str("button");
+                evt["state_topic"] = Value::make_str(action_topic);
+                evt["availability_topic"] = Value::make_str(base_topic + "/availability");
+                Value evt_types = Value::make_arr();
                 for (const auto& trigger : kButtonTriggers) {
+                    evt_types.push(Value::make_str(trigger.action));
                     auto event = Value::make_obj();
                     event["automation_type"] = Value::make_str("trigger");
                     event["type"] = Value::make_str(trigger.type);
                     event["subtype"] = Value::make_str("button_1");
-                    event["topic"] = Value::make_str(base_topic + "/zigbee/" + ieee_hex + "/action");
+                    event["topic"] = Value::make_str(action_topic);
                     event["payload"] = Value::make_str(trigger.action);
                     event["device"] = cfg_j["device"];
                     result["homeassistant/device_automation/" + id + "/action_" + trigger.action + "/config"] = event.dump(-1);
                 }
+                evt["event_types"] = std::move(evt_types);
+                evt["value_template"] = Value::make_str("{{ {'event_type': value} | to_json }}");
+                evt["device"] = cfg_j["device"];
+                result["homeassistant/event/" + id + "/action/config"] = evt.dump(-1);
             } else if (comp == "climate") {
                 cfg_j["mode_stat_t"] = Value::make_str(state_topic);
                 cfg_j["mode_stat_tpl"] = Value::make_str("{{ 'off' if value_json.state == 'OFF' else value_json.hvac_mode | default(none) }}");

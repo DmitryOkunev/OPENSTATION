@@ -85,6 +85,14 @@ int main() {
     assert(openstation::normalize_device_power_action("sleep") == "screen_sleep");
     assert(openstation::normalize_device_power_action("reboot") == "reboot");
 
+    assert(openstation::reroute_tv_power_tool("Алиса, выключи телевизор", "screen_sleep") == "standby");
+    assert(openstation::reroute_tv_power_tool("Алиса, включи телевизор", "screen_wake") == "wake");
+    assert(openstation::reroute_tv_power_tool("выключи тв", "sleep") == "standby");
+    assert(openstation::reroute_tv_power_tool("вруби телек", "wake") == "wake");
+    assert(openstation::reroute_tv_power_tool("выключи колонку", "screen_sleep").empty());
+    assert(openstation::reroute_tv_power_tool("выключи станцию и телевизор", "screen_sleep").empty());
+    assert(openstation::reroute_tv_power_tool("выключи телевизор", "restart_daemon").empty());
+
     using openstation::is_liked_music_query;
     assert(is_liked_music_query("Избранное"));
     assert(is_liked_music_query("мой плейлист Избранное"));

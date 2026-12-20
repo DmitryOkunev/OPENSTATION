@@ -1,4 +1,5 @@
 #include "net/zigbee_mqtt.hpp"
+#include "net/zigbee_control.hpp"
 
 #include <cassert>
 #include <set>
@@ -16,6 +17,23 @@ int main() {
     MqttConfig cfg;
     cfg.base_topic = "room";
     cfg.enabled = true;
+    {
+        int value = 0;
+        std::string action = "brightness";
+        for (const char* json : {"{}", R"({"value":null})", R"({"value":-1})",
+                                 R"({"value":0.2})", R"({"value":101})", R"({"value":"full"})"})
+            assert(!control_value(parse(json), action, value));
+        assert(control_value(parse(R"({"value":0})"), action, value) && value == 0);
+        assert(control_value(parse(R"({"value":100})"), action, value) && value == 100);
+        action = "target_temp";
+        for (const char* json : {"{}", R"({"value":4})", R"({"value":46})",
+                                 R"({"value":451})", R"({"value":"22"})"})
+            assert(!control_value(parse(json), action, value));
+        assert(control_value(parse(R"({"value":22.5})"), action, value) && value == 225);
+        assert(control_value(parse(R"({"value":230})"), action, value) && value == 230);
+        action = "hvac_mode";
+        assert(!control_value(parse(R"({"value":0.2})"), action, value));
+    }
     {
         struct Radio {
             std::vector<std::pair<std::string, int>> sent;
@@ -43,6 +61,22 @@ int main() {
         send(R"({"state":"ON","color_temp":320,"brightness":0})");
         assert((radio.sent == std::vector<std::pair<std::string, int>>{
             {"off", -1}, {"off", -1}, {"brightness", 0}}));
+        radio.sent.clear();
+        // A malformed compound request must not execute a partial ON or
+        // turn an unknown state into a brightness/color change.
+        send(R"({"state":"ON","brightness":255})");
+        send(R"({"state":"ON","brightness":-1})");
+        send(R"({"state":"ON","color_temp":0})");
+        send(R"({"state":"ON","color_temp":300.5,"brightness":10})");
+        send(R"({"state":"ON","color_mode":"color_temp","color":"#110000"})");
+        send(R"({"state":"unknown","color":"#220000"})");
+        send(R"({"state":false,"brightness":120})");
+        assert(radio.sent.empty());
+        send(R"({"state":"Off","brightness":130})");
+        send(R"({"brightness":1})");
+        send(R"({"state":"on","color_temp":300})");
+        assert((radio.sent == std::vector<std::pair<std::string, int>>{
+            {"off", -1}, {"brightness", 1}, {"on", -1}, {"color_temp", 300}}));
         ZigbeeDevice lamp;
         lamp.ieee = 0x2334;
         lamp.category = "light";
@@ -94,6 +128,18 @@ int main() {
     const std::vector<std::string> actions = {
         "single", "double", "triple", "quadruple", "quintuple", "many", "hold", "release"
     };
+    auto ha_event = parse(topics.at("homeassistant/event/" + id + "/action/config"));
+    assert(ha_event["name"].as_str() == "Action");
+    assert(ha_event["unique_id"].as_str() == id + "_action");
+    assert(ha_event["device_class"].as_str() == "button");
+    assert(ha_event["state_topic"].as_str() == prefix + "/action");
+    assert(ha_event["availability_topic"].as_str() == "room/availability");
+    assert(ha_event["value_template"].as_str() == "{{ {'event_type': value} | to_json }}");
+    assert(ha_event["device"]["identifiers"].arr_val.at(0).as_str() == id);
+    assert(ha_event["event_types"].arr_val.size() == actions.size());
+    for (size_t i = 0; i < actions.size(); ++i) {
+        assert(ha_event["event_types"].arr_val[i].as_str() == actions[i]);
+    }
     std::set<std::string> trigger_types;
     ButtonEvents events;
     for (const auto& action : actions) {

@@ -37,7 +37,7 @@ struct TvPowerPolicy {
 
     bool active(int64_t now, bool plugged, bool ready, int receiver, bool boost_on) const {
         if (!plugged || !ready) return false;
-        if (last_report_ms >= 0 && now - last_report_ms < 13000) return reported_on;
+        if (last_report_ms >= 0 && now - last_report_ms < 25000) return reported_on;
         if (boost_on) return true;
         if (receiver >= 0) return receiver == 1;
         // A sink that used to answer CEC and stopped answering may be asleep.

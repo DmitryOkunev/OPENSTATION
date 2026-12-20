@@ -409,22 +409,30 @@ void AudioEngine::update_config(const AudioConfig& cfg) {
                  (cfg_.pdm_filter != cfg.pdm_filter);
         cfg_ = cfg;
     }
-    mic_muted_.store(cfg.mic_muted);
-    if (reopen || cfg.mic_muted || measurement_changed) room_.cancel();
+    if (mic_muted_.exchange(cfg.mic_muted) != cfg.mic_muted) mute_changed(cfg.mic_muted);
+    if (reopen || measurement_changed) room_.cancel();
     if (reopen) {
         reopen_capture_.store(true);
     }
 }
 
+void AudioEngine::mute_changed(bool muted) {
+    reopen_capture_.store(true);
+    if (!muted) return;
+    room_.cancel();
+    std::lock_guard<std::mutex> lk(wav_mu_);
+    wav_head_ = wav_filled_ = 0;
+}
+
+void AudioEngine::set_hardware_mic_muted(bool muted) {
+    if (hardware_mute_.exchange(muted) != muted) mute_changed(muted);
+}
+
 void AudioEngine::set_mic_muted(bool muted) {
-    const bool prev = mic_muted_.exchange(muted);
-    if (muted) room_.cancel();
+    if (mic_muted_.exchange(muted) != muted) mute_changed(muted);
     {
         std::lock_guard<std::mutex> lk(cfg_mu_);
         cfg_.mic_muted = muted;
-    }
-    if (prev != muted) {
-        reopen_capture_.store(true);
     }
 }
 
@@ -487,6 +495,10 @@ void AudioEngine::reset_capture_dsp() {
 
 void AudioEngine::process_frame(const int16_t* interleaved, size_t frames, int ch_count, int sample_rate,
                                 bool vqe_input, bool room_input) {
+    // A read already in flight can finish after the switch closes. Gate both
+    // the incoming buffer and each outbound frame, including multi-frame reads.
+    auto blocked = [&] { return mic_muted() || !capture_enabled_.load(); };
+    if (blocked()) return;
     if (frames > 0) last_capture_ms_.store(steady_now_ms());
     AudioConfig cfg_copy;
     {
@@ -607,7 +619,7 @@ void AudioEngine::process_frame(const int16_t* interleaved, size_t frames, int c
         render_reference_.discard();
         render_alignment_.reset();
         if (cfg_copy.primary_mic_channel >= 7) room_.cancel();
-        if (!vqe_input && !cfg_copy.mic_muted && !mic_muted_.load() && capture_enabled_.load())
+        if (!vqe_input && !cfg_copy.mic_muted && !mic_muted() && capture_enabled_.load())
             room_.feed(f16_batch_buf_.data(), f16_batch_buf_.size(), steady_now_ms());
         return;
     }
@@ -821,6 +833,7 @@ void AudioEngine::process_frame(const int16_t* interleaved, size_t frames, int c
         // Write into WAV circular buffer
         {
             std::lock_guard<std::mutex> lk(wav_mu_);
+            if (blocked()) return;
             for (size_t i = 0; i < 320; ++i) {
                 wav_ring_[wav_head_] = frame16[i];
                 wav_head_ = (wav_head_ + 1) % kWavRingMax;
@@ -828,6 +841,7 @@ void AudioEngine::process_frame(const int16_t* interleaved, size_t frames, int c
             }
         }
 
+        if (blocked()) return;
         if (pcm_cb_) {
             pcm_cb_(frame16, 320, rms, vqe_input, raw_rms,
                     cfg_copy.mic_muted ? 0.0f : std::clamp(agc_noise_floor_, 15.0f, 1200.0f));
@@ -837,7 +851,7 @@ void AudioEngine::process_frame(const int16_t* interleaved, size_t frames, int c
             std::lock_guard<std::mutex> lk(ws_cb_mu_);
             ws_cb_copy = ws_audio_cb_;
         }
-        if (ws_cb_copy) ws_cb_copy(frame16, 320);
+        if (ws_cb_copy && !blocked()) ws_cb_copy(frame16, 320);
 
         // Internal audio visualizer spectrum: never react to room mic sound; only reset to zero
         // once an external Android Visualizer (UDP 8087) stream stops sending while TTS is idle.
@@ -1066,7 +1080,7 @@ bool AudioEngine::run_alsa_capture_session(int retry_after_seconds, int* out_err
     int primary_err = 0;
     bool saw_busy = false;
     std::string first_stage_err;
-    const bool muted_now = mic_muted_.load();
+    const bool muted_now = mic_muted();
 
     auto probe_candidate_live = [&](int cfd, unsigned int p_ch, int p_fmt, unsigned int p_per,
                                     int& out_max_abs, int& out_frozen) -> bool {
@@ -1256,7 +1270,7 @@ bool AudioEngine::run_alsa_capture_session(int retry_after_seconds, int* out_err
     CaptureReadGuard reads;
     int read_error = 0;
     bool alsa_dead_abort = false;
-    while (running_.load() && capture_enabled_.load() && !mic_muted_.load() && !reopen_capture_.load()) {
+    while (running_.load() && capture_enabled_.load() && !mic_muted() && !reopen_capture_.load()) {
         if (std::chrono::steady_clock::now() >= retry_at && !room_.active(steady_now_ms()) && input_retry_allowed()) {
             LOGI("AudioEngine", "Retrying Yandex VQE after using the ALSA input");
             break;
@@ -1291,7 +1305,7 @@ bool AudioEngine::run_alsa_capture_session(int retry_after_seconds, int* out_err
                 }
             }
             const CaptureChunkStats st = inspect_capture_chunk(buf.data(), n_samp);
-            if (alsa_mon.feed(st, mic_muted_.load())) {
+            if (alsa_mon.feed(st, mic_muted())) {
                 if (out_live_audio) *out_live_audio = true;
                 std::lock_guard<std::mutex> lk(stat_mu_);
                 capture_error_.clear();
@@ -1340,7 +1354,7 @@ void AudioEngine::capture_loop() {
 
     auto wait_retry_ms = [&](int total_ms) {
         int left = total_ms;
-        while (left > 0 && running_.load() && capture_enabled_.load() && !mic_muted_.load() && !reopen_capture_.load()) {
+        while (left > 0 && running_.load() && capture_enabled_.load() && !mic_muted() && !reopen_capture_.load()) {
             const int step = std::min(left, 100);
             std::this_thread::sleep_for(std::chrono::milliseconds(step));
             left -= step;
@@ -1350,7 +1364,7 @@ void AudioEngine::capture_loop() {
     auto trigger_hal_recovery_if_needed = [&](CaptureFailureKind kind) {
         const bool triggered = recovery_tracker.record_failure(
             kind, check_pcm_card_present(), capture_enabled_.load(),
-            mic_muted_.load(), is_android_boot_completed(), steady_now_ms());
+            mic_muted(), is_android_boot_completed(), steady_now_ms());
         hal_recovery_exhausted_.store(recovery_tracker.recovery_exhausted());
         hal_recovery_gave_up_.store(recovery_tracker.recovery_gave_up());
         if (triggered) {
@@ -1378,8 +1392,8 @@ void AudioEngine::capture_loop() {
             dead_capture_streak = 0;
             last_vqe_silence_err.clear();
         }
-        if (!capture_enabled_.load() || mic_muted_.load()) {
-            const bool muted_pause = mic_muted_.load();
+        if (!capture_enabled_.load() || mic_muted()) {
+            const bool muted_pause = mic_muted();
             {
                 std::lock_guard<std::mutex> lk(stat_mu_);
                 capture_backend_ = muted_pause ? "paused_muted" : "paused_for_app";
@@ -1426,7 +1440,7 @@ void AudioEngine::capture_loop() {
                 hal_recovery_exhausted_.store(false);
                 hal_recovery_gave_up_.store(false);
             }
-            if (!running_.load() || !capture_enabled_.load() || mic_muted_.load() || reopen_capture_.load()) continue;
+            if (!running_.load() || !capture_enabled_.load() || mic_muted() || reopen_capture_.load()) continue;
             if (std::chrono::steady_clock::now() - started >= std::chrono::seconds(kVqeRetrySeconds - 2)) {
                 // Recovery window finished; return to AAudio GENERIC (YandexVQE).
                 prefer_alsa_after_silence = false;
@@ -1473,14 +1487,14 @@ void AudioEngine::capture_loop() {
         std::string last_aaudio_err;
         for (const auto& a : attempts) {
             if (room_input && a.preset != AAUDIO_INPUT_PRESET_VOICE_RECOGNITION) continue;
-            if (!running_.load() || !capture_enabled_.load() || mic_muted_.load() || reopen_capture_.load()) break;
+            if (!running_.load() || !capture_enabled_.load() || mic_muted() || reopen_capture_.load()) break;
             std::string aa_err;
             stream = open_aaudio_input(a.ch, a.rate, a.preset, &aa_err);
             if (!stream) {
                 if (last_aaudio_err.empty() && !aa_err.empty()) last_aaudio_err = aa_err;
                 continue;
             }
-            if (!running_.load() || !capture_enabled_.load() || mic_muted_.load() || reopen_capture_.load() ||
+            if (!running_.load() || !capture_enabled_.load() || mic_muted() || reopen_capture_.load() ||
                 (room_input && !room_.preparing(steady_now_ms()))) {
                 g_aa.stream_close(stream);
                 stream = nullptr;
@@ -1511,10 +1525,10 @@ void AudioEngine::capture_loop() {
                 room_.input_failed();
                 continue;
             }
-            if (!running_.load() || !capture_enabled_.load() || mic_muted_.load() || reopen_capture_.load()) continue;
+            if (!running_.load() || !capture_enabled_.load() || mic_muted() || reopen_capture_.load()) continue;
             const auto card_probe = hw::probe_live_asound();
             if (!boot_race_hal_recovered && card_probe.has_hw_card() && card_probe.hw_card_index() > 0 &&
-                is_android_boot_completed() && !mic_muted_.load() && hal_recover_cb_) {
+                is_android_boot_completed() && !mic_muted() && hal_recover_cb_) {
                 boot_race_hal_recovered = true;
                 hal_recoveries_.fetch_add(1);
                 LOGW("AudioEngine",
@@ -1580,7 +1594,7 @@ void AudioEngine::capture_loop() {
         std::string stall_reason;
         const auto retry_at = std::chrono::steady_clock::now() + std::chrono::seconds(kVqeRetrySeconds);
 
-        while (running_.load() && capture_enabled_.load() && !mic_muted_.load() && !reopen_capture_.load()) {
+        while (running_.load() && capture_enabled_.load() && !mic_muted() && !reopen_capture_.load()) {
             // Only a short VOICE_RECOGNITION session skips the station's
             // YandexVQE echo suppression. Close it immediately on completion,
             // cancellation or timeout, then resume normal input selection.
@@ -1593,7 +1607,7 @@ void AudioEngine::capture_loop() {
             if (n > 0) {
                 const size_t nsamples = static_cast<size_t>(n) * static_cast<size_t>(ch);
                 const CaptureChunkStats st = inspect_capture_chunk(buf.data(), nsamples);
-                if (aa_mon.feed(st, mic_muted_.load())) {
+                if (aa_mon.feed(st, mic_muted())) {
                     vqe_silence_streak = 0;
                     dead_capture_streak = 0;
                     last_vqe_silence_err.clear();
@@ -1631,7 +1645,7 @@ void AudioEngine::capture_loop() {
                 process_frame(buf.data(), static_cast<size_t>(n), ch, rate, preferred_input, room_input);
             } else if (n == 0) {
                 const CaptureChunkStats empty_st{};
-                aa_mon.feed(empty_st, mic_muted_.load());
+                aa_mon.feed(empty_st, mic_muted());
                 if (aa_mon.stalled_aaudio()) {
                     stall_reason = std::string(opened_tag) + ": 0 frames repeatedly";
                     LOGW("AudioEngine", "Capture stream %s returned 0 frames repeatedly; recovering", opened_tag);
@@ -1652,7 +1666,7 @@ void AudioEngine::capture_loop() {
             room_.input_failed(); // No effect on completed or cancelled measurements.
             continue;
         }
-        if (try_alsa_on_silence && running_.load() && capture_enabled_.load() && !mic_muted_.load() && !reopen_capture_.load()) {
+        if (try_alsa_on_silence && running_.load() && capture_enabled_.load() && !mic_muted() && !reopen_capture_.load()) {
             dead_capture_streak = std::min(dead_capture_streak + 1, 10);
             const int stall_wait_ms = (dead_capture_streak <= 1) ? 220 : std::min(15000, 500 * (1 << std::min(dead_capture_streak, 5)));
             wait_retry_ms(stall_wait_ms);
@@ -1729,7 +1743,7 @@ void AudioEngine::play_pcm(const int16_t* samples, size_t frame_count, int sampl
 
 bool AudioEngine::start_room_measurement(std::function<bool()> output_allowed) {
     const auto now = steady_now_ms();
-    if (!running_.load() || mic_muted_.load() || !capture_enabled_.load() ||
+    if (!running_.load() || mic_muted() || !capture_enabled_.load() ||
         active_channels_.load() <= 0 || now - last_capture_ms_.load() > 750 ||
         is_playback_or_tail_active(800)) return false;
     return room_.begin(now, std::move(output_allowed));
@@ -1737,7 +1751,7 @@ bool AudioEngine::start_room_measurement(std::function<bool()> output_allowed) {
 
 void AudioEngine::start_room_tone() {
     auto tone = RoomMeasurement::signal();
-    if (!running_.load() || mic_muted_.load() || !capture_enabled_.load() ||
+    if (!running_.load() || mic_muted() || !capture_enabled_.load() ||
         reopen_capture_.load() || is_playback_or_tail_active(800)) return room_.cancel();
     const int64_t session = room_.start_capture(steady_now_ms());
     if (session >= 0) play_pcm(tone.data(), tone.size(), RoomMeasurement::rate, 1, false, 0, false, session);
@@ -2562,7 +2576,7 @@ std::vector<uint8_t> AudioEngine::export_recent_wav(int seconds) {
     std::vector<int16_t> samples;
     {
         std::lock_guard<std::mutex> lk(wav_mu_);
-        size_t take = std::min(want, wav_filled_);
+        size_t take = mic_muted() ? 0 : std::min(want, wav_filled_);
         samples.resize(take);
         size_t start = (wav_head_ + kWavRingMax - take) % kWavRingMax;
         for (size_t i = 0; i < take; ++i) {
@@ -2600,7 +2614,7 @@ json::Value AudioEngine::get_status_json() {
     obj["playingTts"] = Value::make_bool(playing_active_.load());
     obj["agcGain"] = Value::make_num(std::round(last_agc_gain_.load() * 100.0) / 100.0);
     obj["noiseFloor"] = Value::make_num(std::round(last_noise_floor_.load()));
-    const bool live = active_channels_.load() > 0 && capture_enabled_.load() && !mic_muted_.load();
+    const bool live = active_channels_.load() > 0 && capture_enabled_.load() && !mic_muted();
     const int source = live ? aec_source_.load() : 0;
     const bool active = source && aec_active_.load();
     const int ns = live ? ns_level_.load() : -1;

@@ -1,5 +1,6 @@
 #include "../src/plugins/dsp_plugin.hpp"
 
+#include "test_directory.hpp"
 #include <cassert>
 #include <cmath>
 #include <cstdio>
@@ -15,21 +16,6 @@
 #include <vector>
 
 namespace {
-
-std::string mkdtemp_dsp_dir() {
-    std::string tmpl = "/data/local/tmp/dsp_plugin_test_XXXXXX";
-    std::vector<char> buf(tmpl.begin(), tmpl.end());
-    buf.push_back('\0');
-    char* res = ::mkdtemp(buf.data());
-    if (!res) {
-        tmpl = "/tmp/dsp_plugin_test_XXXXXX";
-        buf.assign(tmpl.begin(), tmpl.end());
-        buf.push_back('\0');
-        res = ::mkdtemp(buf.data());
-    }
-    assert(res != nullptr);
-    return std::string(res);
-}
 
 } // namespace
 
@@ -176,7 +162,8 @@ int main() {
         PluginManager pm;
         assert(pm.register_native_plugin(dsp));
 
-        const std::string root = mkdtemp_dsp_dir();
+        TestDirectory files("dsp_plugin_test");
+        const std::string& root = files.path();
         assert(pm.init(root, {}));
 
         // Idle standby reg22="10" MUST succeed (v1.6.38 bug fix) and preserve "10"

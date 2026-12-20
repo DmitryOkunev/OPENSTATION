@@ -1,10 +1,113 @@
 #include "zigbee/zigbee_manager.hpp"
+#include "test_directory.hpp"
 
 #include <cassert>
+#include <poll.h>
+#include <unistd.h>
 
 namespace openstation {
 
 struct ZigbeeColorTest {
+    static void channel_confirmation() {
+        TestDirectory files("channel");
+        ZigbeeManager mgr;
+        mgr.db_path_ = files.path() + "/network.json";
+        const int original = mgr.channel_;
+        assert(!mgr.set_channel(20));
+        mgr.hw_present_ = mgr.ready_ = true;
+        assert(!mgr.set_channel(27));
+        assert(!mgr.set_channel(20)); // UART disconnected
+        assert(!mgr.ready_ && mgr.channel_ == original);
+        int fds[2];
+        assert(pipe(fds) == 0);
+        mgr.uart_fd_ = fds[1];
+        mgr.running_ = true;
+        auto reply = [&](uint8_t property, uint8_t value) {
+            pollfd f{fds[0], POLLIN, 0};
+            assert(poll(&f, 1, 2000) == 1);
+            uint8_t buf[128];
+            assert(read(fds[0], buf, sizeof(buf)) > 0);
+            uint8_t tid;
+            {
+                std::lock_guard<std::mutex> lk(mgr.pending_mu_);
+                tid = mgr.pending_.tid;
+            }
+            assert(tid);
+            mgr.handle_spinel_frame({uint8_t(0x80 | tid), 0x06, property, value});
+        };
+        for (int attempt = 0; attempt < 3; ++attempt) {
+            mgr.ready_ = true;
+            mgr.cfg_dirty_ = false;
+            std::thread radio([&] {
+                reply(0, 0); // LAST_STATUS is not a channel confirmation
+                reply(0x21, attempt == 0 ? original : 20);
+            });
+            bool saved = false;
+            bool ok = mgr.set_channel(20, [&] { saved = true; return attempt == 2; });
+            radio.join();
+            assert(saved == (attempt > 0));
+            assert(ok == (attempt == 2));
+            assert(mgr.channel_ == (ok ? 20 : original) && mgr.ready_ == ok);
+            assert(std::filesystem::exists(mgr.db_path_) == ok);
+        }
+        assert(std::filesystem::create_directory(mgr.db_path_ + ".tmp"));
+        assert(!mgr.save_network_db(true) && mgr.db_dirty_);
+        assert(std::filesystem::remove(mgr.db_path_ + ".tmp"));
+        assert(mgr.save_network_db(false) && !mgr.db_dirty_);
+        mgr.stop();
+        close(fds[0]);
+    }
+
+    static void tuya_restart() {
+        using namespace zigbee;
+        TestDirectory files("tuya_restart");
+        ZigbeeManager mgr;
+        mgr.db_path_ = files.path() + "/network.json";
+        mgr.hw_present_ = mgr.ready_ = true;
+        mgr.coord_ieee_ = 0x00124B0000000001ULL;
+        auto& dev = mgr.devices_[0x44];
+        dev.ieee = 0x44;
+        dev.short_addr = 0x2211;
+        dev.endpoints = {1, 3};
+        // DP102 on the second endpoint, in hundredths of a degree.
+        mgr.handle_zcl_message(dev, 0xEF00, 3,
+            {0x19, 5, 2, 0, 1, 102, 2, 0, 4, 0, 0, 0x08, 0x98});
+        assert(dev.target_temp_c == 22 && dev.tuya_setpoint_known);
+        assert(mgr.save_network_db(true));
+
+        ZigbeeManager next;
+        next.db_path_ = mgr.db_path_;
+        next.hw_present_ = next.ready_ = true;
+        next.coord_ieee_ = mgr.coord_ieee_;
+        assert(next.load_network_db());
+        auto& valve = next.devices_.at(dev.ieee);
+        assert(!valve.has_target_temp && valve.tuya_ep == 3 && valve.tuya_setpoint_known);
+        auto last_frame = [&] {
+            MacFrame mac;
+            NwkFrame nwk;
+            ApsFrame aps;
+            assert(!next.indirect_queue_.empty());
+            assert(parse_mac_frame(next.indirect_queue_.back().mac_psdu, mac));
+            assert(parse_nwk_frame(mac.payload, next.nwk_key_, next.coord_ieee_, nwk));
+            assert(parse_aps_frame(nwk.payload, valve.link_key, next.coord_ieee_, aps));
+            assert(aps.dst_ep == 3 && aps.cluster_id == 0xEF00);
+            return aps.payload;
+        };
+        next.restore_reporting_locked(valve);
+        auto query = last_frame();
+        assert(query.size() == 3 && query[2] == 3);
+        // A user command may race the first response after a daemon restart.
+        assert(next.control_device(ieee_to_hex(dev.ieee), "target_temp", 225));
+        auto write = last_frame();
+        assert(write.size() == 13 && write[2] == 0 && write[5] == 102);
+        assert(write[11] == 0x08 && write[12] == 0xCA); // 22.5 * 100
+        assert(valve.target_temp_c == 22.5);
+        valve.remember_tuya_setpoint(16, 0);
+        valve.remember_tuya_setpoint(2.4, 1);
+        valve.remember_tuya_setpoint(258, 10);
+        assert(valve.tuya_setpoint_dp == 102 && valve.tuya_setpoint_scale == 100);
+    }
+
     static void run() {
         using namespace zigbee;
         ZigbeeManager mgr;
@@ -30,18 +133,32 @@ struct ZigbeeColorTest {
         auto paired = mgr.get_status_json()["devices"].arr_val.at(0);
         assert(paired["supportsBrightness"].as_bool());
         assert(!paired["state"].get("brightness"));
-        auto frame = [&](size_t n) {
+        auto frame = [&](size_t n, uint8_t expected_ep = 11) {
             MacFrame mac;
             NwkFrame nwk;
             ApsFrame aps;
             assert(parse_mac_frame(mgr.indirect_queue_.at(n).mac_psdu, mac));
             assert(parse_nwk_frame(mac.payload, mgr.nwk_key_, mgr.coord_ieee_, nwk));
             assert(parse_aps_frame(nwk.payload, lamp.link_key, mgr.coord_ieee_, aps));
-            assert(aps.dst_ep == 11);
+            assert(aps.dst_ep == expected_ep);
             return aps;
         };
         auto read = frame(mgr.indirect_queue_.size() - 1);
         assert(read.cluster_id == 0x0300 && read.payload[2] == 0 && read.payload[3] == 0x0A && read.payload[4] == 0x40);
+        const auto power = frame(mgr.indirect_queue_.size() - 3);
+        const auto level = frame(mgr.indirect_queue_.size() - 2);
+        assert(power.cluster_id == 6 && power.payload[2] == 0);
+        assert(level.cluster_id == 8 && level.payload[2] == 0);
+        mgr.handle_zcl_message(lamp, 6, 11, {0x18, 1, 1, 0, 0, 0, 0x10, 0});
+        mgr.handle_zcl_message(lamp, 8, 11, {0x18, 2, 1, 0, 0, 0, 0x20, 127});
+        assert(lamp.has_on && !lamp.on_state && lamp.has_brightness && lamp.brightness_pct == 50);
+        const auto power_cfg = frame(mgr.indirect_queue_.size() - 2);
+        const auto level_cfg = frame(mgr.indirect_queue_.size() - 1);
+        assert(power_cfg.cluster_id == 6 && power_cfg.payload[2] == 6 && power_cfg.payload.size() == 11);
+        assert(level_cfg.cluster_id == 8 && level_cfg.payload[2] == 6 && level_cfg.payload.size() == 12);
+        mgr.handle_zcl_message(lamp, 6, 1, {0x18, 1, 0x0A, 0, 0, 0x10, 1});
+        mgr.handle_zcl_message(lamp, 8, 1, {0x18, 2, 0x0A, 0, 0, 0x20, 254});
+        assert(!lamp.on_state && lamp.brightness_pct == 50);
         auto report = [&](std::vector<uint8_t> data) {
             lamp.reported.clear();
             mgr.handle_zcl_message(lamp, 0x0300, 11, data);
@@ -58,6 +175,8 @@ struct ZigbeeColorTest {
         report({0x18, 2, 0x0A, 0x0A, 0x40, 0x19, kColorXY | kColorCT, 0});
         assert(!mgr.control_device(id, "color", -1, &err) && err == "invalid_color");
         assert(!mgr.control_device(id, "color", 0x1000000, &err) && err == "invalid_color");
+        assert(!mgr.control_device(id, "brightness", -1, &err) && err == "invalid_brightness");
+        assert(!mgr.control_device(id, "color_temp", 0, &err) && err == "invalid_color_temp");
         assert(mgr.indirect_queue_.empty());
         lamp.has_brightness = true;
         lamp.brightness_pct = 28;
@@ -80,6 +199,9 @@ struct ZigbeeColorTest {
         assert(frame(2).payload[2] == 0x0A && lamp.color_temp_mireds == 315);
         assert(mgr.control_device(id, "color", 0) && !lamp.on_state && lamp.color_rgb == 0xFF0000);
         assert(frame(3).cluster_id == 6 && frame(3).payload[2] == 0);
+        assert(mgr.control_device(id, "color_temp", 300) && lamp.on_state && lamp.brightness_pct == 28);
+        assert(frame(4).cluster_id == 6 && frame(4).payload[2] == 1);
+        assert(frame(5).cluster_id == 0x0300 && frame(5).payload[2] == 0x0A);
 
         // Partial attribute reports, distinct endpoints and dual-mode responses.
         report({0x18, 3, 0x0A, 3, 0, 0x21, 0, 0x40});
@@ -98,12 +220,56 @@ struct ZigbeeColorTest {
         assert(hs.payload[3] == 127 && hs.payload[4] == 254 && read_le16(&hs.payload[5]) == 3);
         assert(mgr.control_device(id, "refresh"));
         assert(frame(1).cluster_id == 0x0300 && frame(1).payload[2] == 0);
+
+        report({0x18, 8, 0x0A, 8, 0, 0x30, 2, 0, 0, 0x20, 0, 1, 0, 0x20, 254});
+        assert(lamp.color_mode == 2);
+        report({0x18, 9, 0x0A, 8, 0, 0x30, 0});
+        assert(lamp.color_mode == 0 && lamp.color_rgb == 0xFF0000);
+
+        // Dimming and color on different endpoints, with an unrelated first EP.
+        ZigbeeDevice& multi = mgr.devices_[0x5678];
+        multi.ieee = 0x5678;
+        multi.short_addr = 0x2011;
+        multi.name = "Strip 2";
+        multi.endpoints = {1, 3, 11};
+        const auto other = ieee_to_hex(multi.ieee);
+        mgr.handle_zdo_message(multi, 0x8004, {0, 0, 0x11, 0x20, 12,
+            3, 0x04, 0x01, 0x01, 0x01, 0, 2, 6, 0, 8, 0, 0});
+        mgr.handle_zdo_message(multi, 0x8004, {0, 0, 0x11, 0x20, 10,
+            11, 0x04, 0x01, 0x0D, 0x01, 0, 1, 0, 3, 0});
+        mgr.indirect_queue_.clear();
+        assert(!mgr.control_device("Str", "off"));
+        assert(!mgr.control_device("", "off"));
+        assert(mgr.indirect_queue_.empty());
+        assert(mgr.control_device(other, "color", 0xFFFF00));
+        assert(frame(0, 3).cluster_id == 6 && frame(1).cluster_id == 0x0300);
+        assert(mgr.control_device(other, "brightness", 70));
+        assert(frame(2, 3).cluster_id == 8);
+        assert(mgr.control_device("strip", "off") && frame(3).cluster_id == 6);
+        multi.name = "strip";
+        assert(!mgr.control_device("Strip", "on"));
+        multi.name = "Лента в гостиной";
+        assert(mgr.control_device("ЛЕНТА", "off") && frame(4, 3).cluster_id == 6);
+
+        // A 64-byte limit must not leave a dangling Cyrillic lead byte.
+        const std::string maker = std::string(63, 'A') + "Я";
+        std::vector<uint8_t> basic{0x18, 8, 0x0A, 4, 0, 0x42, uint8_t(maker.size())};
+        basic.insert(basic.end(), maker.begin(), maker.end());
+        mgr.handle_zcl_message(multi, 0, 3, basic);
+        assert(multi.manufacturer == std::string(63, 'A'));
+
+        ZigbeeDevice remote;
+        mgr.handle_zcl_message(remote, 0x0300, 1, {0x11, 1, 6, 1, 1, 0, 0});
+        mgr.handle_zcl_message(remote, 8, 1, {0x18, 2, 1, 0, 0, 0x86});
+        assert(!remote.has_cluster(8) && !remote.has_cluster(0x0300) && remote.category != "light");
     }
 };
 
 } // namespace openstation
 
 int main() {
+    openstation::ZigbeeColorTest::channel_confirmation();
+    openstation::ZigbeeColorTest::tuya_restart();
     openstation::ZigbeeColorTest::run();
     return 0;
 }

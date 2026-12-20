@@ -43,6 +43,7 @@ class WeatherOverlayView @JvmOverloads constructor(
     private val handler = Handler(Looper.getMainLooper())
     private var dismissRunnable: Runnable? = null
     private var isShowing = false
+    private var returnFocus: View? = null
 
     // Particle background canvas
     private val particleCanvas = WeatherParticleCanvas(context)
@@ -140,6 +141,7 @@ class WeatherOverlayView @JvmOverloads constructor(
 
         particleCanvas.setCondition(condition)
 
+        if (visibility != VISIBLE) returnFocus = rootView.findFocus()
         visibility = VISIBLE
         isShowing = true
         alpha = 0f
@@ -178,8 +180,11 @@ class WeatherOverlayView @JvmOverloads constructor(
             .setListener(object : AnimatorListenerAdapter() {
                 override fun onAnimationEnd(animation: Animator) {
                     if (isShowing) return
+                    val restore = hasFocus()
                     visibility = GONE
                     particleCanvas.stop()
+                    if (restore) returnFocus?.takeIf { it.isShown && it.isAttachedToWindow }?.requestFocus()
+                    returnFocus = null
                 }
             })
             .start()

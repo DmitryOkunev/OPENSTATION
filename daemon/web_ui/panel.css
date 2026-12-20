@@ -57,9 +57,10 @@
 #dashGrid .dash-controls button,#dashGrid .dash-fader button {
   border:none;background:none;width:46px;height:46px;border-radius:50%;display:grid;place-items:center;padding:0;flex:none
 }
-.dash-controls svg {width:24px;height:24px;fill:currentColor}
+.dash-controls svg {width:24px;height:24px;fill:currentColor;display:block}
+#dashGrid .dash-fader button svg {width:20px;height:20px;display:block}
 #dashGrid .dash-controls [data-mini=play] {width:50px;height:50px;color:var(--primary-ink);background:var(--primary)}
-.dash-controls [data-mini=play] svg {width:27px;height:27px}
+.dash-controls [data-mini=play] svg {width:26px;height:26px}
 /* Speaker controls are distinct from the microphone switch. */
 #dashGrid .dash-volume {display:flex;flex-direction:column;justify-content:space-between;gap:12px}
 #dashGrid .dash-volume label,#dashGrid .dash-tv>small,#dashGrid .dash-screen small {
@@ -76,7 +77,7 @@
   font-variant-numeric:tabular-nums}
 #dashGrid #dashPercent.is-muted {color:var(--muted)}
 .dash-fader {gap:14px}
-#dashGrid .dash-fader button {background:#ffffff0d;font-size:23px}
+#dashGrid .dash-fader button {background:#ffffff0d;line-height:0}
 #dashVol {flex:1;width:0;min-width:0;height:44px;padding:0;margin:0;box-shadow:none;
   --fill:linear-gradient(to right,var(--accent) var(--volume,0%),#4f4e5e var(--volume,0%));
   border:0;background:none;accent-color:var(--accent);touch-action:pan-y}

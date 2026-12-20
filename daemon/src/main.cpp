@@ -97,7 +97,7 @@
 
 namespace {
 
-constexpr const char* kFirmwareVersion = "2.0.14";
+constexpr const char* kFirmwareVersion = "2.0.15";
 constexpr const char* kPostOtaWizardPath = "/data/local/openstation/post_ota_wizard.ver";
 constexpr const char* kLastBootedFwPath = "/data/local/openstation/.last_booted_fw_ver";
 constexpr const char* kVolumeTargetPath = "/data/local/openstation/volume_target";
@@ -663,9 +663,15 @@ int main(int argc, char** argv) {
     }
     std::mutex cfg_mu;
     std::mutex save_mu;
-    auto save_cfg = [&](const DaemonConfig& c) {
-        std::lock_guard<std::mutex> lk(save_mu);
-        c.save();
+    auto save_cfg = [&]() {
+        // Take the snapshot in write order. A slow background operation must
+        // never persist its earlier copy over a newer setup or mute choice.
+        std::unique_lock<std::mutex> file_lk(save_mu, std::defer_lock);
+        std::unique_lock<std::mutex> cfg_lk(cfg_mu, std::defer_lock);
+        std::lock(file_lk, cfg_lk);
+        DaemonConfig current = cfg;
+        cfg_lk.unlock();
+        return current.save();
     };
 
     // Cache of launchable apps pushed by OpenStationLauncher (or fallback pm list)
@@ -975,6 +981,8 @@ int main(int argc, char** argv) {
         }
     };
 
+    std::atomic<int64_t> tv_power_poke_at_ms{0};
+
     auto apply_power_sleep_mode = [&](bool asleep, bool send_cec, bool update_tracker) {
         const int64_t now_ms = steady_ms_now();
         {
@@ -997,6 +1005,7 @@ int main(int argc, char** argv) {
             if (send_cec) {
                 // Send HDMI-CEC Standby / PowerOff before KEY_SLEEP suspends Amlogic HDMI/CEC.
                 exec_hdmi_cec_action("standby");
+                tv_power_poke_at_ms.store(now_ms + 1400);
             }
             send_screen_key(true);
         } else {
@@ -1011,9 +1020,69 @@ int main(int argc, char** argv) {
             }
             send_screen_key(false);
             if (send_cec) {
-                std::thread([] { exec_hdmi_cec_action("wake"); }).detach();
+                tv_power_poke_at_ms.store(now_ms + 2200);
+                std::thread([] {
+                    for (int i = 0; i < 5 && !g_stop.load(); ++i) {
+                        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+                    }
+                    if (g_stop.load()) return;
+                    exec_hdmi_cec_action("wake");
+                    for (int i = 0; i < 18 && !g_stop.load(); ++i) {
+                        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+                    }
+                    if (g_stop.load()) return;
+                    exec_hdmi_cec_action("active_source");
+                }).detach();
             }
         }
+    };
+
+    // Standalone TV HDMI-CEC control (voice or web remote). Turning off the TV must
+    // keep the station itself awake so LED ring and speaker music continue uninterrupted;
+    // turning on the TV wakes the HDMI TX signal first, then sends One Touch Play + a
+    // follow-up Active Source frame so the TV locks onto our input on the first attempt.
+    auto dispatch_tv_hdmi_cec = [&](const std::string& act) {
+        const int64_t now_ms = steady_ms_now();
+        json::Value payload = json::Value::make_obj();
+        payload["cmd"] = json::Value::make_str("cec");
+        payload["action"] = json::Value::make_str(act);
+
+        if (act == "wake") {
+            {
+                std::lock_guard<std::mutex> lk(power_mu);
+                power_tracker.note_cec_power_tx(now_ms);
+                power_tracker.set_explicit_awake(true, now_ms);
+            }
+            leds.set_sleep_mode(false);
+            send_screen_key(false);
+            send_udp_json(8086, payload.dump(-1));
+            tv_power_poke_at_ms.store(now_ms + 2200);
+            std::thread([] {
+                for (int i = 0; i < 5 && !g_stop.load(); ++i) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+                }
+                if (g_stop.load()) return;
+                exec_hdmi_cec_action("wake");
+                for (int i = 0; i < 18 && !g_stop.load(); ++i) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+                }
+                if (g_stop.load()) return;
+                exec_hdmi_cec_action("active_source");
+            }).detach();
+            return;
+        }
+        if (act == "standby") {
+            {
+                std::lock_guard<std::mutex> lk(power_mu);
+                power_tracker.note_cec_power_tx(now_ms);
+            }
+            exec_hdmi_cec_action(act);
+            send_udp_json(8086, payload.dump(-1));
+            tv_power_poke_at_ms.store(now_ms + 1400);
+            return;
+        }
+        exec_hdmi_cec_action(act);
+        send_udp_json(8086, payload.dump(-1));
     };
 
     auto handle_remote_power_toggle = [&](bool from_cec) {
@@ -1136,6 +1205,37 @@ int main(int argc, char** argv) {
         }
     };
 
+    // Android 9 blacklists AudioSystem.setStreamVolumeIndex() for apps targeting SDK 28,
+    // and remote volume keys on YAOSX can update AudioService without refreshing AUX_DIGITAL
+    // (0x400) gain in AudioPolicyManager. Apply the HDMI device index directly from root via
+    // IAudioPolicyService transaction 17 (SET_STREAM_VOLUME_INDEX) with a smooth TV-aligned
+    // curve so remote, wheel, web UI, and voice all move HDMI gain immediately without touching
+    // Android's logical 0..100% UI/AVRCP index.
+    HdmiVolumeWorker hdmi_volume_worker([&](int idx) {
+        char sdk[PROP_VALUE_MAX]{};
+        __system_property_get("ro.build.version.sdk", sdk);
+        if (std::string(sdk) != "28") return false;
+        const std::string idx_str = std::to_string(std::clamp(idx, 0, 100));
+        ShellResult result = run_argv_with_timeout({
+            "/system/bin/service", "call", "media.audio_policy", "17",
+            "i32", "3", "i32", idx_str, "i32", "1024"
+        }, 3, 256);
+        const bool ok = !result.timed_out && result.exit_code == 0 &&
+                        result.output.find("Parcel(00000000") != std::string::npos;
+        if (!ok) {
+            LOGW("Audio", "HDMI policy volume index %s failed (rc=%d): %s",
+                 idx_str.c_str(), result.exit_code, result.output.c_str());
+        }
+        return ok;
+    });
+
+    auto sync_hdmi_policy_volume = [&](const std::string& route, int pct, bool force, bool settle) {
+        if (!uses_hdmi(route) || hdmi_policy_state.load() != 1) return;
+        const bool compensate = (route == "hdmi" && !AudioConfig::hdmi_max && night_cap.load() == 100);
+        const int idx = openstation::hdmi_volume_index_for_pct(pct, compensate);
+        hdmi_volume_worker.request(idx, force, settle);
+    };
+
     // Android 9 AudioPolicy only opens the HDMI tunnel_pcm output (subMixers[1] -> hw:0,3)
     // after a wired-device connection event for AUDIO_DEVICE_OUT_AUX_DIGITAL (0x400 = 1024).
     // Keep Binder calls serialized off the audio thread and reapply if audioserver restarts.
@@ -1158,6 +1258,7 @@ int main(int argc, char** argv) {
             hdmi_policy_failed.store(!ok);
             if (ok) {
                 hdmi_policy_state.store(enabled ? 1 : 0);
+                hdmi_volume_worker.reset_cache();
                 LOGI("Audio", "Android AudioPolicy HDMI out (0x400) -> %s", enabled ? "connected" : "disconnected");
             } else if (result.output.find("does not exist") != std::string::npos) {
                 // Early boot: AudioService is not registered yet; the worker simply retries.
@@ -1205,7 +1306,11 @@ int main(int argc, char** argv) {
             // volume back to the launcher overwrites the value Android may still
             // be restoring (or a stale settings key).
             const bool first_push = !first_route_push_seen.exchange(true);
-            push_hdmi_route_to_launcher(route_now, volume_osd_pct.load(), !first_push);
+            const int cur_pct = volume_osd_pct.load();
+            push_hdmi_route_to_launcher(route_now, cur_pct, !first_push);
+            if (enabled) {
+                sync_hdmi_policy_volume(route_now, cur_pct, true, true);
+            }
         });
 
     auto request_hdmi_route = [&](bool enabled) {
@@ -1335,6 +1440,10 @@ int main(int argc, char** argv) {
         if (mute_changed && manage_route_switches && !force_route_apply &&
             uses_hdmi(route_snap) && hdmi_policy_state.load() == 1) {
             push_hdmi_route_to_launcher(route_snap, p, false);
+        }
+        if (uses_hdmi(route_snap) && hdmi_policy_state.load() == 1) {
+            const bool urgent = force || force_route_apply || mute_changed;
+            sync_hdmi_policy_volume(route_snap, p, urgent, urgent);
         }
         if (out_woo) *out_woo = woo;
         if (out_twe) *out_twe = twe;
@@ -1629,6 +1738,21 @@ int main(int argc, char** argv) {
         inputs.set_remote_assistant_double_enabled(c.input.remote_long != "push_to_talk");
     };
 
+    auto change_output_route = [&](const std::string& route) {
+        std::lock_guard<std::mutex> apply_lk(config_apply_mu);
+        DaemonConfig next;
+        {
+            std::scoped_lock lk(cfg_mu, save_mu);
+            next = cfg;
+            next.audio.output_route = route;
+            if (!cfg.commit(next)) return false;
+        }
+        // ALSA fallback and the room test also keep an AudioConfig snapshot.
+        audio.update_config(next.audio);
+        reapply_current_volume_and_route(true, true);
+        return true;
+    };
+
     // A real user change (ring, UI, API, remote) updates the persisted startup target; ramp steps do not.
     // Called under vol_apply_mu so a delayed write cannot overwrite a newer choice.
     auto note_user_volume = [&](int pct) {
@@ -1720,7 +1844,10 @@ int main(int argc, char** argv) {
         if (limit_changed) {
             std::string route;
             { std::lock_guard<std::mutex> lk(cfg_mu); route = cfg.audio.effective_route(); }
-            if (uses_hdmi(route)) push_hdmi_route_to_launcher(route, volume_osd_pct.load(), false);
+            if (uses_hdmi(route)) {
+                push_hdmi_route_to_launcher(route, volume_osd_pct.load(), false);
+                sync_hdmi_policy_volume(route, volume_osd_pct.load(), true, false);
+            }
         }
         if(active!=night_was_active){
             night_was_active=active;
@@ -1924,18 +2051,20 @@ int main(int argc, char** argv) {
         uinput.send_android_action(fallback_key);
     };
     auto toggle_mic_mute_state = [&](bool by_assistant, const bool* explicit_state = nullptr) -> bool {
+        std::lock_guard<std::mutex> apply_lk(config_apply_mu);
         DaemonConfig next_c;
         {
             std::lock_guard<std::mutex> lk(cfg_mu);
-            cfg.audio.mic_muted = explicit_state ? *explicit_state : !cfg.audio.mic_muted;
+            const bool requested = explicit_state ? *explicit_state : !cfg.audio.mic_muted;
+            cfg.audio.mic_muted = MuteButtonTracker::effective_muted(requested, inputs.mic_hardware_muted());
             cfg.sanitize_and_validate();
             next_c = cfg;
         }
-        mic_muted_by_assistant.store(next_c.audio.mic_muted && by_assistant);
+        mic_muted_by_assistant.store(next_c.audio.mic_muted && by_assistant && !inputs.mic_hardware_muted());
         audio.set_mic_muted(next_c.audio.mic_muted);
         assistant.set_mic_muted(next_c.audio.mic_muted);
         leds.set_mic_muted(next_c.audio.mic_muted);
-        save_cfg(next_c);
+        save_cfg();
         return next_c.audio.mic_muted;
     };
     auto execute_input_action = [&](const std::string& act, DaemonConfig& c) {
@@ -1949,8 +2078,8 @@ int main(int argc, char** argv) {
         }
         if (act == "assistant") {
             if (c.audio.mic_muted) {
-                if (mic_muted_by_assistant.load()) {
-                    toggle_mic_mute_state(false);
+                const bool unmute = false;
+                if (mic_muted_by_assistant.load() && !toggle_mic_mute_state(false, &unmute)) {
                     c.audio.mic_muted = false;
                     leds.trigger_screen_text("МИКР: ВКЛ", 0, 230, 255, 2200);
                 } else {
@@ -1997,7 +2126,7 @@ int main(int argc, char** argv) {
             }
             leds.update_config(next_c.led_ring, next_c.led_screen);
             leds.trigger_flash(124, 58, 237, 250);
-            save_cfg(next_c);
+            save_cfg();
         } else if (act == "bt_toggle") {
             toggle_bluetooth_mode();
         } else if (act == "launcher") {
@@ -2032,7 +2161,12 @@ int main(int argc, char** argv) {
         return true;
     };
     inputs.seed_headphone_state(AudioConfig::jack_inserted.load());
+    {
+        std::lock_guard<std::mutex> lk(cfg_mu);
+        inputs.set_remote_assistant_double_enabled(cfg.input.remote_long != "push_to_talk");
+    }
     inputs.start([&](HwEventType ev) {
+        if (is_mute_switch(ev)) audio.set_hardware_mic_muted(inputs.mic_hardware_muted());
         DaemonConfig c;
         {
             std::lock_guard<std::mutex> lk(cfg_mu);
@@ -2042,7 +2176,7 @@ int main(int argc, char** argv) {
             (ev == HwEventType::RotaryUp || ev == HwEventType::RotaryDown ||
              ev == HwEventType::JackPlugged || ev == HwEventType::JackUnplugged ||
              ev == HwEventType::RemoteAssistantRelease);
-        if (!is_passive_ev && invoke_try_stop_ringing_alert()) {
+        if (!is_passive_ev && !is_mute_switch(ev) && invoke_try_stop_ringing_alert()) {
             leds.trigger_flash(0, 212, 255, 400);
             leds.trigger_screen_text("СТОП", 0, 220, 255, 2200);
             LOGI("Main", "Stopped ringing timer/alarm via hardware/remote button");
@@ -2104,6 +2238,8 @@ int main(int argc, char** argv) {
                 leds.trigger_screen_text(muted_now ? "МИКР: ВЫКЛ" : "МИКР: ВКЛ",
                                          muted_now ? 255 : 0, muted_now ? 70 : 225, muted_now ? 70 : 255, 2200);
                 LOGI("Main", "Physical Mute switch -> %s", muted_now ? "MUTED" : "LIVE");
+                // A physical press can dismiss a timer too, after applying mute.
+                invoke_try_stop_ringing_alert();
                 break;
             }
             case HwEventType::MuteSyncOn:
@@ -2303,7 +2439,7 @@ int main(int argc, char** argv) {
                     cfg.sanitize_and_validate();
                     c = cfg;
                 }
-                save_cfg(c);
+                save_cfg();
                 push_style_sync_to_launcher(c);
                 LOGI("Location", "Auto-detected station city: %s (%s, %.3f, %.3f)",
                      geo.city.c_str(), geo.country.c_str(), geo.lat, geo.lon);
@@ -2827,7 +2963,7 @@ int main(int argc, char** argv) {
                 }
                 c = cfg;
             }
-            if (disabled_one_shot) save_cfg(c);
+            if (disabled_one_shot) save_cfg();
         }
         fire_alarm(due);
     };
@@ -3929,15 +4065,17 @@ int main(int argc, char** argv) {
             case Kind::ZigbeeOff: {
                 const auto query=PluginManager::normalize_voice_phrase(intent.text);
                 if (query.empty()) return {};
-                std::string target;
-                for (const auto& dev : zigbee.list_devices()) {
-                    if (dev.name.empty() || PluginManager::normalize_voice_phrase(dev.name)!=query) continue;
-                    if (!target.empty()) return "Несколько устройств с таким именем. Уточните названия в разделе Дом.";
-                    if (!dev.has_on && dev.category!="light" && dev.category!="plug" && dev.category!="switch")
-                        return "Устройство не поддерживает включение";
-                    target=zigbee::ieee_to_hex(dev.ieee);
-                }
-                if (target.empty()) return {};
+                const auto devices = zigbee.list_devices();
+                const int match = local_voice::power_device_index(devices, query, [](const auto& dev) {
+                    return PluginManager::normalize_voice_phrase(dev.name);
+                });
+                if (match == -2) return "Несколько устройств с таким именем. Уточните названия в разделе Дом.";
+                if (match < 0) return {};
+                const auto& dev = devices[match];
+                if (!dev.has_on && !dev.has_cluster(0x0006) && dev.category!="light" &&
+                    dev.category!="plug" && dev.category!="switch")
+                    return "Устройство не поддерживает включение";
+                const auto target = zigbee::ieee_to_hex(dev.ieee);
                 std::string error;
                 return zigbee.control_device(target,intent.kind==Kind::ZigbeeOn ? "on" : "off",-1,&error)
                     ? "Команда Zigbee отправлена" : "Не удалось отправить команду Zigbee";
@@ -4154,7 +4292,7 @@ int main(int argc, char** argv) {
                         cfg.sanitize_and_validate();
                         c = cfg;
                     }
-                    save_cfg(c);
+                    save_cfg();
                     push_style_sync_to_launcher(c);
                 }
             }
@@ -4556,7 +4694,7 @@ int main(int argc, char** argv) {
                                                 : ((tgt == "tweeters") ? c.audio.tweeters_volume
                                                                        : c.audio.headphone_volume);
                     leds.trigger_volume_osd(pct);
-                    save_cfg(c);
+                    save_cfg();
                     res["ok"] = Value::make_bool(true);
                     res["target"] = Value::make_str(tgt);
                     res["trim"] = Value::make_int(trim);
@@ -4649,7 +4787,7 @@ int main(int argc, char** argv) {
             audio.update_config(c.audio);
             push_eq_to_launcher(c);
             push_style_sync_to_launcher(c);
-            save_cfg(c);
+            save_cfg();
             leds.trigger_task_icon("eq", 86, 220, 255, 4800);
             res["ok"] = Value::make_bool(true);
             res["preset"] = Value::make_str(c.audio.eq_preset);
@@ -4689,7 +4827,7 @@ int main(int argc, char** argv) {
                 c = cfg;
             }
             assistant.update_config(c.assistant);
-            save_cfg(c);
+            save_cfg();
             res["ok"] = Value::make_bool(true);
             res["voice"] = Value::make_str(active_voice(c.assistant));
             // A reconnect is a new paid session for OpenAI: only when the voice really changed.
@@ -4738,7 +4876,7 @@ int main(int argc, char** argv) {
             }
             leds.update_config(c.led_ring, c.led_screen);
             push_style_sync_to_launcher(c);
-            save_cfg(c);
+            save_cfg();
             res["ok"] = Value::make_bool(true);
             res["clockStyle"] = Value::make_str(c.led_screen.clock_style);
             res["visualizerStyle"] = Value::make_str(c.led_screen.visualizer_style);
@@ -4772,7 +4910,7 @@ int main(int argc, char** argv) {
             }
             assistant.update_config(c.assistant);
             push_style_sync_to_launcher(c);
-            save_cfg(c);
+            save_cfg();
             leds.trigger_screen_text(new_name, 0, 212, 255, 3600);
             res["ok"] = Value::make_bool(true);
             res["name"] = Value::make_str(c.assistant.name);
@@ -4817,7 +4955,7 @@ int main(int argc, char** argv) {
                     c = cfg;
                 }
             }
-            save_cfg(c);
+            save_cfg();
             push_style_sync_to_launcher(c);
             res["ok"] = Value::make_bool(true);
             res["autoDetect"] = Value::make_bool(c.location.auto_detect);
@@ -4870,7 +5008,7 @@ int main(int argc, char** argv) {
             }
             if (dirty) {
                 assistant.update_config(c.assistant);
-                save_cfg(c);
+                save_cfg();
             }
             res["ok"] = Value::make_bool(true);
             res["action"] = Value::make_str(act);
@@ -4888,18 +5026,11 @@ int main(int argc, char** argv) {
                 res["error"] = Value::make_str("invalid route");
                 return res;
             }
-            DaemonConfig c;
-            {
-                std::lock_guard<std::mutex> lk(cfg_mu);
-                cfg.audio.output_route = route;
-                cfg.sanitize_and_validate();
+            if (!change_output_route(route)) {
+                res["ok"] = Value::make_bool(false);
+                res["error"] = Value::make_str("Не удалось сохранить выход звука");
+                return res;
             }
-            reapply_current_volume_and_route(true, true);
-            {
-                std::lock_guard<std::mutex> lk(cfg_mu);
-                c = cfg;
-            }
-            save_cfg(c);
             res["ok"] = Value::make_bool(true);
             res["route"] = Value::make_str(route);
             return res;
@@ -4965,14 +5096,17 @@ int main(int argc, char** argv) {
                 return res;
             }
             bool muted = args.get("muted")->as_bool();
-            toggle_mic_mute_state(muted, &muted);
-            res["ok"] = Value::make_bool(true);
-            res["muted"] = Value::make_bool(muted);
+            const bool applied = toggle_mic_mute_state(muted, &muted);
+            res["ok"] = Value::make_bool(applied == muted);
+            res["muted"] = Value::make_bool(applied);
+            if (applied != muted)
+                res["error"] = Value::make_str("Сначала отпустите кнопку отключения микрофона на станции");
             if (muted) res["stopSession"] = Value::make_bool(true);
             return res;
         }
 
         if (name == "set_mic_sensitivity") {
+            std::lock_guard<std::mutex> apply_lk(config_apply_mu);
             int sens = args.get("sensitivity") ? std::clamp(args.get("sensitivity")->as_int(85), 10, 100) : 85;
             DaemonConfig c;
             {
@@ -4983,7 +5117,7 @@ int main(int argc, char** argv) {
             }
             audio.update_config(c.audio);
             assistant.set_mic_sensitivity(c.audio.mic_sensitivity);
-            save_cfg(c);
+            save_cfg();
             res["ok"] = Value::make_bool(true);
             res["micSensitivity"] = Value::make_int(c.audio.mic_sensitivity);
             return res;
@@ -5018,7 +5152,7 @@ int main(int argc, char** argv) {
                 c = cfg;
             }
             leds.update_config(c.led_ring, c.led_screen);
-            save_cfg(c);
+            save_cfg();
             res["ok"] = Value::make_bool(true);
             res["mode"] = Value::make_str(c.led_ring.mode);
             res["color"] = Value::make_str(c.led_ring.color);
@@ -5056,7 +5190,7 @@ int main(int argc, char** argv) {
                 c = cfg;
             }
             leds.update_config(c.led_ring, c.led_screen);
-            save_cfg(c);
+            save_cfg();
             res["ok"] = Value::make_bool(true);
             res["screenConnected"] = Value::make_bool(leds.screen_present());
             res["mode"] = Value::make_str(c.led_screen.mode);
@@ -5122,7 +5256,7 @@ int main(int argc, char** argv) {
                             removed_alarms = openstation::cancel_matching_alarms(cfg.alarms, target);
                             c = cfg;
                         }
-                        if (removed_alarms > 0) save_cfg(c);
+                        if (removed_alarms > 0) save_cfg();
                     }
                 }
                 if (removed > 0 || removed_alarms > 0 || stopped_active) {
@@ -5181,7 +5315,7 @@ int main(int argc, char** argv) {
                         c = cfg;
                     }
                 }
-                if (ok) save_cfg(c);
+                if (ok) save_cfg();
             }
             if (!ok) {
                 res["ok"] = Value::make_bool(false);
@@ -5213,13 +5347,8 @@ int main(int argc, char** argv) {
                 res["error"] = Value::make_str("unknown CEC action");
                 return res;
             }
-            exec_hdmi_cec_action(act);
-            if (act == "wake") send_screen_key(false);
+            dispatch_tv_hdmi_cec(act);
             leds.trigger_task_icon("tv", 110, 210, 255, 4500);
-            json::Value payload = json::Value::make_obj();
-            payload["cmd"] = Value::make_str("cec");
-            payload["action"] = Value::make_str(act);
-            send_udp_json(8086, payload.dump(-1));
             res["ok"] = Value::make_bool(true);
             res["action"] = Value::make_str(act);
             res["silent"] = Value::make_bool(true);
@@ -5924,7 +6053,7 @@ int main(int argc, char** argv) {
             cfg.audio.tweeters_drc = tdrc;
             c = cfg;
         }
-        save_cfg(c);
+        save_cfg();
     };
     dsp_plugin->set_host_callbacks(std::move(dsp_host));
 
@@ -5993,10 +6122,13 @@ int main(int argc, char** argv) {
 
     DaemonConfig start_cfg;
     {
-        std::lock_guard<std::mutex> lk(cfg_mu);
-        start_cfg = cfg;
+        std::lock_guard<std::mutex> apply_lk(config_apply_mu);
+        {
+            std::lock_guard<std::mutex> lk(cfg_mu);
+            start_cfg = cfg;
+        }
+        assistant.start(start_cfg.assistant, std::move(acb));
     }
-    assistant.start(start_cfg.assistant, std::move(acb));
 
     auto run_dns_auto_selection = [&](const std::string& reason, bool force_switch) -> json::Value {
         std::lock_guard<std::mutex> op_lk(dns_auto_op_mu);
@@ -6239,6 +6371,14 @@ fi
         }
     };
 
+    // The hardware switch can change while services start. Use the latest
+    // state, and serialize start with mute updates so it cannot undo one.
+    std::unique_lock<std::mutex> audio_start_lk(config_apply_mu);
+    {
+        std::lock_guard<std::mutex> lk(cfg_mu);
+        start_cfg.audio = cfg.audio;
+        start_cfg.audio.mic_muted |= inputs.mic_hardware_muted();
+    }
     audio.start(
         start_cfg.audio,
         [&](const int16_t* pcm, size_t count, float rms, bool vqe_input, float raw_rms, float raw_noise) {
@@ -6270,6 +6410,7 @@ fi
             return !assistant.is_active() && !wyoming.is_streaming() && !dictation.capturing();
         },
         recover_android_audio_services);
+    audio_start_lk.unlock();
 
     audio.set_ws_audio_sink([&](const int16_t* pcm, size_t samples) {
         http.broadcast_ws_audio(pcm, samples);
@@ -6323,6 +6464,13 @@ fi
             zigbee::handle_mqtt_command(topic_suffix, payload, zigbee);
             return;
         }
+        if (topic_suffix == "mute/set") {
+            const auto action = MuteButtonTracker::mqtt_action(payload);
+            if (action == MuteButtonTracker::Action::None) return;
+            const bool muted = action == MuteButtonTracker::Action::MuteOn;
+            toggle_mic_mute_state(false, &muted);
+            return;
+        }
         DaemonConfig next_c;
         bool dirty = false;
         {
@@ -6357,9 +6505,6 @@ fi
                     }
                     dirty = true;
                 }
-            } else if (topic_suffix == "mute/set") {
-                cfg.audio.mic_muted = (payload == "ON" || payload == "true" || payload == "1");
-                dirty = true;
             } else if (topic_suffix == "woofer_vol/set") {
                 int raw_v = std::clamp(atoi(payload.c_str()), 0, 255);
                 int base_woo = curve_base_speaker_reg(std::max(1, volume_osd_pct.load()));
@@ -6383,7 +6528,7 @@ fi
                 next_c = cfg;
             }
             apply_hw_config(next_c, inputs.headphone_plugged());
-            save_cfg(next_c);
+            save_cfg();
         }
     }, [&](const MqttConfig& mc, bool reconnected) {
         const auto devices = zigbee.list_devices();
@@ -6476,6 +6621,7 @@ fi
         au["effectiveRoute"] = Value::make_str(c.audio.effective_route());
         au["hdmiRouteState"] = Value::make_str(hdmi_state);
         au["jackInserted"] = Value::make_bool(AudioConfig::jack_inserted.load());
+        au["micHardwareMuted"] = Value::make_bool(inputs.mic_hardware_muted());
         au["tvActive"] = Value::make_bool(AudioConfig::tv_on.load());
         root["audio"] = std::move(au);
 
@@ -6674,9 +6820,11 @@ fi
                     next = cfg;
                     if (!stability::restore(file, next, OtaManager::compute_bytes_sha256))
                         return HttpResponse::json("{\"error\":\"Копия повреждена или несовместима с Максом\"}", 400);
+                    next.audio.mic_muted |= inputs.mic_hardware_muted();
                     if (!next.save())
                         return HttpResponse::json("{\"error\":\"Не удалось записать настройки\"}", 500);
                     cfg = next;
+                    mic_muted_by_assistant.store(false);
                 }
                 apply_hw_config(next, inputs.headphone_plugged());
                 return HttpResponse::json(build_status_json().dump(-1));
@@ -7026,25 +7174,30 @@ fi
                 std::lock_guard<std::mutex> apply_lk(config_apply_mu);
                 DaemonConfig c;
                 {
-                    std::lock_guard<std::mutex> lk(cfg_mu);
+                    std::scoped_lock lk(cfg_mu, save_mu);
                     if (const auto* a=v.get("assistant"); a && a->get("listener") &&
                         a->get("listener")->as_str()!=cfg.assistant.listener)
                         return HttpResponse::json("{\"error\":\"Активный профиль изменился. Обновите страницу.\"}",409);
+                    c = cfg;
                     const std::string prev_name = cfg.assistant.name;
                     const std::string prev_kws = cfg.assistant.kws_keywords;
-                    cfg.from_json(v);
-                    if (cfg.assistant.name != prev_name && cfg.assistant.kws_keywords == prev_kws) {
-                        cfg.assistant.kws_keywords = cfg.assistant.name;
-                        cfg.sanitize_and_validate();
+                    const auto* au = v.get("audio");
+                    const auto* mute = au ? au->get("micMuted") : nullptr;
+                    if (mute && mute->is_bool()) {
+                        if (!mute->as_bool() && inputs.mic_hardware_muted())
+                            return HttpResponse::json("{\"error\":\"Сначала отпустите кнопку отключения микрофона на станции\"}", 409);
                     }
-                    c = cfg;
+                    c.from_json(v);
+                    c.audio.mic_muted |= inputs.mic_hardware_muted();
+                    if (c.assistant.name != prev_name && c.assistant.kws_keywords == prev_kws) {
+                        c.assistant.kws_keywords = c.assistant.name;
+                        c.sanitize_and_validate();
+                    }
+                    if (!cfg.commit(c))
+                        return HttpResponse::json("{\"error\":\"Не удалось сохранить настройки\"}", 500);
+                    if (mute && mute->is_bool()) mic_muted_by_assistant.store(false);
                 }
                 apply_hw_config(c, inputs.headphone_plugged());
-                {
-                    std::lock_guard<std::mutex> lk(cfg_mu);
-                    c = cfg;
-                }
-                save_cfg(c);
                 return HttpResponse::json(build_status_json().dump(-1));
             }
             if (req.method == "POST" && req.path == "/api/led/calibrate") {
@@ -7424,7 +7577,7 @@ fi
                             cfg.sanitize_and_validate();
                             c = cfg;
                         }
-                        save_cfg(c);
+                        save_cfg();
                         push_style_sync_to_launcher(c);
                     } else {
                         // Avoid a redundant second detect_location_by_ip() inside tool_get_weather
@@ -7458,7 +7611,7 @@ fi
                     cfg.sanitize_and_validate();
                     c = cfg;
                 }
-                save_cfg(c);
+                save_cfg();
                 push_style_sync_to_launcher(c);
                 json::Value out = json::Value::make_obj();
                 out["ok"] = json::Value::make_bool(true);
@@ -7514,7 +7667,7 @@ fi
                 audio.update_config(c.audio);
                 push_eq_to_launcher(c);
                 push_style_sync_to_launcher(c);
-                save_cfg(c);
+                save_cfg();
                 json::Value out = json::Value::make_obj();
                 out["ok"] = json::Value::make_bool(true);
                 out["preset"] = json::Value::make_str(c.audio.eq_preset);
@@ -7531,18 +7684,8 @@ fi
                     if (!is_valid_output_route(route)) {
                         return HttpResponse::json("{\"error\":\"invalid route\"}", 400);
                     }
-                    std::lock_guard<std::mutex> apply_lk(config_apply_mu);
-                    DaemonConfig c;
-                    {
-                        std::lock_guard<std::mutex> lk(cfg_mu);
-                        cfg.audio.output_route = route;
-                    }
-                    reapply_current_volume_and_route(true, true);
-                    {
-                        std::lock_guard<std::mutex> lk(cfg_mu);
-                        c = cfg;
-                    }
-                    save_cfg(c);
+                    if (!change_output_route(route))
+                        return HttpResponse::json("{\"error\":\"Не удалось сохранить выход звука\"}", 500);
                     return HttpResponse::json("{\"ok\":true}");
                 }
                 return HttpResponse::json("{\"error\":\"missing route\"}", 400);
@@ -7880,7 +8023,7 @@ fi
                 }
                 assistant.update_config(c.assistant);
                 push_style_sync_to_launcher(c);
-                save_cfg(c);
+                save_cfg();
                 leds.trigger_task_icon(c.assistant.agent_mode ? "terminal" : "check",
                                        c.assistant.agent_mode ? 72 : 120,
                                        c.assistant.agent_mode ? 240 : 215,
@@ -7912,45 +8055,28 @@ fi
                 resp["icon"] = json::Value::make_str(icon);
                 return HttpResponse::json(resp.dump(-1));
             }
-            if (req.method == "POST" && req.path == "/api/setup/complete") {
-                DaemonConfig c;
+            if (req.method == "POST" && (req.path == "/api/setup/complete" ||
+                req.path == "/api/setup/reset" || req.path == "/api/setup/dismiss_ota_wizard")) {
+                const bool complete = req.path == "/api/setup/complete";
+                const bool dismiss = req.path == "/api/setup/dismiss_ota_wizard";
+                json::Value opts;
+                if (complete && !req.body.empty() && (!json::Parser::parse(req.body, opts) || !opts.is_obj() ||
+                    (opts.get("manual") && !opts.get("manual")->is_bool())))
+                    return HttpResponse::json("{\"error\":\"invalid setup options\"}", 400);
+                const bool manual = opts.get("manual") && opts.get("manual")->as_bool();
                 {
-                    std::lock_guard<std::mutex> lk(cfg_mu);
-                    cfg.setup_completed = true;
-                    c = cfg;
+                    std::lock_guard<std::mutex> apply_lk(config_apply_mu);
+                    if (!dismiss) {
+                        std::scoped_lock lk(cfg_mu, save_mu);
+                        auto next = cfg;
+                        next.setup_completed = complete;
+                        if (!cfg.commit(next))
+                            return HttpResponse::json("{\"error\":\"Не удалось сохранить настройки мастера\"}", 500);
+                    }
+                    if ((dismiss || (complete && !manual)) &&
+                        ::unlink(kPostOtaWizardPath) != 0 && errno != ENOENT)
+                        return HttpResponse::json("{\"error\":\"Не удалось закрыть уведомление об обновлении\"}", 500);
                 }
-                ::unlink(kPostOtaWizardPath);
-                save_cfg(c);
-                json::Value st = build_status_json();
-                std::string out = st.dump(-1);
-                if (http.ws_client_count() > 0) {
-                    json::Value msg = json::Value::make_obj();
-                    msg["type"] = json::Value::make_str("telemetry");
-                    msg["data"] = std::move(st);
-                    http.broadcast_ws_text(msg.dump(-1));
-                }
-                return HttpResponse::json(out);
-            }
-            if (req.method == "POST" && req.path == "/api/setup/dismiss_ota_wizard") {
-                ::unlink(kPostOtaWizardPath);
-                json::Value st = build_status_json();
-                std::string out = st.dump(-1);
-                if (http.ws_client_count() > 0) {
-                    json::Value msg = json::Value::make_obj();
-                    msg["type"] = json::Value::make_str("telemetry");
-                    msg["data"] = std::move(st);
-                    http.broadcast_ws_text(msg.dump(-1));
-                }
-                return HttpResponse::json(out);
-            }
-            if (req.method == "POST" && req.path == "/api/setup/reset") {
-                DaemonConfig c;
-                {
-                    std::lock_guard<std::mutex> lk(cfg_mu);
-                    cfg.setup_completed = false;
-                    c = cfg;
-                }
-                save_cfg(c);
                 json::Value st = build_status_json();
                 std::string out = st.dump(-1);
                 if (http.ws_client_count() > 0) {
@@ -8014,7 +8140,7 @@ fi
                                 cfg.network.auto_dns = ad->as_bool(true);
                                 c = cfg;
                             }
-                            save_cfg(c);
+                            save_cfg();
                         }
                     }
                 }
@@ -8044,7 +8170,7 @@ fi
                         cfg.network.auto_dns = ad->as_bool(cfg.network.auto_dns);
                         c = cfg;
                     }
-                    save_cfg(c);
+                    save_cfg();
                 } else if (mode == "off") {
                     std::lock_guard<std::mutex> apply_lk(config_apply_mu);
                     DaemonConfig c;
@@ -8053,7 +8179,7 @@ fi
                         cfg.network.auto_dns = false;
                         c = cfg;
                     }
-                    save_cfg(c);
+                    save_cfg();
                 }
                 json::Value out = apply_private_dns_setting(mode, host);
                 return HttpResponse::json(out.dump(-1));
@@ -8073,7 +8199,7 @@ fi
             if (req.method == "POST" && req.path == "/api/system/wifi_adb") {
                 std::string action = "repair";
                 bool cfg_dirty = false;
-                std::lock_guard<std::mutex> apply_lk(config_apply_mu);
+                std::unique_lock<std::mutex> apply_lk(config_apply_mu);
                 DaemonConfig c;
                 if (!req.body.empty()) {
                     json::Value v;
@@ -8122,9 +8248,10 @@ fi
 
                 if (cfg_dirty) {
                     adb_mgr.update_config(c.network, c.device_hostname);
-                    save_cfg(c);
+                    save_cfg();
                 }
 
+                apply_lk.unlock();
                 bool force_restart = (action == "restart");
                 bool ok = adb_mgr.repair_now("webui_" + action, force_restart);
                 json::Value st = build_status_json();
@@ -8244,7 +8371,7 @@ fi
                         }
                         if (updated) {
                             ota.update_config(c.ota);
-                            save_cfg(c);
+                            save_cfg();
                         }
                     }
                 }
@@ -8283,7 +8410,7 @@ fi
                         c = cfg;
                     }
                     ota.update_config(c.ota);
-                    save_cfg(c);
+                    save_cfg();
                 }
                 json::Value out = json::Value::make_obj();
                 out["ok"] = json::Value::make_bool(r.ok);
@@ -8301,7 +8428,7 @@ fi
                         c = cfg;
                     }
                     ota.update_config(c.ota);
-                    save_cfg(c);
+                    save_cfg();
                 }
                 json::Value out = json::Value::make_obj();
                 out["ok"] = json::Value::make_bool(r.ok);
@@ -8317,7 +8444,7 @@ fi
                     c = cfg;
                 }
                 ota.update_config(c.ota);
-                save_cfg(c);
+                save_cfg();
                 BootAnimOpResult r = ota.install_openstation_bootanimation_sync();
                 json::Value out = json::Value::make_obj();
                 out["ok"] = json::Value::make_bool(r.ok);
@@ -8600,20 +8727,7 @@ fi
                     return HttpResponse::json("{\"error\":\"missing cmd\"}", 400);
                 }
                 std::string act = normalize_cec_action(v.get("cmd")->as_str());
-                if (act == "standby" || act == "wake") {
-                    std::lock_guard<std::mutex> lk(power_mu);
-                    power_tracker.note_cec_power_tx(steady_ms_now());
-                    power_tracker.set_explicit_awake(act == "wake", steady_ms_now());
-                }
-                if (act == "wake") {
-                    leds.set_sleep_mode(false);
-                    send_screen_key(false);
-                }
-                exec_hdmi_cec_action(act);
-                json::Value payload = json::Value::make_obj();
-                payload["cmd"] = json::Value::make_str("cec");
-                payload["action"] = json::Value::make_str(act);
-                send_udp_json(8086, payload.dump(-1));
+                dispatch_tv_hdmi_cec(act);
                 return HttpResponse::json("{\"ok\":true}");
             }
             auto finalize_pm_outcome = [&](bool ok, bool timed_out, const std::string& output) {
@@ -8832,7 +8946,7 @@ fi
                     cfg.alarms = parsed.alarms;
                     c = cfg;
                 }
-                save_cfg(c);
+                save_cfg();
                 {
                     std::lock_guard<std::mutex> lk(alarm_mu);
                     snoozed_alarms.clear();
@@ -8945,14 +9059,25 @@ fi
                 if (!json::Parser::parse(req.body, v) || !v.get("channel") || !v.get("channel")->is_num()) {
                     return HttpResponse::json("{\"error\":\"missing channel\"}", 400);
                 }
-                int ch = std::clamp(v.get("channel")->as_int(15), 11, 26);
-                {
-                    std::lock_guard<std::mutex> lk(cfg_mu);
-                    cfg.zigbee.channel = ch;
-                    cfg.sanitize_and_validate();
-                    save_cfg(cfg);
-                }
-                bool ok = zigbee.set_channel(ch);
+                const double requested = v.get("channel")->as_double();
+                if (!(requested >= 11 && requested <= 26) || requested != static_cast<int>(requested))
+                    return HttpResponse::json("{\"error\":\"Канал Zigbee должен быть целым числом от 11 до 26\"}", 400);
+                const int ch = static_cast<int>(requested);
+                std::lock_guard<std::mutex> apply_lk(config_apply_mu);
+                if (!zigbee.is_ready())
+                    return HttpResponse::json("{\"error\":\"Модуль Zigbee ещё не готов\"}",409);
+                bool write_failed = false;
+                bool ok = zigbee.set_channel(ch, [&] {
+                    std::scoped_lock lk(cfg_mu, save_mu);
+                    auto next = cfg;
+                    next.zigbee.channel = ch;
+                    write_failed = !cfg.commit(next);
+                    return !write_failed;
+                });
+                if (write_failed)
+                    return HttpResponse::json("{\"error\":\"Не удалось сохранить канал Zigbee\"}",500);
+                if (!ok)
+                    return HttpResponse::json("{\"error\":\"Модуль Zigbee не подтвердил смену канала\"}",503);
                 json::Value out = zigbee.get_status_json();
                 out["ok"] = json::Value::make_bool(ok);
                 return HttpResponse::json(out.dump(-1));
@@ -9294,11 +9419,16 @@ fi
                     monitoring = true;
                     poll_at = 0;
                 }
+                const int64_t poke_at = tv_power_poke_at_ms.load();
+                if (poke_at > 0 && steady_ms_now() >= poke_at) {
+                    tv_power_poke_at_ms.store(0);
+                    poll_at = 0;
+                }
                 if (steady_ms_now() >= poll_at) {
                     exec_hdmi_cec_action("query_power");
                     std::this_thread::sleep_for(std::chrono::milliseconds(380));
                     policy.observe(history(), steady_ms_now());
-                    poll_at = steady_ms_now() + 3500;
+                    poll_at = steady_ms_now() + 8000;
                 }
                 const bool ready = read_first_line("/sys/class/amhdmitx/amhdmitx0/ready") != "0";
                 int receiver = -1;
@@ -9510,10 +9640,22 @@ fi
             }
             if (launcher_budget.tick(uptime, monitor, is_udp_port_bound(8086))) {
                 ++launcher_retries;
-                LOGW("Health", "StationAudioService unavailable, requesting service start");
                 initial_udp_synced = false;
-                spawn_detached({"/system/bin/am", "start-foreground-service", "-n",
-                                "com.openstation.launcher/.StationAudioService"});
+                if (launcher_budget.consecutive >= 2) {
+                    LOGW("Health", "StationAudioService unresponsive (retry %d), force-restarting launcher process",
+                         launcher_budget.consecutive);
+                    spawn_detached({"/system/bin/sh", "-c",
+                                    "/system/bin/am force-stop com.openstation.launcher; "
+                                    "sleep 0.5; "
+                                    "/system/bin/am start-foreground-service -n com.openstation.launcher/.StationAudioService; "
+                                    "sleep 0.3; "
+                                    "/system/bin/am start -a android.intent.action.MAIN -c android.intent.category.HOME "
+                                    "-n com.openstation.launcher/.MainActivity"});
+                } else {
+                    LOGW("Health", "StationAudioService unavailable, requesting service start");
+                    spawn_detached({"/system/bin/am", "start-foreground-service", "-n",
+                                    "com.openstation.launcher/.StationAudioService"});
+                }
             }
             if (monitor) dsp_plugin->flush_when_idle();
             media_receivers.sync_dns_and_runtime();
@@ -9625,6 +9767,7 @@ fi
     assistant.stop();
     ota.stop();
     plugins.stop();
+    hdmi_volume_worker.stop();
     hdmi_route_worker.stop();
     if (boot_volume_sync_thread.joinable()) boot_volume_sync_thread.join();
     if (power_sync_thread.joinable()) power_sync_thread.join();

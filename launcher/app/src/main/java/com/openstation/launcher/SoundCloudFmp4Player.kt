@@ -8,6 +8,7 @@ import android.media.MediaCodec
 import android.media.MediaDataSource
 import android.media.MediaExtractor
 import android.media.MediaFormat
+import android.os.Build
 import android.os.PowerManager
 import android.os.SystemClock
 import android.util.Log
@@ -144,8 +145,10 @@ internal class SoundCloudFmp4Player(
                 // Android 9's MPEG4Extractor misreads gapless edit lists in SoundCloud's
                 // iso5 init.mp4 and reports encoder-padding equal to the whole segment,
                 // causing OMX.google.aac.decoder to trim every output buffer to 0 bytes.
-                format.setInteger(MediaFormat.KEY_ENCODER_DELAY, 0)
-                format.setInteger(MediaFormat.KEY_ENCODER_PADDING, 0)
+                // These keys are supported by the vendor decoder on Android 9,
+                // but the corresponding SDK constants appeared only in API 30.
+                format.setInteger("encoder-delay", 0)
+                format.setInteger("encoder-padding", 0)
                 codec = it
                 it.configure(format, null, null, 0)
                 it.start()
@@ -159,8 +162,9 @@ internal class SoundCloudFmp4Player(
                 // Android 9 may return true from advance() once past the last sample,
                 // after which sampleTime/sampleSize/readSampleData report -1.
                 val sampleTime = extractor.sampleTime
-                val sampleSize = extractor.sampleSize
-                if (sampleTime < 0L || sampleSize < 0L) break
+                if (sampleTime < 0L) break
+                val sampleSize = if (Build.VERSION.SDK_INT >= 28) extractor.sampleSize else null
+                if (sampleSize != null && sampleSize < 0L) break
                 if (sampleSize == 0L) {
                     if (!extractor.advance()) break
                     continue
@@ -168,13 +172,17 @@ internal class SoundCloudFmp4Player(
                 val index = inputIndex(decoder)
                 val input = checkNotNull(decoder.getInputBuffer(index))
                 input.clear()
+                check(sampleSize == null || sampleSize <= input.capacity()) { "AAC sample exceeds input buffer" }
+                val time = baseUs + (sampleTime - first).coerceAtLeast(0)
                 val size = extractor.readSampleData(input, 0)
                 if (size <= 0) {
-                    decoder.queueInputBuffer(index, 0, 0, baseUs, 0)
+                    // Oreo has no getSampleSize(). A zero-length sample is
+                    // not EOF, so return the input slot and keep reading.
+                    decoder.queueInputBuffer(index, 0, 0, time, 0)
+                    if (size == 0 && extractor.advance()) continue
                     break
                 }
                 check(size <= input.capacity()) { "Invalid AAC sample ($size > ${input.capacity()})" }
-                val time = baseUs + (sampleTime - first).coerceAtLeast(0)
                 decoder.queueInputBuffer(index, 0, size, time, 0)
                 queuedAny = true
                 drain(decoder, 0)

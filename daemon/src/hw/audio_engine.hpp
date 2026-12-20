@@ -98,6 +98,8 @@ public:
 
     void update_config(const AudioConfig& cfg);
     void set_mic_muted(bool muted);
+    // Independent of configuration snapshots and slow hardware reconfiguration.
+    void set_hardware_mic_muted(bool muted);
     void set_capture_enabled(bool enabled);
     bool start_room_measurement(std::function<bool()> output_allowed);
     void cancel_room_measurement() { room_.cancel(); }
@@ -158,6 +160,8 @@ public:
 
 private:
     friend struct AudioCaptureFixture;
+    bool mic_muted() const { return hardware_mute_.load() || mic_muted_.load(); }
+    void mute_changed(bool muted);
     struct PlayChunk {
         bool clocked = false;
         uint64_t epoch = 0;
@@ -206,6 +210,7 @@ private:
     std::atomic<bool> running_{false};
     std::atomic<bool> capture_enabled_{true};
     std::atomic<bool> mic_muted_{false};
+    std::atomic<bool> hardware_mute_{false};
     std::atomic<bool> reopen_capture_{false};
     std::atomic<bool> playing_active_{false};
     std::atomic<uint64_t> playback_epoch_{0};

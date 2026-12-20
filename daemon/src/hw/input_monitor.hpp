@@ -36,6 +36,13 @@ enum class HwEventType {
     RemoteCecPower
 };
 
+// Physical switch transitions and startup sync must reach the mic even
+// while a timer is ringing. Sync notifications are never user gestures.
+inline constexpr bool is_mute_switch(HwEventType ev) {
+    return ev == HwEventType::MuteOn || ev == HwEventType::MuteOff ||
+           ev == HwEventType::MuteSyncOn || ev == HwEventType::MuteSyncOff;
+}
+
 class InputMonitor {
 public:
     using Callback = std::function<void(HwEventType)>;
@@ -48,6 +55,7 @@ public:
 
     void set_remote_assistant_double_enabled(bool en) { remote_assistant_double_.store(en); }
     bool headphone_plugged() const { return hp_plugged_.load(); }
+    bool mic_hardware_muted() const { return mute_latched_.load(); }
     void seed_headphone_state(bool plugged) { hp_plugged_.store(plugged); }
 
 private:
@@ -57,6 +65,7 @@ private:
         DevRole role = DevRole::RemoteControl;
         std::string name;
         std::string path;
+        bool sync_lost = false;
         RemoteAssistantPress assistant_press{};
         RemoteKeyGestureTracker assistant_gesture{};
         RemoteKeyGestureTracker left_gesture{};
@@ -66,6 +75,7 @@ private:
     };
 
     void scan_devices();
+    void sync_switches(int fd, DevRole role);
     void poll_loop();
 
     Callback cb_;
@@ -73,7 +83,7 @@ private:
     std::atomic<bool> running_{false};
     std::atomic<bool> hp_plugged_{false};
     std::atomic<bool> mute_latched_{false};
-    std::atomic<bool> has_initial_mute_state_{false};
+    MuteButtonTracker mute_tracker_;
     std::atomic<bool> remote_assistant_double_{true};
     std::thread worker_;
 };

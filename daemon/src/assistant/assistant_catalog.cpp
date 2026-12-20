@@ -318,7 +318,7 @@ json::Value build_tool_decls(const AssistantConfig& c, const char* provider, con
         p["action"] = make_enum_prop("Screen or daemon lifecycle action", {"screen_wake", "screen_sleep", "restart_daemon"});
         decls.push(make_func_decl(
             "device_power",
-            "Wake/sleep the TV/display (screen_wake, screen_sleep) or safely restart the openstationd daemon (restart_daemon). Always call action='restart_daemon' when the user asks to restart/reboot the daemon, voice assistant service, or openstationd; never kill openstationd via shell_exec/adb_exec.",
+            "Put the speaker/station itself to sleep or wake it (screen_wake, screen_sleep; pauses music and turns off the LED ring), or safely restart the openstationd daemon (restart_daemon). Never use device_power to turn only the TV on or off — always call tv_hdmi_cec(action='wake'|'standby') for TV power. Always call action='restart_daemon' when the user asks to restart/reboot the daemon, voice assistant service, or openstationd; never kill openstationd via shell_exec/adb_exec.",
             std::move(p),
             {"action"},
             nb));
@@ -574,7 +574,7 @@ json::Value build_tool_decls(const AssistantConfig& c, const char* provider, con
         p["action"] = make_enum_prop("HDMI-CEC TV command", {"wake", "standby", "vol_up", "vol_down", "mute"});
         decls.push(make_func_decl(
             "tv_hdmi_cec",
-            "Power on/off connected TV or control TV volume via HDMI-CEC.",
+            "Power on/off the connected TV (wake, standby) or control TV volume via HDMI-CEC without putting the speaker to sleep or pausing music. Always use this tool when the user asks to turn the TV on or off.",
             std::move(p),
             {"action"},
             nb));

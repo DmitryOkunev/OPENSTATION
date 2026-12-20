@@ -195,14 +195,15 @@ class SetupWizardActivity : Activity() {
     private var curAutoBri = true
     private var curActShort = "assistant"
     private var activePromptPreset = ""
-    private var bleAutoStarted = false
+    private var wizardResumed = false
+    private var savingSetup = false
     private var remoteAutoSearching = false
     private var initialWindowFocusHandled = false
     private var remoteSearchDetail = "Ищем пульт по Bluetooth LE..."
     private val spriteAnimators = ArrayList<ValueAnimator>()
     private val remoteRetryRunnable =
         Runnable {
-            if (!isFinishing && !isDestroyed && currentStep == 1) {
+            if (wizardResumed && !isFinishing && !isDestroyed && currentStep == 1 && !remoteAutoSearching) {
                 startRemoteAutoPair()
             }
         }
@@ -227,20 +228,20 @@ class SetupWizardActivity : Activity() {
         runEntranceAnimation()
         updateStepUi(focusContent = true, animateTransition = false)
         updateQrCodes(detectLocalIp())
-        pollDaemonStatus()
-        if (!bleAutoStarted) {
-            bleAutoStarted = true
-            handler.postDelayed({
-                if (!isFinishing && !isDestroyed && currentStep == 1) {
-                    startRemoteAutoPair()
-                }
-            }, 450L)
-        }
         btnNext.post {
             if (!isFinishing && !isDestroyed && currentStep < TOTAL_STEPS) {
                 btnNext.requestFocus()
             }
         }
+    }
+
+    override fun onNewIntent(intent: Intent?) {
+        super.onNewIntent(intent)
+        if (intent == null) return
+        setIntent(intent)
+        // A hardware hold can bring the singleTask wizard back while another screen is on top.
+        // Preserve the step, but use the new launch mode for automatic dismissal.
+        manualLaunch = intent.getBooleanExtra(EXTRA_MANUAL, manualLaunch)
     }
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {
@@ -263,6 +264,7 @@ class SetupWizardActivity : Activity() {
 
     override fun onResume() {
         super.onResume()
+        wizardResumed = true
         StationAudioService.ensureStarted(this)
         auroraView.startAnimations()
         remoteHeroView.startAnimations()
@@ -273,16 +275,12 @@ class SetupWizardActivity : Activity() {
         ledRingPreview.startAnimations()
         spriteAnimators.forEach { if (!it.isRunning) it.start() }
         handler.removeCallbacks(pollRunnable)
-        handler.post(pollRunnable)
-        if (currentStep == 1) {
-            val st = StationAudioService.instance?.bleRemoteManager?.getRemoteStatus()
-            if (st?.connected != true && !remoteAutoSearching) {
-                handler.postDelayed(remoteRetryRunnable, 350L)
-            }
-        }
+        if (!savingSetup) handler.post(pollRunnable)
+        scheduleRemoteScan()
     }
 
     override fun onPause() {
+        wizardResumed = false
         handler.removeCallbacks(pollRunnable)
         handler.removeCallbacks(remoteRetryRunnable)
         auroraView.stopAnimations()
@@ -317,7 +315,7 @@ class SetupWizardActivity : Activity() {
     private fun dp(v: Int): Int = TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, v.toFloat(), resources.displayMetrics).toInt()
 
     private fun dismissWizardAndFinish(markSkipped: Boolean) {
-        if (markSkipped) {
+        if (markSkipped && !manualLaunch) {
             getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
                 .edit()
                 .putInt(KEY_WIZARD_DISMISSED_VER, CURRENT_WIZARD_VER)
@@ -1637,20 +1635,24 @@ class SetupWizardActivity : Activity() {
         }
 
         syncChoicesHighlight()
-        if (currentStep == 1) {
-            val st = StationAudioService.instance?.bleRemoteManager?.getRemoteStatus()
-            if (st?.connected != true && !remoteAutoSearching) {
-                handler.removeCallbacks(remoteRetryRunnable)
-                handler.postDelayed(remoteRetryRunnable, 350L)
-            }
-        } else {
-            handler.removeCallbacks(remoteRetryRunnable)
-            remoteAutoSearching = false
-        }
+        scheduleRemoteScan()
         if (focusContent) {
             handler.post {
                 if (currentStep == TOTAL_STEPS) btnFinish.requestFocus() else btnNext.requestFocus()
             }
+        }
+    }
+
+    private fun scheduleRemoteScan() {
+        handler.removeCallbacks(remoteRetryRunnable)
+        if (!wizardResumed) return
+        if (currentStep == 1) {
+            val st = StationAudioService.instance?.bleRemoteManager?.getRemoteStatus()
+            if (st?.connected != true && !remoteAutoSearching) {
+                handler.postDelayed(remoteRetryRunnable, 350L)
+            }
+        } else {
+            remoteAutoSearching = false
         }
     }
 
@@ -2037,22 +2039,44 @@ class SetupWizardActivity : Activity() {
     ) {
         thread(isDaemon = true) {
             val payload = JSONObject().put("mode", mode).put("host", host).toString()
-            httpPostJson("http://127.0.0.1:8080/api/system/dns", payload)
+            // The daemon returns HTTP 200 with ok=false when Android rejects the DNS change.
+            val ok = httpPostJson("http://127.0.0.1:8080/api/system/dns", payload) { it.optBoolean("ok") }
             handler.post {
-                Toast.makeText(this, if (host.isNotBlank()) "Private DNS: $host" else "Private DNS: Авто", Toast.LENGTH_SHORT).show()
+                if (isFinishing || isDestroyed) return@post
+                val message = when {
+                    !ok -> "Не удалось изменить Private DNS."
+                    host.isNotBlank() -> "Private DNS: $host"
+                    else -> "Private DNS: Авто"
+                }
+                Toast.makeText(this, message, Toast.LENGTH_SHORT).show()
                 pollDaemonStatus()
             }
         }
     }
 
     private fun completeSetupAndClose() {
+        if (savingSetup) return
+        savingSetup = true
         btnFinish.isEnabled = false
         handler.removeCallbacks(pollRunnable)
-        auroraView.triggerCelebration()
+        val payload = WizardLaunchPolicy.completionPayload(manualLaunch)
         thread(isDaemon = true) {
-            val ok = httpPostJson("http://127.0.0.1:8080/api/setup/complete", "{}")
+            val ok = httpPostJson("http://127.0.0.1:8080/api/setup/complete", payload) {
+                it.optJSONObject("config")?.optBoolean("setupCompleted") == true
+            }
             handler.post {
                 if (isFinishing || isDestroyed) return@post
+                if (!ok) {
+                    savingSetup = false
+                    btnFinish.isEnabled = true
+                    if (wizardResumed) {
+                        if (currentStep == TOTAL_STEPS) btnFinish.requestFocus()
+                        handler.post(pollRunnable)
+                    }
+                    Toast.makeText(this, "Не удалось подтвердить настройку. Попробуйте ещё раз.", Toast.LENGTH_LONG).show()
+                    return@post
+                }
+                auroraView.triggerCelebration()
                 getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
                     .edit()
                     .putInt(KEY_WIZARD_DISMISSED_VER, CURRENT_WIZARD_VER)
@@ -2060,7 +2084,7 @@ class SetupWizardActivity : Activity() {
                 Toast
                     .makeText(
                         this,
-                        if (ok) "Настройка завершена!" else "Готово!",
+                        "Настройка завершена!",
                         Toast.LENGTH_SHORT,
                     ).show()
                 handler.postDelayed({ if (!isFinishing && !isDestroyed) finishWithFade() }, 360L)
@@ -2133,10 +2157,12 @@ class SetupWizardActivity : Activity() {
                     val mPlus = sysMusicSnap?.account?.hasPlus ?: (music?.optBoolean("hasPlus", false) ?: false)
 
                     handler.post {
-                        if (isFinishing || isDestroyed) return@post
+                        if (isFinishing || isDestroyed || !wizardResumed) return@post
                         if (initialSetupCompleted == null) {
                             initialSetupCompleted = setupDone
-                        } else if (!manualLaunch && initialSetupCompleted == false && setupDone && !postOtaPending) {
+                        } else if (WizardLaunchPolicy.shouldCloseAfterWebSetup(
+                                manualLaunch, savingSetup, initialSetupCompleted, setupDone, postOtaPending
+                            )) {
                             Toast.makeText(this, "Настройка завершена с веб-пульта!", Toast.LENGTH_SHORT).show()
                             dismissWizardAndFinish(markSkipped = true)
                             return@post
@@ -2665,6 +2691,8 @@ class SetupWizardActivity : Activity() {
     }
 
     private fun startRemoteAutoPair(forceScan: Boolean = false) {
+        handler.removeCallbacks(remoteRetryRunnable)
+        if (!wizardResumed || (!forceScan && remoteAutoSearching)) return
         val mgr = StationAudioService.instance?.bleRemoteManager
         if (mgr == null) {
             handler.removeCallbacks(remoteRetryRunnable)
@@ -2687,6 +2715,7 @@ class SetupWizardActivity : Activity() {
 
         mgr.startAutoScanAndPair(30000L, forceScan = forceScan) { st, detail ->
             handler.post {
+                if (isFinishing || isDestroyed) return@post
                 val col =
                     when (st) {
                         "connected" -> "#6EE7B7"
@@ -2703,7 +2732,7 @@ class SetupWizardActivity : Activity() {
                     tvRemoteAutoPill.setTextColor(Color.parseColor("#6EE7B7"))
                 } else if (st == "not_found" || st == "error") {
                     remoteAutoSearching = false
-                    if (!isFinishing && !isDestroyed && currentStep == 1) {
+                    if (wizardResumed && currentStep == 1) {
                         SpriteIcons.setBadge(tvRemoteAutoPill, R.drawable.ic_sp_antenna, "Повторяем поиск…", 15, 6)
                         tvRemoteAutoPill.setTextColor(Color.parseColor("#FDE68A"))
                         handler.removeCallbacks(remoteRetryRunnable)
@@ -2767,7 +2796,8 @@ class SetupWizardActivity : Activity() {
         thread(isDaemon = true) {
             val ok = httpPostJson("http://127.0.0.1:8080/api/config", patch.toString())
             handler.post {
-                if (ok) Toast.makeText(this, toastMsg, Toast.LENGTH_SHORT).show()
+                if (isFinishing || isDestroyed) return@post
+                Toast.makeText(this, if (ok) toastMsg else "Не удалось подтвердить настройку.", Toast.LENGTH_SHORT).show()
             }
         }
     }
@@ -2782,23 +2812,30 @@ class SetupWizardActivity : Activity() {
     private fun httpPostJson(
         url: String,
         jsonBody: String,
-    ): Boolean =
-        try {
-            val conn =
+        confirmed: ((JSONObject) -> Boolean)? = null,
+    ): Boolean {
+        var conn: HttpURLConnection? = null
+        return try {
+            conn =
                 (URL(url).openConnection() as HttpURLConnection).apply {
                     requestMethod = "POST"
                     doOutput = true
                     connectTimeout = 2000
                     readTimeout = 4000
+                    instanceFollowRedirects = false
                     setRequestProperty("Content-Type", "application/json")
                 }
             conn.outputStream.use { it.write(jsonBody.toByteArray(Charsets.UTF_8)) }
-            val code = conn.responseCode
-            conn.disconnect()
-            code in 200..299
+            if (conn.responseCode !in 200..299) return false
+            if (confirmed == null) return true
+            val result = conn.inputStream.bufferedReader(Charsets.UTF_8).use { JSONObject(it.readText()) }
+            confirmed(result)
         } catch (_: Throwable) {
             false
+        } finally {
+            conn?.disconnect()
         }
+    }
 
     override fun onDestroy() {
         handler.removeCallbacksAndMessages(null)

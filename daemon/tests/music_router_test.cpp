@@ -1,6 +1,9 @@
 #include "assistant/music_router.hpp"
 #include <cassert>
 #include <iostream>
+#ifndef _WIN32
+#include "test_directory.hpp"
+#endif
 using namespace openstation;using namespace openstation::music;
 Value state(const char* st,const char* id="a"){Value v=Value::make_obj();v["ok"]=Value::make_bool(true);v["state"]=Value::make_str(st);v["itemId"]=Value::make_str(id);return v;}
 int main(){
@@ -59,7 +62,8 @@ int main(){
 #ifdef _WIN32
  const std::string lock_path="openstation-router-lock-test.json";
 #else
- const std::string lock_path="/tmp/openstation-router-lock-test.json";
+ TestDirectory files("music_router");
+ const std::string lock_path=files.path()+"/selection.json";
 #endif
  std::remove(lock_path.c_str());
  {

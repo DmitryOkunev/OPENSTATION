@@ -390,8 +390,11 @@ class MainActivity : Activity() {
     // Live daemon state
     private var fwVer = BuildConfig.VERSION_NAME
     private var ringMode = "music"
-    private var micMuted = false
-    private var outputRoute = "speakers"
+    @Volatile private var micMuted = false
+    @Volatile private var micHardwareMuted = false
+    @Volatile private var outputRoute = "speakers"
+    private var muteSaving = false
+    private var routeSaving = false
     private var eqPreset = "balanced"
     private var eqBandsSynced = FloatArray(10)
     private var bassBoostSynced = 20
@@ -403,6 +406,7 @@ class MainActivity : Activity() {
     private var lastQrIp: String? = null
     private var setupCompletedState: Boolean? = null
     private var wizardAutoOpenedThisRun = false
+    private var launcherResumed = false
     private var stalePostOtaDismissedThisRun = false
 
     // Cached formatters & diff keys to eliminate redundant main-thread allocations/relayouts
@@ -505,7 +509,8 @@ class MainActivity : Activity() {
                 velocityX: Float,
                 velocityY: Float
             ): Boolean {
-                if (e1 == null) return false
+                if (e1 == null || homeCustomOpen || appsDrawerOpen || appContextOpen || appInfoOpen ||
+                    weatherOverlay.visibility == View.VISIBLE || screensaverOverlay.isOpen) return false
                 val dx = e2.x - e1.x
                 val dy = e2.y - e1.y
                 if (abs(dx) > dp(72) && abs(dx) > abs(dy) * 1.35f && abs(velocityX) > 250f) {
@@ -526,7 +531,6 @@ class MainActivity : Activity() {
         refreshMusicSnapshotFromService()
         renderOrbAssistantUi()
         startBootRevealFlow()
-        scheduleFreshInstallWizardFallback()
 
         val pf = IntentFilter().apply {
             addAction(Intent.ACTION_PACKAGE_ADDED)
@@ -571,6 +575,8 @@ class MainActivity : Activity() {
 
     override fun onResume() {
         super.onResume()
+        launcherResumed = true
+        if (!wizardAutoOpenedThisRun && setupCompletedState == null) scheduleFreshInstallWizardFallback()
         scheduleScreensaver()
         AnimatedSpriteHelper.syncAll(windowActive = true)
         if (::screensaverOverlay.isInitialized) screensaverOverlay.onHostResume()
@@ -607,6 +613,7 @@ class MainActivity : Activity() {
     }
 
     override fun onPause() {
+        launcherResumed = false
         hdmiRenderMonitor.stop()
         handler.removeCallbacks(saverIdleRunnable)
         AnimatedSpriteHelper.syncAll(windowActive = false)
@@ -643,6 +650,10 @@ class MainActivity : Activity() {
     }
 
     override fun onBackPressed() {
+        if (weatherOverlay.visibility == View.VISIBLE) {
+            weatherOverlay.dismiss()
+            return
+        }
         if (handleOverlayBackPressed()) return
         if (currentPage != 0) {
             setPage(0, animate = true)
@@ -675,6 +686,13 @@ class MainActivity : Activity() {
                     }
                 }
             }
+            return true
+        }
+
+        // The weather card owns the remote, including while fading out. Do not navigate behind it.
+        if (weatherOverlay.visibility == View.VISIBLE) {
+            handler.removeCallbacks(okLongPressRunnable)
+            if (event.action == KeyEvent.ACTION_DOWN) weatherOverlay.dismiss()
             return true
         }
 
@@ -784,6 +802,16 @@ class MainActivity : Activity() {
                     if (currentPage == 0 && ::eqWidgetController.isInitialized && eqWidgetController.handleKeyEvent(event, cur)) {
                         return true
                     }
+                    if (currentPage != 0 && (cur === bottomDockBar || cur === btnDockHome) &&
+                        (event.keyCode == KeyEvent.KEYCODE_DPAD_LEFT || event.keyCode == KeyEvent.KEYCODE_DPAD_RIGHT)) {
+                        when (HomePageOrder.dockTarget(currentPage, cur === btnDockHome, event.keyCode == KeyEvent.KEYCODE_DPAD_RIGHT)) {
+                            HomePageOrder.DockTarget.BAR -> bottomDockBar.requestFocus()
+                            HomePageOrder.DockTarget.HOME_BUTTON -> btnDockHome.requestFocus()
+                            HomePageOrder.DockTarget.HOME_PAGE -> switchToPage(0)
+                            HomePageOrder.DockTarget.STAY -> Unit
+                        }
+                        return true
+                    }
                     when (event.keyCode) {
                         KeyEvent.KEYCODE_DPAD_DOWN -> {
                             if (currentPage == 0) {
@@ -807,7 +835,7 @@ class MainActivity : Activity() {
                             } else if (currentPage == 1 || currentPage == 2) {
                                 val scrollRoot = if (currentPage == 1) page1Scroll else page2Scroll
                                 if (cur != null && cur !== bottomDockBar && cur !== btnDockHome) {
-                                    val downNext = FocusFinder.getInstance().findNextFocus(scrollRoot, cur, View.FOCUS_DOWN)
+                                    val downNext = nextPageFocus(scrollRoot, cur, View.FOCUS_DOWN)
                                     if (downNext == null && bottomDockBar.visibility == View.VISIBLE) {
                                         bottomDockBar.requestFocus()
                                         return true
@@ -843,7 +871,7 @@ class MainActivity : Activity() {
                                 val upNext = if (cur == null || atTopHero || cur === tvStatusLine || cur === tvTopWeather) {
                                     null
                                 } else {
-                                    FocusFinder.getInstance().findNextFocus(scrollRoot, cur, View.FOCUS_UP)
+                                    nextPageFocus(scrollRoot, cur, View.FOCUS_UP)
                                 }
                                 if (upNext == null) return true
                             }
@@ -872,15 +900,6 @@ class MainActivity : Activity() {
                                 }
                                 switchToPage(2)
                                 return true
-                            } else if (currentPage == 1 || currentPage == 2) {
-                                if (cur === bottomDockBar) {
-                                    if (::btnDockHome.isInitialized) btnDockHome.requestFocus()
-                                    return true
-                                }
-                                if (cur === btnDockHome && currentPage == 1) {
-                                    switchToPage(0)
-                                    return true
-                                }
                             }
                             if (currentPage == 1) {
                                 val next = if (cur == null || cur === tvStatusLine || cur === tvTopWeather ||
@@ -888,7 +907,7 @@ class MainActivity : Activity() {
                                 ) {
                                     null
                                 } else {
-                                    FocusFinder.getInstance().findNextFocus(page1Scroll, cur, View.FOCUS_RIGHT)
+                                    nextPageFocus(page1Scroll, cur, View.FOCUS_RIGHT)
                                 }
                                 if (next == null) {
                                     switchToPage(0)
@@ -922,21 +941,12 @@ class MainActivity : Activity() {
                                 }
                                 switchToPage(1)
                                 return true
-                            } else if (currentPage == 1 || currentPage == 2) {
-                                if (cur === btnDockHome) {
-                                    bottomDockBar.requestFocus()
-                                    return true
-                                }
-                                if (cur === bottomDockBar && currentPage == 2) {
-                                    switchToPage(0)
-                                    return true
-                                }
                             }
                             if (currentPage == 2) {
                                 val next = if (cur == null || cur === tvStatusLine || cur === tvTopWeather) {
                                     null
                                 } else {
-                                    FocusFinder.getInstance().findNextFocus(page2Scroll, cur, View.FOCUS_LEFT)
+                                    nextPageFocus(page2Scroll, cur, View.FOCUS_LEFT)
                                 }
                                 if (next == null) {
                                     switchToPage(0)
@@ -948,7 +958,7 @@ class MainActivity : Activity() {
                                 ) {
                                     null
                                 } else {
-                                    FocusFinder.getInstance().findNextFocus(page1Scroll, cur, View.FOCUS_LEFT)
+                                    nextPageFocus(page1Scroll, cur, View.FOCUS_LEFT)
                                 }
                                 if (next == null) {
                                     return true
@@ -2485,8 +2495,8 @@ class MainActivity : Activity() {
                         description = o.optString("description"),
                         enabled = o.optBoolean("enabled", false),
                         lastError = o.optString("lastError"),
-                        actions = (0 until acts.length()).mapNotNull { j ->
-                            val a = acts.optJSONObject(j) ?: return@mapNotNull null
+                        actions = (0 until acts.length()).mapNotNull action@ { j ->
+                            val a = acts.optJSONObject(j) ?: return@action null
                             a.optString("id") to a.optString("label", a.optString("id"))
                         }
                     )
@@ -2863,9 +2873,11 @@ class MainActivity : Activity() {
         page0View.visibility = View.VISIBLE
         page1Scroll.visibility = View.VISIBLE
         page2Scroll.visibility = View.VISIBLE
-        page0View.descendantFocusability = ViewGroup.FOCUS_AFTER_DESCENDANTS
-        page1Scroll.descendantFocusability = ViewGroup.FOCUS_AFTER_DESCENDANTS
-        page2Scroll.descendantFocusability = ViewGroup.FOCUS_AFTER_DESCENDANTS
+        // Draw both pages while sliding, but let repeated arrows move only on the destination.
+        listOf(page0View, page1Scroll, page2Scroll).forEachIndexed { index, page ->
+            page.descendantFocusability = if (index == clamped) ViewGroup.FOCUS_AFTER_DESCENDANTS
+                else ViewGroup.FOCUS_BLOCK_DESCENDANTS
+        }
 
         // Move focus before hiding the outgoing page.
         if (clamped != prevPage) {
@@ -2892,8 +2904,16 @@ class MainActivity : Activity() {
                 override fun onAnimationEnd(animation: Animator) {
                     currentPagePos = HomePageOrder.position(currentPage).toFloat()
                     applyPageVisuals(currentPagePos)
-                    focusInitialControlOnPage(currentPage, immediate = true)
                     finalizePageVisibility()
+                    val activePage = when (currentPage) {
+                        1 -> page1Scroll
+                        2 -> page2Scroll
+                        else -> page0View
+                    }
+                    // A second D-pad press may already have selected a different tile during the slide.
+                    if (!activePage.hasFocus() && !bottomDockBar.hasFocus() && !weatherOverlay.hasFocus()) {
+                        focusInitialControlOnPage(currentPage, immediate = true)
+                    }
                 }
             })
             start()
@@ -3420,6 +3440,11 @@ class MainActivity : Activity() {
             hiddenPackages = hiddenSet,
             pkgOf = { it.pkg }
         )
+        val focusedApp = findAppForView(currentFocus)?.pkg
+        val restore = StationAppsPolicy.focusAfterRefresh(
+            focusedApp, activeAppEntries.indexOfFirst { it.pkg == focusedApp }, visible.map { it.pkg }
+        )
+        if (reorderingPkg != null && visible.none { it.pkg == reorderingPkg }) reorderingPkg = null
         activeAppEntries = visible
 
         drawerTileViews.clear()
@@ -3435,25 +3460,16 @@ class MainActivity : Activity() {
 
         val stationGridW = ((screenW - dp(UiTokens.GAP)) * STATION_APPS_WEIGHT).toInt()
         val stationColW = maxOf(dp(110), (stationGridW / STATION_GRID_COLUMNS) - tileMargin * 2)
-        for ((idx, app) in visible.withIndex()) {
+        for (app in visible) {
             addAppTileToGrid(appsGrid, app, stationColW, tileMargin, screen1TileViews)
-            if (idx < STATION_GRID_COLUMNS && idx < appsGrid.childCount) {
-                val upId = if (idx < 2 && ::btnStationSettings.isInitialized) {
-                    btnStationSettings.id
-                } else if (idx == 2 && ::btnSmartHome.isInitialized) {
-                    btnSmartHome.id
-                } else if (::btnOtaUpdate.isInitialized) {
-                    btnOtaUpdate.id
-                } else {
-                    View.NO_ID
-                }
-                if (upId != View.NO_ID) {
-                    appsGrid.getChildAt(idx).nextFocusUpId = upId
-                }
-            }
             if (::drawerAppsGrid.isInitialized) {
                 addAppTileToGrid(drawerAppsGrid, app, colW, tileMargin, drawerTileViews)
             }
+        }
+        updateStationTileNavigation()
+        if (restore != null) {
+            val tiles = if (appsDrawerOpen) drawerTileViews else screen1TileViews
+            tiles[restore]?.requestFocus()
         }
 
         if (::tvDrawerStatusPill.isInitialized) {
@@ -3488,6 +3504,17 @@ class MainActivity : Activity() {
         postAsync("http://127.0.0.1:8080/api/apps/cache", appsJson)
     }
 
+
+    private fun updateStationTileNavigation() {
+        for (index in 0 until appsGrid.childCount) {
+            appsGrid.getChildAt(index).nextFocusUpId = when {
+                index >= STATION_GRID_COLUMNS -> View.NO_ID
+                index < 2 -> btnStationSettings.id
+                index == 2 -> btnSmartHome.id
+                else -> btnOtaUpdate.id
+            }
+        }
+    }
 
     private fun addAppTileToGrid(
         grid: GridLayout,
@@ -3832,17 +3859,9 @@ class MainActivity : Activity() {
                     val postOtaNotes = root.optString("postOtaChangelog", "").trim()
                     val launcherPrefs = getSharedPreferences(SetupWizardActivity.PREFS_NAME, MODE_PRIVATE)
                     val currentUpdateTime = currentPackageUpdateTime()
-                    val seenUpdateTime = launcherPrefs.getLong(WizardLaunchPolicy.KEY_SEEN_UPDATE_TIME, 0L)
-                    val forceSetupWizard = WizardLaunchPolicy.shouldForceSetupAfterInstall(
-                        seenUpdateTime,
-                        currentUpdateTime,
-                        postOtaPending
-                    )
-                    if (currentUpdateTime > 0L && seenUpdateTime != currentUpdateTime) {
-                        launcherPrefs.edit().putLong(WizardLaunchPolicy.KEY_SEEN_UPDATE_TIME, currentUpdateTime).apply()
-                    }
                     ringMode = ringCfg?.optString("mode", ringMode) ?: ringMode
-                    micMuted = audioCfg?.optBoolean("micMuted", micMuted) ?: micMuted
+                    micHardwareMuted = audio?.optBoolean("micHardwareMuted", false) == true
+                    micMuted = micHardwareMuted || (audioCfg?.optBoolean("micMuted", micMuted) ?: micMuted)
                     outputRoute = audioCfg?.optString("outputRoute", outputRoute) ?: outputRoute
                     eqPreset = audioCfg?.optString("eqPreset", eqPreset) ?: eqPreset
                     val eqBandsJson = audioCfg?.optJSONArray("eqBands") ?: audio?.optJSONArray("eqBands")
@@ -3971,6 +3990,8 @@ class MainActivity : Activity() {
                     val telKey = "1:$telStr"
 
                     handler.post {
+                        // A late poll must not open another wizard after the user left the launcher.
+                        if (!launcherResumed || isFinishing || isDestroyed) return@post
                         updateNetworkHeader(ip)
                         renderOrbAssistantUi()
                         syncServiceChips()
@@ -4003,6 +4024,15 @@ class MainActivity : Activity() {
                         }
                         syncHomeWidgetsUi()
 
+                        val seenUpdateTime = launcherPrefs.getLong(WizardLaunchPolicy.KEY_SEEN_UPDATE_TIME, 0L)
+                        val forceSetupWizard = WizardLaunchPolicy.shouldForceSetupAfterInstall(
+                            seenUpdateTime,
+                            currentUpdateTime,
+                            postOtaPending
+                        )
+                        if (currentUpdateTime > 0L && seenUpdateTime != currentUpdateTime) {
+                            launcherPrefs.edit().putLong(WizardLaunchPolicy.KEY_SEEN_UPDATE_TIME, currentUpdateTime).apply()
+                        }
                         val prevSetupDone = setupCompletedState
                         if (prevSetupDone == true && !setupDone) {
                             getSharedPreferences(SetupWizardActivity.PREFS_NAME, MODE_PRIVATE)
@@ -4015,10 +4045,15 @@ class MainActivity : Activity() {
                         if (!wizardAutoOpenedThisRun) {
                             if (forceSetupWizard) {
                                 launcherPrefs.edit().remove(SetupWizardActivity.KEY_WIZARD_DISMISSED_VER).apply()
+                                // The reset below is ours. A skipped wizard must not look like
+                                // a new reset requested from the web panel on the next resume.
+                                setupCompletedState = null
                                 postAsync("http://127.0.0.1:8080/api/setup/reset", "{}")
                                 wizardAutoOpenedThisRun = true
                                 openSetupWizard(manual = false)
                             } else if (postOtaPending) {
+                                // UpdateCompleteActivity can reset setup before opening its own wizard.
+                                setupCompletedState = null
                                 wizardAutoOpenedThisRun = true
                                 startActivity(Intent(this, UpdateCompleteActivity::class.java).apply {
                                     putExtra("version", postOtaVer)
@@ -4056,7 +4091,7 @@ class MainActivity : Activity() {
 
     private fun scheduleFreshInstallWizardFallback() {
         handler.postDelayed({
-            if (isFinishing || isDestroyed || wizardAutoOpenedThisRun || setupCompletedState != null) return@postDelayed
+            if (!launcherResumed || isFinishing || isDestroyed || wizardAutoOpenedThisRun || setupCompletedState != null) return@postDelayed
             val prefs = getSharedPreferences(SetupWizardActivity.PREFS_NAME, MODE_PRIVATE)
             if (prefs.contains(SetupWizardActivity.KEY_WIZARD_DISMISSED_VER)) return@postDelayed
             val stamp = currentPackageUpdateTime()
@@ -4088,7 +4123,7 @@ class MainActivity : Activity() {
     private fun syncPills(forceViews: Boolean = false) {
         if (currentPage == 2 || forceViews) {
             val curVis = LiveOrbState.visualizerStyle
-            val pillsKey = "$ringMode|$micMuted|$outputRoute|$eqPreset|$curVis"
+            val pillsKey = "$ringMode|$micMuted|$micHardwareMuted|$muteSaving|$outputRoute|$routeSaving|$eqPreset|$curVis"
             if (forceViews || pillsKey != lastPillsKey) {
                 lastPillsKey = pillsKey
                 val ringLabel = when (ringMode) {
@@ -4101,14 +4136,19 @@ class MainActivity : Activity() {
                     else -> ringMode
                 }
                 tileRing.label.text = ringLabel
-                tileMute.label.text = if (micMuted) "Выключен" else "Включён"
+                tileMute.label.text = when {
+                    micHardwareMuted -> "Выкл. кнопкой"
+                    muteSaving -> "Сохраняю…"
+                    micMuted -> "Выключен"
+                    else -> "Включён"
+                }
                 if (lastRenderedMicMuted != micMuted) {
                     lastRenderedMicMuted = micMuted
                     tileMute.icon.setImageResource(if (micMuted) R.drawable.ic_hw_mic_off else R.drawable.ic_hw_mic_on)
                 }
                 tileMute.root.isSelected = micMuted
 
-                tileRoute.label.text = when (outputRoute) {
+                tileRoute.label.text = if (routeSaving) "Сохраняю…" else when (outputRoute) {
                     "speakers" -> "Колонка"
                     "headphones" -> "Наушники"
                     "hdmi" -> "HDMI"
@@ -4676,19 +4716,47 @@ class MainActivity : Activity() {
     }
 
     private fun toggleMute() {
-        micMuted = !micMuted
+        if (muteSaving) return
+        if (micHardwareMuted) {
+            Toast.makeText(this, "Сначала отпустите кнопку отключения микрофона на станции", Toast.LENGTH_LONG).show()
+            return
+        }
+        val next = !micMuted
+        muteSaving = true
         syncPills()
-        val body = JSONObject().put("audio", JSONObject().put("micMuted", micMuted)).toString()
-        postAsync("http://127.0.0.1:8080/api/config", body)
+        val body = JSONObject().put("audio", JSONObject().put("micMuted", next)).toString()
+        thread(isDaemon = true) {
+            val ok = httpPostJson("http://127.0.0.1:8080/api/config", body, 4000)
+            handler.post {
+                if (isFinishing || isDestroyed) return@post
+                muteSaving = false
+                if (ok) micMuted = micHardwareMuted || next
+                else Toast.makeText(this, "Не удалось изменить состояние микрофона", Toast.LENGTH_SHORT).show()
+                syncPills()
+                pollDaemonStatus()
+            }
+        }
     }
 
     private fun cycleOutputRoute() {
+        if (routeSaving) return
         val order = StationCapabilities.audioRoutes
+        if (order.isEmpty()) return
         val next = order[(order.indexOf(outputRoute) + 1) % order.size]
-        outputRoute = next
+        routeSaving = true
         syncPills()
         val body = JSONObject().put("route", next).toString()
-        postAsync("http://127.0.0.1:8080/api/audio/route", body)
+        thread(isDaemon = true) {
+            val ok = httpPostJson("http://127.0.0.1:8080/api/audio/route", body, 4000)
+            handler.post {
+                if (isFinishing || isDestroyed) return@post
+                routeSaving = false
+                if (ok) outputRoute = next
+                else Toast.makeText(this, "Не удалось изменить выход звука", Toast.LENGTH_SHORT).show()
+                syncPills()
+                pollDaemonStatus()
+            }
+        }
     }
 
     private fun cycleEqPreset() {
@@ -5768,6 +5836,10 @@ class MainActivity : Activity() {
         )
     }
 
+    // FocusFinder translates coordinates relative to the given root and throws for an unrelated view.
+    private fun nextPageFocus(root: ViewGroup, focused: View, direction: Int): View? =
+        if (isViewInside(focused, root)) FocusFinder.getInstance().findNextFocus(root, focused, direction) else null
+
     private fun isViewInside(v: View, ancestor: View): Boolean {
         var p: Any? = v
         while (p is View) {
@@ -6094,14 +6166,14 @@ class MainActivity : Activity() {
         timersScreenRef = null
         val panel = makeModalGlassPanel(700)
         panel.addView(TextView(this).apply {
-            text = "УПРАВЛЕНИЕ В СЛЕПУЮ И ГОЛОС"
+            text = "Жесты и кнопки"
             setTextColor(Color.WHITE)
             textSize = 17f
             letterSpacing = 0.05f
             typeface = Typeface.DEFAULT_BOLD
         })
         panel.addView(TextView(this).apply {
-            text = "Общие настройки с веб-интерфейсом: жесты пульта работают в фоне и при выключенном ТВ, а любое нажатие глушит звонящий таймер или будильник."
+            text = "Жесты пульта работают и при выключенном ТВ. В режиме «Рация» одиночное и двойное нажатия Алисы на пульте недоступны."
             setTextColor(Color.parseColor("#94A3B8"))
             textSize = 11.5f
             setPadding(0, dp(2), 0, dp(10))
@@ -6120,12 +6192,21 @@ class MainActivity : Activity() {
             "bt_toggle" to "Bluetooth колонка",
             "vol_up" to "Громче",
             "vol_down" to "Тише",
-            "push_to_talk" to "Рация (пока держат)",
+            "push_to_talk" to "Рация (пока держите кнопку)",
             "launcher" to "Домой (ТВ)",
             "none" to "Ничего"
         )
         val actions = StationCapabilities.inputActions
         val remoteHoldActions = (actions.filter { it != "none" } + listOf("push_to_talk", "none")).distinct()
+        val remoteTaps = mutableListOf<TextView>()
+        fun syncRemoteTaps() {
+            val enabled = remoteLongState != "push_to_talk"
+            for (tap in remoteTaps) {
+                tap.isEnabled = enabled
+                tap.isFocusable = enabled
+                tap.alpha = if (enabled) 1f else 0.45f
+            }
+        }
 
         lateinit var pillEcho: TextView
         fun addActionRow(title: CharSequence, getter: () -> String, setter: (String) -> Unit, field: String, allowPtt: Boolean = false) {
@@ -6144,25 +6225,36 @@ class MainActivity : Activity() {
             })
             val opts = if (allowPtt) remoteHoldActions else actions
             lateinit var pill: TextView
+            var saving = false
             pill = makeModalChoicePill(actionLabels[getter()] ?: getter(), true) {
+                if (saving) return@makeModalChoicePill
                 val labels = opts.map { actionLabels[it] ?: it }.toTypedArray()
                 AlertDialog.Builder(this)
                     .setTitle(title)
                     .setSingleChoiceItems(labels, opts.indexOf(getter())) { dialog, index ->
                         val action = opts[index]
-                        if (action != getter()) {
-                            setter(action)
-                            postAsync(
-                                "http://127.0.0.1:8080/api/config",
-                                JSONObject().put("input", JSONObject().put(field, action)).toString()
-                            )
-                        }
-                        pill.text = labels[index]
                         dialog.dismiss()
+                        if (action != getter()) {
+                            saving = true
+                            pill.text = "Сохраняем…"
+                            val patch = JSONObject().put("input", JSONObject().put(field, action)).toString()
+                            thread(isDaemon = true) {
+                                val ok = httpPostJson("http://127.0.0.1:8080/api/config", patch, timeoutMs = 4000)
+                                handler.post {
+                                    if (isFinishing || isDestroyed) return@post
+                                    saving = false
+                                    if (ok) setter(action)
+                                    else Toast.makeText(this, "Не удалось подтвердить назначение кнопки.", Toast.LENGTH_SHORT).show()
+                                    pill.text = actionLabels[getter()] ?: getter()
+                                    if (allowPtt) syncRemoteTaps()
+                                }
+                            }
+                        }
                     }
                     .setNegativeButton("Отмена", null)
                     .show()
             }
+            if (field == "remoteShort" || field == "remoteDouble") remoteTaps.add(pill)
             row.addView(pill)
             panel.addView(row)
         }
@@ -6229,9 +6321,10 @@ class MainActivity : Activity() {
 
         addActionRow("Станция: Алиса (удержание)", { actionLongState }, { actionLongState = it }, "actionLong")
         addActionRow("Пульт: Алиса (1 нажатие)", { remoteShortState }, { remoteShortState = it }, "remoteShort")
-        addActionRow("Пульт: Алиса (2x тап)", { remoteDoubleState }, { remoteDoubleState = it }, "remoteDouble")
+        addActionRow("Пульт: Алиса (2 нажатия)", { remoteDoubleState }, { remoteDoubleState = it }, "remoteDouble")
         addActionRow("Пульт: Алиса (удержание)", { remoteLongState }, { remoteLongState = it }, "remoteLong", allowPtt = true)
-        addActionRow("Пульт: Play/Pause (2x тап)", { remotePlayDoubleState }, { remotePlayDoubleState = it }, "remotePlayDouble")
+        syncRemoteTaps()
+        addActionRow("Пульт: Play/Pause (2 нажатия)", { remotePlayDoubleState }, { remotePlayDoubleState = it }, "remotePlayDouble")
         addActionRow(
             SpriteIcons.makeInlineText(this, listOf(0 to "Пульт: ", R.drawable.ic_sp_arrow_left to " (удержание)"), 13),
             { remoteLeftLongState },
@@ -6689,25 +6782,24 @@ class MainActivity : Activity() {
 
     private fun moveReorderingApp(delta: Int) {
         val targetPkg = reorderingPkg ?: return
-        val movable = activeAppEntries.drop(1).map { it.pkg }.toMutableList()
-        val idx = movable.indexOf(targetPkg)
-        if (idx < 0 || movable.size < 2) return
-        val newIdx = (idx + delta).coerceIn(0, movable.lastIndex)
-        if (newIdx == idx) return
+        val idx = activeAppEntries.indexOfFirst { it.pkg == targetPkg }
+        val newIdx = StationAppsPolicy.moveDestination(idx, delta, activeAppEntries.size) ?: return
+        val reordered = activeAppEntries.toMutableList()
+        reordered.add(newIdx, reordered.removeAt(idx))
+        activeAppEntries = reordered
+        saveAppOrder(reordered.map { it.pkg })
 
-        val moving = movable.removeAt(idx)
-        movable.add(newIdx, moving)
-        saveAppOrder(movable)
-        loadAndRenderApps()
-        handler.post {
-            val tile = if (::appsDrawerOverlay.isInitialized && appsDrawerOverlay.visibility == View.VISIBLE) {
-                drawerTileViews[targetPkg]
-            } else {
-                screen1TileViews[targetPkg]
-            }
-            tile?.requestFocus()
-            tile?.parent?.requestChildFocus(tile, tile)
+        // A D-pad repeat only changes position. Keep the existing tiles and installed-app cache.
+        fun moveTile(grid: GridLayout) {
+            val tile = grid.getChildAt(idx)
+            grid.removeViewAt(idx)
+            grid.addView(tile, newIdx)
         }
+        moveTile(appsGrid)
+        if (::drawerAppsGrid.isInitialized) moveTile(drawerAppsGrid)
+        updateStationTileNavigation()
+        val tiles = if (appsDrawerOpen) drawerTileViews else screen1TileViews
+        tiles[targetPkg]?.requestFocus()
     }
 
     private fun finishReorderMode() {
@@ -7221,18 +7313,22 @@ class MainActivity : Activity() {
         thread(isDaemon = true) { httpPostJson(url, jsonBody) }
     }
 
-    private fun httpPostJson(url: String, jsonBody: String) {
-        try {
-            val conn = (URL(url).openConnection() as HttpURLConnection).apply {
+    private fun httpPostJson(url: String, jsonBody: String, timeoutMs: Int = 900): Boolean {
+        var conn: HttpURLConnection? = null
+        return try {
+            conn = (URL(url).openConnection() as HttpURLConnection).apply {
                 requestMethod = "POST"
                 doOutput = true
                 connectTimeout = 900
-                readTimeout = 900
+                readTimeout = timeoutMs
                 setRequestProperty("Content-Type", "application/json")
             }
             conn.outputStream.use { it.write(jsonBody.toByteArray(Charsets.UTF_8)) }
-            conn.responseCode
-            conn.disconnect()
-        } catch (_: Throwable) {}
+            conn.responseCode in 200..299
+        } catch (_: Throwable) {
+            false
+        } finally {
+            conn?.disconnect()
+        }
     }
 }

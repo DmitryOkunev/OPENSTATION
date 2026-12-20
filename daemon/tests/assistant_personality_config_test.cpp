@@ -1,4 +1,5 @@
 #include "config.hpp"
+#include "test_directory.hpp"
 #include "hw/tv_power_policy.hpp"
 #include "assistant/assistant_voices.hpp"
 #include "assistant/assistant_personalization.hpp"
@@ -22,6 +23,25 @@ int main() {
     using namespace openstation;
 
     DaemonConfig defaults;
+    {
+        TestDirectory temp("settings");
+        DaemonConfig live;
+        live.path = temp.path() + "/settings.json";
+        assert(live.save());
+        auto candidate = live;
+        candidate.setup_completed = true;
+        // Simulate a failed write without changing disk space or permissions.
+        assert(std::filesystem::create_directory(live.path + ".tmp"));
+        assert(!live.commit(candidate));
+        assert(!live.setup_completed && live.load() && !live.setup_completed);
+        assert(std::filesystem::remove(live.path + ".tmp"));
+        assert(live.commit(candidate));
+        assert(live.setup_completed && live.load() && live.setup_completed);
+        candidate.setup_completed = false;
+        assert(std::filesystem::create_directory(live.path + ".tmp"));
+        assert(!live.commit(candidate));
+        assert(live.setup_completed && live.load() && live.setup_completed);
+    }
     for (const auto& voice : voices_for("gemini")) {
         DaemonConfig c, copy;
         c.assistant.voice_name = voice.id;
@@ -50,11 +70,12 @@ int main() {
     assert(power.active(12, true, true, 0, false));
     assert(!power.active(12, false, true, 1, true));
     power.observe("[R] time=2" + report + "0", 12000);
-    assert(!power.active(14000, true, true, -1, false));
-    power.observe("[R] time=3" + report + "1", 15000);
-    assert(!power.active(15100, true, true, 1, true));
-    power.observe("[T] time=4" + report + "0", 16000);
-    assert(!power.active(16000, true, true, 1, false));
+    assert(power.active(14000, true, true, -1, false));
+    assert(!power.active(26000, true, true, -1, false));
+    power.observe("[R] time=3" + report + "1", 27000);
+    assert(!power.active(27100, true, true, 1, true));
+    power.observe("[T] time=4" + report + "0", 28000);
+    assert(!power.active(28000, true, true, 1, false));
     assert(defaults.assistant.agent_mode == true);
     assert(defaults.assistant.voice_barge_in_mode == "commands");
     const auto parse_patch = [](const char* text) {

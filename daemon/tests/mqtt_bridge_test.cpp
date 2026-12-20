@@ -16,10 +16,10 @@ static std::string read_frame(int fd, uint8_t expected) {
     return body;
 }
 
-static void command(int fd, const std::string& topic, bool retained = false) {
+static void command(int fd, const std::string& topic, bool retained = false, const std::string& value = "ON") {
     std::string packet{static_cast<char>(retained ? 0x31 : 0x30),
-                       static_cast<char>(topic.size() + 4), 0, static_cast<char>(topic.size())};
-    packet += topic + "ON";
+                       static_cast<char>(topic.size() + value.size() + 2), 0, static_cast<char>(topic.size())};
+    packet += topic + value;
     assert(send(fd, packet.data(), packet.size(), MSG_NOSIGNAL) == static_cast<ssize_t>(packet.size()));
 }
 
@@ -42,9 +42,11 @@ int main() {
     cfg.zigbee_mirror = true;
     std::atomic<int> sessions{0};
     std::atomic<int> received{0};
+    std::atomic<int> mute_commands{0};
     openstation::MqttClient client;
     client.start(cfg, [&](const std::string& suffix, const std::string& payload) {
         assert(payload == "ON");
+        if (suffix == "mute/set") { ++mute_commands; return; }
         assert(suffix == "zigbee2mqtt/Kitchen/set" || suffix == "zigbee/abcd/set");
         ++received;
     }, [&](const openstation::MqttConfig& current, bool connected) {
@@ -73,10 +75,13 @@ int main() {
         command(fd, "room/zigbee/permit_join/set"); // disabled by default
         command(fd, "room/zigbee/abcd/set", true);
         command(fd, "zigbee2mqtt/Kitchen/set", true);
+        command(fd, "room/zigbee2mqtt/Kitchen/set", true);
+        command(fd, "room/mute/set", true, "OFF");
+        command(fd, "room/mute/set");
         command(fd, "room/zigbee/abcd/set");
         command(fd, "zigbee2mqtt/Kitchen/set");
         for (int i = 0; i < 300 && received.load() < attempt * 2; ++i) usleep(10000);
-        assert(received == attempt * 2 && sessions == attempt);
+        assert(received == attempt * 2 && sessions == attempt && mute_commands == attempt);
         if (attempt == 2) client.stop();
         close(fd);
     }

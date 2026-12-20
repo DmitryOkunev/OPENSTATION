@@ -85,6 +85,26 @@ int main() {
     assert(parse("запомни  ответ  пожалуйста").text == "ответ  пожалуйста");
     assert(parse("выключи лампу").kind == Kind::ZigbeeOff);
     {
+        std::vector<std::string> names{"лампа в спальне","лента","розетка 2","розетка 1","лампа"};
+        auto match = [&](const char* command) {
+            const auto request = parse(command, "алиса");
+            assert(request.kind == Kind::ZigbeeOn || request.kind == Kind::ZigbeeOff);
+            return power_device_index(names, request.text, [](const auto& n){ return n; });
+        };
+        assert(match("алиса, включи лампу в спальне") == 0);
+        assert(match("выключи ленту") == 1);
+        assert(match("включи розетку 1") == 3);
+        assert(match("включи лампу") == 4);
+        assert(match("выключи лампы") == -1);
+        assert(match("выключи розетку") == -1);
+        names.push_back("лента");
+        assert(match("включи ленту") == -2);
+        names.push_back("ленту");
+        assert(match("включи ленту") == 6);
+        names.push_back("ленту");
+        assert(match("включи ленту") == -2);
+    }
+    {
         auto red=parse("алиса, сделай ленту красной", "алиса");
         assert(red.kind==Kind::ZigbeeColor && red.number==0xff0000 && light_name(red.text)=="лента");
         auto blue=parse("сделай лампу в спальне синей, пожалуйста");

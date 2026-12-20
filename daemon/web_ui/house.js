@@ -345,7 +345,7 @@ window.createHouse = function({api,showToast,haCall,loadHome}) {
     const rows=[];
     if(op!=="scene")for(const d of devices) {
       const capability=op==="color"?d.supportsColor:op==="brightness"?
-        d.state?.brightness!=null||d.category==="light":
+        d.state?.brightness!=null||(d.supportsBrightness??(d.category==="light")):
         d.state?.on!=null||["light","switch","plug"].includes(d.category);
       if(capability)rows.push(["zb:"+d.ieee,"Zigbee · "+(d.name||d.model||"Устройство")+" · "+d.ieee.slice(-4)]);
     }

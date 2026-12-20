@@ -6,7 +6,7 @@ const path = require("node:path");
 const vm = require("node:vm");
 
 function fragment(file, start, end) {
-  const src = fs.readFileSync(path.join(__dirname, "../web_ui", file), "utf8");
+  const src = fs.readFileSync(path.join(__dirname, "../web_ui", file), "utf8").replace(/\r\n/g,"\n");
   const a = src.indexOf(start), b = src.indexOf(end, a);
   assert.ok(a >= 0 && b > a, "Can't locate " + start);
   return src.slice(a, b);
@@ -193,6 +193,36 @@ test("muted microphones are distinct from an unavailable capture device", () => 
   assert.equal(label({ backend: "paused_for_app", channels: 0 }), "Захват приостановлен");
 });
 
+test("physical mute takes precedence over software and blocks both quick controls", async () => {
+  const html = fs.readFileSync(path.join(__dirname, "../web_ui/index.html"), "utf8");
+  assert.match(html, /data-fire="btnQuickMute"[^<]*.*id="dashMic"/);
+  const app = fragment("app.js", 'if ($("btnQuickMute")) {\n    $("btnQuickMute").addEventListener', 'if ($("btnQuickBt"))');
+  const panel = fragment("panel.js", "const hardwareMuted=", 'updateToggle("dashBt"');
+  const button = {addEventListener(name, fn) { this[name]=fn; }};
+  const state = {config:{audio:{micMuted:false}}, audio:{micHardwareMuted:true}};
+  const sent = [], notices = [], toggles = [];
+  const ws = {readyState:1, send:msg => sent.push(JSON.parse(msg))};
+  vm.runInNewContext(app, {state, ws, $:()=>button, showToast:msg=>notices.push(msg),
+    api:async(path, method, body)=>sent.push(body),applyTelemetry(){}});
+  const sync = () => vm.runInNewContext(panel, {d:state,cfg:state.config,updateToggle:(...args)=>toggles.push(args)});
+  sync();
+  assert.deepEqual(toggles.pop(),["dashMic",false,"Выкл. кнопкой"]);
+  await button.click();
+  ws.readyState = 3;
+  await button.click();
+  assert.equal(sent.length,0);
+  assert.equal(notices.length,2);
+  assert.match(notices[0], /кнопкой на станции/);
+  state.audio.micHardwareMuted=false;
+  sync();
+  assert.deepEqual(toggles.pop(),["dashMic",true,"Включён"]);
+  await button.click();
+  assert.equal(sent[0].audio.micMuted,true);
+  ws.readyState=1;
+  await button.click();
+  assert.equal(sent[1].cmd,"mute_toggle");
+});
+
 test("room recommendations require reliable data and can only trim bass", () => {
   const proposal = vm.runInNewContext(fragment("plugins.js", "function roomProposal", "function syncDspDomValues") + "\nroomProposal");
   for (const state of ["timeout", "noisy", "weak", "clipping", "cancelled", "measuring", "input_unavailable"]) {
@@ -275,8 +305,137 @@ test("Zigbee lights separate RGB, white and brightness and send only completed c
   assert.equal(calls.length,2);
 });
 
-test("Zigbee scene editor only offers RGB devices and roundtrips black and leading zeroes", () => {
-  const devices=[{ieee:"0011",supportsColor:true},{ieee:"0022",category:"light",supportsColorTemp:true}];
+test("Web wizard keeps settings open on a rejected save, failed completion or missing confirmation",async()=>{
+  const code=fragment("app.js","async function api(","function saveJson(")+
+    fragment("app.js","async function pushPartialConfig(","async function applyDnsHost(")+
+    fragment("app.js",'if ($("btnWizFinish")) {',"async function copyTextSafe(");
+  for (const fail of ["save","complete","invalid_save","invalid_complete","none"]) {
+    const calls=[],toasts=[];
+    let closed=0;
+    const button={addEventListener(_,fn){this.click=fn;}};
+    vm.runInNewContext(code,{
+      $:id=>id==="btnWizFinish"?button:null,configPushInFlight:0,buildWizAssistantPatch:()=>({}),
+      showToast:(text,error=false)=>toasts.push(error),applyTelemetry(){},closeWizard(){++closed;},
+      fetch:async path=>{
+        calls.push(path);
+        const step=path==="/api/config"?"save":"complete";
+        const ok=fail!==step;
+        return {ok,status:ok?200:500,json:async()=>fail==="invalid_"+step?{}:{config:{setupCompleted:step==="complete"}}};
+      }
+    });
+    await Promise.all([button.click(),button.click()]);
+    assert.equal(button.disabled,false);
+    assert.equal(closed,fail==="none"?1:0);
+    assert.deepEqual(toasts,[fail!=="none"]);
+    assert.deepEqual(calls,fail.endsWith("save")?["/api/config"]:["/api/config","/api/setup/complete"]);
+  }
+});
+
+test("Zigbee rejects missing status and failed commands even over HTTP 200",async()=>{
+  let body;
+  const api=vm.runInNewContext(fragment("app.js","async function api(","function saveJson(")+"\napi",{
+    fetch:async()=>({ok:true,status:200,json:async()=>body})
+  });
+  await assert.rejects(api("/api/zigbee/status"));
+  body={ok:false,hardwarePresent:true};
+  await assert.rejects(api("/api/zigbee/device/control","POST",{}));
+  body={ok:true};
+  await api("/api/zigbee/device/interview","POST",{});
+  body={hardwarePresent:false};
+  assert.equal((await api("/api/zigbee/status")).hardwarePresent,false);
+});
+
+function zigbeePanel(api) {
+  const createElement = tag => ({
+    tagName:tag.toUpperCase(), style:{}, children:[],
+    get childElementCount(){return this.children.length;},
+    set innerHTML(text){assert.equal(text,"");this.children=[];},
+    append(...items){this.children.push(...items);}, appendChild(item){this.append(item);},
+    addEventListener(event,fn){this[event]=fn;}, setAttribute(){},
+    contains(n){return this===n||this.children.some(child=>child.contains?.(n));},
+    querySelectorAll(){return this.children;}
+  });
+  const grid=createElement("div"), select=createElement("select"), errors=[], state={};
+  const nodes={zbDevicesGrid:grid, zigbeeCard:{}, zbChannelSelect:select};
+  const document={createElement, activeElement:null, addEventListener(event,fn){this[event]=fn;}};
+  const code=fragment("app.js",'let lastZigbeeSig = "";',"// ===================== Wi-Fi / Bluetooth Misc");
+  const apiMethods=vm.runInNewContext(code+"\n({apply:applyZigbeeState,refresh:refreshZigbee})",{
+    $:id=>nodes[id],document,house:{zigbee(){}},api,state,showToast:(s,error)=>{if(error)errors.push(s);},
+    setTimeout:fn=>fn()
+  });
+  const controls=()=>grid.children[0].children[2].children;
+  const lamp=(brightness,ready=true)=>({hardwarePresent:true,ready,channel:16,devices:[
+    {ieee:"0011",category:"light",supportsBrightness:true,state:{on:brightness>0,brightness}}
+  ]});
+  return {...apiMethods,controls,grid,select,errors,state,document,lamp};
+}
+
+test("Zigbee latest report survives a slow refresh and reappears after a focused edit", async () => {
+  let release;
+  const ui=zigbeePanel(()=>new Promise(resolve=>{release=resolve;}));
+  ui.apply(ui.lamp(15));
+  ui.document.activeElement=ui.controls()[1];
+  const pending=ui.refresh();
+  ui.apply(ui.lamp(48));
+  release(ui.lamp(30));
+  await pending;
+  assert.equal(ui.controls()[1].value,"15");
+  ui.document.activeElement=null;
+  ui.grid.focusout();
+  assert.equal(ui.controls()[1].value,"48");
+  assert.equal(ui.state.zigbee.devices[0].state.brightness,48);
+  ui.apply(ui.lamp(48,false));
+  assert.ok(ui.controls()[0].disabled && ui.controls()[1].disabled);
+});
+
+test("Zigbee restores brightness and channel after failed requests", async () => {
+  const ui=zigbeePanel(async path=>{
+    if(path==="/api/zigbee/channel")return {ok:false,channel:20};
+    throw Error("offline");
+  });
+  ui.apply(ui.lamp(33));
+  const [,slider,label]=ui.controls();
+  slider.value="50";slider.input();
+  assert.equal(label.textContent,"50%");
+  await slider.change();
+  assert.equal(label.textContent,"33%");
+  assert.equal(slider.value,"33");
+  assert.equal(slider.disabled,false);
+  ui.select.value="20";
+  await ui.select.change();
+  assert.equal(ui.select.value,"16");
+  assert.equal(ui.errors.length,2);
+});
+
+test("Zigbee updates on moving from a field to a button and keeps unavailable channels locked", async () => {
+  let finish;
+  const ui=zigbeePanel(()=>new Promise(done=>{finish=done;}));
+  ui.apply(ui.lamp(15));
+  ui.document.activeElement=ui.controls()[1];
+  ui.apply(ui.lamp(50));
+  ui.grid.pointerdown({pointerId:1});
+  ui.document.activeElement=ui.controls()[0];
+  ui.grid.focusout();
+  assert.equal(ui.controls()[1].value,"15");
+  ui.document.pointerup({pointerId:1});
+  assert.equal(ui.controls()[1].value,"50");
+  ui.select.value="18";
+  const pending=ui.select.change();
+  ui.apply(ui.lamp(55));
+  assert.equal(ui.select.value,"18");
+  assert.ok(ui.select.disabled);
+  ui.apply(ui.lamp(55,false));
+  finish({ok:false});
+  await pending;
+  assert.ok(ui.select.disabled);
+  assert.equal(ui.select.value,"16");
+  ui.apply(ui.lamp(55));
+  assert.equal(ui.select.disabled,false);
+});
+
+test("Zigbee scene editor filters unsupported brightness and RGB, preserves black and leading zeroes", () => {
+  const devices=[{ieee:"0011",supportsColor:true,supportsBrightness:true},
+    {ieee:"0022",category:"light",supportsColorTemp:true,supportsBrightness:false}];
   const root={children:[],append(a){this.children.push(a);}};
   const el=tag=>({tag,children:[],append(...items){this.children.push(...items);},
     replaceChildren(){this.children=[];},setAttribute(){},
@@ -286,6 +445,7 @@ test("Zigbee scene editor only offers RGB devices and roundtrips black and leadi
     options:(select,rows,id)=>{select.value=id||rows[0][0];}
   });
   assert.deepEqual(Array.from(api.targets("color"),r=>r[0]),["zb:0011"]);
+  assert.deepEqual(Array.from(api.targets("brightness"),r=>r[0]),["zb:0011","ha:light.spot"]);
   for(const value of [0,255,0xff0000,0x10ff]){
     const scene={op:"color",target:"zb:0011",value};
     api.addStep(scene);

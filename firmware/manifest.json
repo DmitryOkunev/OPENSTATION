@@ -1,46 +1,46 @@
 {
   "name": "OpenStation Max",
   "device": "yandexstation_2",
-  "version": "2.0.14",
+  "version": "2.0.15",
   "autonomous": true,
-  "changelog": "OpenStation Max 2.0.14 — на ТВ появился «Умный дом» с управлением Zigbee. Добавили выбор RGB-цвета для совместимых ламп, лент и контроллеров. По умолчанию удержание Алисы на станции или пульте открывает мастер установки. Сохранённые назначения остаются в силе. Улучшили замер акустики комнаты. Home Assistant можно переустановить или удалить с сохранением настроек.",
-  "buildTimeUtc": "2026-12-20T11:01:12Z",
+  "changelog": "OpenStation Max 2.0.15 — исправлена регулировка громкости с пульта по HDMI и выровнен уровень звука с телевизором; исправлены зависания и добавлен автоперезапуск службы ТВ; команды «включи/выключи телевизор» теперь не выключают станцию и музыку и стабильно включают ТВ; добавлено удаление Home Assistant вместе с настройками; добавлены MQTT Event для кнопок Zigbee (HA 2026); исправлены иконки плеера и громкости в веб-панели, а также ряд исправлений стабильности, Zigbee, SoundCloud и навигации ТВ.",
+  "buildTimeUtc": "2026-12-20T16:24:48Z",
   "files": {
     "daemon": {
       "fileName": "openstationd",
-      "size": 13137968,
-      "sha256": "d445703f7b5895c270a9ce4d65a0b3748671cb0aa852170ef04ffe6eae7ea4fc",
-      "url": "https://github.com/Olegu621/OPENSTATION/releases/download/v2.0.14/openstationd"
+      "size": 13186320,
+      "sha256": "4f3e52a8540ebb59c8e645bdfb8119b5196a84d485ed0d55316917e0a9e8ba01",
+      "url": "https://github.com/Olegu621/OPENSTATION/releases/download/v2.0.15/openstationd"
     },
     "bootlogod": {
       "fileName": "bootlogod",
       "size": 672064,
       "sha256": "07a0f85e9a58655ecf08c037fca090200569f80adfca37fa9978818fbedb99ff",
-      "url": "https://github.com/Olegu621/OPENSTATION/releases/download/v2.0.14/bootlogod"
+      "url": "https://github.com/Olegu621/OPENSTATION/releases/download/v2.0.15/bootlogod"
     },
     "launcher": {
       "fileName": "OpenStationLauncher.apk",
-      "size": 31812740,
-      "sha256": "11a44389f0013869dc32f6a545d3f29f263c7d721610f65c4aa2aa5449daf584",
-      "url": "https://github.com/Olegu621/OPENSTATION/releases/download/v2.0.14/OpenStationLauncher.apk"
+      "size": 31819792,
+      "sha256": "fae8a7e7e9a55890c6a15f123e097d8565a016f2957b90679e1cb49121fadaea",
+      "url": "https://github.com/Olegu621/OPENSTATION/releases/download/v2.0.15/OpenStationLauncher.apk"
     },
     "ime": {
       "fileName": "OpenStationIME.apk",
       "size": 875963,
       "sha256": "1613abe6b89d068c7b124dd3d2742c509417845ee54cf56fd287e72a68a608b0",
-      "url": "https://github.com/Olegu621/OPENSTATION/releases/download/v2.0.14/OpenStationIME.apk"
+      "url": "https://github.com/Olegu621/OPENSTATION/releases/download/v2.0.15/OpenStationIME.apk"
     },
     "bootanimation": {
       "fileName": "bootanimation.zip",
       "size": 6709382,
       "sha256": "8fa9b41c8cefc5597c87f4bec33eb7dfa6889fea0b9a327ae6c8a3b4aa8c0b86",
-      "url": "https://github.com/Olegu621/OPENSTATION/releases/download/v2.0.14/bootanimation.zip"
+      "url": "https://github.com/Olegu621/OPENSTATION/releases/download/v2.0.15/bootanimation.zip"
     },
     "bootlogo": {
       "fileName": "logo.img",
       "size": 2252608,
       "sha256": "349bfd8074c83e7ddc8ef51bc88b9d3d93a3118871e1442866f1e82f17ffc444",
-      "url": "https://github.com/Olegu621/OPENSTATION/releases/download/v2.0.14/logo.img"
+      "url": "https://github.com/Olegu621/OPENSTATION/releases/download/v2.0.15/logo.img"
     }
   }
 }
