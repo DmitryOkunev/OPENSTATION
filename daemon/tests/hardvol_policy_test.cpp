@@ -92,6 +92,13 @@ int main() {
     assert(is_valid_device_volume_tables_xml(stock_xml));
     assert(!is_openstation_flat_volume_tables(stock_xml));
     assert(!is_openstation_hdmi_volume_table_defined(stock_xml));
+    // A reference-only policy can contain the marker after a failed migration.
+    // It must not be accepted as the installed volume-table definitions.
+    const std::string reference_only =
+        "<volumes><volume stream=\"AUDIO_STREAM_MUSIC\" "
+        "ref=\"OPENSTATION_HDMI_MEDIA_VOLUME_CURVE\"/></volumes>";
+    assert(!is_openstation_flat_volume_tables(reference_only));
+    assert(!is_openstation_hdmi_volume_table_defined(reference_only));
 
     // Patching stock multi-line /vendor/etc/audio_policy_volumes.xml rewrites only
     // AUDIO_STREAM_MUSIC / DEVICE_CATEGORY_EXT_MEDIA -> OPENSTATION_HDMI_MEDIA_VOLUME_CURVE.

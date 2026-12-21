@@ -1,4 +1,5 @@
 #include "hw/framebuffer_pixel.hpp"
+#include "hw/volume_display_brightness.hpp"
 #include "hw/framebuffer_hw.hpp"
 #include "hw/led_ring_policy.hpp"
 #include "hw/face_styles.hpp"
@@ -545,6 +546,16 @@ bool FramebufferHw::is_new_year_mode() const {
     std::lock_guard<std::mutex> lk(mu_);
     if (!new_year_active_) return false;
     return std::chrono::steady_clock::now() < new_year_until_;
+}
+
+void FramebufferHw::set_stock_volume_osd(bool enabled, int current_percent) {
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        stock_volume_osd_ = enabled;
+        osd_volume_pct_ = std::clamp(current_percent,0,100);
+        ++wake_seq_;
+    }
+    cv_.notify_all();
 }
 
 void FramebufferHw::trigger_volume_osd(int percent) {
@@ -1389,9 +1400,11 @@ void FramebufferHw::render_screen(double t_sec, const LedScreenConfig& cfg) {
     std::string led_alert_kind;
     bool led_alert_active = false;
     std::string face_style_name;
+    bool stock_volume = false;
     {
         std::lock_guard<std::mutex> lk(mu_);
         face_style_name = cfg.face_style == "auto" ? face_style_ : cfg.face_style;
+        stock_volume = stock_volume_osd_;
         vstate = voice_state_;
         spec = spectrum_;
         osd_active = now < osd_until_;
@@ -1559,7 +1572,7 @@ void FramebufferHw::render_screen(double t_sec, const LedScreenConfig& cfg) {
             scr_prev_frame_ = scr_curr_frame_;
             scene_trans_start_ = now;
             if (scene_key == "osd" || last_scene_key_ == "osd") {
-                scene_trans_dur_sec_ = 0.18;
+                scene_trans_dur_sec_ = stock_volume ? 0.0 : 0.18;
             } else if (scene_key.rfind("voice:", 0) == 0 || last_scene_key_.rfind("voice:", 0) == 0 ||
                        scene_key == "face" || last_scene_key_ == "face") {
                 scene_trans_dur_sec_ = 0.28;
@@ -2509,6 +2522,24 @@ void FramebufferHw::render_screen(double t_sec, const LedScreenConfig& cfg) {
         } else {
             osd_display_pct_ = smooth_scalar_step(osd_display_pct_, static_cast<float>(osd_pct), static_cast<float>(dt_sec), 18.0f);
         }
+        if (stock_volume && std::abs(osd_display_pct_ - osd_pct) < 0.05f) osd_display_pct_ = static_cast<float>(osd_pct);
+        const float digit_gain = stock_volume_brightness(osd_display_pct_);
+        const auto* stock_pixels = stock_volume && W == 25 && H == 16
+            ? stock_volume_animations_.at_percent(osd_display_pct_) : nullptr;
+        if (stock_pixels) {
+            for (int y = 0; y < 16; ++y) for (int x = 0; x < 25; ++x) {
+                const auto* p = stock_pixels + (y * 25 + x) * 4;
+                pset(x, y, Rgb{static_cast<uint8_t>(p[0] * p[3] / 255.0f * digit_gain),
+                               static_cast<uint8_t>(p[1] * p[3] / 255.0f * digit_gain),
+                               static_cast<uint8_t>(p[2] * p[3] / 255.0f * digit_gain)});
+            }
+        } else if (stock_volume) {
+            // Missing vendor assets: keep the correct scale, with a static white number.
+            char value[16];
+            snprintf(value, sizeof(value), "%g", osd_pct / 10.0);
+            const std::string text = value;
+            draw_text_col(text.c_str(), std::max(0, (static_cast<int>(W) - static_cast<int>(text.size()) * 6 + 1) / 2), top_y, scale_rgb(Rgb{255,255,255}, digit_gain));
+        } else {
         const int shown_pct = std::clamp(static_cast<int>(std::lround(osd_display_pct_)), 0, 100);
         Rgb vcol = (shown_pct == 0)
                        ? Rgb{255, 48, 68}
@@ -2557,6 +2588,7 @@ void FramebufferHw::render_screen(double t_sec, const LedScreenConfig& cfg) {
                 }
             }
         }
+        } // percentage OSD
     } else if (startup_active) {
         double cx = static_cast<double>(W - 1) * 0.5;
         double cy = static_cast<double>(H - 1) * 0.5;

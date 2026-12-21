@@ -255,6 +255,100 @@
   }
   let cloudEditing = false;
   const deepSeekDefaultModel = "deepseek-flash";
+  const CLOUD_PRESETS_META = {
+    openai: { label: "OpenAI", baseUrl: "https://api.openai.com/v1", modelHint: "gpt-4o" },
+    openrouter: { label: "OpenRouter", baseUrl: "https://openrouter.ai/api/v1", modelHint: "openai/gpt-4o-mini" },
+    groq: { label: "Groq", baseUrl: "https://api.groq.com/openai/v1", modelHint: "llama-3.3-70b-versatile" },
+    gemini_openai: { label: "Google Gemini", baseUrl: "https://generativelanguage.googleapis.com/v1beta/openai", modelHint: "gemini-2.5-flash" },
+    deepseek: { label: "DeepSeek", baseUrl: "https://api.deepseek.com", modelHint: deepSeekDefaultModel },
+    glm: { label: "GLM (Z.ai)", baseUrl: "https://api.z.ai/api/paas/v4", modelHint: "glm-4.5-air" },
+    qwen: { label: "Qwen", baseUrl: "", modelHint: "qwen-plus" },
+    ollama: { label: "Ollama", baseUrl: "http://192.168.1.20:11434/v1", modelHint: "qwen2.5:7b", keyless: true },
+    lmstudio: { label: "LM Studio", baseUrl: "http://192.168.1.20:1234/v1", modelHint: "local-model", keyless: true },
+    custom: { label: "Своё", baseUrl: "", modelHint: "gpt-4o", keyless: true }
+  };
+  function customPresetsList(c) {
+    return Array.isArray(c?.cloudCustomPresets) ? c.cloudCustomPresets : [];
+  }
+  function findCustomPreset(c, provider) {
+    return customPresetsList(c).find((p) => p && p.id === provider) || null;
+  }
+  function defaultCloudBaseUrl(provider, workspace, c) {
+    const cp = findCustomPreset(c, provider);
+    if (cp && cp.baseUrl) return cp.baseUrl;
+    if (provider === "qwen") {
+      const ws = (workspace || "").trim();
+      return ws ? `https://${ws}.maas.aliyuncs.com/compatible-mode/v1` : "";
+    }
+    return CLOUD_PRESETS_META[provider]?.baseUrl || "";
+  }
+  function hasSavedKeyForProvider(c, provider, workspace, customBase) {
+    const savedList = Array.isArray(c?.cloudSavedKeyProviders) ? c.cloudSavedKeyProviders : [];
+    const sameActive = (c?.cloudProvider || "deepseek") === provider &&
+      (provider !== "qwen" || (workspace || "") === (c?.cloudWorkspace || "")) &&
+      (customBase || "") === (c?.cloudBaseUrl || "");
+    if (sameActive && c?.cloudKeySet) return true;
+    if ((c?.cloudProvider || "") !== provider && savedList.includes(provider)) return true;
+    return false;
+  }
+  function isKeylessCloudProvider(provider, effBaseUrl) {
+    if (CLOUD_PRESETS_META[provider]?.keyless) {
+      if (provider === "ollama" || provider === "lmstudio") return true;
+    }
+    if (/^http:\/\//i.test(effBaseUrl || "")) return true;
+    if ((provider === "custom" || String(provider).startsWith("custom_")) && effBaseUrl) return true;
+    return false;
+  }
+  function ensureCloudSelectOption(provider, label) {
+    const sel = $("astCloudProvider");
+    if (!sel || typeof document === "undefined" || !Array.isArray(sel.options || null) && !sel.options) return;
+    const opts = Array.from(sel.options || []);
+    if (!opts.some((o) => o.value === provider)) {
+      const opt = document.createElement("option");
+      opt.value = provider;
+      opt.textContent = label || provider;
+      sel.appendChild(opt);
+    }
+  }
+  function renderCloudPresetControls(c, activeProvider) {
+    if (typeof document === "undefined") return;
+    const savedKeys = new Set(Array.isArray(c?.cloudSavedKeyProviders) ? c.cloudSavedKeyProviders : []);
+    if (c?.cloudKeySet && c?.cloudProvider) savedKeys.add(c.cloudProvider);
+    const grid = $("astCloudPresetGrid");
+    if (grid && typeof grid.querySelectorAll === "function") {
+      grid.querySelectorAll("[data-cprov]").forEach((btn) => {
+        const pid = btn.dataset.cprov;
+        btn.classList.toggle("active", pid === activeProvider);
+        btn.classList.toggle("has-key", savedKeys.has(pid));
+      });
+    }
+    const tabs = $("astCloudCustomTabs");
+    if (tabs && typeof tabs.replaceChildren === "function") {
+      tabs.replaceChildren();
+      const presets = customPresetsList(c);
+      presets.forEach((p) => {
+        if (!p || !p.id) return;
+        ensureCloudSelectOption(p.id, p.label || p.id);
+        const pill = document.createElement("button");
+        pill.type = "button";
+        pill.className = "cloud-tab-pill" + (p.id === activeProvider ? " active" : "");
+        const titleSpan = document.createElement("span");
+        titleSpan.textContent = p.label || p.id;
+        pill.appendChild(titleSpan);
+        const delSpan = document.createElement("span");
+        delSpan.className = "cloud-tab-del";
+        delSpan.textContent = "×";
+        delSpan.title = "Удалить пресет";
+        delSpan.onclick = (ev) => {
+          ev.stopPropagation();
+          deleteCustomCloudPreset(p.id, p.label || p.id);
+        };
+        pill.appendChild(delSpan);
+        pill.onclick = () => selectCloudProviderUI(p.id);
+        tabs.appendChild(pill);
+      });
+    }
+  }
   function deepSeekStatus(c) {
     if (c?.mode !== "gemini" || c.routing !== "cloud" || c.cloudProvider !== "deepseek") return null;
     if (!c.cloudKeySet) return { text: "Укажите ключ DeepSeek.", target: "astCloudKey" };
@@ -264,62 +358,221 @@
   }
   function showCloudProvider() {
     const current = state?.config?.assistant || {};
-    const provider = $("astCloudProvider").value;
+    const provider = $("astCloudProvider").value || "deepseek";
     const qwen = provider === "qwen";
-    $("astDeepSeekVoiceRow").hidden = provider !== "deepseek";
-    $("astCloudModel").placeholder = provider === "deepseek" ? deepSeekDefaultModel : "Из кабинета провайдера";
+    const wsVal = $("astWorkspaceRow") ? ($("astCloudWorkspace")?.value || "").trim() : "";
+    const defBase = defaultCloudBaseUrl(provider, wsVal, current);
+    const rawBase = ($("astCloudBaseUrl")?.value || "").trim();
+    const customBase = (rawBase && rawBase !== defBase) ? rawBase : "";
+    $("astDeepSeekVoiceRow").hidden = !(provider === "deepseek" && !customBase);
+    $("astCloudModel").placeholder = provider === "deepseek"
+      ? deepSeekDefaultModel
+      : (CLOUD_PRESETS_META[provider]?.modelHint || "Из кабинета провайдера");
+    if ($("astCloudBaseUrl")) {
+      $("astCloudBaseUrl").placeholder = defBase || "https://api.example.com/v1";
+    }
     $("astWorkspaceRow").hidden = !qwen;
     if ($("astCloudOAuthTip")) $("astCloudOAuthTip").hidden = provider !== "openai";
-    const same = current.cloudProvider === provider &&
-      (!qwen || $("astCloudWorkspace").value.trim() === current.cloudWorkspace);
-    $("astCloudKey").placeholder = same && current.cloudKeySet ? "Ключ сохранён" : "Введите ключ API";
-    $("astCloudClear").disabled = !same || !current.cloudKeySet;
+    const keySaved = hasSavedKeyForProvider(current, provider, wsVal, customBase);
+    $("astCloudKey").placeholder = keySaved ? "Ключ сохранён (пусто — оставить)" : "не задан";
+    $("astCloudClear").disabled = !keySaved;
+    renderCloudPresetControls(current, provider);
   }
   function fillCloudProvider(c, provider) {
     const same = provider === (c.cloudProvider || "deepseek");
-    $("astCloudModel").value = (same && c.cloudModel) || (provider === "deepseek" ? deepSeekDefaultModel : "");
+    const cp = findCustomPreset(c, provider);
+    $("astCloudModel").value = (same && c.cloudModel)
+      || (cp && cp.model)
+      || (provider === "deepseek" ? deepSeekDefaultModel : "");
     $("astDeepSeekVoice").checked = same && provider === "deepseek" && !!c.deepseekVoice;
+    if ($("astCloudBaseUrl")) {
+      const ws = same ? (c.cloudWorkspace || "") : ($("astCloudWorkspace")?.value || "");
+      $("astCloudBaseUrl").value = (same && c.cloudBaseUrl)
+        || (cp && cp.baseUrl)
+        || defaultCloudBaseUrl(provider, ws, c);
+    }
+    if ($("astCloudModelsBox")) $("astCloudModelsBox").hidden = true;
+  }
+  function selectCloudProviderUI(provider) {
+    if (!provider || !$("astCloudProvider")) return;
+    const c = state?.config?.assistant || {};
+    const cp = findCustomPreset(c, provider);
+    ensureCloudSelectOption(provider, cp?.label || CLOUD_PRESETS_META[provider]?.label || provider);
+    cloudEditing = true;
+    $("astCloudProvider").value = provider;
+    if ($("astCloudKey")) $("astCloudKey").value = "";
+    fillCloudProvider(c, provider);
+    showCloudProvider();
   }
   function syncCloud(c) {
     if (cloudEditing) return;
-    $("astCloudProvider").value = c.cloudProvider || "deepseek";
+    const prov = c.cloudProvider || "deepseek";
+    const cp = findCustomPreset(c, prov);
+    ensureCloudSelectOption(prov, cp?.label || CLOUD_PRESETS_META[prov]?.label || prov);
+    $("astCloudProvider").value = prov;
     $("astCloudWorkspace").value = c.cloudWorkspace || "";
     fillCloudProvider(c, $("astCloudProvider").value);
     showCloudProvider();
   }
+  async function fetchCloudModelsList() {
+    const btn = $("btnAstCloudModels");
+    const box = $("astCloudModelsBox");
+    const dl = $("astCloudModelDatalist");
+    const hint = $("astCloudModelsHint");
+    const current = state?.config?.assistant || {};
+    const provider = $("astCloudProvider")?.value || "deepseek";
+    const workspace = provider === "qwen" ? ($("astCloudWorkspace")?.value || "").trim() : "";
+    const defBase = defaultCloudBaseUrl(provider, workspace, current);
+    const rawBase = ($("astCloudBaseUrl")?.value || "").trim();
+    const baseUrl = (rawBase && rawBase !== defBase) ? rawBase : (cpBaseOverride(current, provider) || "");
+    const apiKey = ($("astCloudKey")?.value || "").trim();
+    if (btn) { btn.disabled = true; btn.textContent = "Загрузка…"; }
+    try {
+      const r = await api("/api/assistant/cloud_models", "POST", { provider, workspace, baseUrl, apiKey });
+      const models = Array.isArray(r?.models) ? r.models : [];
+      if (!models.length) {
+        showToast("Сервер не вернул список моделей — введите ID вручную", true);
+        return;
+      }
+      if (dl && typeof document !== "undefined") {
+        dl.replaceChildren(...models.map((m) => {
+          const o = document.createElement("option");
+          o.value = m;
+          return o;
+        }));
+      }
+      if (box && typeof document !== "undefined") {
+        const curModel = ($("astCloudModel")?.value || "").trim();
+        box.replaceChildren(...models.map((m) => {
+          const b = document.createElement("button");
+          b.type = "button";
+          b.className = "cloud-model-item" + (m === curModel ? " active" : "");
+          b.textContent = m;
+          b.onclick = () => {
+            cloudEditing = true;
+            if ($("astCloudModel")) $("astCloudModel").value = m;
+            box.querySelectorAll(".cloud-model-item").forEach((el) => el.classList.toggle("active", el === b));
+          };
+          return b;
+        }));
+        box.hidden = false;
+      }
+      if ($("astCloudModel") && !$("astCloudModel").value.trim()) {
+        $("astCloudModel").value = models[0];
+      }
+      if (hint) hint.textContent = `Найдено моделей: ${models.length}. Нажмите на нужную модель выше или введите свою.`;
+      showToast(`Загружено моделей: ${models.length}`);
+    } catch (e) {
+      showToast(e.message || "Не удалось получить список моделей", true);
+    } finally {
+      if (btn) { btn.disabled = false; btn.textContent = "Список"; }
+    }
+  }
+  function cpBaseOverride(c, provider) {
+    const cp = findCustomPreset(c, provider);
+    return cp?.baseUrl || "";
+  }
+  async function addCustomCloudPreset() {
+    if (typeof prompt !== "function") return;
+    const current = state?.config?.assistant || {};
+    const list = customPresetsList(current).slice();
+    if (list.length >= 12) return showToast("Максимум 12 пользовательских пресетов", true);
+    const labelRaw = prompt("Название вашего провайдера (например: Groq, Proxy, vLLM):", "");
+    if (!labelRaw || !labelRaw.trim()) return;
+    const label = labelRaw.trim().slice(0, 32);
+    const id = "custom_" + Date.now().toString(36).slice(-7);
+    const baseUrl = ($("astCloudBaseUrl")?.value || "").trim() || "https://api.openai.com/v1";
+    const model = ($("astCloudModel")?.value || "").trim();
+    list.push({ id, label, baseUrl, model });
+    try {
+      const next = await api("/api/config", "POST", { assistant: { cloudCustomPresets: list } });
+      cloudEditing = false;
+      applyTelemetry(next, false);
+      selectCloudProviderUI(id);
+      showToast(`Добавлен пресет «${label}»`);
+    } catch (e) {
+      showToast(e.message || "Не удалось сохранить пресет", true);
+    }
+  }
+  async function deleteCustomCloudPreset(id, label) {
+    if (typeof confirm === "function" && !confirm(`Удалить пресет «${label}»?`)) return;
+    const current = state?.config?.assistant || {};
+    const list = customPresetsList(current).filter((p) => p && p.id !== id);
+    const patch = { cloudCustomPresets: list };
+    if (current.cloudProvider === id) {
+      patch.cloudProvider = "openai";
+      patch.cloudBaseUrl = "";
+    }
+    try {
+      const next = await api("/api/config", "POST", { assistant: patch });
+      cloudEditing = false;
+      applyTelemetry(next, false);
+      showToast(`Пресет «${label}» удалён`);
+    } catch (e) {
+      showToast(e.message || "Ошибка удаления пресета", true);
+    }
+  }
   async function saveCloud(clear) {
     if (configPushInFlight || saveTimer || dirtySections.size) return showToast("Дождитесь сохранения настроек",true);
     const current = state?.config?.assistant || {};
-    const provider = $("astCloudProvider").value;
+    const provider = $("astCloudProvider").value || "deepseek";
     const model = $("astCloudModel").value.trim() || (provider === "deepseek" ? deepSeekDefaultModel : "");
     const workspace = provider === "qwen" ? $("astCloudWorkspace").value.trim() : "";
+    const defBase = defaultCloudBaseUrl(provider, workspace, current);
+    const rawBase = ($("astCloudBaseUrl")?.value || "").trim();
+    const cp = findCustomPreset(current, provider);
+    const customBase = cp
+      ? (rawBase || cp.baseUrl || "")
+      : ((rawBase && rawBase !== defBase) ? rawBase : (provider === "ollama" || provider === "lmstudio" ? (rawBase || defBase) : ""));
+    const effBase = customBase || defBase;
     const key = $("astCloudKey").value.trim();
+    const needKey = !isKeylessCloudProvider(provider, effBase);
     const patch = {};
     if (clear) {
-      if (!confirm("Удалить сохранённый ключ облачной модели?")) return;
+      if (typeof confirm === "function" && !confirm("Удалить сохранённый ключ выбранного провайдера?")) return;
+      patch.cloudProvider = provider;
       patch.clearCloudKey = true;
     } else {
-      if (!model) return showToast("Введите ID модели",true);
-      if (provider === "qwen" && !/^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.(?:ap-southeast-1|cn-beijing|cn-hongkong|us-east-1|ap-northeast-1)$/.test(workspace))
-        return showToast("Проверьте ID пространства и регион Qwen",true);
-      if (!key && (!current.cloudKeySet || current.cloudProvider !== provider || (current.cloudWorkspace||"") !== workspace))
+      if (!model) return showToast("Введите ID модели (или нажмите «Список»)",true);
+      if (provider === "qwen" && !customBase &&
+          !/^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.(?:ap-southeast-1|cn-beijing|cn-hongkong|us-east-1|ap-northeast-1)$/.test(workspace))
+        return showToast("Проверьте ID пространства и регион Qwen (или укажите полный Адрес API)",true);
+      if (!effBase) return showToast("Укажите Адрес API (http:// или https://)",true);
+      if (customBase && !/^https?:\/\/[^\s/$.?#].[^\s]*$/i.test(customBase))
+        return showToast("Проверьте Адрес API (должен начинаться с https:// или http://)",true);
+      const alreadyHasKey = hasSavedKeyForProvider(current, provider, workspace, customBase);
+      if (needKey && !key && !alreadyHasKey)
         return showToast("Введите ключ выбранного провайдера",true);
-      if (key && !/^[!-~]+$/.test(key)) return showToast("Проверьте ключ API",true);
-      Object.assign(patch, {mode:"gemini", routing:"cloud", cloudProvider:provider, cloudWorkspace:workspace,
-        cloudModel:model, deepseekVoice:provider === "deepseek" && $("astDeepSeekVoice").checked});
+      if (key && !/^[!-~]+$/.test(key.replace(/^Bearer\s+/i, "")))
+        return showToast("Проверьте ключ API",true);
+      Object.assign(patch, {
+        mode: "gemini",
+        routing: "cloud",
+        cloudProvider: provider,
+        cloudWorkspace: workspace,
+        cloudBaseUrl: customBase,
+        cloudModel: model,
+        deepseekVoice: provider === "deepseek" && !customBase && $("astDeepSeekVoice").checked
+      });
+      if (cp && (cp.baseUrl !== customBase || cp.model !== model)) {
+        patch.cloudCustomPresets = customPresetsList(current).map((item) =>
+          item && item.id === cp.id ? { ...item, baseUrl: customBase, model } : item
+        );
+      }
       if (key) patch.cloudApiKey = key;
     }
     $("astCloudSave").disabled = $("astCloudClear").disabled = true;
     try {
       const next = await api("/api/config","POST",{assistant:patch});
       const saved = next.config.assistant;
-      if (!!saved.cloudKeySet === clear) throw Error("Проверьте реквизиты модели");
+      if (clear && saved.cloudKeySet) throw Error("Не удалось удалить ключ");
+      if (!clear && needKey && !saved.cloudKeySet) throw Error("Проверьте реквизиты модели и ключ API");
       if (!clear && (saved.mode !== patch.mode || saved.routing !== patch.routing || saved.cloudProvider !== provider ||
           !!saved.deepseekVoice !== patch.deepseekVoice)) throw Error("Станция не подтвердила выбор модели или распознавания речи.");
       $("astCloudKey").value = "";
       cloudEditing = false;
       applyTelemetry(next,false);
-      showToast(clear ? "Ключ удалён" : deepSeekStatus(saved)?.text || "Настройки облачной модели сохранены");
+      showToast(clear ? "Ключ удалён" : deepSeekStatus(saved)?.text || "Настройки модели сохранены");
     } catch (e) { showToast(e.message,true); }
     finally { $("astCloudSave").disabled = false; showCloudProvider(); }
   }
@@ -732,7 +985,8 @@
         bassBoost: parseInt($("bassBoost")?.value || "20", 10),
         eqBands: currentEqBands,
         micSensitivity: parseInt($("micSensitivity")?.value || "85", 10),
-        captureMode: $("captureMode")?.value || "aaudio",
+        captureMode: $("captureMode")?.value || state?.config?.audio?.captureMode || "aaudio",
+        nativeVqeEnabled: ($("captureMode")?.value || state?.config?.audio?.captureMode) === "stock_vqe",
         aecEnable: $("aecEnable") ? $("aecEnable").checked : true,
         nsEnable: $("nsEnable") ? $("nsEnable").checked : true,
         pdmGain: (() => { const v = parseInt($("pdmGain")?.value ?? "3", 10); return Number.isFinite(v) ? Math.max(0, Math.min(6, v)) : 3; })(),
@@ -1412,6 +1666,8 @@
     if (backend === "alsa_unavailable" || backend === "unavailable") return "Микрофон недоступен";
     if (!(engine?.channels > 0)) return "Ожидание аудиовхода";
     const rate = engine.sampleRate ? " · " + (engine.sampleRate / 1000) + " кГц" : "";
+    if (backend === "stock_yandex_vqe_7mic_hwref")
+      return "Заводская Yandex VQE · 7 микрофонов · обратная связь динамиков" + rate;
     const parts = [];
     if (backend.endsWith("_vqe")) parts.push("Yandex VQE");
     if (engine.aecEngine === "WebRTC AEC3") {
@@ -1481,6 +1737,17 @@
 
   function providerOf(cfgAst) {
     return cfgAst?.mode === "openai" ? "openai" : "gemini";
+  }
+  function effectiveAssistantConfig(d) {
+    const c = { ...(d?.config?.assistant || {}) };
+    const p = d?.assistant?.profileOverride;
+    if (p?.active) {
+      // This field is the activation name, which a persona may intentionally keep.
+      c.followUpSec = p.followUpSec ?? c.followUpSec;
+      const key = c.mode === "openai" ? "openaiVoice" : c.routing === "chatgpt_oauth" ? "openaiOauthVoice" : "voiceName";
+      c[key] = p.effectiveVoiceName || c[key];
+    }
+    return c;
   }
   function providersFromStatus() {
     const list = state?.assistant?.providers;
@@ -1603,7 +1870,7 @@
     const pid = providerOf({ mode: rawMode === undefined ? uiProviderMode() : rawMode });
     const prov = providerEntry(pid);
     const isOpenAi = pid === "openai";
-    const cfgAst = state?.config?.assistant || {};
+    const cfgAst = effectiveAssistantConfig(state);
     const changed = appliedProvider !== pid;
     if (changed && appliedProvider) {
       if ($("astApiKey")) $("astApiKey").value = "";
@@ -2072,7 +2339,7 @@
       if (d.ota?.state === "error") {
         showToast("Откат OTA: " + (d.ota.error || d.ota.lastError || "ошибка обновления"), true);
       } else {
-        showToast("Прошивка OpenStation Max v" + (d.firmwareVersion || "2.0.20") + " активна!");
+        showToast("Прошивка OpenStation Max v" + (d.firmwareVersion || "2.0.21") + " активна!");
         if (isPostOtaValid(d) && $("wizardModal")?.style.display !== "flex") {
           openWizard(1);
         }
@@ -2218,7 +2485,7 @@
       if ($("devHost")) $("devHost").value = cfg.deviceHostname || "station-max";
 
       if (cfg.assistant) {
-        const cfgAst = cfg.assistant;
+        const cfgAst = effectiveAssistantConfig(d);
         if ($("astMode") && !saveTimer && !configPushInFlight) $("astMode").value = cfgAst.mode || "gemini";
         const pid = providerOf({ mode: uiProviderMode() });
         const isOpenAi = pid === "openai";
@@ -3010,14 +3277,21 @@
       }
     });
   }
-  for (const id of ["astCloudProvider","astCloudWorkspace","astCloudModel","astCloudKey","astDeepSeekVoice"]) {
-    $(id).addEventListener("input", () => {
+  for (const id of ["astCloudProvider","astCloudWorkspace","astCloudBaseUrl","astCloudModel","astCloudKey","astDeepSeekVoice"]) {
+    const el = $(id);
+    if (!el) continue;
+    el.addEventListener("input", () => {
       cloudEditing = true;
       if (id === "astCloudProvider" || id === "astCloudWorkspace") $("astCloudKey").value = "";
       if (id === "astCloudProvider") fillCloudProvider(state?.config?.assistant || {}, $("astCloudProvider").value);
       showCloudProvider();
     });
   }
+  document.querySelectorAll("#astCloudPresetGrid [data-cprov]").forEach((btn) => {
+    btn.addEventListener("click", () => selectCloudProviderUI(btn.dataset.cprov));
+  });
+  if ($("btnAstCloudModels")) $("btnAstCloudModels").onclick = () => fetchCloudModelsList();
+  if ($("btnAstCloudAddPreset")) $("btnAstCloudAddPreset").onclick = () => addCustomCloudPreset();
   $("astCloudSave").onclick = () => saveCloud(false);
   $("astCloudClear").onclick = () => saveCloud(true);
   function switchToChatGptOAuthFromHint() {
@@ -3490,7 +3764,7 @@
       const btn = $("btnSwitchDirectAlsa");
       btn.disabled = true;
       try {
-        const next = await api("/api/config", "POST", { audio: { captureMode: "alsa_16ch" } });
+        const next = await api("/api/config", "POST", { audio: { captureMode: "alsa_16ch", nativeVqeEnabled: false } });
         if ($("captureMode")) $("captureMode").value = "alsa_16ch";
         applyTelemetry(next, false);
         showToast("Включён прямой захват ALSA 16ch");
@@ -4270,7 +4544,7 @@
             applyOtaState(msg.data, state?.firmwareVersion);
             if (msg.data?.state === "up_to_date" && msg.data?.progressPct === 100 && !msg.data?.updateAvailable && otaPendingRestart) {
               otaPendingRestart = false;
-              showToast("Прошивка обновлена до v" + (msg.data.installedVersion || "2.0.20"));
+              showToast("Прошивка обновлена до v" + (msg.data.installedVersion || "2.0.21"));
               if (isPostOtaValid(state) && $("wizardModal")?.style.display !== "flex") {
                 openWizard(1);
               }
@@ -4793,7 +5067,7 @@
     const ast = d.assistant || {};
     const ww = ast.wakeWord || {};
     const m = d.music || {};
-    const fw = d.firmwareVersion || "2.0.20";
+    const fw = d.firmwareVersion || "2.0.21";
 
     if ($("wizFwBadge")) {
       $("wizFwBadge").textContent = `v${fw}`;
@@ -5536,7 +5810,7 @@
     });
   }
   async function triggerOtaInstall(force) {
-    const ver = state?.ota?.latestVersion || state?.firmwareVersion || "2.0.20";
+    const ver = state?.ota?.latestVersion || state?.firmwareVersion || "2.0.21";
     const msg = force
       ? `Скачать и переустановить OpenStation Max v${ver}? Все ваши ключи и настройки сохранятся.`
       : `Установить обновление OpenStation Max v${ver}? Все ваши ключи и настройки сохранятся.`;
@@ -5656,7 +5930,7 @@
     }
 
     syncAssistantNameLabels(clean);
-    const patch = { name: clean };
+    const patch = { name: clean, applyPersona: true };
     if (oauthActive) patch.openaiOauthVoice = voice;
     else if (pid === "openai") patch.openaiVoice = voice;
     else patch.voiceName = voice;

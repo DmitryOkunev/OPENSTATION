@@ -205,8 +205,20 @@ inline bool is_openstation_flat_volume_tables(const std::string& xml) {
 }
 
 inline bool is_openstation_hdmi_volume_table_defined(const std::string& xml) {
-    return is_valid_device_volume_tables_xml(xml) &&
-           xml.find("OPENSTATION_HDMI_MEDIA_VOLUME_CURVE") != std::string::npos;
+    if (!is_valid_device_volume_tables_xml(xml)) return false;
+    size_t pos = 0;
+    while ((pos = xml.find("<reference", pos)) != std::string::npos) {
+        const auto end = xml.find('>', pos);
+        if (end == std::string::npos) return false;
+        const auto tag = xml.substr(pos, end - pos + 1);
+        if ((tag.find("name=\"OPENSTATION_HDMI_MEDIA_VOLUME_CURVE\"") != std::string::npos ||
+             tag.find("name='OPENSTATION_HDMI_MEDIA_VOLUME_CURVE'") != std::string::npos) &&
+            xml.find("</reference>", end) != std::string::npos) {
+            return true;
+        }
+        pos = end + 1;
+    }
+    return false;
 }
 
 inline bool find_hdmi_music_volume_tag(const std::string& xml, size_t& out_start, size_t& out_end) {

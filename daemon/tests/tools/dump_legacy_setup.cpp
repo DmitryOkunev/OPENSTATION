@@ -152,8 +152,12 @@ constexpr const char* kLookAtScreenPromptAddition =
 const std::set<std::string> kAddedToolNames = {
     "radio_control", "ha_get_states", "ha_call_service", "smart_home_scene",
     "zigbee_list_devices", "zigbee_control", "zigbee_permit_join",
-    "look_at_screen", "new_year_mood", "set_alarm"
+    "look_at_screen", "new_year_mood", "set_alarm", "play_video"
 };
+
+constexpr const char* kPlayVideoInlineAddition = "видео и YouTube на ТВ (play_video), ";
+constexpr const char* kPlayVideoPromptAddition =
+    "- Видео и YouTube (play_video): если пользователь просит включить, запустить, поставить, показать или найти видео, ролик, клип, стрим, мультик или запрос на YouTube / SmartTube (например: «включи видео про космос», «включи на ютубе клип Daft Punk», «найди видео обзор...»), ВСЕГДА вызывай play_video(query=\"...\", action=\"play\" или \"search\"), а НЕ просто manage_apps(launch) — play_video сразу находит нужный ролик и включает его воспроизведение на экране ТВ.\n";
 
 constexpr const char* kNewYearPromptAddition =
     "- Новогоднее настроение (new_year_mood): если пользователь просит включить/выключить новогоднее настроение, снег на экране или праздничную атмосферу — вызывай new_year_mood(enabled=true/false, with_music=true), включай праздничный снег и создавай тёплую новогоднюю атмосферу (поздравление, история или зимний факт + музыка).\n";
@@ -224,7 +228,7 @@ void assert_catalog_contract(const json::Value& decls, bool agent,
         "set_assistant_voice", "set_assistant_name", "set_styles", "set_location", "manage_memory",
         "set_audio_route", "play_sound", "set_mic_mute", "set_mic_sensitivity", "set_led_ring",
         "set_led_screen", "show_screen_banner", "manage_timer", "tv_hdmi_cec", "remote_control",
-        "find_remote", "setup_remote", "type_text", "music_control", "manage_apps", "mqtt_publish",
+        "find_remote", "setup_remote", "type_text", "music_control", "play_video", "manage_apps", "mqtt_publish",
         "draw_led_icon", "look_at_screen", "stop_assistant", "new_year_mood", "set_alarm",
         "radio_control", "ha_get_states", "ha_call_service", "smart_home_scene",
         "zigbee_list_devices", "zigbee_control", "zigbee_permit_join"
@@ -276,6 +280,11 @@ void assert_catalog_contract(const json::Value& decls, bool agent,
     expect_properties(catalog_function(decls, "new_year_mood"),
                       {{"enabled", "BOOLEAN"}, {"with_music", "BOOLEAN"}},
                       {});
+    const auto& play_vid = catalog_function(decls, "play_video");
+    expect_properties(play_vid,
+                      {{"query", "STRING"}, {"action", "STRING"}, {"app", "STRING"}},
+                      {"query"});
+    expect_enum(catalog_properties(play_vid), "action", {"play", "search"});
     const auto& music = catalog_function(decls, "music_control");
     expect_properties(music, {{"action", "STRING"}, {"kind", "STRING"}, {"query", "STRING"},
                              {"podcast", "BOOLEAN"}, {"trackTitle", "STRING"}, {"artist", "STRING"},
@@ -343,6 +352,12 @@ json::Value project_known_additions(json::Value fresh) {
     for (const char* token : {"Кинопоиск", "playbackVerified=true", "select", "inspect", "подписки"})
         assert(app_instructions.find(token) != std::string::npos);
     prompt.erase(app_begin, app_end+1-app_begin);
+    const auto pv_inline = prompt.find(kPlayVideoInlineAddition);
+    assert(pv_inline != std::string::npos);
+    prompt.erase(pv_inline, std::string(kPlayVideoInlineAddition).size());
+    const auto pv_block = prompt.find(kPlayVideoPromptAddition);
+    assert(pv_block != std::string::npos);
+    prompt.erase(pv_block, std::string(kPlayVideoPromptAddition).size());
     const auto look_at = prompt.find(kLookAtScreenPromptAddition);
     assert(look_at != std::string::npos);
     prompt.erase(look_at, std::string(kLookAtScreenPromptAddition).size());
@@ -584,10 +599,10 @@ int main(int argc, char** argv) {
         assert(s->get("tools")->arr_val[0].get("googleSearch"));
         assert(s->get("realtimeInputConfig")->get("automaticActivityDetection")->get("silenceDurationMs")->as_int() == 1250);
         const std::vector<std::string> names = decl_names(*s);
-        assert(names.size() == 45); // Legacy 35 + radio/HA/smart_home_scene/Zigbee/look_at_screen/new_year_mood/set_alarm
+        assert(names.size() == 46); // Legacy 35 + radio/HA/smart_home_scene/Zigbee/look_at_screen/new_year_mood/set_alarm/play_video
         assert(names.front() == "web_search" && names.back() == "zigbee_permit_join");
         assert(has(names, "shell_exec") && has(names, "adb_exec") && has(names, "set_assistant_voice"));
-        assert(has(names, "set_alarm") && has(names, "new_year_mood") && has(names, "smart_home_scene"));
+        assert(has(names, "set_alarm") && has(names, "new_year_mood") && has(names, "smart_home_scene") && has(names, "play_video"));
         for (const auto& d : s->get("tools")->arr_val[1].get("functionDeclarations")->arr_val) {
             const char* expected_beh = is_non_blocking_tool_name(d.get("name")->as_str()) ? "NON_BLOCKING" : "BLOCKING";
             assert(d.get("behavior") && d.get("behavior")->as_str() == expected_beh);
@@ -611,13 +626,13 @@ int main(int argc, char** argv) {
         const json::Value* s2 = f2.get("setup");
         assert(s2->get("tools")->arr_val.size() == 1 && s2->get("tools")->arr_val[0].get("functionDeclarations"));
         const std::vector<std::string> names2 = decl_names(*s2);
-        assert(names2.size() == 43 && !has(names2, "shell_exec") && !has(names2, "adb_exec"));
+        assert(names2.size() == 44 && !has(names2, "shell_exec") && !has(names2, "adb_exec"));
         assert(s2->get("realtimeInputConfig")->get("automaticActivityDetection")->get("silenceDurationMs")->as_int() == 1250);
 
         // Plugin tools are appended after the full built-in union, verbatim
         const json::Value f3 = new_setup(fixed, false, false, [&] { json::Value a = json::Value::make_arr(); a.push(stub_plugin_tool()); return a; }());
         const std::vector<std::string> names3 = decl_names(*f3.get("setup"));
-        assert(names3.size() == 46 && names3.back() == "plugin_my_tool");
+        assert(names3.size() == 47 && names3.back() == "plugin_my_tool");
 
         // Provider switch: only set_assistant_voice differs (10 OpenAI ids, table description).
         const json::Value g_decls = build_tool_decls(fixed, "gemini", json::Value::make_arr());

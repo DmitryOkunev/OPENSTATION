@@ -40,6 +40,7 @@ private:
     const personas::Persona* find_active_locked() const;
     const personas::Persona* find_locked(const std::string& query) const;
     void build_profile_locked(const personas::Persona& p, AssistantProfile& out) const;
+    void clear_overrides_locked(std::map<std::string, json::Value>& settings);
     json::Value apply_active(std::map<std::string, json::Value>& settings, bool greet, bool visuals);
     json::Value set_face(const std::string& style);
     json::Value select_persona(const std::string& query,
@@ -58,6 +59,8 @@ private:
     bool keep_wake_ = true;
     int follow_up_ = 8;
     std::string active_id_ = "alice_live";
+    std::string name_override_;
+    std::string voice_override_;
     std::vector<personas::Persona> custom_;
     std::deque<std::pair<int64_t, std::string>> memory_; // ts_ms, "user: ..." / "model: ..."
     bool memory_dirty_ = false;

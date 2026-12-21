@@ -306,11 +306,24 @@ inline json::Value chat_body(const AssistantConfig& cfg, const std::string& text
 inline bool make_chat_request(const AssistantConfig& cfg, const std::string& text, HttpClientRequest& req) {
     req = HttpClientRequest{};
     if (cfg.routing == "cloud") {
-        req.url = cloud_chat::endpoint(cfg.cloud_provider, cfg.cloud_workspace);
-        if (req.url.empty() || cloud_chat::model(cfg.cloud_provider, cfg.cloud_model).empty() ||
-            !cloud_chat::valid_key(cfg.cloud_api_key))
+        const std::string eff_base =
+            cloud_chat::effective_base_url(cfg.cloud_provider, cfg.cloud_workspace, cfg.cloud_base_url);
+        req.url = cloud_chat::endpoint(cfg.cloud_provider, cfg.cloud_workspace, cfg.cloud_base_url);
+        const bool need_key = cloud_chat::requires_api_key(cfg.cloud_provider, eff_base);
+        const bool has_key = !cfg.cloud_api_key.empty();
+        if (req.url.empty() || cloud_chat::model(cfg.cloud_provider, cfg.cloud_model).empty())
             return false;
-        req.headers["Authorization"] = "Bearer " + cfg.cloud_api_key;
+        if (has_key && !cloud_chat::valid_key(cfg.cloud_api_key))
+            return false;
+        if (need_key && !has_key)
+            return false;
+        if (has_key) {
+            req.headers["Authorization"] = "Bearer " + cfg.cloud_api_key;
+        }
+        if (cfg.cloud_provider == "openrouter") {
+            req.headers["HTTP-Referer"] = "https://github.com/Olegu621/OPENSTATION";
+            req.headers["X-Title"] = "OpenStation Max";
+        }
     } else if (cfg.routing == "pc" && valid_pc(cfg.pc_address) && !cfg.pc_model.empty()) {
         req.url = "http://" + cfg.pc_address + "/v1/chat/completions";
     } else return false;

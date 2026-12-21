@@ -639,7 +639,7 @@
                 <option value="live">Gemini Live (прямой голосовой ИИ)</option>
                 <option value="chatgpt_oauth">ChatGPT по подписке Plus/Pro (вход OAuth · без API-ключа · эксп.)</option>
                 <option value="pc">Локальный ИИ на домашнем ПК (облачное распознавание речи)</option>
-                <option value="cloud">Сторонняя облачная модель по API-ключу (DeepSeek / GLM / Qwen / OpenAI)</option>
+                <option value="cloud">Свой ИИ / облачная модель по API-ключу (OpenAI, Groq, OpenRouter, Gemini, DeepSeek, Ollama…)</option>
               </select>
             </div>
             <p class="hint" id="astRouteHint"></p>
@@ -655,13 +655,37 @@
               <p class="hint">Нужен сервер с API OpenAI по HTTP в доверенной домашней сети. Станция добавит /v1/chat/completions. Текст передаётся без шифрования.</p>
             </div>
             <div id="astCloudFields" hidden>
-              <div class="form-row">
+              <div class="cloud-custom-tabs-bar">
+                <div id="astCloudCustomTabs" class="cloud-custom-tabs"></div>
+                <button type="button" class="cloud-tab-add" id="btnAstCloudAddPreset" title="Сохранить свой пресет провайдера">+</button>
+              </div>
+              <div class="cloud-preset-box">
+                <div id="astCloudPresetGrid" class="cloud-preset-grid">
+                  <button type="button" class="cloud-preset-chip" data-cprov="openai">OpenAI</button>
+                  <button type="button" class="cloud-preset-chip" data-cprov="openrouter">OpenRouter</button>
+                  <button type="button" class="cloud-preset-chip" data-cprov="groq">Groq</button>
+                  <button type="button" class="cloud-preset-chip" data-cprov="gemini_openai">Google Gemini</button>
+                  <button type="button" class="cloud-preset-chip" data-cprov="deepseek">DeepSeek</button>
+                  <button type="button" class="cloud-preset-chip" data-cprov="glm">GLM (Z.ai)</button>
+                  <button type="button" class="cloud-preset-chip" data-cprov="qwen">Qwen</button>
+                  <button type="button" class="cloud-preset-chip" data-cprov="ollama">Ollama</button>
+                  <button type="button" class="cloud-preset-chip" data-cprov="lmstudio">LM Studio</button>
+                  <button type="button" class="cloud-preset-chip" data-cprov="custom">Своё</button>
+                </div>
+              </div>
+              <div class="form-row" hidden>
                 <label for="astCloudProvider">Провайдер</label>
                 <select id="astCloudProvider">
                   <option value="deepseek">DeepSeek</option>
+                  <option value="openai">OpenAI</option>
+                  <option value="openrouter">OpenRouter</option>
+                  <option value="groq">Groq</option>
+                  <option value="gemini_openai">Google Gemini (OpenAI API)</option>
                   <option value="glm">GLM (Z.ai)</option>
                   <option value="qwen">Qwen (Alibaba Cloud)</option>
-                  <option value="openai">OpenAI (по API-ключу)</option>
+                  <option value="ollama">Ollama</option>
+                  <option value="lmstudio">LM Studio</option>
+                  <option value="custom">Своё</option>
                 </select>
               </div>
               <div id="astCloudOAuthTip" class="status-banner warn" hidden style="margin:8px 0 12px">
@@ -670,18 +694,30 @@
               </div>
               <div id="astWorkspaceRow" hidden>
                 <div class="form-row">
-                  <label for="astCloudWorkspace">ID пространства и регион</label>
+                  <label for="astCloudWorkspace">ID пространства и регион Qwen</label>
                   <input type="text" id="astCloudWorkspace" maxlength="96" placeholder="ws-abc.ap-southeast-1" autocomplete="off" />
                 </div>
-                <p class="hint">Скопируйте часть адреса перед .maas.aliyuncs.com из кабинета Model Studio.</p>
+                <p class="hint">Скопируйте часть адреса перед .maas.aliyuncs.com из кабинета Model Studio (или укажите полный адрес API ниже).</p>
               </div>
               <div class="form-row">
-                <label for="astCloudModel">ID модели</label>
-                <input type="text" id="astCloudModel" maxlength="128" placeholder="Из кабинета провайдера" autocomplete="off" />
+                <label for="astCloudBaseUrl">Адрес API</label>
+                <input type="text" id="astCloudBaseUrl" maxlength="256" placeholder="https://api.openai.com/v1" autocomplete="off" />
+                <div class="hint">Текстовая модель · ответ читает выбранный ниже голос. Можно указать любой OpenAI-совместимый URL (станция добавит /chat/completions автоматически).</div>
               </div>
               <div class="form-row">
-                <label for="astCloudKey">Ключ API</label>
-                <input id="astCloudKey" type="password" maxlength="512" autocomplete="new-password" />
+                <label for="astCloudKey">Ключ</label>
+                <input id="astCloudKey" type="password" maxlength="512" placeholder="не задан" autocomplete="new-password" />
+                <div class="hint">Хранится на колонке и привязан к провайдеру. Пустое поле — оставить сохранённый.</div>
+              </div>
+              <div class="form-row">
+                <label for="astCloudModel">Модель</label>
+                <div class="cloud-model-row">
+                  <input type="text" id="astCloudModel" list="astCloudModelDatalist" maxlength="128" placeholder="gpt-4o" autocomplete="off" />
+                  <button type="button" class="btn" id="btnAstCloudModels">Список</button>
+                </div>
+                <datalist id="astCloudModelDatalist"></datalist>
+                <div id="astCloudModelsBox" class="cloud-models-dropdown" hidden></div>
+                <div class="hint" id="astCloudModelsHint">Список моделей появится после ввода адреса и ключа (кнопка «Список»), либо введите ID вручную.</div>
               </div>
               <div id="astDeepSeekVoiceRow" hidden>
                 <div class="form-row toggle-row">
@@ -692,9 +728,11 @@
                   <input type="checkbox" id="astDeepSeekVoice" />
                 </div>
               </div>
-              <p class="hint">Используйте доверенную сеть. Панель передаёт ключ на колонку по HTTP. Запросы к провайдеру идут по HTTPS и могут быть платными. При смене провайдера или пространства укажите новый ключ.</p>
-              <button type="button" class="btn btn-accent" id="astCloudSave">Сохранить и выбрать модель</button>
-              <button type="button" class="btn" id="astCloudClear">Удалить ключ</button>
+              <p class="hint">Для OpenAI и Groq распознавание голоса работает автоматически по этому же ключу (или через Gemini / ChatGPT OAuth). Для других провайдеров голосовой ввод распознаёт Gemini или ChatGPT OAuth.</p>
+              <div style="display:flex;gap:8px;flex-wrap:wrap">
+                <button type="button" class="btn btn-accent" id="astCloudSave">Сохранить и выбрать модель</button>
+                <button type="button" class="btn" id="astCloudClear">Удалить ключ</button>
+              </div>
             </div>
             <div id="astChatGptOAuthFields" hidden>
               <div class="status-banner warn" id="cgOauthBanner" style="margin-bottom:10px">
@@ -823,8 +861,9 @@
                 <option value="aaudio">Авто / AAudio VQE + WebRTC NS (по умолчанию)</option>
                 <option value="alsa_16ch">ALSA 16ch + WebRTC AEC3 + NS (прямой захват)</option>
                 <option value="alsa_pcm1">ALSA 16ch + WebRTC AEC3 (принудительно pcmC0D1c)</option>
+                <option value="stock_vqe">Заводская Yandex VQE — Max 053 (пробный режим)</option>
               </select>
-              <div class="hint">В AAudio аппаратный VQE и WebRTC AEC3 подавляют эхо голоса станции. В ALSA 16ch AEC3 получает звук динамиков через обратный канал.</div>
+              <div class="hint">Заводская VQE использует семь микрофонов и отдельную обратную связь динамиков. AEC и шумоподавление в этом режиме задаются заводским пресетом; переключатели WebRTC ниже относятся к другим режимам.</div>
             </div>
 
             <div class="grid-2-tight">
@@ -2016,7 +2055,7 @@
             </div>
           </div>
           <div class="wizard-header-actions">
-            <span class="badge ok" id="wizFwBadge">v2.0.20</span>
+            <span class="badge ok" id="wizFwBadge">v2.0.21</span>
             <button class="btn btn-sm" id="btnWizClose" type="button" title="Свернуть мастер" aria-label="Свернуть мастер"><img class="sp-ico sp-ico-btn" src="/sprites/close.svg" alt="" aria-hidden="true" /></button>
           </div>
         </div>

@@ -2,6 +2,7 @@
 
 #include "config.hpp"
 #include "hw/screen_animation_policy.hpp"
+#include "hw/stock_volume_animation.hpp"
 #include "utils/json_min.hpp"
 
 #include <array>
@@ -51,6 +52,7 @@ public:
     void set_new_year_mode(bool active, int duration_ms = 0);
     bool is_new_year_mode() const;
     void trigger_volume_osd(int percent);
+    void set_stock_volume_osd(bool enabled, int current_percent);
     void update_volume_osd_if_active(int percent);
     void trigger_flash(uint8_t r, uint8_t g, uint8_t b, int duration_ms = 600);
     // Returns the effective duration: a scrolling text is never shown shorter than one full pass.
@@ -151,6 +153,8 @@ private:
 
     std::chrono::steady_clock::time_point osd_until_{};
     int osd_volume_pct_ = 0;
+    bool stock_volume_osd_ = false;
+    StockVolumeAnimations stock_volume_animations_;
     float osd_display_pct_ = 0.0f;
     bool has_osd_display_ = false;
     std::chrono::steady_clock::time_point flash_until_{};

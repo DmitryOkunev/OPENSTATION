@@ -101,7 +101,8 @@ struct AudioConfig {
     int alarm_volume = 0;              // 0 = follow system volume, 1..100% dedicated alarm volume
     int timer_volume = 0;              // 0 = follow system volume, 1..100% dedicated timer volume
     bool mic_muted = false;
-    std::string capture_mode = "aaudio"; // aaudio (stock 1ch 16k libyandexvqe hardware DSP), alsa_16ch, or alsa_pcm1 (prefer D1c)
+    std::string capture_mode = "aaudio"; // aaudio, alsa_16ch, alsa_pcm1, stock_vqe
+    bool native_vqe_enabled = false; // Preserve native input across legacy UI settings saves.
     int primary_mic_channel = -1;      // 0..15 or -1 = 7-mic array beamform average
     int loopback_channel = 8;          // reference channel in 16ch frame (calibrated empirically)
 };
@@ -131,6 +132,13 @@ struct InputConfig {
     std::string remote_play_double = "next";
 };
 
+struct CloudCustomPreset {
+    std::string id;
+    std::string label;
+    std::string base_url;
+    std::string model;
+};
+
 struct AssistantConfig {
     bool enabled = true;
     std::string mode = "gemini"; // gemini, wyoming, off
@@ -144,8 +152,11 @@ struct AssistantConfig {
     std::string pc_model;
     std::string cloud_provider = "deepseek";
     std::string cloud_workspace;
+    std::string cloud_base_url;
     std::string cloud_model;
     std::string cloud_api_key;
+    std::map<std::string, std::string> cloud_api_keys;
+    std::vector<CloudCustomPreset> cloud_custom_presets;
     bool deepseek_voice = false; // Explicit permission to send voice input to DeepSeek
     std::string listener = "Общий";
     bool quick_commands = false; // legacy offline ASR

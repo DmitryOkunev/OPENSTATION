@@ -12,6 +12,34 @@ function fragment(file, start, end) {
   return src.slice(a, b);
 }
 
+test("assistant controls show the effective persona settings for each provider", () => {
+  const code = fragment("app.js", "function effectiveAssistantConfig(d)", "function providersFromStatus()");
+  for (const [mode, routing, voiceKey] of [["gemini", "live", "voiceName"], ["openai", "live", "openaiVoice"], ["gemini", "chatgpt_oauth", "openaiOauthVoice"]]) {
+    const d = {config: {assistant: {mode, routing, name: "base", followUpSec: 8}},
+      assistant: {profileOverride: {active: true, name: "Макс", followUpSec: 3, effectiveVoiceName: "Puck"}}};
+    const c = vm.runInNewContext(code + "\neffectiveAssistantConfig(d)", {d});
+    assert.equal(c.name, "base"); // Persona changes may keep the activation name.
+    assert.equal(c.followUpSec, 3);
+    assert.equal(c[voiceKey], "Puck");
+    assert.equal(d.config.assistant.name, "base");
+  }
+});
+
+test("audio settings preserve native input with an empty select and allow explicit changes", () => {
+  const code = fragment("app.js", 'if (want("audio") && $("eqPreset"))', 'if (want("location")');
+  for (const [selected, expected] of [["", "stock_vqe"], ["stock_vqe", "stock_vqe"], ["aaudio", "aaudio"], ["alsa_16ch", "alsa_16ch"]]) {
+    const payload = {};
+    vm.runInNewContext(code, {
+      payload, want: () => true, currentEqBands: [],
+      state: {config: {audio: {captureMode: "stock_vqe"}}},
+      $: id => id === "eqPreset" ? {value: "flat"} : id === "captureMode" ? {value: selected} : null,
+      document: {querySelector: () => null}
+    });
+    assert.equal(payload.audio.captureMode, expected);
+    assert.equal(payload.audio.nativeVqeEnabled, expected === "stock_vqe");
+  }
+});
+
 test("Alice holds offer setup on the station and remote, preserving previous bindings", () => {
   const options = fragment("app.js", "const INPUT_ACTION_OPTIONS", "function createSpriteImg");
   const read = fragment("app.js", 'if ($("actShort"))', 'if ($("rotaryInvert"))');
@@ -557,6 +585,9 @@ test("microphone status distinguishes playback, loopback and an idle echo estima
   assert.match(label({...e, backend:"alsa_16ch", aecReference:"loopback"}), /AEC3.*loopback/);
   assert.doesNotMatch(label({...e, aecEngine:"OFF", aecActive:false}), /AEC3/);
   assert.match(label({...e, backend:"paused_muted"}), /выключен/);
+  const native = label({...e, backend:"stock_yandex_vqe_7mic_hwref", aecEngine:"Yandex VQE (installed library)"});
+  assert.match(native, /Заводская Yandex VQE.*7 микрофонов.*обратная связь динамиков/);
+  assert.doesNotMatch(native, /AAudio|AEC3|NS2|ERLE/);
 });
 
 test("ChatGPT OAuth status shows reconnect/errors, stops stale polls, and uses refreshStatus", async () => {
@@ -1066,4 +1097,72 @@ test("10-band EQ uses rotated cross-browser vertical sliders, screen auto-bright
   const scrAutoIdx = soundHtml.indexOf('id="scrAutoBri"');
   const otherScreenDetailsIdx = soundHtml.indexOf("Другие настройки экрана");
   assert.ok(scrAutoIdx > 0 && otherScreenDetailsIdx > scrAutoIdx);
+});
+
+test("custom LLM provider configurator supports presets, custom base URL, per-provider stored keys, and live /models list", async () => {
+  const html = fs.readFileSync(path.join(__dirname, "../web_ui", "index.html"), "utf8");
+  assert.match(html, /id="astCloudPresetGrid"/);
+  assert.match(html, /data-cprov="groq"/);
+  assert.match(html, /data-cprov="openrouter"/);
+  assert.match(html, /data-cprov="ollama"/);
+  assert.match(html, /id="astCloudBaseUrl"/);
+  assert.match(html, /id="btnAstCloudModels"/);
+
+  const code = fragment("app.js", "let cloudEditing = false", "function syncProfiles(");
+  const fields = {};
+  const state = {
+    config: {
+      assistant: {
+        mode: "gemini",
+        routing: "cloud",
+        cloudProvider: "deepseek",
+        cloudKeySet: true,
+        cloudSavedKeyProviders: ["deepseek", "groq"]
+      }
+    }
+  };
+  const calls = [], toasts = [];
+  const ctx = {
+    state,
+    $: (id) => (fields[id] ||= { value: "", checked: false }),
+    configPushInFlight: false,
+    saveTimer: null,
+    dirtySections: new Set(),
+    showToast: (msg) => toasts.push(msg),
+    api: async (url, method, body) => {
+      calls.push({ url, method, body });
+      if (url === "/api/assistant/cloud_models") {
+        return { ok: true, models: ["llama-3.3-70b-versatile", "qwen/qwen3-32b"] };
+      }
+      return {
+        config: {
+          assistant: {
+            ...state.config.assistant,
+            ...body.assistant,
+            cloudKeySet: true
+          }
+        }
+      };
+    },
+    applyTelemetry: (next) => { state.config = next.config; }
+  };
+  vm.runInNewContext(code, ctx);
+
+  // Switching to Groq pre-fills Groq's API base URL and recognizes its stored per-provider key
+  ctx.selectCloudProviderUI("groq");
+  assert.equal(fields.astCloudBaseUrl.value, "https://api.groq.com/openai/v1");
+  assert.match(fields.astCloudKey.placeholder, /Ключ сохранён/);
+
+  // Fetching /api/assistant/cloud_models auto-fills first model when input is empty
+  await ctx.fetchCloudModelsList();
+  assert.equal(calls[0].url, "/api/assistant/cloud_models");
+  assert.equal(calls[0].body.provider, "groq");
+  assert.equal(fields.astCloudModel.value, "llama-3.3-70b-versatile");
+
+  // Saving Groq without re-typing key reuses stored per-provider key on speaker
+  await ctx.saveCloud(false);
+  assert.equal(calls[1].url, "/api/config");
+  assert.equal(calls[1].body.assistant.cloudProvider, "groq");
+  assert.equal(calls[1].body.assistant.cloudApiKey, undefined);
+  assert.equal(calls[1].body.assistant.cloudModel, "llama-3.3-70b-versatile");
 });

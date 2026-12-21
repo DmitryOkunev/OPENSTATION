@@ -1083,7 +1083,8 @@ class StationAudioService : Service() {
                 "launch_youtube" -> {
                     val query = obj.optString("query").take(240)
                     val play = obj.optBoolean("play", false)
-                    handler.post { openYouTube(query, play) }
+                    val videoId = obj.optString("videoId", "").trim().take(16)
+                    handler.post { openYouTube(query, play, videoId) }
                 }
                 "launch_music" -> {
                     openYandexMusicActivity(
@@ -1567,28 +1568,123 @@ class StationAudioService : Service() {
         }
     }
 
-    private fun openYouTube(query: String, play: Boolean) {
-        val packages = listOf("org.smarttube.stable", "org.smarttube.beta", "com.liskovsoft.smartyoutubetv2.tv")
-        for (pkg in packages) {
-            val launcher = packageManager.getLeanbackLaunchIntentForPackage(pkg)
-                ?: packageManager.getLaunchIntentForPackage(pkg) ?: continue
-            val intent = if (query.isBlank()) launcher else {
-                val uri = android.net.Uri.Builder().scheme("youtube").authority("search")
-                    .appendQueryParameter("query", query)
-                if (play) uri.appendQueryParameter("method", "play")
-                Intent(Intent.ACTION_VIEW, uri.build()).setComponent(launcher.component)
+    private fun openYouTube(query: String, play: Boolean, videoId: String = "") {
+        val smartTubePackages = listOf(
+            "org.smarttube.stable",
+            "org.smarttube.beta",
+            "com.liskovsoft.smartyoutubetv2.tv"
+        )
+        val youtubePackages = smartTubePackages + listOf(
+            "com.google.android.youtube.tv",
+            "com.google.android.youtube"
+        )
+        val cleanVideoId = videoId.trim().takeIf { it.matches(Regex("^[A-Za-z0-9_-]{11}$")) }.orEmpty()
+
+        // 1. Direct video playback when a specific YouTube videoId was resolved:
+        //    ACTION_VIEW on https://www.youtube.com/watch?v=<id> jumps straight into fullscreen
+        //    playback in both SmartTube and official YouTube for Android TV.
+        if (play && cleanVideoId.isNotEmpty()) {
+            val watchUri = android.net.Uri.parse("https://www.youtube.com/watch?v=$cleanVideoId")
+            for (pkg in youtubePackages) {
+                val hasPkg = (packageManager.getLeanbackLaunchIntentForPackage(pkg)
+                    ?: packageManager.getLaunchIntentForPackage(pkg)) != null
+                if (!hasPkg) continue
+                val viewIntent = Intent(Intent.ACTION_VIEW, watchUri).apply {
+                    setPackage(pkg)
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
+                }
+                if (viewIntent.resolveActivity(packageManager) != null) {
+                    try {
+                        startActivity(viewIntent)
+                        return
+                    } catch (e: RuntimeException) {
+                        Log.w(TAG, "Cannot start direct YouTube watch in $pkg: ${e.message}")
+                    }
+                }
             }
-            try {
-                startActivity(intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
-                return
-            } catch (e: RuntimeException) {
-                Log.w(TAG, "Cannot open SmartTube: ${e.message}")
+            // Fallback to any installed handler (e.g. browser / NewPipe) if neither SmartTube nor YouTube TV handled it
+            val genericView = Intent(Intent.ACTION_VIEW, watchUri).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            if (genericView.resolveActivity(packageManager) != null) {
+                if (runCatching { startActivity(genericView) }.isSuccess) return
             }
         }
-        if (query.isBlank()) {
-            packageManager.getLeanbackLaunchIntentForPackage("com.google.android.youtube.tv")?.let {
-                runCatching { startActivity(it.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) }
+
+        // 2. SmartTube search / method=play deep link
+        for (pkg in smartTubePackages) {
+            val launcher = packageManager.getLeanbackLaunchIntentForPackage(pkg)
+                ?: packageManager.getLaunchIntentForPackage(pkg) ?: continue
+            if (query.isBlank()) {
+                try {
+                    startActivity(launcher.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+                    return
+                } catch (e: RuntimeException) {
+                    Log.w(TAG, "Cannot open SmartTube launcher: ${e.message}")
+                }
+                continue
             }
+            val uri = android.net.Uri.Builder().scheme("youtube").authority("search")
+                .appendQueryParameter("query", query)
+                .apply { if (play) appendQueryParameter("method", "play") }
+                .build()
+            val pkgDeepLink = Intent(Intent.ACTION_VIEW, uri).apply {
+                setPackage(pkg)
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
+            }
+            val intent = if (pkgDeepLink.resolveActivity(packageManager) != null) {
+                pkgDeepLink
+            } else {
+                Intent(Intent.ACTION_VIEW, uri)
+                    .setComponent(launcher.component)
+                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            try {
+                startActivity(intent)
+                return
+            } catch (e: RuntimeException) {
+                Log.w(TAG, "Cannot open SmartTube search: ${e.message}")
+            }
+        }
+
+        // 3. Official YouTube for Android TV / YouTube fallback (both empty launch and non-empty search)
+        for (ytPkg in listOf("com.google.android.youtube.tv", "com.google.android.youtube")) {
+            val launcher = packageManager.getLeanbackLaunchIntentForPackage(ytPkg)
+                ?: packageManager.getLaunchIntentForPackage(ytPkg) ?: continue
+            if (query.isBlank()) {
+                if (runCatching { startActivity(launcher.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) }.isSuccess) return
+                continue
+            }
+            val actions = if (play) {
+                listOf("android.media.action.MEDIA_PLAY_FROM_SEARCH", Intent.ACTION_SEARCH)
+            } else {
+                listOf(Intent.ACTION_SEARCH)
+            }
+            for (act in actions) {
+                val searchIntent = Intent(act).apply {
+                    setPackage(ytPkg)
+                    putExtra(android.app.SearchManager.QUERY, query)
+                    putExtra("query", query)
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+                if (searchIntent.resolveActivity(packageManager) != null &&
+                    runCatching { startActivity(searchIntent) }.isSuccess) {
+                    return
+                }
+            }
+            val webSearchUri = android.net.Uri.Builder()
+                .scheme("https")
+                .authority("www.youtube.com")
+                .path("/results")
+                .appendQueryParameter("search_query", query)
+                .build()
+            val webIntent = Intent(Intent.ACTION_VIEW, webSearchUri).apply {
+                setPackage(ytPkg)
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            if (webIntent.resolveActivity(packageManager) != null &&
+                runCatching { startActivity(webIntent) }.isSuccess) {
+                return
+            }
+            if (runCatching { startActivity(launcher.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) }.isSuccess) return
         }
     }
 

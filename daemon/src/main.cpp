@@ -19,6 +19,7 @@
 #include "hw/alsa_mixer.hpp"
 #include "hw/audio_engine.hpp"
 #include "hw/hdmi_route_worker.hpp"
+#include "assistant/native_wake_dispatcher.hpp"
 #include "hw/tv_power_policy.hpp"
 #include "hw/framebuffer_hw.hpp"
 #include "hw/face_styles.hpp"
@@ -51,6 +52,7 @@
 #include "plugins/alerts_plugin.hpp"
 #include "plugins/live_personas_plugin.hpp"
 #include "plugins/volume_curve_plugin.hpp"
+#include "plugins/volume_display_plugin.hpp"
 #include "system/startup_volume_policy.hpp"
 #include "system/alarm_schedule.hpp"
 #include "web/connect_room.hpp"
@@ -100,7 +102,7 @@
 
 namespace {
 
-constexpr const char* kFirmwareVersion = "2.0.20";
+constexpr const char* kFirmwareVersion = "2.0.21";
 constexpr const char* kPostOtaWizardPath = "/data/local/openstation/post_ota_wizard.ver";
 constexpr const char* kLastBootedFwPath = "/data/local/openstation/.last_booted_fw_ver";
 constexpr const char* kVolumeTargetPath = "/data/local/openstation/volume_target";
@@ -1418,12 +1420,24 @@ int main(int argc, char** argv) {
                 return false;
             }
             ShellResult result = run_argv_with_timeout({
-                "/system/bin/service", "call", "audio", "52",
+                "/system/bin/service", "call", "audio", "50",
                 "i32", "1024", "i32", enabled ? "1" : "0",
                 "s16", "", "s16", "hdmi", "s16", "openstationd"
             }, 5, 512);
-            const bool ok = !result.timed_out && result.exit_code == 0 &&
-                            result.output.find("Parcel(00000000") != std::string::npos;
+            bool ok = !result.timed_out && result.exit_code == 0 &&
+                      result.output.find("Parcel(00000000") != std::string::npos;
+            if (!ok && !g_stop.load() && result.output.find("does not exist") == std::string::npos) {
+                ShellResult alt = run_argv_with_timeout({
+                    "/system/bin/service", "call", "audio", "52",
+                    "i32", "1024", "i32", enabled ? "1" : "0",
+                    "s16", "", "s16", "hdmi", "s16", "openstationd"
+                }, 5, 512);
+                if (!alt.timed_out && alt.exit_code == 0 &&
+                    alt.output.find("Parcel(00000000") != std::string::npos) {
+                    result = std::move(alt);
+                    ok = true;
+                }
+            }
             hdmi_policy_failed.store(!ok);
             if (ok) {
                 hdmi_policy_state.store(enabled ? 1 : 0);
@@ -1913,7 +1927,7 @@ int main(int argc, char** argv) {
         mixer.set_bool("Tweeters DRC Switch", c.audio.tweeters_drc);
         mixer.set_int("PDM HCIC shift gain (~ 6dB * value)", c.audio.pdm_gain, 0);
         mixer.set_enum_idx("PDM Filter Mode", static_cast<unsigned int>(c.audio.pdm_filter));
-        mixer.set_enum("Loopback Enable", c.audio.loopback_enable ? "Enable" : "Disable");
+        mixer.set_enum("Loopback Enable", c.audio.loopback_enable && c.audio.capture_mode != "stock_vqe" ? "Enable" : "Disable");
         reapply_current_volume_and_route(true, true);
 
         audio.update_config(c.audio);
@@ -4702,11 +4716,36 @@ int main(int argc, char** argv) {
             return;
         }
         if (command == QuickCommand::YouTube || command == QuickCommand::YouTubeSearch) {
+            const bool play_now = (command == QuickCommand::YouTube);
+            openstation::YouTubeVideoMatch yt_match;
+            if (play_now && !action.query.empty()) {
+                yt_match = openstation::resolve_youtube_video(action.query, &g_stop);
+            }
+            if (!AudioConfig::tv_on.load()) {
+                dispatch_tv_hdmi_cec("wake");
+            }
+            if (play_now) {
+                send_music_action("PAUSE", nullptr);
+            }
             auto payload = json::Value::make_obj();
             payload["cmd"] = json::Value::make_str("launch_youtube");
             payload["query"] = json::Value::make_str(action.query);
-            payload["play"] = json::Value::make_bool(command == QuickCommand::YouTube);
-            feedback(send_udp_json(8086, payload.dump()));
+            payload["play"] = json::Value::make_bool(play_now);
+            if (!yt_match.video_id.empty()) {
+                payload["videoId"] = json::Value::make_str(yt_match.video_id);
+            }
+            bool sent = ensure_launcher_service_udp(8086) && send_udp_json(8086, payload.dump(-1));
+            if (!sent && !yt_match.video_id.empty()) {
+                sent = spawn_detached({
+                    "/system/bin/am", "start",
+                    "-a", "android.intent.action.VIEW",
+                    "-d", "https://www.youtube.com/watch?v=" + yt_match.video_id
+                });
+            }
+            if (sent) {
+                leds.trigger_task_icon("youtube", 255, 36, 56, 5200);
+            }
+            feedback(sent);
             return;
         }
         if (command == QuickCommand::Louder || command == QuickCommand::Quieter) {
@@ -5676,7 +5715,7 @@ int main(int argc, char** argv) {
             mixer.set_bool("Woofer DRC Switch", c.audio.woofer_drc);
             mixer.set_bool("Tweeters EQ Switch", c.audio.tweeters_eq);
             mixer.set_bool("Tweeters DRC Switch", c.audio.tweeters_drc);
-            mixer.set_enum("Loopback Enable", c.audio.loopback_enable ? "Enable" : "Disable");
+            mixer.set_enum("Loopback Enable", c.audio.loopback_enable && c.audio.capture_mode != "stock_vqe" ? "Enable" : "Disable");
             audio.update_config(c.audio);
             push_eq_to_launcher(c);
             push_style_sync_to_launcher(c);
@@ -6486,12 +6525,103 @@ int main(int argc, char** argv) {
             return res;
         }
 
+        auto is_youtube_app_target = [](const std::string& app_name) -> bool {
+            if (app_name.empty()) return true;
+            return contains_case_insensitive(app_name, "youtube") ||
+                   contains_case_insensitive(app_name, "smarttube") ||
+                   contains_case_insensitive(app_name, "smartyoutubetv") ||
+                   contains_case_insensitive(app_name, "ютуб") ||
+                   contains_case_insensitive(app_name, "ютюб") ||
+                   contains_case_insensitive(app_name, "смарттуб");
+        };
+
+        auto execute_youtube_video_launch = [&](const std::string& query_raw,
+                                                bool play_direct) -> json::Value {
+            Value out = Value::make_obj();
+            std::string q = query_raw;
+            while (!q.empty() && std::isspace(static_cast<unsigned char>(q.front()))) q.erase(q.begin());
+            while (!q.empty() && std::isspace(static_cast<unsigned char>(q.back()))) q.pop_back();
+            openstation::utf8_truncate(q, 240);
+            openstation::YouTubeVideoMatch yt;
+            if (play_direct && !q.empty()) {
+                yt = openstation::resolve_youtube_video(q, abort);
+            }
+            if (abort && abort->load()) {
+                out["ok"] = Value::make_bool(false);
+                out["error"] = Value::make_str("cancelled");
+                return out;
+            }
+            if (!AudioConfig::tv_on.load()) {
+                dispatch_tv_hdmi_cec("wake");
+            }
+            if (play_direct) {
+                // Pause background station music so video audio takes over cleanly.
+                send_music_action("PAUSE", nullptr);
+            }
+            Value payload = Value::make_obj();
+            payload["cmd"] = Value::make_str("launch_youtube");
+            payload["query"] = Value::make_str(q);
+            payload["play"] = Value::make_bool(play_direct);
+            if (!yt.video_id.empty()) {
+                payload["videoId"] = Value::make_str(yt.video_id);
+            }
+            bool sent = ensure_launcher_service_udp(8086) && send_udp_json(8086, payload.dump(-1));
+            if (!sent && !yt.video_id.empty()) {
+                sent = spawn_detached({
+                    "/system/bin/am", "start",
+                    "-a", "android.intent.action.VIEW",
+                    "-d", "https://www.youtube.com/watch?v=" + yt.video_id
+                });
+            }
+            if (sent) {
+                leds.trigger_task_icon("youtube", 255, 36, 56, 5500);
+            }
+            out["ok"] = Value::make_bool(sent);
+            out["action"] = Value::make_str(play_direct ? "play" : "search");
+            out["query"] = Value::make_str(q);
+            if (!yt.video_id.empty()) {
+                out["videoId"] = Value::make_str(yt.video_id);
+                out["url"] = Value::make_str("https://www.youtube.com/watch?v=" + yt.video_id);
+                out["directPlayback"] = Value::make_bool(play_direct);
+            }
+            if (!yt.title.empty()) {
+                out["title"] = Value::make_str(yt.title);
+            }
+            if (!sent) {
+                out["error"] = Value::make_str("Не удалось запустить YouTube / SmartTube");
+            }
+            out["stopSession"] = Value::make_bool(true);
+            return out;
+        };
+
+        if (name == "play_video") {
+            std::string q = args.get("query") ? args.get("query")->as_str() : "";
+            std::string act = args.get("action") ? args.get("action")->as_str("play") : "play";
+            std::string app_arg = args.get("app") ? args.get("app")->as_str() : "";
+            const bool play_direct = (act != "search");
+            if (!app_arg.empty() && !is_youtube_app_target(app_arg)) {
+                Value tv_args = Value::make_obj();
+                tv_args["action"] = Value::make_str(play_direct ? "play" : "search");
+                tv_args["app"] = Value::make_str(app_arg);
+                tv_args["query"] = Value::make_str(q);
+                return openstation::tvapp::execute(tv_args, list_apps_json_arr(), uinput, abort);
+            }
+            return execute_youtube_video_launch(q, play_direct);
+        }
+
         if (name == "manage_apps") {
             std::string act = args.get("action") ? args.get("action")->as_str("list") : "list";
             if (act == "list") {
                 res["ok"] = Value::make_bool(true);
                 res["apps"] = list_apps_json_arr();
                 return res;
+            }
+            if ((act == "play" || act == "search") &&
+                args.get("app") && args.get("app")->is_str() &&
+                !args.get("app")->as_str().empty() &&
+                is_youtube_app_target(args.get("app")->as_str())) {
+                std::string q = args.get("query") ? args.get("query")->as_str() : "";
+                return execute_youtube_video_launch(q, act == "play");
             }
             if (openstation::tvapp::is_step(act)) {
                 return openstation::tvapp::execute(args, list_apps_json_arr(), uinput, abort);
@@ -6868,6 +6998,11 @@ int main(int argc, char** argv) {
         volume_curve_plugin->set_host(std::move(vch));
     }
     plugins.register_native_plugin(volume_curve_plugin);
+    plugins.register_native_plugin(std::make_shared<openstation::VolumeDisplayPlugin>(
+        openstation::VolumeDisplayHost{
+            [&](bool enabled) { leds.set_stock_volume_osd(enabled, volume_osd_pct.load()); },
+            [&]() { leds.trigger_volume_osd(volume_osd_pct.load()); }
+        }));
 
     // Host API v3 built-in plugins: live personas + 24/7 alerts.
     auto live_personas_plugin = std::make_shared<openstation::LivePersonasPlugin>();
@@ -7466,6 +7601,15 @@ fi
         start_cfg.audio = cfg.audio;
         start_cfg.audio.mic_muted |= inputs.mic_hardware_muted();
     }
+    openstation::NativeWakeDispatcher native_wake([&] {
+        try {
+            if (!g_stop.load() && !dictation.capturing()) assistant.trigger_native_wake_session();
+        } catch (const std::exception&) {
+            LOGE("Assistant", "Native wake session startup failed");
+        }
+    });
+    audio.set_native_wake_callback([&] { native_wake.post(); });
+    audio.set_native_spotter_status_callback([&](bool ready) { assistant.set_native_spotter_ready(ready); });
     audio.start(
         start_cfg.audio,
         [&](const int16_t* pcm, size_t count, float rms, bool vqe_input, float raw_rms, float raw_noise) {
@@ -7781,7 +7925,15 @@ fi
         }
         Value public_config = c.to_json();
         public_config["assistant"].obj_val.erase("cloudApiKey");
+        public_config["assistant"].obj_val.erase("cloudApiKeys");
         public_config["assistant"]["cloudKeySet"] = Value::make_bool(!c.assistant.cloud_api_key.empty());
+        {
+            Value saved_provs = Value::make_arr();
+            for (const auto& kv : c.assistant.cloud_api_keys) {
+                if (!kv.second.empty()) saved_provs.push(Value::make_str(kv.first));
+            }
+            public_config["assistant"]["cloudSavedKeyProviders"] = std::move(saved_provs);
+        }
         public_config["assistant"]["geminiApiKey"] = Value::make_str("");
         public_config["assistant"]["geminiApiKeySet"] = Value::make_bool(!c.assistant.gemini_api_key.empty());
         public_config["assistant"]["openaiApiKey"] = Value::make_str("");
@@ -8064,6 +8216,114 @@ fi
             }
             if (req.method == "GET" && req.path == "/api/status") {
                 return HttpResponse::json(build_status_json().dump(-1));
+            }
+            if (req.method == "POST" && req.path == "/api/assistant/cloud_models") {
+                if (!req.origin.empty() && req.origin != "http://" + req.host && req.origin != "https://" + req.host) {
+                    return HttpResponse::json("{\"ok\":false,\"error\":\"origin mismatch\"}", 403);
+                }
+                if (req.body.size() > 8192) {
+                    return HttpResponse::json("{\"ok\":false,\"error\":\"payload too large\"}", 413);
+                }
+                json::Value v;
+                if (!json::Parser::parse(req.body, v) || !v.is_obj()) {
+                    return HttpResponse::json("{\"ok\":false,\"error\":\"Некорректный запрос\"}", 400);
+                }
+                AssistantConfig cur_ast;
+                {
+                    std::lock_guard<std::mutex> lk(cfg_mu);
+                    cur_ast = cfg.assistant;
+                }
+                std::string provider = v.get("provider") && v.get("provider")->is_str()
+                                           ? v.get("provider")->as_str()
+                                           : cur_ast.cloud_provider;
+                std::string workspace = v.get("workspace") && v.get("workspace")->is_str()
+                                            ? v.get("workspace")->as_str()
+                                            : cur_ast.cloud_workspace;
+                std::string base_url = v.get("baseUrl") && v.get("baseUrl")->is_str()
+                                           ? v.get("baseUrl")->as_str()
+                                           : "";
+                std::string api_key = v.get("apiKey") && v.get("apiKey")->is_str()
+                                          ? openstation::cloud_chat::sanitize_key(v.get("apiKey")->as_str())
+                                          : "";
+                if (api_key.empty()) {
+                    auto it = cur_ast.cloud_api_keys.find(provider);
+                    if (it != cur_ast.cloud_api_keys.end()) {
+                        api_key = it->second;
+                    } else if (provider == cur_ast.cloud_provider) {
+                        api_key = cur_ast.cloud_api_key;
+                    }
+                }
+                const std::string eff_base =
+                    openstation::cloud_chat::effective_base_url(provider, workspace, base_url);
+                const std::string models_url =
+                    openstation::cloud_chat::models_endpoint(provider, workspace, base_url);
+                if (models_url.empty()) {
+                    return HttpResponse::json("{\"ok\":false,\"error\":\"Проверьте адрес API провайдера\"}", 400);
+                }
+                const bool need_key = openstation::cloud_chat::requires_api_key(provider, eff_base);
+                if (need_key && !openstation::cloud_chat::valid_key(api_key)) {
+                    return HttpResponse::json("{\"ok\":false,\"error\":\"Сначала введите ключ API для этого провайдера\"}", 400);
+                }
+                openstation::HttpClientRequest mreq;
+                mreq.method = "GET";
+                mreq.url = models_url;
+                mreq.timeout_ms = 10000;
+                mreq.max_redirects = 1;
+                mreq.max_body_bytes = 768 * 1024;
+                if (openstation::cloud_chat::valid_key(api_key)) {
+                    mreq.headers["Authorization"] = "Bearer " + api_key;
+                }
+                if (provider == "openrouter") {
+                    mreq.headers["HTTP-Referer"] = "https://github.com/Olegu621/OPENSTATION";
+                    mreq.headers["X-Title"] = "OpenStation Max";
+                }
+                auto mresp = openstation::http_perform(mreq);
+                if (!mresp.ok || mresp.status_code != 200) {
+                    json::Value out = json::Value::make_obj();
+                    out["ok"] = json::Value::make_bool(false);
+                    if (mresp.status_code == 401 || mresp.status_code == 403) {
+                        out["error"] = json::Value::make_str("Провайдер отклонил ключ API (HTTP " + std::to_string(mresp.status_code) + ")");
+                    } else if (mresp.status_code > 0) {
+                        out["error"] = json::Value::make_str("Сервер вернул HTTP " + std::to_string(mresp.status_code) + " при запросе /models");
+                    } else {
+                        out["error"] = json::Value::make_str("Не удалось подключиться к серверу моделей");
+                    }
+                    return HttpResponse::json(out.dump(-1), 502);
+                }
+                json::Value parsed;
+                if (!json::Parser::parse(mresp.body, parsed)) {
+                    return HttpResponse::json("{\"ok\":false,\"error\":\"Ответ сервера /models не является JSON\"}", 502);
+                }
+                std::vector<std::string> ids;
+                auto collect_arr = [&](const json::Value* arr) {
+                    if (!arr || !arr->is_arr()) return;
+                    for (const auto& item : arr->arr_val) {
+                        std::string id;
+                        if (item.is_str()) {
+                            id = item.as_str();
+                        } else if (item.is_obj()) {
+                            if (const auto* x = item.get("id"); x && x->is_str()) id = x->as_str();
+                            else if (const auto* n = item.get("name"); n && n->is_str()) id = n->as_str();
+                        }
+                        if (id.rfind("models/", 0) == 0 && id.size() > 7) id.erase(0, 7);
+                        if (!id.empty() && id.size() <= 128) ids.push_back(std::move(id));
+                    }
+                };
+                if (parsed.is_arr()) {
+                    collect_arr(&parsed);
+                } else if (parsed.is_obj()) {
+                    collect_arr(parsed.get("data"));
+                    if (ids.empty()) collect_arr(parsed.get("models"));
+                }
+                std::sort(ids.begin(), ids.end());
+                ids.erase(std::unique(ids.begin(), ids.end()), ids.end());
+                if (ids.size() > 250) ids.resize(250);
+                json::Value out = json::Value::make_obj();
+                out["ok"] = json::Value::make_bool(true);
+                json::Value arr = json::Value::make_arr();
+                for (const auto& id : ids) arr.push(json::Value::make_str(id));
+                out["models"] = std::move(arr);
+                return HttpResponse::json(out.dump(-1));
             }
             if (req.method == "GET" && req.path == "/api/capabilities") {
                 using json::Value;
@@ -8403,6 +8663,7 @@ fi
                 }
                 std::lock_guard<std::mutex> apply_lk(config_apply_mu);
                 DaemonConfig c;
+                bool assistant_name_changed = false;
                 {
                     std::scoped_lock lk(cfg_mu, save_mu);
                     if (const auto* a=v.get("assistant"); a && a->get("listener") &&
@@ -8418,6 +8679,9 @@ fi
                             return HttpResponse::json("{\"error\":\"Сначала отпустите кнопку отключения микрофона на станции\"}", 409);
                     }
                     c.from_json(v);
+                    assistant_name_changed = c.assistant.name != prev_name;
+                    if (c.audio.capture_mode != cfg.audio.capture_mode)
+                        LOGI("Config", "Capture mode changed: %s -> %s", cfg.audio.capture_mode.c_str(), c.audio.capture_mode.c_str());
                     c.audio.mic_muted |= inputs.mic_hardware_muted();
                     if (c.assistant.name != prev_name && c.assistant.kws_keywords == prev_kws) {
                         c.assistant.kws_keywords = c.assistant.name;
@@ -8426,6 +8690,26 @@ fi
                     if (!cfg.commit(c))
                         return HttpResponse::json("{\"error\":\"Не удалось сохранить настройки\"}", 500);
                     if (mute && mute->is_bool()) mic_muted_by_assistant.store(false);
+                }
+                // The persona owns the effective voice/name/follow-up. Keep web
+                // controls and that persistent profile in sync instead of saving
+                // values that the next session silently overrides.
+                if (const auto* ast = v.get("assistant"); ast && ast->is_obj()) {
+                    const auto persona = plugins.get_plugin_json("live-personas");
+                    if (persona.get("enabled") && persona.get("enabled")->as_bool(false)) {
+                        auto args = json::Value::make_obj();
+                        if (assistant_name_changed || (ast->get("applyPersona") && ast->get("applyPersona")->as_bool(false)))
+                            args["name"] = json::Value::make_str(c.assistant.name);
+                        const char* voice_key = c.assistant.mode == "openai" ? "openaiVoice" :
+                            c.assistant.routing == "chatgpt_oauth" ? "openaiOauthVoice" : "voiceName";
+                        if (ast->get(voice_key)) args["voice"] = json::Value::make_str(active_voice(c.assistant));
+                        if (ast->get("followUpSec")) args["followUpSec"] = json::Value::make_int(c.assistant.follow_up_sec);
+                        if (!args.obj_val.empty()) {
+                            const auto result = plugins.run_action("live-personas", "configure_assistant", args, &g_stop);
+                            if (result.get("ok") && !result.get("ok")->as_bool(false))
+                                return HttpResponse::json("{\"error\":\"Не удалось применить настройки персонажа\"}", 500);
+                        }
+                    }
                 }
                 apply_hw_config(c, inputs.headphone_plugged());
                 return HttpResponse::json(build_status_json().dump(-1));
@@ -8481,8 +8765,11 @@ fi
                             def_ast.openai_proxy_host = c.assistant.openai_proxy_host;
                             def_ast.openai_oauth_proxy = c.assistant.openai_oauth_proxy;
                             def_ast.cloud_api_key = c.assistant.cloud_api_key;
+                            def_ast.cloud_api_keys = c.assistant.cloud_api_keys;
                             def_ast.cloud_provider = c.assistant.cloud_provider;
                             def_ast.cloud_workspace = c.assistant.cloud_workspace;
+                            def_ast.cloud_base_url = c.assistant.cloud_base_url;
+                            def_ast.cloud_custom_presets = c.assistant.cloud_custom_presets;
                             def_ast.cloud_model = c.assistant.cloud_model;
                             def_ast.pc_address = c.assistant.pc_address;
                             def_ast.pc_model = c.assistant.pc_model;
@@ -8985,7 +9272,7 @@ fi
                     mixer.set_bool("Woofer DRC Switch", c.audio.woofer_drc);
                     mixer.set_bool("Tweeters EQ Switch", c.audio.tweeters_eq);
                     mixer.set_bool("Tweeters DRC Switch", c.audio.tweeters_drc);
-                    mixer.set_enum("Loopback Enable", c.audio.loopback_enable ? "Enable" : "Disable");
+                    mixer.set_enum("Loopback Enable", c.audio.loopback_enable && c.audio.capture_mode != "stock_vqe" ? "Enable" : "Disable");
                     apply_curve_unlocked(volume_osd_pct.load(), true, true, true);
                 }
                 return HttpResponse::json(ok ? "{\"ok\":true}" : "{\"ok\":false}");
@@ -11542,6 +11829,7 @@ fi
     if (remove_test_tts.joinable()) remove_test_tts.join();
     // Now tear down core managers in strict dependency order (assistant/plugins before audio/leds/mixer).
     ota.stop();
+    native_wake.stop();
     assistant.stop();
     chatgpt_oauth.stop();
     plugins.stop();

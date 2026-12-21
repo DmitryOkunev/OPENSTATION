@@ -99,6 +99,8 @@ if(ANDROID)
         src/plugins/plugin_manager.cpp
         src/plugins/dsp_plugin.cpp
         src/plugins/volume_curve_plugin.cpp
+        src/plugins/volume_display_plugin.cpp
+        src/hw/stock_volume_animation.cpp
         src/plugins/live_personas_plugin.cpp
         src/plugins/alerts_plugin.cpp
         src/web/http_ws_server.cpp
@@ -298,6 +300,11 @@ if(OPENSTATION_BUILD_TESTS)
     target_link_libraries(stability_test PRIVATE mbedcrypto m)
 
     openstation_add_test(connect_test tests/connect_test.cpp src/config.cpp)
+    openstation_add_test(native_vqe_config_test tests/native_vqe_config_test.cpp src/config.cpp)
+    openstation_add_test(persona_settings_test tests/persona_settings_test.cpp src/plugins/live_personas_plugin.cpp)
+    openstation_add_test(native_wake_dispatcher_test tests/native_wake_dispatcher_test.cpp)
+    find_package(Threads REQUIRED)
+    target_link_libraries(native_wake_dispatcher_test PRIVATE Threads::Threads)
     openstation_add_test(smart_home_test tests/smart_home_test.cpp src/system/smart_home.cpp)
     openstation_add_test(local_commands_test tests/local_commands_test.cpp src/config.cpp)
     openstation_add_test(assistant_personality_config_test
@@ -305,6 +312,11 @@ if(OPENSTATION_BUILD_TESTS)
         src/config.cpp
     )
 
+    openstation_add_test(volume_display_test
+        tests/volume_display_test.cpp
+        src/plugins/volume_display_plugin.cpp
+        src/hw/stock_volume_animation.cpp
+    )
     openstation_add_test(volume_curve_test
         tests/volume_curve_test.cpp
         src/plugins/volume_curve_plugin.cpp

@@ -130,6 +130,9 @@ public:
     void stop();
 
     void update_config(const AudioConfig& cfg);
+    void set_native_wake_callback(std::function<void()> cb) { native_wake_cb_ = std::move(cb); }
+    void set_native_spotter_status_callback(std::function<void(bool)> cb) { native_spotter_status_cb_ = std::move(cb); }
+    bool stock_spotter_ready() const { return stock_spotter_ready_.load(); }
     void update_studio_dsp(const StudioDspConfig& cfg);
     StudioDspTelemetry get_studio_dsp_telemetry() const;
     void set_mic_muted(bool muted);
@@ -317,7 +320,12 @@ private:
     RenderAlignment render_alignment_;
     uint64_t render_epoch_ = 0;
     SpeechDecimator mic_decimator_, loopback_decimator_;
-    std::atomic<int> aec_source_{0}; // 0 off, 1 output PCM, 2 synchronous loopback
+    std::atomic<int> aec_source_{0}; // 0 off, 1 output PCM, 2 synchronous loopback, 3 native stock VQE
+    std::atomic<float> stock_feedback_rms_{0.0f};
+    std::atomic<bool> stock_spotter_ready_{false};
+    std::atomic<uint64_t> stock_spotter_detections_{0};
+    std::function<void()> native_wake_cb_;
+    std::function<void(bool)> native_spotter_status_cb_;
     std::atomic<bool> aec_active_{false};
     std::atomic<bool> aec_aligned_{false};
     std::atomic<int> aec_delay_ms_{0};

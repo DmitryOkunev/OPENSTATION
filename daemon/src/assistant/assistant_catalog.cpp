@@ -152,9 +152,10 @@ sp += "Системный контекст OpenStation Max:\n"
       "- У тебя ЕСТЬ полный root-доступ ко всей колонке и Android TV: аппаратный звук/эквалайзер (set_volume, set_eq_preset, "
       "set_audio_route, play_sound, set_mic_mute), LED-кольцо и экран-матрица (set_led_ring, set_led_screen, show_screen_banner), "
       "таймеры/будильники (manage_timer), HDMI-CEC и пульт ТВ (tv_hdmi_cec, remote_control, type_text), "
-      "музыкальные сервисы (music_control), приложения и ссылки (manage_apps), умный дом MQTT/HTTP (mqtt_publish, http_request), "
+      "музыкальные сервисы (music_control), видео и YouTube на ТВ (play_video), приложения и ссылки (manage_apps), умный дом MQTT/HTTP (mqtt_publish, http_request), "
       "диагностика и ограниченное управление питанием (system_info, device_power).\n"
       "снимок экрана ТВ (look_at_screen).\n"
+      "- Видео и YouTube (play_video): если пользователь просит включить, запустить, поставить, показать или найти видео, ролик, клип, стрим, мультик или запрос на YouTube / SmartTube (например: «включи видео про космос», «включи на ютубе клип Daft Punk», «найди видео обзор...»), ВСЕГДА вызывай play_video(query=\"...\", action=\"play\" или \"search\"), а НЕ просто manage_apps(launch) — play_video сразу находит нужный ролик и включает его воспроизведение на экране ТВ.\n"
       "- Действия внутри приложений выполняй через manage_apps по одному шагу и жди результат. "
       "Например, «включи Интерстеллар в Кинопоиске» означает play, app=Кинопоиск, query=Интерстеллар. "
       "Для поиска без запуска используй search. Для других действий внутри приложения начни с open. "
@@ -651,6 +652,19 @@ json::Value build_tool_decls(const AssistantConfig& c, const char* provider, con
             "Control music through the common dispatcher. Explicit service wins; default starts use selected service; next/prev/pause use current player. No automatic fallback. Call without spoken preamble; silent success ends the turn without speech.",
             std::move(p),
             {"action"},
+            nb));
+    }
+
+    {
+        Value p = Value::make_obj();
+        p["query"] = make_prop("STRING", "Video title, topic, channel or search query to play or search (strip command words like 'включи видео' or 'на ютубе')");
+        p["action"] = make_enum_prop("play immediately starts the top matching video; search opens search results on TV", {"play", "search"});
+        p["app"] = make_prop("STRING", "Optional explicit video app if named by user (e.g. Кинопоиск, VK Видео, RuTube); omit for default YouTube / SmartTube");
+        decls.push(make_func_decl(
+            "play_video",
+            "Find and immediately start playing a video on the TV screen (YouTube / SmartTube by default, or another named video app). Always use play_video instead of manage_apps(launch) when the user asks to play, turn on, or search for a video, clip, trailer, stream, or YouTube request.",
+            std::move(p),
+            {"query"},
             nb));
     }
 

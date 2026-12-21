@@ -623,8 +623,10 @@ fi
 
 hv_done=0; fv_done=0; hp_done=0; hv_bind=0; fv_bind=0; hp_bind=0
 if [ "$NEED_HARDVOL" -eq 1 ] && grep -q "OPENSTATION_PASSTHROUGH" "$XML_PATH" 2>/dev/null; then hv_done=1; fi
-if [ "$NEED_FLAT_VOL" -eq 1 ] && valid_flat_vol_xml "$VOL_PATH"; then fv_done=1; fi
-if [ "$NEED_HDMI_POL" -eq 1 ] && valid_pol_xml "$POL_PATH" && grep -q "OPENSTATION_HDMI_MEDIA_VOLUME_CURVE" "$POL_PATH" 2>/dev/null; then
+# Verify exact byte match against generated target XML so a read-only /vendor or partial
+# write immediately falls through to bind-mount instead of restarting audioserver repeatedly.
+if [ "$NEED_FLAT_VOL" -eq 1 ] && valid_flat_vol_xml "$VOL_PATH" && /system/bin/toybox cmp -s "$VOL_TMP" "$VOL_PATH"; then fv_done=1; fi
+if [ "$NEED_HDMI_POL" -eq 1 ] && valid_pol_xml "$POL_PATH" && /system/bin/toybox cmp -s "$POL_TMP" "$POL_PATH"; then
     hp_done=1
     rm -f "$POL_TMP" 2>/dev/null || true
 fi

@@ -1,5 +1,6 @@
 #include "test_directory.hpp"
 #include "assistant/local_commands.hpp"
+#include "net/youtube_id.hpp"
 #include <cassert>
 #include <cstdio>
 #include <unistd.h>
@@ -190,6 +191,39 @@ int main() {
         assert(json::Parser::parse(R"({"assistant":{"cloudProvider":"glm"}})",patch));
         reloaded.from_json(patch);
         assert(!reloaded.assistant.deepseek_voice && reloaded.assistant.cloud_api_key.empty());
+        // Switching back to deepseek restores its previously stored per-provider key!
+        assert(json::Parser::parse(R"({"assistant":{"cloudProvider":"deepseek"}})",patch));
+        reloaded.from_json(patch);
+        assert(reloaded.assistant.cloud_api_key == "test-key");
+        // Custom OpenAI-compatible providers (Groq, OpenRouter, Ollama, custom base URL + /models)
+        assert(json::Parser::parse(R"({"assistant":{"cloudProvider":"groq","cloudApiKey":"Bearer gsk_test123","cloudModel":"llama-3.3-70b-versatile"}})",patch));
+        reloaded.from_json(patch);
+        assert(reloaded.assistant.cloud_api_key == "gsk_test123");
+        HttpClientRequest creq;
+        assert(make_chat_request(reloaded.assistant, "привет", creq));
+        assert(creq.url == "https://api.groq.com/openai/v1/chat/completions");
+        assert(cloud_chat::models_endpoint("groq", "", "") == "https://api.groq.com/openai/v1/models");
+        // Keyless LAN Ollama and SSRF loopback protection
+        assert(json::Parser::parse(R"({"assistant":{"cloudProvider":"ollama","cloudBaseUrl":"http://192.168.1.50:11434/v1","cloudModel":"qwen2.5:7b"}})",patch));
+        reloaded.from_json(patch);
+        assert(reloaded.assistant.cloud_api_key.empty());
+        assert(make_chat_request(reloaded.assistant, "привет", creq));
+        assert(creq.url == "http://192.168.1.50:11434/v1/chat/completions" && !creq.headers.count("Authorization"));
+        assert(cloud_chat::sanitize_base_url("http://127.0.0.1:8080/v1").empty());
+        assert(cloud_chat::sanitize_base_url("http://localhost:11434/v1").empty());
+    }
+    // Voice video playback commands ("включи видео ...", "найди видео ...")
+    {
+        auto v1 = parse("алиса, включи видео про космос", "алиса");
+        assert(v1.kind == Kind::Media && v1.media.command == QuickCommand::YouTube && v1.media.query == "про космос");
+        auto v2 = parse("поставь ролик обзор станции на ютубе");
+        assert(v2.kind == Kind::Media && v2.media.command == QuickCommand::YouTube && v2.media.query == "обзор станции");
+        auto v3 = parse("найди видео котики");
+        assert(v3.kind == Kind::Media && v3.media.command == QuickCommand::YouTubeSearch && v3.media.query == "котики");
+        assert(extract_youtube_video_id("https://www.youtube.com/watch?v=dQw4w9WgXcQ&t=10s") == "dQw4w9WgXcQ");
+        assert(extract_youtube_video_id("https://youtu.be/9bZkp7q19f0?si=abc") == "9bZkp7q19f0");
+        assert(extract_youtube_video_id("{\"contents\":[{\"videoRenderer\":{\"videoId\":\"M7lc1UVf-VE\",\"title\":{}}}]}") == "M7lc1UVf-VE");
+        assert(extract_youtube_video_id("not a youtube link").empty());
     }
     json::Value reply;
     assert(chat_answer(reply).empty());

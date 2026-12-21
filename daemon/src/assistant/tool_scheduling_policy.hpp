@@ -15,6 +15,7 @@ inline bool is_non_blocking_tool_name(std::string_view name) {
     return name == "set_volume" ||
            name == "music_control" ||
            name == "radio_control" ||
+           name == "play_video" ||
            name == "manage_timer" ||
            name == "set_alarm" ||
            name == "tv_hdmi_cec" ||

@@ -321,8 +321,29 @@ WakeWordSettings AssistantManager::to_ww_settings(const AssistantConfig& c,
     return ww;
 }
 
+bool AssistantManager::is_native_spotter_active(const AssistantConfig& c) const {
+    return native_spotter_ready_.load(std::memory_order_relaxed) &&
+           c.enabled && is_voice_mode(c.mode) && c.wake_word_enabled &&
+           is_alisa_name(c.name) && c.wake_phrase != "yandex";
+}
+
 bool AssistantManager::is_stock_wake_active(const AssistantConfig& c) const {
+    if (is_native_spotter_active(c)) return true;
     return use_stock_wake_config(c) && !stock_fallback_to_kws_.load(std::memory_order_relaxed);
+}
+
+void AssistantManager::set_native_spotter_ready(bool ready) {
+    if (native_spotter_ready_.exchange(ready) == ready) return;
+    AssistantConfig cfg_copy;
+    int sens = 85;
+    {
+        std::lock_guard<std::mutex> lk(cfg_mu_);
+        cfg_copy = cfg_;
+        sens = mic_sensitivity_;
+    }
+    if (running_.load()) {
+        wake_word_.update_settings(to_ww_settings(cfg_copy, sens, is_stock_wake_active(cfg_copy)));
+    }
 }
 
 bool AssistantManager::start(const AssistantConfig& cfg, AssistantCallbacks cb) {
@@ -540,6 +561,7 @@ void AssistantManager::update_config(const AssistantConfig& cfg) {
             active_api_key(cfg) != active_api_key(cfg_) ||
             (!uses_openai(cfg) && (cfg.routing != cfg_.routing ||
             cfg.cloud_provider != cfg_.cloud_provider || cfg.cloud_workspace != cfg_.cloud_workspace ||
+            cfg.cloud_base_url != cfg_.cloud_base_url ||
             cfg.cloud_model != cfg_.cloud_model || cfg.cloud_api_key != cfg_.cloud_api_key ||
             cfg.deepseek_voice != cfg_.deepseek_voice ||
             cfg.openai_oauth_realtime_model != cfg_.openai_oauth_realtime_model ||
@@ -592,7 +614,7 @@ void AssistantManager::set_mic_sensitivity(int sensitivity) {
 }
 
 void AssistantManager::set_mic_muted(bool muted) {
-    mic_muted_.store(muted);
+    if (mic_muted_.exchange(muted) == muted) return;
     invalidate_full_barge();
     if (muted) {
         if (remote_turn_.load() && cb_.stop_remote_capture) cb_.stop_remote_capture();
@@ -1001,6 +1023,20 @@ bool AssistantManager::is_active() const {
 bool AssistantManager::trigger_session(const std::string& reason) {
     if (is_active()) return true;
     return start_session_internal(TriggerSource::Manual, "", reason);
+}
+
+bool AssistantManager::trigger_native_wake_session() {
+    if (!running_.load() || mic_muted_.load()) return false;
+    AssistantConfig c;
+    { std::lock_guard<std::mutex> lk(cfg_mu_); c = cfg_; }
+    if (!c.enabled || !is_voice_mode(c.mode) || !c.wake_word_enabled || !is_alisa_name(c.name)) return false;
+    const auto st = state_.load();
+    // The activation model is not the stock interruption model. Do not let
+    // the assistant's own reply trigger a new session or replace an open one.
+    if (st != AssistantState::Idle && st != AssistantState::Error) return false;
+    if (steady_now_ms() < wake_suppress_until_ms_.load()) return false;
+    stock_wake_detections_.fetch_add(1, std::memory_order_relaxed);
+    return start_session_internal(TriggerSource::WakeWord, "", "алиса", 0);
 }
 
 bool AssistantManager::trigger_wake_session(const std::string& keyword) {
@@ -1744,7 +1780,7 @@ AssistantConfig AssistantManager::apply_session_profile(AssistantConfig c, bool 
     const char* provider = (uses_openai(c) || uses_chatgpt_oauth(c)) ? "openai" : "gemini";
     if (profile_override_active_) {
         if (!trim_str(profile_override_.name).empty()) c.name = trim_str(profile_override_.name);
-        if (!announcement) c.follow_up_sec = std::clamp(profile_override_.follow_up_sec, 4, 18);
+        if (!announcement) c.follow_up_sec = std::clamp(profile_override_.follow_up_sec, 0, 30);
         const auto& requested = profile_override_.voice_name;
         if (!requested.empty()) {
             std::string voice = requested;
@@ -1997,6 +2033,7 @@ bool AssistantManager::route_turn(uint64_t sid, TriggerSource& src, std::string&
             if (src!=TriggerSource::Text) {
                 const bool oauth_logged = oauth_route && cb_.is_chatgpt_oauth_logged_in && cb_.is_chatgpt_oauth_logged_in();
                 const bool deepseek_stt = deepseek_voice::selected(cfg);
+                const bool whisper_stt = !deepseek_stt && deepseek_voice::whisper_supported(cfg);
                 if (cfg.gemini_api_key.empty() && live_route) {
                     answer="Добавьте ключ Gemini API в веб-панели для общения с ассистентом.";
                 } else if (oauth_route && !oauth_logged) {
@@ -2004,9 +2041,9 @@ bool AssistantManager::route_turn(uint64_t sid, TriggerSource& src, std::string&
                 } else if (deepseek_stt && !cloud_chat::valid_key(cfg.cloud_api_key)) {
                     answer="Укажите ключ DeepSeek в веб-панели.";
                 } else if (cfg.routing == "cloud" && cfg.cloud_provider == "deepseek" &&
-                           !deepseek_stt && cfg.gemini_api_key.empty()) {
+                           !deepseek_stt && cfg.gemini_api_key.empty() && !oauth_logged) {
                     answer="Включите распознавание речи DeepSeek в веб-панели или добавьте ключ Gemini.";
-                } else if (!deepseek_stt && !cb_.transcribe_audio && !(oauth_logged && cb_.transcribe_oauth_audio)) {
+                } else if (!deepseek_stt && !whisper_stt && !cb_.transcribe_audio && !(oauth_logged && cb_.transcribe_oauth_audio)) {
                     answer="Облачное распознавание речи недоступно.";
                 } else {
                     const int fu_ms = std::clamp(cfg.follow_up_sec, 2, 10) * 1000;
@@ -2028,6 +2065,11 @@ bool AssistantManager::route_turn(uint64_t sid, TriggerSource& src, std::string&
                             std::string g_err;
                             stt_ok = cb_.transcribe_audio(pcm, text, g_err) && !trim_str(text).empty();
                             if (!stt_ok && stt_err.empty()) stt_err = g_err;
+                        }
+                        if (!deepseek_stt && !stt_ok && !session_abort_ && whisper_stt) {
+                            std::string w_err;
+                            stt_ok = deepseek_voice::transcribe_whisper(cfg, pcm, text, w_err, &session_abort_) && !trim_str(text).empty();
+                            if (!stt_ok && stt_err.empty()) stt_err = w_err;
                         }
                         if (!stt_ok) {
                             LOGW("Assistant", "Cloud STT failed: %s", stt_err.c_str());
@@ -4931,17 +4973,18 @@ json::Value AssistantManager::get_status_json() {
     obj["lastFollowUpPrefixMs"] = Value::make_int(last_followup_prefix_ms_.load());
     ww["recoveredDetections"] = Value::make_int(static_cast<int64_t>(recovered_wakes_.load()));
     const bool alisa_cfg = is_alisa_name(c.name);
+    const bool native_spotter = is_native_spotter_active(c);
     const bool stock_active = is_stock_wake_active(c);
     ww["engine"] = Value::make_str(stock_active ? "stock" : "kws");
     if (alisa_cfg) {
         const size_t active = stock_phrase_index(c);
         Value available = Value::make_arr();
-        if (stock_alisa_available()) available.push(Value::make_str("\xD0\xB0\xD0\xBB\xD0\xB8\xD1\x81\xD0\xB0"));
+        if (native_spotter || stock_alisa_available()) available.push(Value::make_str("\xD0\xB0\xD0\xBB\xD0\xB8\xD1\x81\xD0\xB0"));
         if (stock_yandex_available()) available.push(Value::make_str("\xD1\x8F\xD0\xBD\xD0\xB4\xD0\xB5\xD0\xBA\xD1\x81"));
         ww["availablePhrases"] = std::move(available);
-        ww["stockFallback"] = Value::make_bool(stock_fallback_to_kws_.load(std::memory_order_relaxed));
+        ww["stockFallback"] = Value::make_bool(!native_spotter && stock_fallback_to_kws_.load(std::memory_order_relaxed));
         if (stock_active) {
-            const bool stock_ready = stock_ready_.load(std::memory_order_relaxed);
+            const bool stock_ready = native_spotter || stock_ready_.load(std::memory_order_relaxed);
             ww["ready"] = Value::make_bool(stock_ready);
             ww["paused"] = Value::make_bool(mic_muted_.load());
             ww["status"] = Value::make_str(stock_ready ? "stock_listening" : "stock_waiting");

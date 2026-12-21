@@ -242,15 +242,22 @@ std::string LivePersonasPlugin::memory_text_locked() const {
 
 void LivePersonasPlugin::build_profile_locked(const personas::Persona& p, AssistantProfile& ap) const {
     ap.id = p.id;
-    ap.name = p.name;
-    ap.voice_name = p.voice_name;
+    ap.name = name_override_.empty() ? p.name : name_override_;
+    ap.voice_name = voice_override_.empty() ? p.voice_name : voice_override_;
     ap.system_prompt = personas::profile_prompt(p, session_memory_ ? memory_text_locked() : "");
     ap.temperature = p.temperature;
-    ap.follow_up_sec = std::clamp(follow_up_, 4, 18);
+    ap.follow_up_sec = std::clamp(follow_up_, 0, 30);
     ap.human_speech = human_speech_;
     ap.affective_dialog = affective_;
     ap.vocabulary = {"смени персонажа", "позови", "следующий персонаж"};
     for (const auto& item : all_locked()) ap.vocabulary.push_back(item.name);
+}
+
+void LivePersonasPlugin::clear_overrides_locked(std::map<std::string, json::Value>& settings) {
+    name_override_.clear();
+    voice_override_.clear();
+    settings["nameOverride"] = Value::make_str("");
+    settings["voiceOverride"] = Value::make_str("");
 }
 
 json::Value LivePersonasPlugin::apply_active(std::map<std::string, json::Value>& settings, bool do_greet,
@@ -311,6 +318,7 @@ json::Value LivePersonasPlugin::select_persona(const std::string& query, bool ap
         }
         active_id_ = p->id;
         face_override_.clear();
+        clear_overrides_locked(settings);
     }
     return apply_active(settings, do_greet, apply_visuals);
 }
@@ -327,7 +335,9 @@ bool LivePersonasPlugin::on_init(const std::map<std::string, json::Value>& setti
         affective_ = setting_bool(settings, "affectiveDialog", true);
         session_memory_ = setting_bool(settings, "sessionMemory", true);
         keep_wake_ = setting_bool(settings, "keepWakeWordOnSwitch", true);
-        follow_up_ = std::clamp(setting_int(settings, "followUpSec", 8), 4, 18);
+        follow_up_ = std::clamp(setting_int(settings, "followUpSec", 8), 0, 30);
+        name_override_ = setting_str(settings, "nameOverride", "");
+        voice_override_ = setting_str(settings, "voiceOverride", "");
         active_id_ = setting_str(settings, "activePersona", "alice_live");
         if (have_custom) load_custom_from(custom_arr);
     }
@@ -380,10 +390,15 @@ bool LivePersonasPlugin::on_settings_changed(std::map<std::string, json::Value>&
         affective_ = setting_bool(io_settings, "affectiveDialog", affective_);
         session_memory_ = setting_bool(io_settings, "sessionMemory", session_memory_);
         keep_wake_ = setting_bool(io_settings, "keepWakeWordOnSwitch", keep_wake_);
-        follow_up_ = std::clamp(setting_int(io_settings, "followUpSec", follow_up_), 4, 18);
+        follow_up_ = std::clamp(setting_int(io_settings, "followUpSec", follow_up_), 0, 30);
+        name_override_ = setting_str(io_settings, "nameOverride", "");
+        voice_override_ = setting_str(io_settings, "voiceOverride", "");
         const std::string wanted = setting_str(io_settings, "activePersona", active_id_);
         if (find_locked(wanted)) {
-            if (wanted != active_id_) face_override_.clear();
+            if (wanted != active_id_) {
+                face_override_.clear();
+                clear_overrides_locked(io_settings);
+            }
             active_id_ = wanted;
         }
         io_settings["activePersona"] = Value::make_str(active_id_);
@@ -407,6 +422,40 @@ bool LivePersonasPlugin::on_settings_changed(std::map<std::string, json::Value>&
 json::Value LivePersonasPlugin::on_action(const std::string& action_id, const json::Value& args,
                                           std::map<std::string, json::Value>& settings) {
     Value out = Value::make_obj();
+    if (action_id == "configure_assistant") {
+        bool changed = false;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            AssistantProfile before;
+            if (const auto* p = find_active_locked()) build_profile_locked(*p, before);
+            if (const auto* n = args.get("name"); n && n->is_str()) {
+                const auto* preset = find_locked(n->as_str());
+                if (preset) {
+                    active_id_ = preset->id;
+                    name_override_.clear();
+                    voice_override_.clear();
+                    face_override_.clear();
+                } else name_override_ = utf8_prefix(n->as_str(), 48);
+            }
+            if (const auto* v = args.get("voice"); v && v->is_str() &&
+                (voice_known("gemini", v->as_str()) || voice_known("openai", v->as_str())))
+                voice_override_ = v->as_str();
+            if (const auto* f = args.get("followUpSec"); f && f->is_num())
+                follow_up_ = std::clamp(f->as_int(), 0, 30);
+            settings["nameOverride"] = Value::make_str(name_override_);
+            settings["voiceOverride"] = Value::make_str(voice_override_);
+            settings["followUpSec"] = Value::make_int(follow_up_);
+            AssistantProfile after;
+            if (const auto* p = find_active_locked()) build_profile_locked(*p, after);
+            changed = before.id != after.id || before.name != after.name ||
+                before.voice_name != after.voice_name || before.follow_up_sec != after.follow_up_sec;
+        }
+        if (!changed) {
+            out["ok"] = Value::make_bool(true);
+            return out;
+        }
+        return apply_active(settings, false, false);
+    }
     if (action_id == "select") {
         std::string query = args.get("persona") ? args.get("persona")->as_str() : "";
         if (query.empty() && args.get("id")) query = args.get("id")->as_str();
@@ -437,6 +486,7 @@ json::Value LivePersonasPlugin::on_action(const std::string& action_id, const js
             next = all[(idx + 1) % all.size()].id;
             active_id_ = next;
             face_override_.clear();
+            clear_overrides_locked(settings);
         }
         return apply_active(settings, true, true);
     }
@@ -475,6 +525,7 @@ json::Value LivePersonasPlugin::on_action(const std::string& action_id, const js
             std::lock_guard<std::mutex> lk(mu_);
             custom_.clear();
             active_id_ = "alice_live";
+            clear_overrides_locked(settings);
             face_override_.clear();
         }
         persist_custom();
@@ -513,6 +564,7 @@ json::Value LivePersonasPlugin::on_action(const std::string& action_id, const js
                 custom_.push_back(p);
             }
             active_id_ = p.id;
+            clear_overrides_locked(settings);
             face_override_.clear();
         }
         persist_custom();
@@ -538,6 +590,7 @@ json::Value LivePersonasPlugin::on_action(const std::string& action_id, const js
             }
             if (removed && active_id_ == id) {
                 active_id_ = "alice_live";
+                clear_overrides_locked(settings);
                 face_override_.clear();
             }
         }
@@ -573,7 +626,7 @@ json::Value LivePersonasPlugin::on_action(const std::string& action_id, const js
             if (args.get("affectiveDialog")) affective_ = args.get("affectiveDialog")->as_bool(true);
             if (args.get("sessionMemory")) session_memory_ = args.get("sessionMemory")->as_bool(true);
             if (args.get("keepWakeWordOnSwitch")) keep_wake_ = args.get("keepWakeWordOnSwitch")->as_bool(true);
-            if (args.get("followUpSec")) follow_up_ = std::clamp(args.get("followUpSec")->as_int(8), 4, 18);
+            if (args.get("followUpSec")) follow_up_ = std::clamp(args.get("followUpSec")->as_int(8), 0, 30);
             settings["humanSpeech"] = Value::make_bool(human_speech_);
             settings["affectiveDialog"] = Value::make_bool(affective_);
             settings["sessionMemory"] = Value::make_bool(session_memory_);

@@ -1058,4 +1058,84 @@ json::Value tool_http_request(const std::string& url,
     return res;
 }
 
+YouTubeVideoMatch resolve_youtube_video(const std::string& query,
+                                        const std::atomic<bool>* abort_req) {
+    YouTubeVideoMatch out;
+    const std::string q = trim_ws(query);
+    if (q.empty()) return out;
+
+    // 0. If query already contains a YouTube URL, extract immediately without network I/O.
+    if (q.find("youtu") != std::string::npos || q.find("watch?v=") != std::string::npos) {
+        std::string direct = extract_youtube_video_id(q);
+        if (!direct.empty()) {
+            out.ok = true;
+            out.video_id = std::move(direct);
+            return out;
+        }
+    }
+    if (abort_req && abort_req->load()) return out;
+
+    // 1. Primary: YouTube search HTML ytInitialData (first organic videoRenderer)
+    {
+        HttpClientRequest req;
+        req.url = "https://www.youtube.com/results?search_query=" + url_encode(q) + "&hl=ru&gl=RU";
+        req.timeout_ms = 3500;
+        req.max_body_bytes = 640 * 1024;
+        req.abort_req = abort_req;
+        req.headers["Accept-Language"] = "ru-RU,ru;q=0.9,en-US;q=0.7";
+        HttpClientResponse r = http_perform(req);
+        if (r.ok && r.status_code == 200 && !r.body.empty()) {
+            std::string vid = extract_youtube_video_id(r.body);
+            if (!vid.empty()) {
+                out.ok = true;
+                // Extract nearby title if present inside the matching videoRenderer block
+                const std::string marker = "\"videoRenderer\":{\"videoId\":\"" + vid + "\"";
+                const size_t mpos = r.body.find(marker);
+                if (mpos != std::string::npos) {
+                    const std::string_view window(r.body.data() + mpos,
+                                                  std::min<size_t>(2048, r.body.size() - mpos));
+                    static constexpr std::string_view kTitleKey = "\"title\":{\"runs\":[{\"text\":\"";
+                    const size_t tpos = window.find(kTitleKey);
+                    if (tpos != std::string_view::npos) {
+                        std::string raw_json_str = "\"";
+                        const size_t s = tpos + kTitleKey.size();
+                        for (size_t i = s; i < window.size() && i < s + 240; ++i) {
+                            raw_json_str.push_back(window[i]);
+                            if (window[i] == '"' && window[i - 1] != '\\') break;
+                        }
+                        json::Value tv;
+                        if (json::Parser::parse(raw_json_str, tv) && tv.is_str()) {
+                            out.title = trim_ws(tv.as_str());
+                        }
+                    }
+                }
+                out.video_id = std::move(vid);
+                return out;
+            }
+        }
+    }
+    if (abort_req && abort_req->load()) return out;
+
+    // 2. Fallback (useful when youtube.com search HTML is geo-throttled): web search for youtube.com/watch
+    {
+        json::Value ws = tool_web_search(q + " site:youtube.com", 5, abort_req);
+        if (const auto* results = ws.get("results"); results && results->is_arr()) {
+            for (const auto& item : results->arr_val) {
+                if (!item.is_obj()) continue;
+                const std::string u = item.get("url") ? item.get("url")->as_str() : "";
+                std::string vid = extract_youtube_video_id(u);
+                if (!vid.empty()) {
+                    out.ok = true;
+                    out.video_id = std::move(vid);
+                    if (const auto* t = item.get("title"); t && t->is_str()) {
+                        out.title = trim_ws(t->as_str());
+                    }
+                    return out;
+                }
+            }
+        }
+    }
+    return out;
+}
+
 } // namespace openstation

@@ -1,5 +1,6 @@
 #pragma once
 
+#include "net/youtube_id.hpp"
 #include "utils/json_min.hpp"
 
 #include <atomic>
@@ -43,5 +44,14 @@ json::Value tool_http_request(const std::string& url,
                               const std::string& headers_json = "",
                               bool insecure = false,
                               const std::atomic<bool>* abort_req = nullptr);
+
+struct YouTubeVideoMatch {
+    bool ok = false;
+    std::string video_id;
+    std::string title;
+};
+
+YouTubeVideoMatch resolve_youtube_video(const std::string& query,
+                                        const std::atomic<bool>* abort_req = nullptr);
 
 } // namespace openstation

@@ -3,6 +3,7 @@
 #include "hw/loopback_channels.hpp"
 #include "hw/playback_gap_policy.hpp"
 #include "hw/voice_gain_policy.hpp"
+#include "hw/stock_vqe.hpp"
 #include "utils/logger.hpp"
 
 #include <aaudio/AAudio.h>
@@ -727,7 +728,8 @@ void AudioEngine::process_frame(const int16_t* interleaved, size_t frames, int c
     // Keep synchronous hardware loopback reference continuously engaged whenever available
     // so AEC3 never resets twice at the start/end of every TTS turn.
     const bool sync_ref = use_aec && ref16_batch_buf_.size() == n16;
-    if (cfg_copy.aec_enable && !sync_ref && !cfg_copy.mic_muted) {
+    const bool native_stock = vqe_input && cfg_copy.capture_mode == "stock_vqe";
+    if (!native_stock && cfg_copy.aec_enable && !sync_ref && !cfg_copy.mic_muted) {
         ref16_batch_buf_.resize(n16);
         const uint64_t epoch = playback_epoch_.load();
         if (epoch != render_epoch_) {
@@ -749,7 +751,7 @@ void AudioEngine::process_frame(const int16_t* interleaved, size_t frames, int c
         std::fill(out_batch_buf_.begin(), out_batch_buf_.end(), 0);
         raw_batch_buf_.assign(f16_batch_buf_.size(), 0.0f);
     } else {
-        const int source = !cfg_copy.aec_enable ? 0 : (sync_ref ? 2 : 1);
+        const int source = native_stock ? 3 : !cfg_copy.aec_enable ? 0 : (sync_ref ? 2 : 1);
         const int previous_source = aec_source_.load();
         if (source && previous_source && source != previous_source) webrtc_apm_.reset();
         StudioDspConfig sdsp;
@@ -757,15 +759,17 @@ void AudioEngine::process_frame(const int16_t* interleaved, size_t frames, int c
             std::lock_guard<std::mutex> lk(studio_dsp_mu_);
             sdsp = studio_dsp_cfg_;
         }
-        const bool use_clarity = cfg_copy.ns_enable && sdsp.clarity_vx_enabled && sdsp.clarity_vx_strength > 0.01;
+        const bool use_clarity = !native_stock && cfg_copy.ns_enable && sdsp.clarity_vx_enabled && sdsp.clarity_vx_strength > 0.01;
         // APM applies a 100 Hz Butterworth HPF whenever NS is on, and AEC3
         // does the same on render. When Clarity Vx Pro f64 is enabled, keep WebRTC NS2
         // at kModerate (1) to avoid double-suppression over vendor VQE + Clarity Vx Pro.
         const int ns = use_clarity ? 1 : 3;
-        webrtc_apm_.configure(source != 0, cfg_copy.ns_enable, ns, true);
-        webrtc_apm_.process(f16_batch_buf_.data(), source ? ref16_batch_buf_.data() : nullptr,
-                            n16, sync_ref ? 6 : (render_alignment_.shift_ms() ?
-                                RenderAlignment::headroom_ms : 60));
+        if (!native_stock) {
+            webrtc_apm_.configure(source != 0, cfg_copy.ns_enable, ns, true);
+            webrtc_apm_.process(f16_batch_buf_.data(), source ? ref16_batch_buf_.data() : nullptr,
+                                n16, sync_ref ? 6 : (render_alignment_.shift_ms() ?
+                                    RenderAlignment::headroom_ms : 60));
+        }
         double clarity_spp_now = 0.0;
         if (use_clarity != prev_use_clarity_) {
             clarity_vx_.reset();
@@ -823,14 +827,14 @@ void AudioEngine::process_frame(const int16_t* interleaved, size_t frames, int c
             studio_dsp_tele_.clarity_pitch_hz = 0.0;
         }
         aec_source_.store(source);
-        aec_active_.store(webrtc_apm_.reference_active());
+        aec_active_.store(native_stock ? stock_feedback_rms_.load() > 5.0f : webrtc_apm_.reference_active());
         aec_aligned_.store(source == 1 && render_alignment_.settled() &&
                            webrtc_apm_.reference_active() && webrtc_apm_.healthy());
         aec_delay_ms_.store(render_alignment_.delay_ms() ? render_alignment_.delay_ms() :
                             webrtc_apm_.delay_ms());
-        apm_errors_.store(webrtc_apm_.errors());
-        ns_level_.store(cfg_copy.ns_enable ? ns : -1);
-        last_erle_db_.store(webrtc_apm_.last_erle_db());
+        apm_errors_.store(native_stock ? 0 : webrtc_apm_.errors());
+        ns_level_.store(native_stock ? -1 : cfg_copy.ns_enable ? ns : -1);
+        last_erle_db_.store(native_stock ? 0.0f : webrtc_apm_.last_erle_db());
 
         // Pre-AGC copy of the block (after HPF/AEC): what the microphone really picked up.
         raw_batch_buf_.assign(f16_batch_buf_.begin(), f16_batch_buf_.end());
@@ -878,7 +882,7 @@ void AudioEngine::process_frame(const int16_t* interleaved, size_t frames, int c
             // When Clarity Vx Pro f64 is active (31.94 ms algorithmic latency), delay
             // WebRTC VAD by ~20..32 ms and OR with Clarity SPP so trailing speech
             // exiting Clarity Vx is never misclassified as room noise floor.
-            const bool vad = cfg_copy.ns_enable && webrtc_apm_.healthy();
+            const bool vad = !native_stock && cfg_copy.ns_enable && webrtc_apm_.healthy();
             const bool raw_voiced = vad && webrtc_apm_.voice_detected();
             bool voiced = raw_voiced;
             if (use_clarity) {
@@ -1565,11 +1569,16 @@ void AudioEngine::capture_loop() {
         }
     };
 
+    int stock_vqe_startup_failures = 0;
+    bool stock_vqe_runtime_fallback = false;
+
     while (running_.load()) {
         if (manual_recovery_requested_.exchange(false)) {
             recovery_tracker.reset_backoff();
             hal_recovery_exhausted_.store(false);
             hal_recovery_gave_up_.store(false);
+            stock_vqe_startup_failures = 0;
+            stock_vqe_runtime_fallback = false;
         }
         if (reopen_capture_.exchange(false)) {
             prefer_alsa_after_silence = false;
@@ -1578,6 +1587,8 @@ void AudioEngine::capture_loop() {
             vqe_silence_streak = 0;
             alsa_short_retries = 0;
             dead_capture_streak = 0;
+            stock_vqe_startup_failures = 0;
+            stock_vqe_runtime_fallback = false;
             last_vqe_silence_err.clear();
         }
         if (!capture_enabled_.load() || mic_muted()) {
@@ -1587,6 +1598,9 @@ void AudioEngine::capture_loop() {
                 capture_backend_ = muted_pause ? "paused_muted" : "paused_for_app";
             }
             active_channels_.store(0);
+            if (stock_spotter_ready_.exchange(false) && native_spotter_status_cb_) {
+                native_spotter_status_cb_(false);
+            }
             std::this_thread::sleep_for(std::chrono::milliseconds(150));
             continue;
         }
@@ -1595,6 +1609,59 @@ void AudioEngine::capture_loop() {
         {
             std::lock_guard<std::mutex> lk(cfg_mu_);
             mode = cfg_.capture_mode;
+        }
+        if (mode == "stock_vqe" && !stock_vqe_runtime_fallback) {
+            auto keep = [&] {
+                return running_.load() && capture_enabled_.load() && !mic_muted() && !reopen_capture_.load();
+            };
+            reset_capture_dsp();
+            cap_warmup_frames_ = 8;
+            bool emitted_any = false;
+            try {
+                StockVqeCapture stock;
+                stock.run(keep, [&](const int16_t* data, size_t count, float feedback_rms) {
+                    emitted_any = true;
+                    stock_vqe_startup_failures = 0;
+                    const bool sp_ready = stock.spotter_ready();
+                    if (stock_spotter_ready_.exchange(sp_ready) != sp_ready && native_spotter_status_cb_) {
+                        native_spotter_status_cb_(sp_ready);
+                    }
+                    stock_feedback_rms_.store(feedback_rms);
+                    active_sample_rate_.store(16000);
+                    active_channels_.store(1);
+                    {
+                        std::lock_guard<std::mutex> lk(stat_mu_);
+                        capture_backend_ = "stock_yandex_vqe_7mic_hwref";
+                        capture_error_.clear();
+                        capture_error_detail_.clear();
+                    }
+                    process_frame(data, count, 1, 16000, true);
+                }, [&] {
+                    stock_spotter_detections_.fetch_add(1);
+                    if (keep() && native_wake_cb_) native_wake_cb_();
+                });
+            } catch (const std::exception& e) {
+                LOGE("AudioEngine", "Native stock VQE: %s", e.what());
+                std::lock_guard<std::mutex> lk(stat_mu_);
+                capture_backend_ = "stock_vqe_error";
+                capture_error_ = "stock_vqe_failed";
+                capture_error_detail_ = e.what();
+                if (!emitted_any && ++stock_vqe_startup_failures >= 3) {
+                    stock_vqe_runtime_fallback = true;
+                    LOGW("AudioEngine", "Stock VQE failed %d times at startup; falling back to AAudio VQE so microphone stays live",
+                         stock_vqe_startup_failures);
+                }
+            }
+            active_channels_.store(0);
+            if (stock_spotter_ready_.exchange(false) && native_spotter_status_cb_) {
+                native_spotter_status_cb_(false);
+            }
+            stock_feedback_rms_.store(0.0f);
+            if (!stock_vqe_runtime_fallback && keep()) wait_retry_ms(1000);
+            continue;
+        }
+        if (mode == "stock_vqe" && stock_vqe_runtime_fallback) {
+            mode = "aaudio";
         }
         if (mode == "alsa_16ch" || mode == "alsa_pcm1" || alsa_pinned_after_vqe_failure) {
             int alsa_err = 0;
@@ -3127,14 +3194,18 @@ json::Value AudioEngine::get_status_json() {
     const bool active = source && aec_active_.load();
     const int ns = live ? ns_level_.load() : -1;
     obj["erleDb"] = Value::make_num(active ? std::round(last_erle_db_.load() * 10.0) / 10.0 : 0.0);
-    obj["aecEngine"] = Value::make_str(source ? "WebRTC AEC3" : "OFF");
-    obj["aecReference"] = Value::make_str(source == 2 ? "loopback" : source == 1 ? "playback" : "none");
+    obj["aecEngine"] = Value::make_str(source == 3 ? "Yandex VQE (installed library)" : source ? "WebRTC AEC3" : "OFF");
+    obj["aecReference"] = Value::make_str(source == 3 ? "speaker_adc_C0D0c" : source == 2 ? "loopback" : source == 1 ? "playback" : "none");
+    obj["stockFeedbackRms"] = Value::make_num(source == 3 ? stock_feedback_rms_.load() : 0.0f);
+    obj["sourceMicChannels"] = Value::make_int(source == 3 ? 7 : active_channels_.load());
+    obj["stockSpotterReady"] = Value::make_bool(source == 3 && stock_spotter_ready_.load());
+    obj["stockSpotterDetections"] = Value::make_int(stock_spotter_detections_.load());
     obj["aecActive"] = Value::make_bool(active);
     obj["aecAligned"] = Value::make_bool(active && echo_reference_aligned());
     obj["aecDelayMs"] = Value::make_int(active ? aec_delay_ms_.load() : 0);
     obj["apmErrors"] = Value::make_int(static_cast<int>(apm_errors_.load()));
-    obj["nsEngine"] = Value::make_str(ns >= 0 ? "WebRTC NS2" : "OFF");
-    obj["nsLevel"] = Value::make_str(ns < 0 ? "off" : ns == 3 ? "adaptive" : ns == 1 ? "moderate" : "high");
+    obj["nsEngine"] = Value::make_str(source == 3 ? "Yandex VQE (preset)" : ns >= 0 ? "WebRTC NS2" : "OFF");
+    obj["nsLevel"] = Value::make_str(source == 3 ? "factory" : ns < 0 ? "off" : ns == 3 ? "adaptive" : ns == 1 ? "moderate" : "high");
 
     Value meters = Value::make_arr();
     {

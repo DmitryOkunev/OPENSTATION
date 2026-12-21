@@ -249,7 +249,8 @@ void DaemonConfig::sanitize_and_validate() {
     } else if (audio.capture_mode == "pcm1" || audio.capture_mode == "d1c") {
         audio.capture_mode = "alsa_pcm1";
     }
-    if (!is_one_of(audio.capture_mode, {"aaudio", "alsa_16ch", "alsa_pcm1"})) {
+    if (audio.native_vqe_enabled) audio.capture_mode = "stock_vqe";
+    if (!is_one_of(audio.capture_mode, {"aaudio", "alsa_16ch", "alsa_pcm1", "stock_vqe"})) {
         audio.capture_mode = "aaudio";
     }
     audio.primary_mic_channel = std::clamp(audio.primary_mic_channel, -1, 15);
@@ -281,15 +282,51 @@ void DaemonConfig::sanitize_and_validate() {
     utf8_truncate(assistant.pc_address, 40);
     utf8_truncate(assistant.pc_model, 128);
     utf8_truncate(assistant.cloud_model, 128);
-    if (!is_one_of(assistant.cloud_provider, {"deepseek","glm","qwen","openai"}))
+    if (!cloud_chat::valid_provider_id(assistant.cloud_provider))
         assistant.cloud_provider.clear();
-    if (assistant.cloud_provider != "deepseek") assistant.deepseek_voice = false;
+    assistant.cloud_base_url = cloud_chat::sanitize_base_url(assistant.cloud_base_url);
+    if (assistant.cloud_provider != "deepseek" || !assistant.cloud_base_url.empty())
+        assistant.deepseek_voice = false;
     if (assistant.routing == "cloud" || !assistant.cloud_model.empty())
         assistant.cloud_model = cloud_chat::model(assistant.cloud_provider, assistant.cloud_model);
     if (assistant.cloud_provider != "qwen" || assistant.cloud_workspace.size() > 96)
         assistant.cloud_workspace.clear();
-    if (cloud_chat::endpoint(assistant.cloud_provider, assistant.cloud_workspace).empty() ||
-        !cloud_chat::valid_key(assistant.cloud_api_key)) assistant.cloud_api_key.clear();
+    {
+        std::map<std::string, std::string> clean_keys;
+        for (const auto& kv : assistant.cloud_api_keys) {
+            if (!cloud_chat::valid_provider_id(kv.first)) continue;
+            std::string sk = cloud_chat::sanitize_key(kv.second);
+            if (!sk.empty()) {
+                clean_keys[kv.first] = std::move(sk);
+                if (clean_keys.size() >= 20) break;
+            }
+        }
+        assistant.cloud_api_keys = std::move(clean_keys);
+
+        std::vector<CloudCustomPreset> clean_presets;
+        for (auto p : assistant.cloud_custom_presets) {
+            if (!cloud_chat::valid_provider_id(p.id)) continue;
+            utf8_truncate(p.label, 48);
+            p.base_url = cloud_chat::sanitize_base_url(p.base_url);
+            utf8_truncate(p.model, 128);
+            if (p.label.empty()) p.label = p.id;
+            bool dup = std::any_of(clean_presets.begin(), clean_presets.end(),
+                                   [&](const CloudCustomPreset& x) { return x.id == p.id; });
+            if (!dup) {
+                clean_presets.push_back(std::move(p));
+                if (clean_presets.size() >= 12) break;
+            }
+        }
+        assistant.cloud_custom_presets = std::move(clean_presets);
+    }
+    const std::string eff_cloud_ep =
+        cloud_chat::endpoint(assistant.cloud_provider, assistant.cloud_workspace, assistant.cloud_base_url);
+    assistant.cloud_api_key = cloud_chat::sanitize_key(assistant.cloud_api_key);
+    if (eff_cloud_ep.empty() || !cloud_chat::valid_key(assistant.cloud_api_key)) {
+        assistant.cloud_api_key.clear();
+    } else if (!assistant.cloud_provider.empty()) {
+        assistant.cloud_api_keys[assistant.cloud_provider] = assistant.cloud_api_key;
+    }
     if (!is_one_of(assistant.mode, {"gemini", "openai", "wyoming", "off"})) {
         assistant.mode = "gemini";
     }
@@ -581,6 +618,7 @@ json::Value DaemonConfig::to_json() const {
     au["timerVolume"] = Value::make_int(audio.timer_volume);
     au["micMuted"] = Value::make_bool(audio.mic_muted);
     au["captureMode"] = Value::make_str(audio.capture_mode);
+    au["nativeVqeEnabled"] = Value::make_bool(audio.native_vqe_enabled);
     au["primaryMicChannel"] = Value::make_int(audio.primary_mic_channel);
     au["loopbackChannel"] = Value::make_int(audio.loopback_channel);
     root["audio"] = std::move(au);
@@ -617,9 +655,27 @@ json::Value DaemonConfig::to_json() const {
     ast["pcModel"] = Value::make_str(assistant.pc_model);
     ast["cloudProvider"] = Value::make_str(assistant.cloud_provider);
     ast["cloudWorkspace"] = Value::make_str(assistant.cloud_workspace);
+    ast["cloudBaseUrl"] = Value::make_str(assistant.cloud_base_url);
     ast["cloudModel"] = Value::make_str(assistant.cloud_model);
     ast["deepseekVoice"] = Value::make_bool(assistant.deepseek_voice);
     ast["cloudApiKey"] = Value::make_str(assistant.cloud_api_key);
+    {
+        Value ckeys = Value::make_obj();
+        for (const auto& kv : assistant.cloud_api_keys) {
+            if (!kv.second.empty()) ckeys[kv.first] = Value::make_str(kv.second);
+        }
+        ast["cloudApiKeys"] = std::move(ckeys);
+        Value cpresets = Value::make_arr();
+        for (const auto& p : assistant.cloud_custom_presets) {
+            Value po = Value::make_obj();
+            po["id"] = Value::make_str(p.id);
+            po["label"] = Value::make_str(p.label);
+            po["baseUrl"] = Value::make_str(p.base_url);
+            po["model"] = Value::make_str(p.model);
+            cpresets.push(std::move(po));
+        }
+        ast["cloudCustomPresets"] = std::move(cpresets);
+    }
     ast["listener"] = Value::make_str(assistant.listener);
     auto names=Value::make_arr();
     names.push(Value::make_str(assistant.listener));
@@ -836,6 +892,14 @@ void DaemonConfig::from_json(const json::Value& v) {
         if (auto* x = au->get("timerVolume"); x && x->is_num()) audio.timer_volume = x->as_int();
         if (auto* x = au->get("micMuted"); x && x->is_bool()) audio.mic_muted = x->as_bool();
         if (auto* x = au->get("captureMode"); x && x->is_str()) audio.capture_mode = x->as_str();
+        // A pre-native UI cannot represent stock_vqe and sends its aaudio fallback
+        // even when editing unrelated audio settings. Only an explicit new flag
+        // can disable the selected native path; migrate existing stock_vqe configs.
+        if (auto* x = au->get("nativeVqeEnabled"); x && x->is_bool()) {
+            audio.native_vqe_enabled = x->as_bool();
+        } else if (audio.capture_mode == "stock_vqe") {
+            audio.native_vqe_enabled = true;
+        }
         if (auto* x = au->get("primaryMicChannel"); x && x->is_num()) {
             audio.primary_mic_channel = x->as_int();
             // One-time upgrade for pre-v1.3 configs stuck on single perimeter ch 1 -> full 7-mic array
@@ -875,16 +939,64 @@ void DaemonConfig::from_json(const json::Value& v) {
         if (auto* x = ast->get("routing"); x && x->is_str()) assistant.routing = x->as_str();
         if (auto* x = ast->get("pcAddress"); x && x->is_str()) assistant.pc_address = x->as_str();
         if (auto* x = ast->get("pcModel"); x && x->is_str()) assistant.pc_model = x->as_str();
-        const auto old_endpoint = cloud_chat::endpoint(assistant.cloud_provider, assistant.cloud_workspace);
+        const std::string prev_provider = assistant.cloud_provider;
+        const std::string prev_workspace = assistant.cloud_workspace;
+        const std::string prev_base_url = assistant.cloud_base_url;
+        const auto old_endpoint = cloud_chat::endpoint(prev_provider, prev_workspace, prev_base_url);
+        if (!prev_provider.empty() && cloud_chat::valid_key(assistant.cloud_api_key) && !old_endpoint.empty()) {
+            assistant.cloud_api_keys[prev_provider] = assistant.cloud_api_key;
+        }
+        if (auto* ckeys = ast->get("cloudApiKeys"); ckeys && ckeys->is_obj()) {
+            for (const auto& kv : ckeys->obj_val) {
+                if (kv.second.is_str() && !kv.second.as_str().empty()) {
+                    assistant.cloud_api_keys[kv.first] = kv.second.as_str();
+                }
+            }
+        }
+        if (auto* cpresets = ast->get("cloudCustomPresets"); cpresets && cpresets->is_arr()) {
+            assistant.cloud_custom_presets.clear();
+            for (const auto& item : cpresets->arr_val) {
+                if (!item.is_obj()) continue;
+                CloudCustomPreset cp;
+                if (auto* x = item.get("id"); x && x->is_str()) cp.id = x->as_str();
+                if (auto* x = item.get("label"); x && x->is_str()) cp.label = x->as_str();
+                if (auto* x = item.get("baseUrl"); x && x->is_str()) cp.base_url = x->as_str();
+                if (auto* x = item.get("model"); x && x->is_str()) cp.model = x->as_str();
+                if (!cp.id.empty()) assistant.cloud_custom_presets.push_back(std::move(cp));
+            }
+        }
         if (auto* x = ast->get("cloudProvider"); x && x->is_str()) assistant.cloud_provider = x->as_str();
         if (auto* x = ast->get("cloudWorkspace"); x && x->is_str()) assistant.cloud_workspace = x->as_str();
+        if (auto* x = ast->get("cloudBaseUrl"); x && x->is_str()) assistant.cloud_base_url = x->as_str();
         if (auto* x = ast->get("cloudModel"); x && x->is_str()) assistant.cloud_model = x->as_str();
         if (auto* x = ast->get("deepseekVoice"); x && x->is_bool()) assistant.deepseek_voice = x->as_bool();
-        if (old_endpoint != cloud_chat::endpoint(assistant.cloud_provider, assistant.cloud_workspace))
+        const auto new_endpoint =
+            cloud_chat::endpoint(assistant.cloud_provider, assistant.cloud_workspace, assistant.cloud_base_url);
+        if (old_endpoint != new_endpoint) {
+            // Switch to the destination provider's own stored key (if previously saved on this station);
+            // never leak the previous provider's key onto a new endpoint or an altered Qwen workspace/baseUrl.
+            const bool same_prov_changed_ep = (assistant.cloud_provider == prev_provider);
+            if (same_prov_changed_ep) {
+                assistant.cloud_api_key.clear();
+                assistant.cloud_api_keys.erase(assistant.cloud_provider);
+            } else {
+                auto it = assistant.cloud_api_keys.find(assistant.cloud_provider);
+                assistant.cloud_api_key = (it != assistant.cloud_api_keys.end()) ? it->second : std::string{};
+            }
+        }
+        if (auto* x = ast->get("cloudApiKey"); x && x->is_str() && !x->as_str().empty()) {
+            const std::string sk = cloud_chat::sanitize_key(x->as_str());
+            assistant.cloud_api_key = sk.empty() ? x->as_str() : sk;
+            if (!sk.empty() && !assistant.cloud_provider.empty() && !new_endpoint.empty()) {
+                assistant.cloud_api_keys[assistant.cloud_provider] = sk;
+            }
+        }
+        if (auto* x = ast->get("clearCloudKey"); x && x->as_bool()) {
             assistant.cloud_api_key.clear();
-        if (auto* x = ast->get("cloudApiKey"); x && x->is_str() && !x->as_str().empty())
-            assistant.cloud_api_key = x->as_str();
-        if (auto* x = ast->get("clearCloudKey"); x && x->as_bool()) assistant.cloud_api_key.clear();
+            if (!assistant.cloud_provider.empty()) {
+                assistant.cloud_api_keys.erase(assistant.cloud_provider);
+            }
+        }
         if (auto* x = ast->get("mode"); x && x->is_str()) assistant.mode = x->as_str();
         if (auto* x = ast->get("quickCommands"); x && x->is_bool()) assistant.quick_commands = x->as_bool();
         if (auto* x = ast->get("quickMusicCommands"); x && x->is_bool()) assistant.quick_music_commands = x->as_bool();

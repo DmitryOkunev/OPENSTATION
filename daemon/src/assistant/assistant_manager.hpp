@@ -120,6 +120,8 @@ public:
     void feed_playback_16k(const int16_t* samples, size_t count);
     bool trigger_session(const std::string& reason = "manual");
     bool trigger_wake_session(const std::string& keyword = "stock");
+    bool trigger_native_wake_session();
+    void set_native_spotter_ready(bool ready);
     bool toggle_session();
     bool begin_remote_turn();
     void feed_remote_audio_16k(const int16_t* samples, size_t count);
@@ -233,7 +235,9 @@ private:
     json::Value build_setup_json(const AssistantConfig& c, bool announcement = false, bool manual_activity = false,
                                  SessionStyle style = SessionStyle::Normal) const;
     static WakeWordSettings to_ww_settings(const AssistantConfig& c, int mic_sensitivity, bool stock_active);
+    bool is_native_spotter_active(const AssistantConfig& c) const;
     bool is_stock_wake_active(const AssistantConfig& c) const;
+    std::atomic<bool> native_spotter_ready_{false};
 
     AssistantConfig cfg_;
     int mic_sensitivity_ = 85;
