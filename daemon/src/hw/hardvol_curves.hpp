@@ -16,6 +16,9 @@ constexpr int kSy6045sChannelUnityReg = 159;
 constexpr int kSy6045sAfCompChannelReg = 167;
 constexpr int kTas5825mAnalogUnityReg = 31;
 constexpr int kTas5825mDigitalUnityReg = 207;
+constexpr int kTas5825mDspUnityReg = 207;
+constexpr int kTas5825mUnityOffsetFromSy = 255 - kTas5825mDspUnityReg; // 48 steps = 24.0 dB
+constexpr int kTas5825mHeadphoneMaxReg = 55; // PCM1774 +2.0 dB factory ceiling (mixer_paths_tv.xml)
 
 inline int sy6045s_channel_reg_for_volume_tables(bool flat_curve_active) {
     return flat_curve_active ? kSy6045sChannelUnityReg : kSy6045sAfCompChannelReg;
@@ -88,6 +91,52 @@ inline void compute_amp_curve_regs(int pct, int woofer_trim, int tweeters_trim, 
     out_hp = std::clamp(base_hp + std::clamp(headphone_trim, -40, 40), 1, 255);
 }
 
+// Factory PCM1774 HPA register curve (0..63) matching YAOSX stock hardvol_ti.xml + mixer_paths_tv.xml:
+//   per2db: 1% -> -42.5 dB, 10% -> -42.05 dB, 30% -> -32.1 dB, 50% -> -22.2 dB, 70% -> -12.35 dB, 100% -> +2.0 dB
+//   db2val: -70 dB -> 0, -42 dB -> 7, -24 dB -> 16, -11 dB -> 29, +6 dB -> 63
+inline int curve_tas5825m_headphone_hpa_reg(int pct) {
+    static constexpr int kPcm1774Curve[][2] = {
+        {0, 0}, {1, 7}, {10, 7}, {20, 9}, {30, 12},
+        {40, 15}, {50, 18}, {60, 23}, {70, 28}, {80, 33}, {90, 40}, {100, kTas5825mHeadphoneMaxReg}
+    };
+    return interpolate_piecewise(std::clamp(pct, 0, 100), kPcm1774Curve,
+                                 sizeof(kPcm1774Curve) / sizeof(kPcm1774Curve[0]));
+}
+
+// Revision 0008 (g12a_s905x2_pvt, dual TI TAS5825M + PCM1774):
+//   - 2-004c ("Tweeters", tas5825m-mihi-pvt.bin, 15,370 B) runs the full 2.1 PurePath DSP
+//     (SmartBass dynamic equal-loudness contour + active crossover + DRC) and feeds 2-004d
+//     ("Woofer", tas5825m-lo-pvt.bin, 22 B PBTL power stage) via SDOUT.
+//   - Tweeters DSP Playback Volume Q9.23 RAM table has 0.0 dB unity at 207 (255 = +24.0 dB!).
+//     Shifting the 0.5 dB/step speaker curve by -48 steps maps 100% -> 207 (0.0 dB), 50% -> 167 (-20.0 dB),
+//     10% -> 125 (-41.0 dB), 1% -> 76 (-65.5 dB), feeding SmartBass at its exact calibrated input range.
+//   - Woofer DSP Playback Volume MUST NOT be written (2-004d runs TI default ROM without custom PurePath RAM).
+//     Relative woofer-vs-tweeter balance uses 2-004d's hardware Woofer Digital Playback Volume (reg 0x4C, unity=207).
+inline void compute_tas5825m_amp_regs(int pct, int woofer_trim, int tweeters_trim, int headphone_trim,
+                                      int& out_twe_dsp, int& out_woo_dig, int& out_hp_hpa,
+                                      int extra_spk_steps = 0, int extra_hp_steps = 0) {
+    const int p = std::clamp(pct, 0, 100);
+    if (p <= 0) {
+        out_twe_dsp = 0;
+        out_woo_dig = 0;
+        out_hp_hpa = 0;
+        return;
+    }
+    const int base_ti_dsp =
+        std::clamp(curve_base_speaker_reg(p) - kTas5825mUnityOffsetFromSy + std::min(0, extra_spk_steps),
+                   1, kTas5825mDspUnityReg);
+    const int w_trim = std::clamp(woofer_trim, -40, 40);
+    const int t_trim = std::clamp(tweeters_trim, -40, 40);
+    const int h_trim = std::clamp(headphone_trim, -40, 40);
+    // Cap PurePath input at +6.0 dB (219) even with maximum positive trim to prevent +24 dB DSP clipping.
+    out_twe_dsp = std::clamp(base_ti_dsp + t_trim, 1, kTas5825mDspUnityReg + 12);
+    const int applied_twe_delta = out_twe_dsp - base_ti_dsp;
+    out_woo_dig = std::clamp(kTas5825mDigitalUnityReg + w_trim - applied_twe_delta, 1, kTas5825mDigitalUnityReg + 16);
+    // PCM1774 HPA uses ~1 dB/step near the top end; convert 0.5 dB trim steps to HPA steps.
+    const int hp_delta = (h_trim + std::min(0, extra_hp_steps)) / 2;
+    out_hp_hpa = std::clamp(curve_tas5825m_headphone_hpa_reg(p) + hp_delta, 1, 63);
+}
+
 // ---- "Плавная громкость" plugin (`volume_curve`): quiet low end ----
 // The stock curve jumps from mute straight to -65.5 dB at 1% (SY6045S master: -127.5 dB + 0.5 dB/step),
 // which users find loud at the bottom of the slider. The plugin adds extra attenuation that is
@@ -135,12 +184,29 @@ inline double speaker_level_db(int pct, const QuietLowEnd& q) {
     return (curve_base_speaker_reg(pct) - 255) * 0.5 + quiet_low_end_extra_steps(pct, q) * 0.5;
 }
 
+// Structural check preventing cross-file corruption (e.g. audio_policy_volumes.xml written
+// or bind-mounted onto device_volume_tables.xml, which wipes all SPEAKER_VOLUME_CURVE_* points).
+inline bool is_valid_device_volume_tables_xml(const std::string& xml) {
+    if (xml.find("<volumes>") == std::string::npos || xml.find("</volumes>") == std::string::npos) {
+        return false;
+    }
+    if (xml.find("<volume ") != std::string::npos || xml.find("<volume\t") != std::string::npos) {
+        return false;
+    }
+    return xml.find("name=\"SPEAKER_VOLUME_CURVE_DEFAULT\"") != std::string::npos &&
+           xml.find("name=\"SPEAKER_VOLUME_CURVE_WITH_EQ_HEADROOM\"") != std::string::npos &&
+           xml.find("name=\"HEADSET_VOLUME_CURVE_DEFAULT\"") != std::string::npos &&
+           xml.find("name=\"HEADSET_VOLUME_CURVE_WITH_EQ_HEADROOM\"") != std::string::npos;
+}
+
 inline bool is_openstation_flat_volume_tables(const std::string& xml) {
-    return xml.find("OPENSTATION_FLAT_VOLUME_CURVE") != std::string::npos;
+    return is_valid_device_volume_tables_xml(xml) &&
+           xml.find("OPENSTATION_FLAT_VOLUME_CURVE") != std::string::npos;
 }
 
 inline bool is_openstation_hdmi_volume_table_defined(const std::string& xml) {
-    return xml.find("OPENSTATION_HDMI_MEDIA_VOLUME_CURVE") != std::string::npos;
+    return is_valid_device_volume_tables_xml(xml) &&
+           xml.find("OPENSTATION_HDMI_MEDIA_VOLUME_CURVE") != std::string::npos;
 }
 
 inline bool find_hdmi_music_volume_tag(const std::string& xml, size_t& out_start, size_t& out_end) {
@@ -160,7 +226,19 @@ inline bool find_hdmi_music_volume_tag(const std::string& xml, size_t& out_start
     return false;
 }
 
+inline bool is_valid_audio_policy_volumes_xml(const std::string& xml) {
+    if (xml.find("<volumes>") == std::string::npos || xml.find("</volumes>") == std::string::npos) {
+        return false;
+    }
+    if (xml.find("name=\"SPEAKER_VOLUME_CURVE_DEFAULT\"") != std::string::npos) {
+        return false;
+    }
+    size_t s = 0, e = 0;
+    return find_hdmi_music_volume_tag(xml, s, e);
+}
+
 inline bool is_openstation_hdmi_policy_patched(const std::string& audio_policy_volumes_xml) {
+    if (!is_valid_audio_policy_volumes_xml(audio_policy_volumes_xml)) return false;
     size_t start = 0, end = 0;
     if (!find_hdmi_music_volume_tag(audio_policy_volumes_xml, start, end)) return false;
     const std::string tag = audio_policy_volumes_xml.substr(start, end - start);
@@ -173,6 +251,7 @@ inline bool is_openstation_hdmi_policy_patched(const std::string& audio_policy_v
 // (e.g. extras/hdmi-max) and custom curves untouched.
 inline bool patch_audio_policy_volumes_for_hdmi(const std::string& xml, std::string& out_xml) {
     out_xml.clear();
+    if (!is_valid_audio_policy_volumes_xml(xml)) return false;
     size_t start = 0, end = 0;
     if (!find_hdmi_music_volume_tag(xml, start, end)) return false;
     const std::string tag = xml.substr(start, end - start);
@@ -216,6 +295,37 @@ inline const char* openstation_flat_volume_tables_xml() {
         <point>50,-850</point>
         <point>70,-425</point>
         <point>100,0</point>
+    </reference>
+</volumes>
+)";
+}
+
+inline const char* stock_yaosx_device_volume_tables_xml() {
+    return R"(<?xml version="1.0" encoding="UTF-8"?>
+<volumes>
+    <reference name="SPEAKER_VOLUME_CURVE_WITH_EQ_HEADROOM">
+        <point>1,-6250</point>
+        <point>20,-4575</point>
+        <point>60,-2450</point>
+        <point>100,-875</point>
+    </reference>
+    <reference name="SPEAKER_VOLUME_CURVE_DEFAULT">
+        <point>1,-5800</point>
+        <point>20,-4125</point>
+        <point>60,-2000</point>
+        <point>100,-425</point>
+    </reference>
+    <reference name="HEADSET_VOLUME_CURVE_WITH_EQ_HEADROOM">
+        <point>1,-5400</point>
+        <point>33,-3950</point>
+        <point>66,-2475</point>
+        <point>100,-950</point>
+    </reference>
+    <reference name="HEADSET_VOLUME_CURVE_DEFAULT">
+        <point>1,-4950</point>
+        <point>33,-3500</point>
+        <point>66,-2025</point>
+        <point>100,-500</point>
     </reference>
 </volumes>
 )";

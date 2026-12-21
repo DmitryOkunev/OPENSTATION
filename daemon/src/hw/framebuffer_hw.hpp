@@ -78,6 +78,11 @@ public:
     // Face drawn by the face rig in dialogs and the "face" screen mode (persona faces):
     // classic|humanoid|cyber_demon|symbiote|cat|robot|kawaii; "" = the stock face.
     bool set_face_style(const std::string& style);
+    bool set_persona_ring_color(const std::string& hex_color);
+    std::string persona_ring_color() const {
+        std::lock_guard<std::mutex> lk(mu_);
+        return persona_ring_color_;
+    }
     std::string persona_face() const {
         std::lock_guard<std::mutex> lk(mu_);
         return face_style_.empty() ? "classic" : face_style_;
@@ -223,6 +228,7 @@ private:
     float vis_beat_ring_r_ = -1.0f;
     FaceRigState face_rig_{};
     std::string face_style_;           // guarded by mu_
+    std::string persona_ring_color_;   // guarded by mu_ (#RRGGBB override from active AI persona)
     int last_face_style_drawn_ = -1;   // worker thread only: style of the last face frame
     // Ring crossfade (worker thread only): the ring never jumps between what it shows.
     std::array<Rgb, 24> ring_prev_{};

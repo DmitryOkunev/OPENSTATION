@@ -447,9 +447,12 @@ bool ensure_hardvol_passthrough_active(AlsaMixer& mixer) {
     const bool need_hardvol = (cur.find("OPENSTATION_PASSTHROUGH") == std::string::npos);
 
     std::string cur_vol_tables = read_small_vendor_file(kDeviceVolumeTablesPath);
+    const bool vol_tables_corrupt =
+        !cur_vol_tables.empty() && !is_valid_device_volume_tables_xml(cur_vol_tables);
     const bool need_flat_vol =
         !cur_vol_tables.empty() &&
-        (!is_openstation_flat_volume_tables(cur_vol_tables) ||
+        (vol_tables_corrupt ||
+         !is_openstation_flat_volume_tables(cur_vol_tables) ||
          !is_openstation_hdmi_volume_table_defined(cur_vol_tables));
 
     std::string cur_policy_xml = read_small_vendor_file(kAudioPolicyVolumesPath);
@@ -459,23 +462,47 @@ bool ensure_hardvol_passthrough_active(AlsaMixer& mixer) {
         !cur_policy_xml.empty() &&
         patch_audio_policy_volumes_for_hdmi(cur_policy_xml, patched_policy_xml);
 
+    // Ensure /data/local/openstation/backup/device_volume_tables.xml always holds a clean
+    // factory 4-reference table (never a patched or cross-file corrupted XML).
+    static constexpr const char* kDeviceVolumeTablesBackupPath =
+        "/data/local/openstation/backup/device_volume_tables.xml";
+    const std::string cur_vol_backup = read_small_vendor_file(kDeviceVolumeTablesBackupPath);
+    if (cur_vol_backup.empty() || !is_valid_device_volume_tables_xml(cur_vol_backup) ||
+        cur_vol_backup.find("OPENSTATION_") != std::string::npos) {
+        mkdir("/data/local/openstation", 0755);
+        mkdir("/data/local/openstation/backup", 0755);
+        const std::string clean_stock = (!vol_tables_corrupt && !cur_vol_tables.empty() &&
+                                         cur_vol_tables.find("OPENSTATION_") == std::string::npos)
+                                            ? cur_vol_tables
+                                            : std::string(stock_yaosx_device_volume_tables_xml());
+        if (is_valid_device_volume_tables_xml(clean_stock)) {
+            write_text_file_atomic(kDeviceVolumeTablesBackupPath, clean_stock);
+            chmod(kDeviceVolumeTablesBackupPath, 0644);
+        }
+    }
+
     if (!need_hardvol && !need_flat_vol && !need_hdmi_policy) {
         return false;
     }
 
-    if (need_hdmi_policy) {
+    if (need_hdmi_policy && is_valid_audio_policy_volumes_xml(patched_policy_xml)) {
         mkdir("/data/local/openstation", 0755);
         if (!write_text_file_atomic(kAudioPolicyVolumesStagingPath, patched_policy_xml)) {
             LOGW("Audio", "Failed staging patched audio_policy_volumes.xml");
         }
     }
 
-    LOGI("Audio", "Migrating audio XML policies (hardvol=%d -> %s, flat_vol=%d, hdmi_curve=%d) for %s...",
-         need_hardvol ? 1 : 0, xml_path.c_str(), need_flat_vol ? 1 : 0, need_hdmi_policy ? 1 : 0,
-         is_ti ? "TAS5825M" : "SY6045S");
+    if (vol_tables_corrupt) {
+        LOGW("Audio", "Detected corrupted %s (missing SPEAKER_VOLUME_CURVE_* references); repairing...",
+             kDeviceVolumeTablesPath);
+    }
+    LOGI("Audio", "Migrating audio XML policies (hardvol=%d -> %s, flat_vol=%d, corrupt=%d, hdmi_curve=%d) for %s...",
+         need_hardvol ? 1 : 0, xml_path.c_str(), need_flat_vol ? 1 : 0, vol_tables_corrupt ? 1 : 0,
+         need_hdmi_policy ? 1 : 0, is_ti ? "TAS5825M" : "SY6045S");
     const std::string cmd = std::string("XML_NAME=\"") + xml_name + "\" NEED_HARDVOL=" +
                             (need_hardvol ? "1" : "0") + " NEED_FLAT_VOL=" +
-                            (need_flat_vol ? "1" : "0") + " NEED_HDMI_POL=" +
+                            (need_flat_vol ? "1" : "0") + " VOL_CORRUPT=" +
+                            (vol_tables_corrupt ? "1" : "0") + " NEED_HDMI_POL=" +
                             (need_hdmi_policy ? "1" : "0") + "\n" + R"SH(
 XML_PATH="/vendor/etc/$XML_NAME"
 BACKUP_PATH="/data/local/openstation/backup/$XML_NAME"
@@ -486,7 +513,26 @@ VOL_TMP="/data/local/openstation/device_volume_tables_flat.xml"
 POL_PATH="/vendor/etc/audio_policy_volumes.xml"
 POL_BACKUP="/data/local/openstation/backup/audio_policy_volumes.xml"
 POL_TMP="/data/local/openstation/audio_policy_volumes_hdmi.xml"
+valid_vol_xml() {
+    [ -s "$1" ] &&
+    grep -q 'name="SPEAKER_VOLUME_CURVE_DEFAULT"' "$1" 2>/dev/null &&
+    grep -q 'name="HEADSET_VOLUME_CURVE_DEFAULT"' "$1" 2>/dev/null &&
+    ! grep -q '<volume ' "$1" 2>/dev/null
+}
+valid_flat_vol_xml() {
+    valid_vol_xml "$1" &&
+    grep -q 'OPENSTATION_FLAT_VOLUME_CURVE' "$1" 2>/dev/null &&
+    grep -q 'OPENSTATION_HDMI_MEDIA_VOLUME_CURVE' "$1" 2>/dev/null
+}
+valid_pol_xml() {
+    [ -s "$1" ] &&
+    grep -q 'stream="AUDIO_STREAM_MUSIC"' "$1" 2>/dev/null &&
+    ! grep -q 'name="SPEAKER_VOLUME_CURVE_DEFAULT"' "$1" 2>/dev/null
+}
 mkdir -p /data/local/openstation/backup
+if [ "$VOL_CORRUPT" -eq 1 ]; then
+    umount "$VOL_PATH" 2>/dev/null || true
+fi
 if [ "$NEED_HARDVOL" -eq 1 ]; then
     if [ -f "$XML_PATH" ] && ! grep -q "OPENSTATION_" "$XML_PATH" 2>/dev/null; then
         if [ ! -f "$BACKUP_PATH" ] || grep -q "OPENSTATION_" "$BACKUP_PATH" 2>/dev/null; then
@@ -501,10 +547,11 @@ if [ "$NEED_HARDVOL" -eq 1 ]; then
 </hardvol>
 EOF
     chmod 644 "$PASS_TMP" 2>/dev/null || true
+    chcon u:object_r:vendor_configs_file:s0 "$PASS_TMP" 2>/dev/null || true
 fi
 if [ "$NEED_FLAT_VOL" -eq 1 ]; then
-    if [ -f "$VOL_PATH" ] && ! grep -q "OPENSTATION_" "$VOL_PATH" 2>/dev/null; then
-        if [ ! -f "$VOL_BACKUP" ] || grep -q "OPENSTATION_" "$VOL_BACKUP" 2>/dev/null; then
+    if valid_vol_xml "$VOL_PATH" && ! grep -q "OPENSTATION_" "$VOL_PATH" 2>/dev/null; then
+        if ! valid_vol_xml "$VOL_BACKUP" || grep -q "OPENSTATION_" "$VOL_BACKUP" 2>/dev/null; then
             cp -f "$VOL_PATH" "$VOL_BACKUP" 2>/dev/null || true
             chmod 644 "$VOL_BACKUP" 2>/dev/null || true
         fi
@@ -512,58 +559,97 @@ if [ "$NEED_FLAT_VOL" -eq 1 ]; then
     cat <<'EOF' > "$VOL_TMP"
 )SH" + openstation_flat_volume_tables_xml() + R"SH(EOF
     chmod 644 "$VOL_TMP" 2>/dev/null || true
+    chcon u:object_r:vendor_configs_file:s0 "$VOL_TMP" 2>/dev/null || true
 fi
 if [ "$NEED_HDMI_POL" -eq 1 ]; then
-    if [ -f "$POL_PATH" ] && ! grep -q "OPENSTATION_" "$POL_PATH" 2>/dev/null; then
-        if [ ! -f "$POL_BACKUP" ] || grep -q "OPENSTATION_" "$POL_BACKUP" 2>/dev/null; then
+    if valid_pol_xml "$POL_PATH" && ! grep -q "OPENSTATION_" "$POL_PATH" 2>/dev/null; then
+        if ! valid_pol_xml "$POL_BACKUP" || grep -q "OPENSTATION_" "$POL_BACKUP" 2>/dev/null; then
             cp -f "$POL_PATH" "$POL_BACKUP" 2>/dev/null || true
             chmod 644 "$POL_BACKUP" 2>/dev/null || true
         fi
     fi
     chmod 644 "$POL_TMP" 2>/dev/null || true
+    chcon u:object_r:vendor_configs_file:s0 "$POL_TMP" 2>/dev/null || true
 fi
+
+write_vendor_xml() {
+    src="$1"; dst="$2"
+    if cp -f "$src" "${dst}.tmp" 2>/dev/null; then
+        chown 0:0 "${dst}.tmp" 2>/dev/null || true
+        chmod 644 "${dst}.tmp" 2>/dev/null || true
+        if mv -f "${dst}.tmp" "$dst" 2>/dev/null; then
+            chcon u:object_r:vendor_configs_file:s0 "$dst" 2>/dev/null || true
+            restorecon "$dst" 2>/dev/null || true
+            return 0
+        fi
+        rm -f "${dst}.tmp" 2>/dev/null || true
+    else
+        rm -f "${dst}.tmp" 2>/dev/null || true
+    fi
+    # Tight /vendor ext4 partitions with 0 free inodes can fail .tmp creation while in-place overwrite succeeds.
+    if cat "$src" > "$dst" 2>/dev/null; then
+        chown 0:0 "$dst" 2>/dev/null || true
+        chmod 644 "$dst" 2>/dev/null || true
+        chcon u:object_r:vendor_configs_file:s0 "$dst" 2>/dev/null || true
+        restorecon "$dst" 2>/dev/null || true
+        return 0
+    fi
+    return 1
+}
 
 applied=0
 if mount -o rw,remount /vendor 2>/dev/null || mount -o remount,rw /vendor 2>/dev/null; then
-    if [ "$NEED_HARDVOL" -eq 1 ] && cp -f "$PASS_TMP" "${XML_PATH}.tmp" 2>/dev/null; then
-        chown 0:0 "${XML_PATH}.tmp" 2>/dev/null || true
-        chmod 644 "${XML_PATH}.tmp" 2>/dev/null || true
-        mv -f "${XML_PATH}.tmp" "$XML_PATH" 2>/dev/null || true
-        chcon u:object_r:vendor_configs_file:s0 "$XML_PATH" 2>/dev/null || true
-        restorecon "$XML_PATH" 2>/dev/null || true
+    if [ "$NEED_HARDVOL" -eq 1 ]; then
+        umount "$XML_PATH" 2>/dev/null || true
+        write_vendor_xml "$PASS_TMP" "$XML_PATH" || true
     fi
-    if [ "$NEED_FLAT_VOL" -eq 1 ] && cp -f "$VOL_TMP" "${VOL_PATH}.tmp" 2>/dev/null; then
-        chown 0:0 "${VOL_PATH}.tmp" 2>/dev/null || true
-        chmod 644 "${VOL_PATH}.tmp" 2>/dev/null || true
-        mv -f "${VOL_PATH}.tmp" "$VOL_PATH" 2>/dev/null || true
-        chcon u:object_r:vendor_configs_file:s0 "$VOL_PATH" 2>/dev/null || true
-        restorecon "$VOL_PATH" 2>/dev/null || true
+    if [ "$NEED_FLAT_VOL" -eq 1 ] && valid_flat_vol_xml "$VOL_TMP"; then
+        umount "$VOL_PATH" 2>/dev/null || true
+        if ! write_vendor_xml "$VOL_TMP" "$VOL_PATH" || ! valid_flat_vol_xml "$VOL_PATH"; then
+            if valid_vol_xml "$VOL_BACKUP"; then
+                write_vendor_xml "$VOL_BACKUP" "$VOL_PATH" || true
+            fi
+        fi
     fi
     # Only point audio_policy_volumes.xml at OPENSTATION_HDMI_MEDIA_VOLUME_CURVE after
-    # confirming that device_volume_tables.xml actually defines that reference.
-    if [ "$NEED_HDMI_POL" -eq 1 ] && [ -s "$POL_TMP" ] && grep -q "OPENSTATION_HDMI_MEDIA_VOLUME_CURVE" "$VOL_PATH" 2>/dev/null; then
-        if cp -f "$POL_TMP" "${POL_PATH}.tmp" 2>/dev/null; then
-            chown 0:0 "${POL_PATH}.tmp" 2>/dev/null || true
-            chmod 644 "${POL_PATH}.tmp" 2>/dev/null || true
-            mv -f "${POL_PATH}.tmp" "$POL_PATH" 2>/dev/null || true
-            chcon u:object_r:vendor_configs_file:s0 "$POL_PATH" 2>/dev/null || true
-            restorecon "$POL_PATH" 2>/dev/null || true
-        fi
+    # confirming that device_volume_tables.xml actually defines that reference and is structurally valid.
+    if [ "$NEED_HDMI_POL" -eq 1 ] && valid_pol_xml "$POL_TMP" && valid_flat_vol_xml "$VOL_PATH"; then
+        umount "$POL_PATH" 2>/dev/null || true
+        write_vendor_xml "$POL_TMP" "$POL_PATH" || true
     fi
     sync
     mount -o ro,remount /vendor 2>/dev/null || mount -o remount,ro /vendor 2>/dev/null || true
 fi
 
-hv_done=0; fv_done=0; hp_done=0; hv_bind=0
+hv_done=0; fv_done=0; hp_done=0; hv_bind=0; fv_bind=0; hp_bind=0
 if [ "$NEED_HARDVOL" -eq 1 ] && grep -q "OPENSTATION_PASSTHROUGH" "$XML_PATH" 2>/dev/null; then hv_done=1; fi
-if [ "$NEED_FLAT_VOL" -eq 1 ] && grep -q "OPENSTATION_HDMI_MEDIA_VOLUME_CURVE" "$VOL_PATH" 2>/dev/null; then fv_done=1; fi
-if [ "$NEED_HDMI_POL" -eq 1 ] && grep -q "OPENSTATION_HDMI_MEDIA_VOLUME_CURVE" "$POL_PATH" 2>/dev/null; then hp_done=1; rm -f "$POL_TMP" 2>/dev/null || true; fi
+if [ "$NEED_FLAT_VOL" -eq 1 ] && valid_flat_vol_xml "$VOL_PATH"; then fv_done=1; fi
+if [ "$NEED_HDMI_POL" -eq 1 ] && valid_pol_xml "$POL_PATH" && grep -q "OPENSTATION_HDMI_MEDIA_VOLUME_CURVE" "$POL_PATH" 2>/dev/null; then
+    hp_done=1
+    rm -f "$POL_TMP" 2>/dev/null || true
+fi
+# APK-installed stations keep stock dm-verity /vendor read-only, so hardvol is already bind-mounted
+# before restarting audioserver once at boot. Bind-mount flat/HDMI volume tables in the same pass so
+# TI 0008 and read-only /vendor boards never run with double speaker attenuation or broken curves.
 if [ "$NEED_HARDVOL" -eq 1 ] && [ "$hv_done" -eq 0 ]; then
     mount -o bind "$PASS_TMP" "$XML_PATH" 2>/dev/null || true
+    chcon u:object_r:vendor_configs_file:s0 "$XML_PATH" 2>/dev/null || true
     if grep -q "OPENSTATION_PASSTHROUGH" "$XML_PATH" 2>/dev/null; then hv_done=1; hv_bind=1; fi
 fi
-# The flat/HDMI volume curves are deliberately never bind-mounted: a bind mount does not survive
-# reboot, so a read-only /vendor would force an audioserver restart on every boot.
+if [ "$NEED_FLAT_VOL" -eq 1 ] && [ "$fv_done" -eq 0 ] && valid_flat_vol_xml "$VOL_TMP"; then
+    umount "$VOL_PATH" 2>/dev/null || true
+    mount -o bind "$VOL_TMP" "$VOL_PATH" 2>/dev/null || true
+    chcon u:object_r:vendor_configs_file:s0 "$VOL_PATH" 2>/dev/null || true
+    if valid_flat_vol_xml "$VOL_PATH"; then fv_done=1; fv_bind=1; fi
+fi
+if [ "$NEED_HDMI_POL" -eq 1 ] && [ "$hp_done" -eq 0 ] && valid_pol_xml "$POL_TMP" && valid_flat_vol_xml "$VOL_PATH"; then
+    umount "$POL_PATH" 2>/dev/null || true
+    mount -o bind "$POL_TMP" "$POL_PATH" 2>/dev/null || true
+    chcon u:object_r:vendor_configs_file:s0 "$POL_PATH" 2>/dev/null || true
+    if valid_pol_xml "$POL_PATH" && grep -q "OPENSTATION_HDMI_MEDIA_VOLUME_CURVE" "$POL_PATH" 2>/dev/null; then
+        hp_done=1; hp_bind=1
+    fi
+fi
 if [ "$hv_done" -eq 1 ] || [ "$fv_done" -eq 1 ] || [ "$hp_done" -eq 1 ]; then
     applied=1
 fi
@@ -600,7 +686,7 @@ if [ "$applied" -ne 0 ]; then
             sleep 0.5
         done
     fi
-    echo "PASSTHROUGH_OK:hv=$hv_done,hv_bind=$hv_bind,flat_vol=$fv_done,hdmi_pol=$hp_done"
+    echo "PASSTHROUGH_OK:hv=$hv_done,hv_bind=$hv_bind,flat_vol=$fv_done,fv_bind=$fv_bind,hdmi_pol=$hp_done,hp_bind=$hp_bind"
 else
     echo "PASSTHROUGH_FAIL"
 fi
@@ -802,6 +888,12 @@ void compute_amp_curve(int pct, const AudioConfig& acfg, int& out_woo, int& out_
     compute_amp_curve_regs(pct, acfg.woofer_trim, acfg.tweeters_trim, acfg.headphone_trim,
                            out_woo, out_twe, out_hp,
                            quiet_master_share_steps(extra, split_to_channels), extra);
+}
+
+void compute_tas5825m_curve(int pct, const AudioConfig& acfg, int& out_twe_dsp, int& out_woo_dig, int& out_hp_hpa) {
+    const int extra = quiet_low_end_extra_steps(pct, get_quiet_low_end());
+    compute_tas5825m_amp_regs(pct, acfg.woofer_trim, acfg.tweeters_trim, acfg.headphone_trim,
+                              out_twe_dsp, out_woo_dig, out_hp_hpa, extra, extra);
 }
 
 bool read_android_setting_from_xml(const std::string& xml, const std::string& key, int& out_val) {

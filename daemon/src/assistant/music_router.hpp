@@ -134,7 +134,8 @@ public:
   result["handled"]=Value::make_bool(decision.handled);
   if(!decision.handled)return result;
   if(!decision.error.empty())result=error("short_command_unavailable",decision.error);
-  else {Value args=Value::make_obj();args["action"]=Value::make_str(action);args["service"]=Value::make_str(decision.service);
+  else {Value args=Value::make_obj();args["action"]=Value::make_str(action);
+   if(!decision.service.empty())args["service"]=Value::make_str(decision.service);
    result=execute(args,abort,command==ShortMusicCommand::Resume?"paused":"playing");}
   result["handled"]=Value::make_bool(true);
   if(!success(result))result["shortReply"]=Value::make_str(!decision.error.empty()?decision.error:"Не удалось выполнить команду.");
@@ -149,6 +150,61 @@ public:
   if(explicit_id.empty()&&transport(action)){
    std::vector<std::future<Value>> jobs;for(const auto& s:services)jobs.push_back(std::async(std::launch::async,[&,s]{return state(s,abort,true);}));
    for(size_t i=0;i<services.size();++i)states[services[i].id]=jobs[i].get();
+   if(action=="pause"||action=="stop"||action=="play_pause"){
+    std::vector<std::string> playing_ids;bool any_unknown=false;
+    for(const auto& s:services){
+     auto it_s=states.find(s.id);
+     if(it_s==states.end()||!success(it_s->second)){any_unknown=true;continue;}
+     if(str(it_s->second,"state")=="playing")playing_ids.push_back(s.id);
+    }
+    if(!any_unknown&&playing_ids.size()>1){
+     const auto routed_multi=Clock::now();
+     Value paused_arr=Value::make_arr();
+     for(const auto& pid:playing_ids){
+      if(abort&&abort->load())return error("cancelled","Команда отменена");
+      const auto sit=std::find_if(services.begin(),services.end(),[&](const Service& sv){return sv.id==pid;});
+      if(sit==services.end())continue;
+      const Service sv=*sit;
+      std::string sub_act=(action=="stop"&&sv.actions.count("stop"))?"stop":
+                          sv.actions.count("pause")?"pause":
+                          sv.actions.count("play_pause")?"play_pause":"";
+      if(sub_act.empty())return error("unsupported_action","Сервис «"+sv.name+"» не поддерживает паузу");
+      Value sub_args=args;sub_args["action"]=Value::make_str(sub_act);sub_args["service"]=Value::make_str(pid);
+      Value sub_res;
+      try{sub_res=sv.execute(sub_act,sub_args,abort);}catch(...){sub_res=error("execution_failed","Сервис не подтвердил выполнение команды");}
+      bool sub_ok=success(sub_res)&&field(sub_res,"confirmed").as_bool();
+      if(success(sub_res)&&!sub_ok){
+       const auto dl=Clock::now()+std::chrono::seconds(4);
+       do{
+        if(abort&&abort->load())break;
+        Value aft=state(sv,abort,true);const auto st=str(aft,"state");
+        if(success(aft)&&!field(aft,"buffering").as_bool()&&(st=="paused"||st=="idle")){sub_ok=true;break;}
+        std::this_thread::sleep_for(std::chrono::milliseconds(120));
+       }while(Clock::now()<dl);
+      }
+      {std::lock_guard<std::mutex> lk(mu_);cache_.erase(pid);}
+      if(!success(sub_res)||!sub_ok){
+       if(success(sub_res))sub_res=error("outcome_unconfirmed","Команда принята, но остановка не подтверждена");
+       sub_res["service"]=Value::make_str(pid);
+       return sub_res;
+      }
+      paused_arr.push(Value::make_str(pid));
+     }
+     const auto exec_done=Clock::now();
+     Value multi=Value::make_obj();
+     multi["ok"]=Value::make_bool(true);
+     multi["confirmed"]=Value::make_bool(true);
+     multi["service"]=Value::make_str(playing_ids.front());
+     multi["pausedServices"]=std::move(paused_arr);
+     multi["silent"]=Value::make_bool(true);
+     multi["stopSession"]=Value::make_bool(true);
+     multi["timingMs"]=Value::make_obj();
+     multi["timingMs"]["route"]=Value::make_int(std::chrono::duration_cast<std::chrono::milliseconds>(routed_multi-started).count());
+     multi["timingMs"]["execute"]=Value::make_int(std::chrono::duration_cast<std::chrono::milliseconds>(exec_done-routed_multi).count());
+     multi["timingMs"]["verify"]=Value::make_int(0);
+     return multi;
+    }
+   }
   }
   const bool apply_lock=is_locked()&&!field(args,"fromUi").as_bool();
   const auto target=choose(services,states,selected(),explicit_id,action,failure,apply_lock);

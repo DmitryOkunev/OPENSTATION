@@ -988,7 +988,7 @@ done
 if [ -f "$MNT/etc/device_volume_tables.xml" ]; then
     cat <<'EOF' > "$MNT/etc/device_volume_tables.xml.tmp"
 <?xml version="1.0" encoding="UTF-8"?>
-<!-- OPENSTATION_FLAT_VOLUME_CURVE: prevent Android AudioFlinger double-attenuation on top of hardware amp curve -->
+<!-- OPENSTATION_FLAT_VOLUME_CURVE: prevent Android AudioFlinger double-attenuation on top of hardware amp curve; align HDMI media curve for TV -->
 <volumes>
     <reference name="SPEAKER_VOLUME_CURVE_WITH_EQ_HEADROOM">
         <point>1,0</point>
@@ -1004,6 +1004,14 @@ if [ -f "$MNT/etc/device_volume_tables.xml" ]; then
     </reference>
     <reference name="HEADSET_VOLUME_CURVE_DEFAULT">
         <point>1,0</point>
+        <point>100,0</point>
+    </reference>
+    <reference name="OPENSTATION_HDMI_MEDIA_VOLUME_CURVE">
+        <point>1,-3800</point>
+        <point>10,-2500</point>
+        <point>20,-1800</point>
+        <point>50,-850</point>
+        <point>70,-425</point>
         <point>100,0</point>
     </reference>
 </volumes>

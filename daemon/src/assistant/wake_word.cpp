@@ -417,6 +417,7 @@ void WakeWordEngine::worker_loop() {
     bool music_active = false;
     int64_t last_music_ms = -10000;
     bool mic_reply_graph = false;
+    bool mic_music_graph = false;
     size_t submitted = 0;
     auto make_normal_stream = [&]() {
         return has_stop_graph && !normal_keywords.empty()
@@ -425,14 +426,20 @@ void WakeWordEngine::worker_loop() {
     };
 
     auto fresh_mic_stream = [&](bool reply) {
-        const auto& words = music_active && !music_keywords.empty() ? music_keywords : idle_keywords;
+        const bool use_music = !reply && music_active && !music_keywords.empty();
+        const auto& words = use_music ? music_keywords : idle_keywords;
         const auto* stream = !reply && !words.empty()
             ? g_sherpa.createKwsStreamWithKeywords(kws, words.c_str()) : make_normal_stream();
-        if (!stream && !reply && !words.empty()) stream = make_normal_stream();
+        bool actual_music = use_music && (stream != nullptr);
+        if (!stream && !reply && !words.empty()) {
+            stream = make_normal_stream();
+            actual_music = false;
+        }
         if (!stream) return false;
         if (kws_stream) g_sherpa.destroyOnlineStream(kws_stream);
         kws_stream = stream;
         mic_reply_graph = reply;
+        mic_music_graph = actual_music;
         submitted = 0;
         return true;
     };
@@ -1109,15 +1116,18 @@ void WakeWordEngine::worker_loop() {
             bool expire_after_decode = false;
             if (kws && kws_stream) {
                 const bool reply = during_reply_.load();
+                const bool want_music_graph = !reply && music_active && !music_keywords.empty();
                 if (speech) {
                     if (!kws_active) {
-                        if (submitted || reply != mic_reply_graph) fresh_mic_stream(reply);
+                        if (submitted || reply != mic_reply_graph || want_music_graph != mic_music_graph) {
+                            fresh_mic_stream(reply);
+                        }
                         feed_lead_to_kws();
                         kws_active = true;
                         music_cont_wins = 0;
-                    } else if (reply != mic_reply_graph) {
-                        // Reply state flipped during an active stream (e.g. speaker playback / continuous audio):
-                        // switch KWS graph immediately so barge-in / idle_guard never run on the stale graph.
+                    } else if (reply != mic_reply_graph || want_music_graph != mic_music_graph) {
+                        // Reply or music state flipped during an active stream (e.g. after set_mic_sensitivity
+                        // recreated engines during reply): switch KWS graph immediately so quick music commands stay active.
                         fresh_mic_stream(reply);
                         feed_lead_to_kws();
                         music_cont_wins = 0;

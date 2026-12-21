@@ -1185,6 +1185,30 @@
                 <div class="hint" id="toneStatusText" style="margin-top:6px;"></div>
               </div>
             </details>
+
+            <details class="adv-details" id="detailsSoundMic" open>
+              <summary>Микрофоны и чувствительность</summary>
+              <div class="adv-details-body">
+                <div class="form-row">
+                  <label for="soundMicSensitivity">Чувствительность микрофонов <span id="lblSoundMicSens">85%</span></label>
+                  <input type="range" id="soundMicSensitivity" min="10" max="100" step="5" value="85" />
+                  <div class="hint">Дальность улавливания голоса и быстрых команд («тише», «громче», «пауза», «стоп») по 7 микрофонам.</div>
+                </div>
+                <div class="grid-2-tight">
+                  <div class="toggle-row">
+                    <label for="soundNsEnable">Шумоподавление WebRTC NS2</label>
+                    <input type="checkbox" id="soundNsEnable" checked />
+                  </div>
+                  <div class="toggle-row">
+                    <label for="soundAecEnable">Эхоподавление WebRTC AEC3</label>
+                    <input type="checkbox" id="soundAecEnable" checked />
+                  </div>
+                </div>
+                <div class="btn-row" style="margin-top:8px;">
+                  <button class="btn btn-sm" id="btnGoMicSettings" type="button">Расширенные настройки и тест микрофонов →</button>
+                </div>
+              </div>
+            </details>
           </div>
 
           <div class="stack">
@@ -1224,8 +1248,8 @@
               </div>
 
               <div class="form-row">
-                <label>Яркость вручную <span id="lblBrightness">160</span></label>
-                <input type="range" id="ringBrightness" min="0" max="255" value="160" />
+                <label>Яркость вручную <span id="lblBrightness">63%</span></label>
+                <input type="range" id="ringBrightness" min="0" max="100" value="63" />
               </div>
 
               <div class="form-row toggle-row">
@@ -1238,12 +1262,12 @@
                 <div class="adv-details-body">
                   <div class="grid-2-tight">
                     <div class="form-row">
-                      <label>Мин. авто <span id="lblMinAuto">18</span></label>
-                      <input type="range" id="ringMinAuto" min="0" max="255" value="18" />
+                      <label>Мин. авто <span id="lblMinAuto">7%</span></label>
+                      <input type="range" id="ringMinAuto" min="0" max="100" value="7" />
                     </div>
                     <div class="form-row">
-                      <label>Макс. авто <span id="lblMaxAuto">255</span></label>
-                      <input type="range" id="ringMaxAuto" min="10" max="255" value="255" />
+                      <label>Макс. авто <span id="lblMaxAuto">100%</span></label>
+                      <input type="range" id="ringMaxAuto" min="4" max="100" value="100" />
                     </div>
                   </div>
                   <div class="form-row">
@@ -1381,24 +1405,21 @@
                 </div>
               </div>
 
-              <div class="grid-2-tight">
-                <div class="form-row">
-                  <label>Цвет</label>
-                  <input type="color" id="scrColor" value="#ffffff" />
-                </div>
-                <div class="form-row">
-                  <label>Яркость (%) <span id="lblScrBri">100</span></label>
-                  <input type="range" id="scrBri" min="0" max="100" value="100" />
-                </div>
+              <input type="hidden" id="scrColor" value="#ffffff" />
+              <div class="form-row">
+                <label for="scrBri">Яркость экрана (%) <span id="lblScrBri">100</span></label>
+                <input type="range" id="scrBri" min="0" max="100" value="100" />
+                <div class="hint">Регулирует яркость матричного дисплея 25×16 как вручную, так и при включённой автояркости (0% — выключить).</div>
+              </div>
+
+              <div class="form-row toggle-row">
+                <label for="scrAutoBri">Автояркость по освещению</label>
+                <input type="checkbox" id="scrAutoBri" checked />
               </div>
 
               <details class="adv-details">
                 <summary>Другие настройки экрана</summary>
                 <div class="adv-details-body">
-                  <div class="form-row toggle-row">
-                    <label>Автояркость по освещению</label>
-                    <input type="checkbox" id="scrAutoBri" checked />
-                  </div>
                   <div class="form-row">
                     <label>Скорость прокрутки <span id="lblScrSpeed">45</span></label>
                     <input type="range" id="scrSpeed" min="1" max="100" value="45" />
@@ -1689,6 +1710,38 @@
                 </div>
               </details>
             </div>
+
+            <div class="card" id="resetCard">
+              <div class="row-between">
+                <h2>Сброс настроек</h2>
+                <div class="btn-row" style="margin:0;">
+                  <button class="btn btn-sm" id="btnResetSelectAll" type="button">Выбрать все</button>
+                  <button class="btn btn-sm" id="btnResetClearSel" type="button">Снять выбор</button>
+                </div>
+              </div>
+              <p class="hint">Выберите отдельные категории, которые нужно вернуть к стандартным настройкам OpenStation Max, не затрагивая остальные параметры.</p>
+              <div class="grid-2-tight" id="resetSectionsGrid" style="margin:10px 0;">
+                <label class="form-row toggle-row" style="margin:4px 0;"><span>Ассистент и голос</span><input type="checkbox" class="js-reset-sec" data-reset-sec="assistant" /></label>
+                <label class="form-row toggle-row" style="margin:4px 0;"><span>Звук, микрофоны и DSP</span><input type="checkbox" class="js-reset-sec" data-reset-sec="audio" /></label>
+                <label class="form-row toggle-row" style="margin:4px 0;"><span>LED-кольцо сверху</span><input type="checkbox" class="js-reset-sec" data-reset-sec="led_ring" /></label>
+                <label class="form-row toggle-row" style="margin:4px 0;"><span>Экранчик 25×16 и ночной режим</span><input type="checkbox" class="js-reset-sec" data-reset-sec="led_screen" /></label>
+                <label class="form-row toggle-row" style="margin:4px 0;"><span>Музыка по умолчанию</span><input type="checkbox" class="js-reset-sec" data-reset-sec="music" /></label>
+                <label class="form-row toggle-row" style="margin:4px 0;"><span>Кнопки станции и пульт</span><input type="checkbox" class="js-reset-sec" data-reset-sec="input" /></label>
+                <label class="form-row toggle-row" style="margin:4px 0;"><span>Будильники и таймеры</span><input type="checkbox" class="js-reset-sec" data-reset-sec="alarms" /></label>
+                <label class="form-row toggle-row" style="margin:4px 0;"><span>Умный дом и сценарии</span><input type="checkbox" class="js-reset-sec" data-reset-sec="smart_home" /></label>
+                <label class="form-row toggle-row" style="margin:4px 0;"><span>Плагины и ИИ-персонажи</span><input type="checkbox" class="js-reset-sec" data-reset-sec="plugins" /></label>
+                <label class="form-row toggle-row" style="margin:4px 0;"><span>Сеть, город и OTA</span><input type="checkbox" class="js-reset-sec" data-reset-sec="network" /></label>
+              </div>
+              <div class="form-row toggle-row">
+                <label for="resetKeepSecrets">Сохранить API-ключи и вход в аккаунты</label>
+                <input type="checkbox" id="resetKeepSecrets" checked />
+              </div>
+              <div class="btn-row">
+                <button class="btn btn-sm btn-accent" id="btnResetSelected" type="button"><img class="sp-ico" src="/sprites/undo.svg" alt="" aria-hidden="true" /> Сбросить выбранное</button>
+                <button class="btn btn-sm btn-danger" id="btnResetFactory" type="button">Сбросить все настройки</button>
+              </div>
+              <p class="hint" id="resetStatusHint" aria-live="polite"></p>
+            </div>
           </div>
 
           <div class="stack">
@@ -1963,7 +2016,7 @@
             </div>
           </div>
           <div class="wizard-header-actions">
-            <span class="badge ok" id="wizFwBadge">v2.0.19</span>
+            <span class="badge ok" id="wizFwBadge">v2.0.20</span>
             <button class="btn btn-sm" id="btnWizClose" type="button" title="Свернуть мастер" aria-label="Свернуть мастер"><img class="sp-ico sp-ico-btn" src="/sprites/close.svg" alt="" aria-hidden="true" /></button>
           </div>
         </div>

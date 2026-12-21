@@ -372,7 +372,10 @@ bool AlsaMixer::apply_output_route(const std::string& route, bool hp_plugged, bo
 bool AlsaMixer::reload_amp_defaults() {
     bool a = write_sysfs("/tmp/amp_woofer_default_settings", "1\n");
     bool b = write_sysfs("/tmp/amp_mihi_default_settings", "1\n");
-    LOGI("AlsaMixer", "Reloaded SY6045S factory defaults: woofer=%d tweeters=%d", a ? 1 : 0, b ? 1 : 0);
+    if (!a) a = write_sysfs("/sys/bus/i2c/drivers/tas5825m/2-004d/default_settings", "1\n");
+    if (!b) b = write_sysfs("/sys/bus/i2c/drivers/tas5825m/2-004c/default_settings", "1\n");
+    LOGI("AlsaMixer", "Reloaded amplifier factory defaults (%s): woofer=%d tweeters=%d",
+         codec_family().c_str(), a ? 1 : 0, b ? 1 : 0);
     return a || b;
 }
 
@@ -390,9 +393,16 @@ json::Value AlsaMixer::get_status_json() {
     obj["cardsSummary"] = Value::make_str(cards_summary());
     obj["codecFamily"] = Value::make_str(codec_family());
     obj["hwRevision"] = Value::make_int(hw_revision());
-    if (get_int("Woofer Master Playback Volume", v) || get_int("Woofer DSP Playback Volume", v)) obj["wooferVolume"] = Value::make_int(v);
-    if (get_int("Tweeters Master Playback Volume", v) || get_int("Tweeters DSP Playback Volume", v)) obj["tweetersVolume"] = Value::make_int(v);
-    if (get_int("Headphone DAC Playback Volume", v) || get_int("Headphone HPA Volume", v)) obj["headphoneVolume"] = Value::make_int(v);
+    const bool is_ti_status = (codec_family() == "ti_tas5825");
+    if (is_ti_status) {
+        if (get_int("Woofer Digital Playback Volume", v)) obj["wooferVolume"] = Value::make_int(v);
+        if (get_int("Tweeters DSP Playback Volume", v)) obj["tweetersVolume"] = Value::make_int(v);
+        if (get_int("Headphone HPA Volume", v)) obj["headphoneVolume"] = Value::make_int(v);
+    } else {
+        if (get_int("Woofer Master Playback Volume", v) || get_int("Woofer DSP Playback Volume", v)) obj["wooferVolume"] = Value::make_int(v);
+        if (get_int("Tweeters Master Playback Volume", v) || get_int("Tweeters DSP Playback Volume", v)) obj["tweetersVolume"] = Value::make_int(v);
+        if (get_int("Headphone DAC Playback Volume", v) || get_int("Headphone HPA Volume", v)) obj["headphoneVolume"] = Value::make_int(v);
+    }
     if (get_bool("Woofer Master Playback Switch", b)) obj["wooferSwitch"] = Value::make_bool(b);
     if (get_bool("Tweeters Master Playback Switch", b)) obj["tweetersSwitch"] = Value::make_bool(b);
     if (get_bool("Woofer STBY Switch", b)) obj["wooferStandby"] = Value::make_bool(b);

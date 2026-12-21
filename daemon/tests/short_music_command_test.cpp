@@ -33,7 +33,7 @@ int main(){
  for(int i=0;i<2;++i){auto& s=services[i];s.id=std::to_string(i);s.actions={"next","pause","play","stop"};
   s.status=[&,i](auto){auto v=Value::make_obj();v["ok"]=Value::make_bool(states[i]!="unknown");v["state"]=Value::make_str(states[i]);
     if(stale==i){states[i]="idle";stale=-1;}return v;};
-  s.execute=[&,i](const std::string& action,const Value&,auto){++calls[i];states[i]=action=="pause"?"paused":"playing";auto v=Value::make_obj();v["ok"]=Value::make_bool(true);v["confirmed"]=Value::make_bool(true);return v;};
+  s.execute=[&,i](const std::string& action,const Value&,auto){++calls[i];states[i]=action=="pause"?"paused":(action=="stop"?"idle":"playing");auto v=Value::make_obj();v["ok"]=Value::make_bool(true);v["confirmed"]=Value::make_bool(true);return v;};
  }
  Router r("/tmp/short-command-nonexistent.json","0",[&]{return services;});
  auto result=r.short_command("next",false,nullptr);assert(!success(result)&&str(result,"shortReply")=="Что продолжить?");
@@ -48,8 +48,10 @@ int main(){
  states[1]="idle";stale=0;result=r.short_command("pause",false,nullptr);assert(!success(result)&&calls[0]==3&&str(result,"code")=="player_state_changed");
  std::atomic<bool> abort{true};result=r.short_command("play",false,&abort);assert(!success(result)&&calls[0]==3);
  states={"paused","idle"};result=r.short_command("stop",false,nullptr);assert(!success(result)&&calls[0]==3);
- states={"playing","playing"};result=r.short_command("stop",false,nullptr);assert(!success(result)&&calls[0]==3);
- states={"playing","idle"};result=r.short_command("stop",false,nullptr);assert(success(result)&&calls[0]==4);
+ // Multi-player stop/pause silences ALL concurrently playing sources instead of failing with ambiguous_player.
+ states={"playing","playing"};result=r.short_command("stop",false,nullptr);assert(success(result)&&calls[0]==4&&calls[1]==1&&states[0]=="idle"&&states[1]=="idle");
+ states={"playing","playing"};result=r.short_command("pause",false,nullptr);assert(success(result)&&calls[0]==5&&calls[1]==2&&states[0]=="paused"&&states[1]=="paused");
+ states={"playing","idle"};result=r.short_command("stop",false,nullptr);assert(success(result)&&calls[0]==6);
  CommandTranscriptGate g;live::LiveEvent ev;ev.kind=K::ToolCalls;
  assert(g.stash(ev,100));assert(!g.ready(true,200));
  assert(g.release_due(false,false,550)); // no transcript, preserve low latency

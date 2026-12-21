@@ -280,7 +280,8 @@ window.createStationPanel = function({api, switchTab, showToast, pushSystemVolum
   function draw(canvas,mode,i){
     const c=canvas.getContext("2d");
     c.clearRect(0,0,300,192);buf.clearRect(0,0,25,16);
-    buf.fillStyle=$("scrColor").value;
+    // Physical front 25x16 matrix is monochrome white: preview always renders white luminance.
+    buf.fillStyle="#ffffff";
     if(mode==="clock"){
       drawTime(stationHHMM());
     }else if(mode==="text"){
@@ -303,9 +304,10 @@ window.createStationPanel = function({api, switchTab, showToast, pushSystemVolum
     const data=buf.getImageData(0,0,25,16).data;
     for(let n=0;n<400;n++){
       const offset=1200*(i%60)+3*n;
-      const rgb=mode==="face"?(pixels?pixels.slice(offset,offset+3):[0,0,0]):
+      const raw=mode==="face"?(pixels?pixels.slice(offset,offset+3):[0,0,0]):
         [0,1,2].map(j=>Math.round(data[4*n+j]*data[4*n+3]/255));
-      c.fillStyle=rgb.some(v=>v>4)?"rgb("+rgb.join(",")+")":"#21282a";
+      const lum=Math.min(255,Math.max(Math.round(0.299*raw[0]+0.587*raw[1]+0.114*raw[2]),Math.round(Math.max(raw[0],raw[1],raw[2])*0.72)));
+      c.fillStyle=lum>4?"rgb("+lum+","+lum+","+lum+")":"#21282a";
       c.beginPath();c.arc(n%25*12+6,Math.floor(n/25)*12+6,4.35,0,2*Math.PI);c.fill();
     }
   }

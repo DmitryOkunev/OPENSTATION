@@ -40,6 +40,9 @@ public:
     void finish(const Job& job, int failed, int64_t now);
     Result request(const Value& req, int64_t now);
     string voice(const string& phrase, int64_t now);
+    Value manual_scenarios_json();
+    string get_assistant_summary();
+    void reset_rules(int64_t now);
     bool ha_enabled();
     void ha_result(const Value& entities, bool ok, int64_t now);
     void flush(int64_t now, bool force = false);

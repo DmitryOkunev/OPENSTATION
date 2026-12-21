@@ -64,6 +64,9 @@ internal data class DspCommand(
 )
 
 internal object DspEffectMapper {
+    // Android DynamicsProcessing.EqBand takes upper band-edge cutoff frequencies, not center frequencies:
+    // geometric means between ISO 10-band octave centers {31.25, 62.5, 125, 250, 500, 1k, 2k, 4k, 8k, 16k} Hz.
+    val PRE_EQ_CUTOFF_FREQS = floatArrayOf(44f, 88f, 177f, 354f, 707f, 1414f, 2828f, 5657f, 11314f, 22000f)
     val DEFAULT_POST_EQ_FREQS = floatArrayOf(40f, 110f, 320f, 1800f, 6500f, 13500f)
     val DEFAULT_MBC_CUTOFFS = floatArrayOf(240f, 3200f, 22000f)
 
@@ -82,6 +85,17 @@ internal object DspEffectMapper {
             out[2] = (out[2] + pct * 1.2f).coerceIn(-12f, 12f) // 125 Hz
         }
         return out
+    }
+
+    // Partial input headroom compensation when positive PreEq boosts exceed +3.5 dB so loud
+    // mastered tracks (-6 LUFS) don't slam into the brickwall limiter and cancel out EQ boosts.
+    fun computePreEqHeadroomDb(effectiveBands: FloatArray): Float {
+        var maxBoost = 0f
+        for (v in effectiveBands) {
+            if (v.isFinite() && v > maxBoost) maxBoost = v
+        }
+        if (maxBoost <= 3.5f) return 0f
+        return -((maxBoost - 3.5f) * 0.60f).coerceIn(0f, 6.5f)
     }
 
     fun resolveDspCommand(
@@ -208,12 +222,18 @@ internal object DspEffectMapper {
         )
     }
 
-    private val lastAppliedByEffect = WeakHashMap<Any, Pair<DspCommand, Boolean>>()
+    private val lastAppliedByEffect = WeakHashMap<Any, Triple<DspCommand, Boolean, Float>>()
 
     @TargetApi(Build.VERSION_CODES.P)
-    fun applyToDynamicsProcessing(dp: DynamicsProcessing, cmd: DspCommand, fullStages: Boolean) {
+    fun applyToDynamicsProcessing(
+        dp: DynamicsProcessing,
+        cmd: DspCommand,
+        fullStages: Boolean,
+        extraInputGainDb: Float = 0f
+    ) {
         val prevEntry = synchronized(lastAppliedByEffect) { lastAppliedByEffect[dp] }
         val prevRaw = prevEntry?.first
+        val prevExtra = prevEntry?.third ?: Float.NaN
         val prevCmd = if (
             prevRaw != null &&
             prevEntry.second == fullStages &&
@@ -221,8 +241,12 @@ internal object DspEffectMapper {
             prevRaw.mbcBands.size == cmd.mbcBands.size
         ) prevRaw else null
 
-        if (prevCmd == null || abs(prevCmd.preGainDb - cmd.preGainDb) > 1e-4f) {
-            dp.setInputGainAllChannelsTo(cmd.preGainDb)
+        val totalInGain = (cmd.preGainDb + extraInputGainDb).coerceIn(-18f, 12f)
+        val prevTotalInGain = if (prevCmd != null && prevExtra.isFinite()) {
+            (prevCmd.preGainDb + prevExtra).coerceIn(-18f, 12f)
+        } else Float.NaN
+        if (prevCmd == null || !prevTotalInGain.isFinite() || abs(prevTotalInGain - totalInGain) > 1e-4f) {
+            dp.setInputGainAllChannelsTo(totalInGain)
         }
 
         if (fullStages) {
@@ -303,7 +327,7 @@ internal object DspEffectMapper {
         }
 
         synchronized(lastAppliedByEffect) {
-            lastAppliedByEffect[dp] = cmd to fullStages
+            lastAppliedByEffect[dp] = Triple(cmd, fullStages, extraInputGainDb)
         }
     }
 }

@@ -1220,12 +1220,14 @@ textarea { resize: vertical; line-height: 1.45; }
   display: block;
 }
 #detailsEq10 { container-type: inline-size; }
+#detailsEq10 .adv-details-body { padding-bottom: 14px; }
 .eq-sliders-row {
   display: grid;
   grid-template-columns: repeat(10, minmax(0, 1fr));
-  gap: 12px 4px;
+  gap: 14px 4px;
   align-items: end;
   justify-items: center;
+  margin-bottom: 6px;
 }
 @container (max-width: 340px) {
   .eq-sliders-row { grid-template-columns: repeat(5, minmax(0, 1fr)); }
@@ -1239,21 +1241,32 @@ textarea { resize: vertical; line-height: 1.45; }
   align-items: center;
   width: 100%;
 }
+.eq-slider-wrap {
+  position: relative;
+  width: 34px;
+  height: 112px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  touch-action: none;
+}
 .eq-col input[type="range"] {
-  writing-mode: vertical-lr;
-  direction: rtl;
   -webkit-appearance: none;
   appearance: none;
-  width: 7px;
-  height: 108px;
+  width: 104px;
+  height: 7px;
+  flex-shrink: 0;
   padding: 0;
-  margin: 4px 0;
+  margin: 0;
+  transform: rotate(-90deg);
+  transform-origin: center;
+  touch-action: none;
   cursor: pointer;
 }
 .eq-col .eq-lbl {
-  font-size: 0.66rem;
+  font-size: 0.68rem;
   color: var(--muted);
-  margin-top: 5px;
+  margin-top: 4px;
   text-align: center;
   white-space: nowrap;
 }
@@ -1262,7 +1275,7 @@ textarea { resize: vertical; line-height: 1.45; }
   font-size: 0.70rem;
   font-weight: 600;
   color: #bba2ff;
-  margin-bottom: 5px;
+  margin-bottom: 4px;
 }
 
 /* Alice Memory Box */

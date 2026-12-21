@@ -685,15 +685,20 @@
     if (want("device") && $("devHost")) payload.deviceHostname = $("devHost").value.trim() || "station-max";
 
     if (want("ledRing") && $("ringColor")) {
+      const pctToRaw = (val, defPct) => {
+        const n = parseInt(val, 10);
+        const pct = Number.isFinite(n) ? Math.max(0, Math.min(100, n)) : defPct;
+        return Math.max(0, Math.min(255, Math.round((pct * 255) / 100)));
+      };
       const lr = {
         mode: document.querySelector("#ringModes .seg.active")?.dataset.mode || "rainbow",
         color: $("ringColor").value,
         secondaryColor: $("ringSecColor")?.value || "#7c3aed",
-        brightness: parseInt($("ringBrightness")?.value ?? "160", 10),
+        brightness: pctToRaw($("ringBrightness")?.value ?? "63", 63),
         autoBrightness: $("ringAutoBrightness") ? $("ringAutoBrightness").checked : true
       };
-      if ($("ringMinAuto")) lr.minAutoBrightness = parseInt($("ringMinAuto").value, 10);
-      if ($("ringMaxAuto")) lr.maxAutoBrightness = parseInt($("ringMaxAuto").value, 10);
+      if ($("ringMinAuto")) lr.minAutoBrightness = pctToRaw($("ringMinAuto").value, 7);
+      if ($("ringMaxAuto")) lr.maxAutoBrightness = pctToRaw($("ringMaxAuto").value, 100);
       if ($("ringSpeed")) lr.speed = parseInt($("ringSpeed").value, 10);
       payload.ledRing = lr;
     }
@@ -707,7 +712,7 @@
         faceEmotions: $("scrEmotions").checked,
         faceEffects: $("scrEffects").checked,
         text: $("scrText")?.value || "",
-        color: $("scrColor")?.value || "#ffffff",
+        color: "#ffffff",
         brightness: parseInt($("scrBri")?.value ?? "100", 10),
         clockStyle: $("clockStyle")?.value || "classic",
         visualizerStyle: $("visualizerStyle")?.value || "pulse_bars",
@@ -802,8 +807,16 @@
       ast.routing = $("astRouting").value;
       ast.pcAddress = $("astPcAddress").value.trim();
       ast.pcModel = $("astPcModel").value.trim();
+      const savedAst = state?.config?.assistant || {};
+      const validVoiceFor = (v, vpid) => !!v && voicesForProvider(vpid).some((x) => x.id === v);
+      const pickedMainVoice = $("astVoice")?.value || "";
+      const pickedOauthVoice = $("astOauthVoice")?.value || "";
       if ($("astOauthRealtimeModel")) ast.openaiOauthRealtimeModel = $("astOauthRealtimeModel").value;
-      if ($("astOauthVoice")) ast.openaiOauthVoice = $("astOauthVoice").value;
+      if ($("astOauthVoice") && ast.routing !== "chatgpt_oauth") {
+        ast.openaiOauthVoice = validVoiceFor(pickedOauthVoice, "openai")
+          ? pickedOauthVoice
+          : (savedAst.openaiOauthVoice || "marin");
+      }
       if ($("astOauthModel")) ast.openaiOauthModel = $("astOauthModel").value;
       if ($("astOauthProxy")) ast.openaiOauthProxy = $("astOauthProxy").value.trim() || "smart-auto";
       ast.listener = $("listenerPick").value || "Общий";
@@ -812,14 +825,22 @@
       if (isOpenAi) {
         if (newKey) ast.openaiApiKey = newKey;
         ast.openaiModel = ($("astModel")?.value.trim()) || $("astOpenAiModel")?.value || prov.defaultModel || "gpt-realtime-2.1-mini";
-        ast.openaiVoice = $("astVoice")?.value || prov.defaultVoice || "marin";
+        ast.openaiVoice = validVoiceFor(pickedMainVoice, "openai")
+          ? pickedMainVoice
+          : (savedAst.openaiVoice || prov.defaultVoice || "marin");
         if ($("astOpenAiProxyHost") && prov.routeSupported === true) ast.openaiProxyHost = $("astOpenAiProxyHost").value.trim();
         if ($("astOpenAiTranscription")) ast.openaiTranscription = $("astOpenAiTranscription").checked;
       } else {
         if (ast.routing === "chatgpt_oauth") {
-          ast.openaiOauthVoice = $("astOauthVoice")?.value || $("astVoice")?.value || "marin";
+          const oaCandidate = (document.activeElement === $("astVoice") && validVoiceFor(pickedMainVoice, "openai"))
+            ? pickedMainVoice
+            : (validVoiceFor(pickedOauthVoice, "openai") ? pickedOauthVoice
+              : (validVoiceFor(pickedMainVoice, "openai") ? pickedMainVoice : ""));
+          ast.openaiOauthVoice = oaCandidate || savedAst.openaiOauthVoice || "marin";
         } else {
-          ast.voiceName = $("astVoice")?.value || "Aoede";
+          ast.voiceName = validVoiceFor(pickedMainVoice, "gemini")
+            ? pickedMainVoice
+            : (savedAst.voiceName || "Aoede");
         }
         if (newKey) ast.geminiApiKey = newKey;
         ast.geminiModel = ($("astModel")?.value.trim()) || state?.config?.assistant?.geminiModel || GEMINI_MODEL;
@@ -2051,7 +2072,7 @@
       if (d.ota?.state === "error") {
         showToast("Откат OTA: " + (d.ota.error || d.ota.lastError || "ошибка обновления"), true);
       } else {
-        showToast("Прошивка OpenStation Max v" + (d.firmwareVersion || "2.0.19") + " активна!");
+        showToast("Прошивка OpenStation Max v" + (d.firmwareVersion || "2.0.20") + " активна!");
         if (isPostOtaValid(d) && $("wizardModal")?.style.display !== "flex") {
           openWizard(1);
         }
@@ -2067,20 +2088,28 @@
       document.querySelectorAll("#ringModes .seg").forEach((b) => {
         b.classList.toggle("active", b.dataset.mode === cfg.ledRing.mode);
       });
+      const rawToPct = (raw, defRaw) => {
+        const n = Number(raw);
+        const r = Number.isFinite(n) ? Math.max(0, Math.min(255, n)) : defRaw;
+        return Math.max(0, Math.min(100, Math.round((r * 100) / 255)));
+      };
       if ($("ringColor")) $("ringColor").value = cfg.ledRing.color || "#00d4ff";
       if ($("ringSecColor")) $("ringSecColor").value = cfg.ledRing.secondaryColor || "#7c3aed";
       if ($("ringBrightness")) {
-        $("ringBrightness").value = cfg.ledRing.brightness ?? 160;
-        if ($("lblBrightness")) $("lblBrightness").textContent = $("ringBrightness").value;
+        const pct = rawToPct(cfg.ledRing.brightness, 160);
+        $("ringBrightness").value = String(pct);
+        if ($("lblBrightness")) $("lblBrightness").textContent = `${pct}%`;
       }
       if ($("ringAutoBrightness")) $("ringAutoBrightness").checked = !!cfg.ledRing.autoBrightness;
       if ($("ringMinAuto")) {
-        $("ringMinAuto").value = cfg.ledRing.minAutoBrightness ?? 18;
-        if ($("lblMinAuto")) $("lblMinAuto").textContent = $("ringMinAuto").value;
+        const pct = rawToPct(cfg.ledRing.minAutoBrightness, 18);
+        $("ringMinAuto").value = String(pct);
+        if ($("lblMinAuto")) $("lblMinAuto").textContent = `${pct}%`;
       }
       if ($("ringMaxAuto")) {
-        $("ringMaxAuto").value = cfg.ledRing.maxAutoBrightness ?? 255;
-        if ($("lblMaxAuto")) $("lblMaxAuto").textContent = $("ringMaxAuto").value;
+        const pct = rawToPct(cfg.ledRing.maxAutoBrightness, 255);
+        $("ringMaxAuto").value = String(pct);
+        if ($("lblMaxAuto")) $("lblMaxAuto").textContent = `${pct}%`;
       }
       if ($("ringSpeed")) {
         $("ringSpeed").value = cfg.ledRing.speed ?? 55;
@@ -2089,7 +2118,7 @@
 
       if ($("scrMode")) $("scrMode").value = cfg.ledScreen?.mode || "clock";
       if ($("scrText")) $("scrText").value = cfg.ledScreen?.text || "OPEN STATION MAX";
-      if ($("scrColor")) $("scrColor").value = cfg.ledScreen?.color || "#ffffff";
+      if ($("scrColor")) $("scrColor").value = "#ffffff";
       if ($("clockStyle") && cfg.ledScreen?.clockStyle) $("clockStyle").value = cfg.ledScreen.clockStyle;
       if ($("visualizerStyle")) {
         const vs = cfg.ledScreen?.visualizerStyle || "pulse_bars";
@@ -2139,8 +2168,15 @@
         $("micSensitivity").value = cfg.audio?.micSensitivity ?? 85;
         if ($("lblMicSens")) $("lblMicSens").textContent = $("micSensitivity").value + "%";
       }
+      if ($("soundMicSensitivity")) {
+        $("soundMicSensitivity").value = cfg.audio?.micSensitivity ?? 85;
+        if ($("lblSoundMicSens")) $("lblSoundMicSens").textContent = $("soundMicSensitivity").value + "%";
+      }
       if ($("captureMode")) $("captureMode").value = cfg.audio?.captureMode || "aaudio";
       if ($("aecEnable")) $("aecEnable").checked = cfg.audio?.aecEnable !== false;
+      if ($("soundAecEnable")) $("soundAecEnable").checked = cfg.audio?.aecEnable !== false;
+      if ($("nsEnable")) $("nsEnable").checked = cfg.audio?.nsEnable !== false;
+      if ($("soundNsEnable")) $("soundNsEnable").checked = cfg.audio?.nsEnable !== false;
       if ($("nsEnable")) $("nsEnable").checked = cfg.audio?.nsEnable !== false;
       if ($("pdmGain")) $("pdmGain").value = String(cfg.audio?.pdmGain ?? 3);
       if ($("pdmFilter")) $("pdmFilter").value = String(cfg.audio?.pdmFilter ?? 1);
@@ -2355,17 +2391,17 @@
 
   // Live slider labels + immediate config sync
   [
-    ["ringBrightness", "lblBrightness"],
-    ["ringMinAuto", "lblMinAuto"],
-    ["ringMaxAuto", "lblMaxAuto"],
-    ["ringSpeed", "lblSpeed"],
-    ["scrBri", "lblScrBri"],
-    ["scrSpeed", "lblScrSpeed"]
-  ].forEach(([id, lbl]) => {
+    ["ringBrightness", "lblBrightness", "%"],
+    ["ringMinAuto", "lblMinAuto", "%"],
+    ["ringMaxAuto", "lblMaxAuto", "%"],
+    ["ringSpeed", "lblSpeed", ""],
+    ["scrBri", "lblScrBri", ""],
+    ["scrSpeed", "lblScrSpeed", ""]
+  ].forEach(([id, lbl, suffix]) => {
     const el = $(id);
     if (!el) return;
     el.addEventListener("input", () => {
-      if ($(lbl)) $(lbl).textContent = el.value;
+      if ($(lbl)) $(lbl).textContent = el.value + (suffix || "");
       scheduleConfigPush(sectionForControlId(id));
     });
   });
@@ -2611,12 +2647,16 @@
         pushEqDebounced();
       });
 
+      const wrap = document.createElement("div");
+      wrap.className = "eq-slider-wrap";
+      wrap.appendChild(input);
+
       const lblSpan = document.createElement("span");
       lblSpan.className = "eq-lbl";
       lblSpan.textContent = ISO_LABELS[i];
 
       col.appendChild(valSpan);
-      col.appendChild(input);
+      col.appendChild(wrap);
       col.appendChild(lblSpan);
       row.appendChild(col);
     }
@@ -2764,7 +2804,37 @@
       $("micSensitivity").addEventListener("input", () => {
         const val = parseInt($("micSensitivity").value, 10) || 85;
         if ($("lblMicSens")) $("lblMicSens").textContent = `${val}%`;
+        if ($("soundMicSensitivity")) $("soundMicSensitivity").value = String(val);
+        if ($("lblSoundMicSens")) $("lblSoundMicSens").textContent = `${val}%`;
         scheduleConfigPush("audio");
+      });
+    }
+    if ($("soundMicSensitivity")) {
+      $("soundMicSensitivity").addEventListener("input", () => {
+        const val = parseInt($("soundMicSensitivity").value, 10) || 85;
+        if ($("lblSoundMicSens")) $("lblSoundMicSens").textContent = `${val}%`;
+        if ($("micSensitivity")) $("micSensitivity").value = String(val);
+        if ($("lblMicSens")) $("lblMicSens").textContent = `${val}%`;
+        scheduleConfigPush("audio");
+      });
+    }
+    if ($("nsEnable") && $("soundNsEnable")) {
+      $("nsEnable").addEventListener("change", () => { $("soundNsEnable").checked = $("nsEnable").checked; });
+      $("soundNsEnable").addEventListener("change", () => {
+        $("nsEnable").checked = $("soundNsEnable").checked;
+        scheduleConfigPush("audio");
+      });
+    }
+    if ($("aecEnable") && $("soundAecEnable")) {
+      $("aecEnable").addEventListener("change", () => { $("soundAecEnable").checked = $("aecEnable").checked; });
+      $("soundAecEnable").addEventListener("change", () => {
+        $("aecEnable").checked = $("soundAecEnable").checked;
+        scheduleConfigPush("audio");
+      });
+    }
+    if ($("btnGoMicSettings")) {
+      $("btnGoMicSettings").addEventListener("click", () => {
+        if (typeof window.revealSetting === "function") window.revealSetting("micSensitivity");
       });
     }
     if ($("alarmVolume")) {
@@ -4200,7 +4270,7 @@
             applyOtaState(msg.data, state?.firmwareVersion);
             if (msg.data?.state === "up_to_date" && msg.data?.progressPct === 100 && !msg.data?.updateAvailable && otaPendingRestart) {
               otaPendingRestart = false;
-              showToast("Прошивка обновлена до v" + (msg.data.installedVersion || "2.0.19"));
+              showToast("Прошивка обновлена до v" + (msg.data.installedVersion || "2.0.20"));
               if (isPostOtaValid(state) && $("wizardModal")?.style.display !== "flex") {
                 openWizard(1);
               }
@@ -4723,7 +4793,7 @@
     const ast = d.assistant || {};
     const ww = ast.wakeWord || {};
     const m = d.music || {};
-    const fw = d.firmwareVersion || "2.0.19";
+    const fw = d.firmwareVersion || "2.0.20";
 
     if ($("wizFwBadge")) {
       $("wizFwBadge").textContent = `v${fw}`;
@@ -5466,7 +5536,7 @@
     });
   }
   async function triggerOtaInstall(force) {
-    const ver = state?.ota?.latestVersion || state?.firmwareVersion || "2.0.19";
+    const ver = state?.ota?.latestVersion || state?.firmwareVersion || "2.0.20";
     const msg = force
       ? `Скачать и переустановить OpenStation Max v${ver}? Все ваши ключи и настройки сохранятся.`
       : `Установить обновление OpenStation Max v${ver}? Все ваши ключи и настройки сохранятся.`;
@@ -7326,6 +7396,102 @@
       if (Number.isFinite(height)) scFrame.style.height = Math.max(280, Math.min(height, 14000)) + "px";
     }
   });
+
+  const RESET_SECTION_LABELS = {
+    assistant: "Ассистент и голос",
+    audio: "Звук, микрофоны и DSP",
+    led_ring: "LED-кольцо сверху",
+    led_screen: "Экранчик 25×16 и ночной режим",
+    music: "Музыка по умолчанию",
+    input: "Кнопки станции и пульт",
+    alarms: "Будильники и таймеры",
+    smart_home: "Умный дом и сценарии",
+    plugins: "Плагины и ИИ-персонажи",
+    network: "Сеть, город и OTA"
+  };
+
+  async function runSelectiveConfigReset(sections, allFlag = false) {
+    const list = allFlag ? Object.keys(RESET_SECTION_LABELS) : (Array.isArray(sections) ? sections : []);
+    if (!list.length) {
+      showToast("Выберите хотя бы один раздел для сброса", true);
+      return false;
+    }
+    const keepSecrets = $("resetKeepSecrets") ? $("resetKeepSecrets").checked : true;
+    const names = list.map((s) => RESET_SECTION_LABELS[s] || s).join(", ");
+    const msg = (allFlag
+      ? "Сбросить ВСЕ настройки OpenStation Max к стандартным значениям?"
+      : `Сбросить выбранные разделы (${names}) к стандартным значениям?`) +
+      (keepSecrets
+        ? "\n\nAPI-ключи и вход в аккаунты будут сохранены."
+        : "\n\nВНИМАНИЕ: сохранённые API-ключи и привязки аккаунтов также будут очищены!");
+    if (typeof window !== "undefined" && typeof window.confirm === "function" && !window.confirm(msg)) {
+      return false;
+    }
+    const btnSel = $("btnResetSelected");
+    const btnAll = $("btnResetFactory");
+    const hint = $("resetStatusHint");
+    if (btnSel) btnSel.disabled = true;
+    if (btnAll) btnAll.disabled = true;
+    if (hint) hint.textContent = "Выполняется сброс настроек…";
+    try {
+      const res = await api("/api/config/reset", "POST", {
+        sections: list,
+        all: !!allFlag,
+        keepSecrets
+      });
+      applyTelemetry(res, true);
+      if (list.includes("music") || allFlag) syncMusicProvider();
+      if (list.includes("smart_home") || allFlag) loadHome();
+      const doneText = `Сброшено: ${names}`;
+      if (hint) hint.textContent = doneText;
+      showToast(doneText);
+      return true;
+    } catch (e) {
+      if (hint) hint.textContent = "Ошибка сброса: " + e.message;
+      showToast("Ошибка сброса: " + e.message, true);
+      return false;
+    } finally {
+      if (btnSel) btnSel.disabled = false;
+      if (btnAll) btnAll.disabled = false;
+    }
+  }
+
+  if ($("btnResetSelectAll")) {
+    $("btnResetSelectAll").addEventListener("click", () => {
+      document.querySelectorAll(".js-reset-sec").forEach((cb) => { cb.checked = true; });
+    });
+  }
+  if ($("btnResetClearSel")) {
+    $("btnResetClearSel").addEventListener("click", () => {
+      document.querySelectorAll(".js-reset-sec").forEach((cb) => { cb.checked = false; });
+    });
+  }
+  if ($("btnResetSelected")) {
+    $("btnResetSelected").addEventListener("click", () => {
+      const picked = Array.from(document.querySelectorAll(".js-reset-sec"))
+        .filter((cb) => cb.checked)
+        .map((cb) => cb.dataset.resetSec)
+        .filter(Boolean);
+      runSelectiveConfigReset(picked, false);
+    });
+  }
+  if ($("btnResetFactory")) {
+    $("btnResetFactory").addEventListener("click", () => {
+      runSelectiveConfigReset(Object.keys(RESET_SECTION_LABELS), true);
+    });
+  }
+  if ($("astVoice") && $("astOauthVoice")) {
+    $("astVoice").addEventListener("change", () => {
+      if ($("astRouting")?.value === "chatgpt_oauth" && $("astMode")?.value !== "openai") {
+        $("astOauthVoice").value = $("astVoice").value;
+      }
+    });
+    $("astOauthVoice").addEventListener("change", () => {
+      if ($("astRouting")?.value === "chatgpt_oauth" && $("astMode")?.value !== "openai") {
+        $("astVoice").value = $("astOauthVoice").value;
+      }
+    });
+  }
 
   const house = window.createHouse({api,showToast,haCall,loadHome});
   const panel = window.createStationPanel({api,switchTab,showToast,pushSystemVolume,loadApps,safeMediaUrl});

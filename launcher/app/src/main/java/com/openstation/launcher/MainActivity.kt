@@ -2656,12 +2656,133 @@ class MainActivity : Activity() {
             closeHomeCustomizationMenu(immediate = true)
             openSetupWizard(manual = true)
         }
+        val resetTile = makeSettingTile(R.drawable.ic_settings, "Сброс", "По разделам") {
+            showSelectiveResetModal()
+        }
         val androidSettings = makeSettingTile(R.drawable.ic_settings, "Android", "Настройки ТВ") {
             closeHomeCustomizationMenu(immediate = true)
             launchPackageName("com.android.tv.settings")
         }
-        panel.addView(rowOf(listOf(tileCec.root, updates.root, wizard.root, androidSettings.root)))
+        panel.addView(rowOf(listOf(tileCec.root, updates.root, wizard.root, resetTile.root, androidSettings.root)))
         return panel
+    }
+
+    private fun showSelectiveResetModal() {
+        val panel = makeModalGlassPanel(720)
+        panel.addView(TextView(this).apply {
+            text = "СБРОС НАСТРОЕК ПО РАЗДЕЛАМ"
+            setTextColor(Color.WHITE)
+            textSize = 17.5f
+            letterSpacing = 0.05f
+            typeface = Typeface.DEFAULT_BOLD
+        })
+        panel.addView(TextView(this).apply {
+            text = "Отметьте разделы, которые нужно вернуть к стандартным настройкам OpenStation Max, не затрагивая остальные параметры."
+            setTextColor(Color.parseColor("#94A3B8"))
+            textSize = 11.5f
+            setPadding(0, dp(2), 0, dp(10))
+        })
+
+        val categories = listOf(
+            "assistant" to "Ассистент и голос",
+            "audio" to "Звук и микрофоны",
+            "led_ring" to "LED-кольцо",
+            "led_screen" to "Экранчик и ночь",
+            "music" to "Музыка",
+            "input" to "Кнопки и пульт",
+            "alarms" to "Будильники и таймеры",
+            "smart_home" to "Умный дом",
+            "plugins" to "Плагины и персонажи",
+            "network" to "Сеть и город"
+        )
+        val selected = LinkedHashSet<String>()
+        val pillMap = LinkedHashMap<String, TextView>()
+        var keepSecrets = true
+        lateinit var keepPill: TextView
+
+        fun refreshPills() {
+            pillMap.forEach { (id, tv) ->
+                val on = selected.contains(id)
+                tv.isSelected = on
+                tv.text = (if (on) "✓ " else "") + categories.first { it.first == id }.second
+                tv.setTextColor(Color.parseColor(if (on) "#FFE8C686" else "#E2E8F0"))
+            }
+            keepPill.isSelected = keepSecrets
+            keepPill.text = (if (keepSecrets) "✓ " else "") + "Сохранить API-ключи и вход в аккаунты"
+            keepPill.setTextColor(Color.parseColor(if (keepSecrets) "#FFE8C686" else "#E2E8F0"))
+        }
+
+        panel.addView(makeModalSubHeading("Категории для сброса"))
+        val pills = ArrayList<TextView>()
+        categories.forEach { (id, label) ->
+            val pill = makeModalChoicePill(label, false) {
+                if (selected.contains(id)) selected.remove(id) else selected.add(id)
+                refreshPills()
+            }
+            pillMap[id] = pill
+            pills.add(pill)
+        }
+        val rows = ArrayList<LinearLayout>()
+        addWrappedModalPills(pills, dp(720) - dp(44), rows)
+        rows.forEach { panel.addView(it) }
+
+        panel.addView(makeModalSubHeading("Ключи и авторизация"))
+        keepPill = makeModalChoicePill("Сохранить API-ключи и вход в аккаунты", true) {
+            keepSecrets = !keepSecrets
+            refreshPills()
+        }
+        panel.addView(LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            addView(keepPill)
+        })
+        refreshPills()
+
+        val footer = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.END
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = dp(16) }
+        }
+        val btnAll = makeTextIconPill(R.drawable.ic_settings, "Выбрать все", gold = false) {
+            if (selected.size == categories.size) selected.clear()
+            else categories.forEach { selected.add(it.first) }
+            refreshPills()
+        }.apply {
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(36)).apply {
+                marginEnd = dp(10)
+            }
+        }
+        val btnApply = makeTextIconPill(R.drawable.ic_play, "Сбросить выбранное", gold = true) {
+            if (selected.isEmpty()) {
+                Toast.makeText(this, "Выберите хотя бы один раздел", Toast.LENGTH_SHORT).show()
+                return@makeTextIconPill
+            }
+            val arr = JSONArray()
+            selected.forEach { arr.put(it) }
+            val payload = JSONObject()
+                .put("sections", arr)
+                .put("keepSecrets", keepSecrets)
+                .toString()
+            postAsync("http://127.0.0.1:8080/api/config/reset", payload)
+            Toast.makeText(this, "Сброшено разделов: ${selected.size}", Toast.LENGTH_SHORT).show()
+            closeHomeCustomizationMenu()
+        }.apply {
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(36)).apply {
+                marginEnd = dp(10)
+            }
+        }
+        val btnBack = makeTextIconPill(R.drawable.ic_play, "Назад", gold = false) {
+            showOpenStationSettings()
+        }.apply {
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(36))
+        }
+        footer.addView(btnAll)
+        footer.addView(btnApply)
+        footer.addView(btnBack)
+        panel.addView(footer)
+        presentOverlayModal(panel, pills.firstOrNull() ?: btnApply)
     }
 
     private fun showOpenStationSettings() {

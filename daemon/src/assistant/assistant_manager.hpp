@@ -40,6 +40,7 @@ struct AssistantCallbacks {
     std::function<void()> clear_playback;
     std::function<void(const QuickAction&)> quick_command;
     std::function<std::string(const local_voice::Intent&)> local_command;
+    std::function<std::string(const std::string&)> match_manual_scene;
     std::function<bool(uint64_t, const std::string&, bool)> speak_local;
     std::function<void()> stop_remote_capture;
     std::function<bool()> is_music_playing;
@@ -325,6 +326,7 @@ private:
         std::vector<int16_t> pcm;
     } pending_full_;
     std::atomic<uint64_t> full_protected_epoch_{0};
+    std::atomic<int64_t> last_full_barge_ms_{0};
     std::mutex echo_mu_;
     EchoTracker echo_tracker_;
     std::mutex diag_mu_;

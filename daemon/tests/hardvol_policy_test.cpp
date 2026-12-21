@@ -50,8 +50,35 @@ int main() {
 
     // Flat Android device_volume_tables.xml marker and curves (including native HDMI TV curve)
     const std::string flat_xml = openstation_flat_volume_tables_xml();
+    assert(is_valid_device_volume_tables_xml(flat_xml));
     assert(is_openstation_flat_volume_tables(flat_xml));
     assert(is_openstation_hdmi_volume_table_defined(flat_xml));
+    assert(is_valid_device_volume_tables_xml(stock_yaosx_device_volume_tables_xml()));
+    assert(!is_openstation_flat_volume_tables(stock_yaosx_device_volume_tables_xml()));
+
+    // TI TAS5825M (revision 0008) 2.1 PurePath DSP curve (unity = 207, NEVER 255 = +24 dB)
+    int ti_twe = -1, ti_woo = -1, ti_hp = -1;
+    compute_tas5825m_amp_regs(0, 0, 0, 0, ti_twe, ti_woo, ti_hp);
+    assert(ti_twe == 0 && ti_woo == 0 && ti_hp == 0);
+    compute_tas5825m_amp_regs(1, 0, 0, 0, ti_twe, ti_woo, ti_hp);
+    assert(ti_twe == 76 && ti_woo == 207 && ti_hp == 7); // -65.5 dB on 2.1 PurePath, -42.5 dB HPA
+    compute_tas5825m_amp_regs(5, 0, 0, 0, ti_twe, ti_woo, ti_hp);
+    assert(ti_twe == 104 && ti_woo == 207); // -51.5 dB (smooth quiet listening at 3-7%)
+    compute_tas5825m_amp_regs(50, 0, 0, 0, ti_twe, ti_woo, ti_hp);
+    assert(ti_twe == 167 && ti_woo == 207 && ti_hp == 18); // -20.0 dB
+    compute_tas5825m_amp_regs(100, 0, 0, 0, ti_twe, ti_woo, ti_hp);
+    assert(ti_twe == 207 && ti_woo == 207 && ti_hp == 55); // exact 0.0 dB unity (no +24 dB overdrive)
+    // Independent woofer vs tweeter trim on 0008 without corrupting 2-004d ROM DSP RAM:
+    compute_tas5825m_amp_regs(50, 6, -4, 0, ti_twe, ti_woo, ti_hp);
+    assert(ti_twe == 163 && ti_woo == 217); // Tweeters -2 dB (163), net Woofer = -2 + 5 = +3 dB
+    for (int p = 1; p <= 100; ++p) {
+        int prev_t = 0, prev_w = 0, prev_h = 0;
+        int cur_t = 0, cur_w = 0, cur_h = 0;
+        compute_tas5825m_amp_regs(p - 1, 0, 0, 0, prev_t, prev_w, prev_h);
+        compute_tas5825m_amp_regs(p, 0, 0, 0, cur_t, cur_w, cur_h);
+        assert(cur_t >= prev_t && cur_t <= kTas5825mDspUnityReg);
+        assert(cur_h >= prev_h && cur_h <= kTas5825mHeadphoneMaxReg);
+    }
     assert(flat_xml.find("SPEAKER_VOLUME_CURVE_DEFAULT") != std::string::npos);
     assert(flat_xml.find("SPEAKER_VOLUME_CURVE_WITH_EQ_HEADROOM") != std::string::npos);
     assert(flat_xml.find("HEADSET_VOLUME_CURVE_DEFAULT") != std::string::npos);
@@ -61,9 +88,8 @@ int main() {
     assert(flat_xml.find("<point>1,0</point>") != std::string::npos);
     assert(flat_xml.find("<point>100,0</point>") != std::string::npos);
 
-    const std::string stock_xml =
-        "<volumes><reference name=\"SPEAKER_VOLUME_CURVE_DEFAULT\">"
-        "<point>20,-4125</point><point>100,-425</point></reference></volumes>";
+    const std::string stock_xml = stock_yaosx_device_volume_tables_xml();
+    assert(is_valid_device_volume_tables_xml(stock_xml));
     assert(!is_openstation_flat_volume_tables(stock_xml));
     assert(!is_openstation_hdmi_volume_table_defined(stock_xml));
 
@@ -80,6 +106,12 @@ int main() {
     std::string patched_policy;
     assert(patch_audio_policy_volumes_for_hdmi(stock_policy, patched_policy));
     assert(is_openstation_hdmi_policy_patched(patched_policy));
+    // Cross-file corruption guard: audio_policy_volumes.xml content inside device_volume_tables.xml
+    // MUST be rejected as invalid even though it mentions OPENSTATION_HDMI_MEDIA_VOLUME_CURVE!
+    assert(!is_valid_device_volume_tables_xml(patched_policy));
+    assert(!is_openstation_flat_volume_tables(patched_policy));
+    assert(!is_openstation_hdmi_volume_table_defined(patched_policy));
+    assert(!is_valid_audio_policy_volumes_xml(flat_xml));
     // Earpiece entry stays untouched; only EXT_MEDIA switches to OPENSTATION_HDMI_MEDIA_VOLUME_CURVE.
     assert(patched_policy.find("DEVICE_CATEGORY_EARPIECE\"\n                                        ref=\"DEFAULT_MEDIA_VOLUME_CURVE\"") != std::string::npos);
     // Patching is idempotent.

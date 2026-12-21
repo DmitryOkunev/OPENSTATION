@@ -424,13 +424,121 @@ Result Engine::request(const V& req,int64_t now){
     return change_locked(req,now);
 }
 
+namespace {
+
+string normalize_scene_voice_key(const string& raw) {
+    string low = ascii_and_ru_lower(raw);
+    string out;
+    out.reserve(low.size());
+    bool prev_space = true;
+    for (size_t i = 0; i < low.size();) {
+        unsigned char c = static_cast<unsigned char>(low[i]);
+        if (c <= 0x20 || c == ',' || c == '.' || c == '!' || c == '?' ||
+            c == ':' || c == ';' || c == '"' || c == '\'' || c == '-' || c == '_') {
+            if (!prev_space) { out.push_back(' '); prev_space = true; }
+            ++i;
+            continue;
+        }
+        if (i + 1 < low.size()) {
+            unsigned char c1 = static_cast<unsigned char>(low[i + 1]);
+            if (c == 0xC2 && (c1 == 0xAB || c1 == 0xBB)) {
+                if (!prev_space) { out.push_back(' '); prev_space = true; }
+                i += 2;
+                continue;
+            }
+            if (c == 0xD1 && c1 == 0x91) { // ё -> е
+                out.push_back(static_cast<char>(0xD0));
+                out.push_back(static_cast<char>(0xB5));
+                prev_space = false;
+                i += 2;
+                continue;
+            }
+        }
+        out.push_back(static_cast<char>(c));
+        prev_space = false;
+        ++i;
+    }
+    if (!out.empty() && out.back() == ' ') out.pop_back();
+    for (const char* pfx : {"выполни сценарий ", "запусти сценарий ", "включи сценарий ",
+                            "активируй сценарий ", "сценарий ", "выполни ", "запусти ",
+                            "активируй ", "включи "}) {
+        const size_t n = std::char_traits<char>::length(pfx);
+        if (out.size() > n && out.compare(0, n, pfx) == 0) {
+            out.erase(0, n);
+            break;
+        }
+    }
+    const string polite = " пожалуйста";
+    if (out.size() > polite.size() && out.compare(out.size() - polite.size(), polite.size(), polite) == 0) {
+        out.resize(out.size() - polite.size());
+    }
+    if (out == "доброй ночи") out = "спокойной ночи";
+    return out;
+}
+
+} // namespace
+
 string Engine::voice(const string& phrase,int64_t now){
+    const string target = normalize_scene_voice_key(phrase);
+    if (target.empty()) return {};
     std::lock_guard<std::mutex> lk(mu_);
     for(const auto& r:settings_["rules"].arr_val){
-        if(str(r,"trigger")!="manual"||ascii_and_ru_lower(str(r,"name"))!=ascii_and_ru_lower(phrase))continue;
+        if(str(r,"trigger")!="manual")continue;
+        if(normalize_scene_voice_key(str(r,"name"))!=target)continue;
         return enqueue_locked(r,now,true)?"Запускаю сценарий":"Сценарий выключен или уже запущен";
     }
     return {};
+}
+
+V Engine::manual_scenarios_json(){
+    std::lock_guard<std::mutex> lk(mu_);
+    V arr=V::make_arr();
+    for(const auto& r:settings_["rules"].arr_val){
+        if(str(r,"trigger")!="manual")continue;
+        V item=V::make_obj();
+        item["id"]=V::make_str(str(r,"id"));
+        item["name"]=V::make_str(str(r,"name"));
+        item["enabled"]=V::make_bool(field(r,"enabled").as_bool());
+        item["actionsCount"]=V::make_int(static_cast<int64_t>(field(r,"actions").arr_val.size()));
+        arr.push(std::move(item));
+    }
+    return arr;
+}
+
+string Engine::get_assistant_summary(){
+    std::lock_guard<std::mutex> lk(mu_);
+    std::vector<string> names;
+    for(const auto& r:settings_["rules"].arr_val){
+        if(str(r,"trigger")=="manual" && field(r,"enabled").as_bool() && !str(r,"name").empty()){
+            names.push_back("«"+str(r,"name")+"»");
+        }
+    }
+    if(names.empty())return {};
+    string s="- Локальные сценарии умного дома («Дом»): ";
+    for(size_t i=0;i<names.size();++i){
+        if(i)s+=", ";
+        s+=names[i];
+    }
+    s+=" — если пользователь произносит название сценария напрямую БЕЗ слов «выполни сценарий» (например, просто «Спокойной ночи», «Я дома», «Кино»), СРАЗУ вызывай smart_home_scene(name=\"...\"), кратко подтверди 1–2 словами и заверши диалог без встречных вопросов.\n";
+    return s;
+}
+
+void Engine::reset_rules(int64_t now){
+    std::lock_guard<std::mutex> lk(mu_);
+    V next=V::make_obj();
+    next["rev"]=V::make_int(field(settings_,"rev").as_i64()+1);
+    next["ha"]=V::make_bool(false);
+    next["rules"]=V::make_arr();
+    write_atomic(rules_path_,next.dump(-1));
+    settings_=std::move(next);
+    load_error_=false;
+    matched_.clear();
+    fired_.clear();
+    pending_.clear();
+    targets_=V::make_arr();
+    last_ha_=0;
+    ha_status_="off";
+    record_locked("Сброс настроек","Правила очищены",now);
 }
 
 void Engine::flush(int64_t now,bool force){

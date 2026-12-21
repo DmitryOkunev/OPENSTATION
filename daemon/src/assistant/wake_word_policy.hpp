@@ -153,22 +153,45 @@ struct WakeAddressHistory {
     // burst even over music. Each frame is 32 ms, and one encoder chunk can
     // defer the hit by ~640 ms. Do not treat continuous vocals as commands.
     bool isolated_music_word(bool require_s_onset, int max_frames) const {
-        // The music bed can remain well above the room noise floor in a
-        // pause. Require foreground energy within 23 dB of the voice peak.
-        float peak = 0;
-        for (int i = 0; i < std::min(count, 40); ++i) peak = std::max(peak, ago(i).level);
-        const auto foreground = [peak](const Frame& f) {
-            return f.audible && f.level >= .07f * peak;
+        // The music bed can remain well above the room noise floor in a pause,
+        // and at high mic_sensitivity (90..100%) AGC compresses dynamic range so
+        // the post-AEC music residual can sit at 10..30% of the voice peak (> 0.07*peak).
+        // Estimate the 35th-percentile background bed across the recent 40-frame window
+        // so an isolated foreground command burst (+6..+15 dB above the music bed) is
+        // cleanly separated without treating continuous vocals/speech as isolated words.
+        const int win_n = std::min(count, 40);
+        if (win_n <= 0) return false;
+        float peak = 0.0f;
+        std::array<float, 40> lvl{};
+        for (int i = 0; i < win_n; ++i) {
+            const float v = ago(i).level;
+            lvl[static_cast<size_t>(i)] = v;
+            peak = std::max(peak, v);
+        }
+        float fg_thr = 0.07f * peak;
+        if (win_n >= 10) {
+            const int pct_idx = (win_n * 35) / 100;
+            std::nth_element(lvl.begin(), lvl.begin() + pct_idx, lvl.begin() + win_n);
+            const float bed = lvl[static_cast<size_t>(pct_idx)];
+            if (peak >= bed * 1.95f) {
+                fg_thr = std::max(fg_thr, std::min(0.45f * peak, bed * 1.65f));
+            }
+        }
+        const auto foreground = [fg_thr](const Frame& f) {
+            return f.audible && f.level >= fg_thr;
         };
         int begin = 0;
         while (begin < count && !foreground(ago(begin))) ++begin;
         if (begin < 3 || begin > 30 || begin == count) return false;
-        int voiced = 0, gap = 0;
+        int voiced = 0, sibilant_fg = 0, gap = 0;
         for (int i = begin; i < count; ++i) {
             const auto& f = ago(i);
             if (!foreground(f)) {
                 if (++gap < 5) continue;
-                if (voiced < 3) return false;
+                // Over loud music + VQE at high mic_sensitivity, crisp sibilant commands
+                // ("тише", "стоп") may retain only 1-2 Silero-voiced vowel frames alongside
+                // strong sibilance, whereas pure unvoiced music thumps have voiced == 0.
+                if (voiced < 3 && !(voiced >= 1 && sibilant_fg >= 2)) return false;
                 // Both forms of "следующая" start with /s/. A vowel lasting
                 // >=96 ms before that consonant suggests a connected phrase.
                 // A band-limited microphone may miss /s/ altogether.
@@ -184,6 +207,7 @@ struct WakeAddressHistory {
                 if (i - begin >= max_frames) return false;
                 gap = 0;
                 voiced += f.voiced;
+                sibilant_fg += f.sibilant;
             }
         }
         return false;

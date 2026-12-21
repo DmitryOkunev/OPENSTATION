@@ -692,11 +692,24 @@ HttpResponse SpotifyMusic::tv_command(const Value& input, const std::atomic<bool
         return error("Эта команда доступна через Spotify Connect.", 409);
 
     // Android 9 exposes media-key dispatch to the system session only.
-    // Refuse to send a key when another app is the current destination.
+    // When another player grabbed media-button focus while Spotify TV is still playing,
+    // allow pause to stop the background Spotify TV session cleanly.
     const auto sessions = run_argv_with_timeout({"/system/bin/dumpsys", "media_session"}, 3, 512 * 1024);
     if (sessions.exit_code != 0 ||
-        sessions.output.find(std::string("Media button session is ") + kSpotifyTv + "/") == std::string::npos)
+        sessions.output.find(std::string("Media button session is ") + kSpotifyTv + "/") == std::string::npos) {
+        if (sessions.exit_code == 0 && (key == "pause" || key == "play-pause")) {
+            ExternalMediaSession tv_sess;
+            if (select_best_spotify_tv_session(sessions.output, tv_sess) && (tv_sess.playing || tv_sess.buffering)) {
+                run_argv_with_timeout({"/system/bin/am", "force-stop", kSpotifyTv}, 3);
+                clear_tv_session();
+                Value res = Value::make_obj();
+                res["ok"] = Value::make_bool(true);
+                res["confirmed"] = Value::make_bool(true);
+                return reply(std::move(res));
+            }
+        }
         return error("Spotify TV ещё не управляет воспроизведением. Откройте трек в Spotify TV.", 409);
+    }
     if (shutdown_.load() || (abort && abort->load())) return api_error(499);
     const auto dispatch = run_argv_with_timeout({"/system/bin/media", "dispatch", key}, 3);
     if (dispatch.exit_code != 0) return error("Android не принял команду Spotify TV.", 502);
@@ -819,6 +832,25 @@ SpotifyMusic::~SpotifyMusic() {
     if (t.joinable()) t.join();
 }
 
+namespace {
+
+bool disconnect_local_spotify_connect_if_running() {
+    constexpr const char* kRoot = "/data/local/openstation/receivers/spotify";
+    constexpr const char* kCtl = "/data/local/openstation/receivers/spotify/control.sh";
+    struct stat st_dir {}, st_ctl {};
+    if (::lstat(kRoot, &st_dir) != 0 || !S_ISDIR(st_dir.st_mode) || st_dir.st_uid != 0 || (st_dir.st_mode & 0022) != 0)
+        return false;
+    if (::lstat(kCtl, &st_ctl) != 0 || !S_ISREG(st_ctl.st_mode) || st_ctl.st_uid != 0 || (st_ctl.st_mode & 0022) != 0)
+        return false;
+    const auto st = run_argv_with_timeout({"/system/bin/sh", kCtl, "status"}, 3, 128);
+    if (st.exit_code != 0 || trim_ws_copy(st.output) != "running") return false;
+    const auto stopped = run_argv_with_timeout({"/system/bin/sh", kCtl, "stop"}, 6, 256);
+    run_argv_with_timeout({"/system/bin/sh", kCtl, "start"}, 6, 256);
+    return stopped.exit_code == 0;
+}
+
+} // namespace
+
 void SpotifyMusic::pause_if_playing_async() {
     if (shutdown_.load()) return;
     std::unique_lock<std::mutex> lock(pause_mu_);
@@ -836,6 +868,7 @@ void SpotifyMusic::pause_if_playing_async() {
 void SpotifyMusic::pause_if_playing() {
     bool tv = false;
     bool connect_playing = false;
+    bool local_connect_live = false;
     bool linked_stale = false;
     bool linked = false;
     {
@@ -843,42 +876,68 @@ void SpotifyMusic::pause_if_playing() {
         const bool live_is_tv = live_.active && live_.track_id.rfind("spotify_tv:", 0) == 0;
         tv = (player_ == "tv") || live_is_tv;
         linked = !refresh_.empty();
-        connect_playing = field(playback_, "playing").as_bool() || (live_.playing && !live_is_tv);
+        local_connect_live = live_.playing && !live_is_tv;
+        connect_playing = field(playback_, "playing").as_bool() || local_connect_live;
         linked_stale = linked && Clock::now() >= status_until_;
     }
-    if (tv) {
-        const auto sessions = run_argv_with_timeout({"/system/bin/dumpsys", "media_session"}, 2, 512 * 1024);
-        if (sessions.exit_code == 0 &&
-            sessions.output.find(std::string("Media button session is ") + kSpotifyTv + "/") != std::string::npos) {
-            run_argv_with_timeout({"/system/bin/media", "dispatch", "pause"}, 2);
-        }
-        return;
-    }
-    if (!linked || (!connect_playing && !linked_stale)) return;
-    const auto target = device_id();
-    if (target.empty()) return;
-    if (!connect_playing) {
-        Value cur;
-        if (api("/me/player?additional_types=track%2Cepisode", cur) != 200 ||
-            str(field(cur, "device"), "id") != target ||
-            !field(cur, "is_playing").as_bool()) {
-            return;
-        }
-    }
-    Value response;
-    const int code = api("/me/player/pause?device_id=" + target, response, "PUT");
-    if (code == 200 || code == 202 || code == 204) {
+    auto mark_connect_paused = [&]() {
         std::lock_guard<std::mutex> lock(mutex_);
         if (playback_.is_obj()) {
             playback_["playing"] = Value::make_bool(false);
         }
         if (live_.playing) {
+            const int64_t now_ms = steady_now_ms();
+            if (live_.pos_updated_ms > 0 && now_ms > live_.pos_updated_ms) {
+                live_.position_ms += (now_ms - live_.pos_updated_ms);
+                if (live_.duration_ms > 0 && live_.position_ms > live_.duration_ms) live_.position_ms = live_.duration_ms;
+            }
+            live_.pos_updated_ms = now_ms;
             live_.playing = false;
             live_.paused = live_.active;
-            live_.updated_ms = steady_now_ms();
+            live_.updated_ms = now_ms;
             ++live_.seq;
         }
         status_until_ = {};
+    };
+    if (tv) {
+        const auto sessions = run_argv_with_timeout({"/system/bin/dumpsys", "media_session"}, 2, 512 * 1024);
+        if (sessions.exit_code == 0) {
+            if (sessions.output.find(std::string("Media button session is ") + kSpotifyTv + "/") != std::string::npos) {
+                run_argv_with_timeout({"/system/bin/media", "dispatch", "pause"}, 2);
+                mark_connect_paused();
+            } else {
+                ExternalMediaSession tv_sess;
+                if (select_best_spotify_tv_session(sessions.output, tv_sess) && (tv_sess.playing || tv_sess.buffering)) {
+                    run_argv_with_timeout({"/system/bin/am", "force-stop", kSpotifyTv}, 3);
+                    clear_tv_session();
+                }
+            }
+        }
+        return;
+    }
+    if (linked && (connect_playing || linked_stale)) {
+        const auto target = device_id();
+        bool should_pause_api = connect_playing;
+        if (!should_pause_api && !target.empty()) {
+            Value cur;
+            if (api("/me/player?additional_types=track%2Cepisode", cur) == 200 &&
+                str(field(cur, "device"), "id") == target &&
+                field(cur, "is_playing").as_bool()) {
+                should_pause_api = true;
+            }
+        }
+        if (should_pause_api && !target.empty()) {
+            Value response;
+            const int code = api("/me/player/pause?device_id=" + target, response, "PUT");
+            if (code == 200 || code == 202 || code == 204) {
+                mark_connect_paused();
+                return;
+            }
+        }
+    }
+    if (local_connect_live) {
+        disconnect_local_spotify_connect_if_running();
+        mark_connect_paused();
     }
 }
 
@@ -978,6 +1037,14 @@ HttpResponse SpotifyMusic::voice_command(const Value& args, const std::atomic<bo
     if (tv && action == "play_pause") {
         input["action"] = Value::make_str("toggle");
         return tv_command(input, abort);
+    }
+    if (!tv && !linked && live_playing_now &&
+        (action == "pause" || action == "stop" || action == "play_pause")) {
+        pause_if_playing();
+        Value result = Value::make_obj();
+        result["ok"] = Value::make_bool(true);
+        result["confirmed"] = Value::make_bool(true);
+        return reply(std::move(result));
     }
     if (!tv && !linked &&
         (action == "play_pause" || action == "next" || action == "prev" || action == "pause" ||

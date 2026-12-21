@@ -33,7 +33,10 @@ enum class HwEventType {
     RemoteBackLong,
     RemotePlayDouble,
     RemotePower,
-    RemoteCecPower
+    RemoteCecPower,
+    RemoteVolumeUp,
+    RemoteVolumeDown,
+    RemoteVolumeMute
 };
 
 // Physical switch transitions and startup sync must reach the mic even

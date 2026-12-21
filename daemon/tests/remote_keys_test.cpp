@@ -14,6 +14,8 @@ int main() {
     assert(!allow_remote_track_shortcut("mCurrentFocus=Window{123 u0 org.com.openstation.launcher/.Helper}"));
     assert(!allow_remote_track_shortcut(""));
     assert(openstation::is_remote_assistant_key("Yandex Remote", KEY_SEARCH));
+    assert(openstation::is_remote_assistant_key("Yandex Remote 2", KEY_SEARCH));
+    assert(openstation::is_remote_assistant_key("Yandex Remote 4", 194));
     assert(openstation::is_remote_assistant_key("YNDX-0006", KEY_VOICECOMMAND));
     assert(!openstation::is_remote_assistant_key("Generic Remote", KEY_SEARCH));
     assert(!openstation::is_remote_assistant_key("Yandex Remote", KEY_RIGHT));
@@ -135,6 +137,16 @@ int main() {
         assert(openstation::has_remote_keys([code](int key) { return key == code; }));
     }
     assert(!openstation::has_remote_keys([](int key) { return key == KEY_A || key == 152; }));
+    // Split BLE HID Consumer-Control sub-devices exposing only Vol+/Vol- (e.g. remote volume nodes)
+    // must be watched, while full keyboards with KEY_A are still excluded.
+    assert(openstation::has_remote_keys([](int key) { return key == KEY_VOLUMEUP || key == KEY_VOLUMEDOWN; }));
+    assert(!openstation::has_remote_keys([](int key) {
+        return key == KEY_A || key == KEY_VOLUMEUP || key == KEY_VOLUMEDOWN;
+    }));
+    assert(openstation::is_remote_volume_key(KEY_VOLUMEUP));
+    assert(openstation::is_remote_volume_key(KEY_VOLUMEDOWN));
+    assert(openstation::is_remote_volume_key(KEY_MUTE));
+    assert(!openstation::is_remote_volume_key(KEY_HOMEPAGE));
     assert(openstation::is_cec_input("HDMI-CEC"));
     assert(openstation::is_cec_input("aml_cec"));
     assert(!openstation::is_cec_input("Yandex Remote"));

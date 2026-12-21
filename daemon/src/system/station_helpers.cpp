@@ -448,9 +448,12 @@ void exec_hdmi_cec_action(const std::string& raw_act) {
         if (!write_cec_hex(cmd)) ++failed;
     };
     if (act == "query_power") {
-        // Give Device Power Status is a query only. Never wake the TV to test it.
+        // Give Device Power Status is a query only. Query TV (0) and best-effort Audio System / AVR (5).
         snprintf(cmd, sizeof(cmd), "%X0 8F", la);
         send_frame();
+        usleep(35000);
+        snprintf(cmd, sizeof(cmd), "%X5 8F", la);
+        (void)write_cec_hex(cmd);
     } else if (act == "wake") {
         // One Touch Play: send both Image View On (0x04) and Text View On (0x0D)
         // followed by Active Source (0x82) using the live physical address so TVs
@@ -495,9 +498,17 @@ void exec_hdmi_cec_action(const std::string& raw_act) {
         unsigned int key = (act == "vol_up") ? 0x41 : ((act == "vol_down") ? 0x42 : 0x43);
         snprintf(cmd, sizeof(cmd), "%X0 44 %02X", la, key);
         send_frame();
-        usleep(40000);
+        usleep(35000);
         snprintf(cmd, sizeof(cmd), "%X0 45", la);
         send_frame();
+        // Best-effort forward to CEC Audio System / AV Receiver (logical address 5) as well.
+        usleep(25000);
+        snprintf(cmd, sizeof(cmd), "%X5 44 %02X", la, key);
+        if (write_cec_hex(cmd)) {
+            usleep(35000);
+            snprintf(cmd, sizeof(cmd), "%X5 45", la);
+            (void)write_cec_hex(cmd);
+        }
     }
     if (failed) {
         LOGW("HDMI-CEC", "%s failed to write %d frame(s) to /sys/class/cec/cmd", act.c_str(), failed);

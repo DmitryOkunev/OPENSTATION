@@ -255,6 +255,25 @@ inline bool is_assistant_stop_request(const std::string& text, std::string_view 
          "закончи диалог", "прекрати разговор", "прекрати диалог"});
 }
 
+// Goodnight / bedtime phrases should still allow smart-home scene tools to execute on the turn,
+// then close the microphone immediately after the brief confirmation instead of waiting for follow-up.
+inline bool is_goodnight_or_farewell_sleep_phrase(const std::string& text, std::string_view wake_name = {}) {
+    if (text.find('?') != std::string::npos) return false;
+    auto req = detail::direct_request(text, wake_name);
+    if (req.empty()) return false;
+    for (std::string_view pfx : {"выполни сценарий ", "запусти сценарий ", "включи сценарий ",
+                                 "активируй сценарий ", "сценарий ", "включи ", "выполни ", "запусти "}) {
+        if (req.size() > pfx.size() && req.compare(0, pfx.size(), pfx) == 0) {
+            req.erase(0, pfx.size());
+            break;
+        }
+    }
+    return detail::intent_in(req,
+        {"спокойной ночи", "доброй ночи", "сладких снов", "приятных снов",
+         "я спать", "ложусь спать", "я ложусь спать", "пора спать",
+         "good night", "goodnight"});
+}
+
 // Both directions change privacy settings. Only an explicit request in the
 // current turn can authorize either one, including when ASR is unavailable.
 inline bool microphone_change_conflicts(std::string_view text, bool muted,
@@ -295,6 +314,88 @@ inline bool bluetooth_change_conflicts(std::string_view text, std::string_view a
              detail::intent_in(request, {"режим bluetooth", "turn bluetooth on",
                                          "подключи телефон по bluetooth к колонке",
                                          "подключи телефон к колонке по bluetooth"}));
+}
+
+// Assistant voice switching must NEVER happen spontaneously or on questions / volume / speed phrases;
+// only an explicit direct voice-change request in the current user turn can authorize set_assistant_voice.
+inline bool voice_change_conflicts(std::string_view text, std::string_view wake_name = {}) {
+    if (text.find('?') != std::string_view::npos) return true;
+    const auto request = detail::direct_request(text, wake_name);
+    if (request.empty()) return true;
+    const std::string padded = " " + request + " ";
+    const auto has_word = [&](std::string_view w) {
+        std::string needle = " ";
+        needle.append(w);
+        needle.push_back(' ');
+        return padded.find(needle) != std::string::npos;
+    };
+    for (std::string_view bad : {"не", "оставь", "зачем", "почему", "какой", "каким", "чей",
+                                 "ли", "кто", "громче", "погромче", "тише", "потише",
+                                 "громкость", "убавь", "прибавь", "увеличь", "уменьши",
+                                 "быстрее", "медленнее", "шепотом", "шоу",
+                                 "песню", "песня", "трек", "видео", "голосовой", "голосовое",
+                                 "not", "dont", "don", "louder", "quieter", "volume", "why", "what"}) {
+        if (has_word(bad)) return true;
+    }
+    const bool mentions_voice_noun =
+        has_word("голос") || has_word("голоса") || has_word("голосом") ||
+        has_word("тембр") || has_word("озвучку") || has_word("voice");
+    if (!mentions_voice_noun) return true;
+
+    const bool has_switch_verb =
+        has_word("смени") || has_word("сменить") || has_word("поменяй") || has_word("поменять") ||
+        has_word("измени") || has_word("изменить") || has_word("переключи") || has_word("переключить") ||
+        has_word("поставь") || has_word("поставить") || has_word("включи") || has_word("включить") ||
+        has_word("выбери") || has_word("выбрать") || has_word("установи") || has_word("установить") ||
+        has_word("сделай") || has_word("верни") || has_word("хочу") ||
+        has_word("change") || has_word("switch") || has_word("set") || has_word("use") || has_word("pick");
+    if (has_switch_verb) return false;
+
+    const bool has_speak_verb =
+        has_word("говори") || has_word("поговори") || has_word("отвечай") ||
+        has_word("разговаривай") || has_word("читай") ||
+        has_word("speak") || has_word("talk");
+    const bool has_voice_qualifier =
+        has_word("мужской") || has_word("мужским") || has_word("женский") || has_word("женским") ||
+        has_word("другой") || has_word("другим") || has_word("обычный") || has_word("обычным") ||
+        has_word("стандартный") || has_word("стандартным") || has_word("нормальным") ||
+        has_word("голосом") ||
+        has_word("male") || has_word("female") || has_word("another") || has_word("different");
+    if (has_speak_verb && has_voice_qualifier) return false;
+    if ((has_word("другой") || has_word("мужской") || has_word("женский")) && has_word("голос")) return false;
+    return true;
+}
+
+inline bool assistant_name_change_conflicts(std::string_view text, std::string_view wake_name = {}) {
+    if (text.find('?') != std::string_view::npos) return true;
+    const auto request = detail::direct_request(text, wake_name);
+    if (request.empty()) return true;
+    const std::string padded = " " + request + " ";
+    const auto has_word = [&](std::string_view w) {
+        std::string needle = " ";
+        needle.append(w);
+        needle.push_back(' ');
+        return padded.find(needle) != std::string::npos;
+    };
+    for (std::string_view bad : {"не", "зачем", "почему", "как", "какое", "кто", "ли", "not", "why", "what"}) {
+        if (has_word(bad)) return true;
+    }
+    if ((has_word("смени") || has_word("поменяй") || has_word("измени") || has_word("поставь") ||
+         has_word("установи") || has_word("верни") || has_word("change") || has_word("set")) &&
+        (has_word("имя") || has_word("название") || has_word("отклик") || has_word("name"))) {
+        return false;
+    }
+    if (padded.find(" тебя теперь зовут ") != std::string::npos ||
+        padded.find(" теперь тебя зовут ") != std::string::npos ||
+        padded.find(" будешь зваться ") != std::string::npos ||
+        padded.find(" называйся ") != std::string::npos ||
+        padded.find(" зовись ") != std::string::npos ||
+        padded.find(" откликайся на ") != std::string::npos ||
+        padded.find(" call yourself ") != std::string::npos ||
+        padded.find(" your name is now ") != std::string::npos) {
+        return false;
+    }
+    return true;
 }
 
 inline std::string spoken_timer_duration(int seconds, bool remaining = false) {

@@ -189,8 +189,8 @@ sp += "Системный контекст OpenStation Max:\n"
       "- Если музыкальный сервис требует авторизацию, сообщи об этом для указанного сервисом аккаунта; не предлагай вход в Яндекс для других сервисов.\n"
       "- Никогда не выдумывай погоду, новости, время или факты — вызывай соответствующий инструмент. "
       "Если пользователь спрашивает погоду без указания города — вызывай get_weather с пустым city, чтобы автоматически определить местоположение колонки.\n"
-      "- Ты — полноценный ИИ-агент колонки: можешь менять свой голос (set_assistant_voice — при запросе поменять голос сразу вызывай инструмент, сессия мгновенно переключится на новый голос), "
-      "менять своё имя и слово активации (set_assistant_name — при просьбах вроде «тебя теперь зовут Джарвис», «поменяй имя на Пятница»), "
+      "- Ты — полноценный ИИ-агент колонки: можешь менять свой голос (set_assistant_voice — СТРОГО ТОЛЬКО по прямой однозначной просьбе пользователя сменить/поменять голос или говорить другим голосом; НИКОГДА не меняй голос самостоятельно, при вопросах о голосе или просьбах говорить громче/тише), "
+      "менять своё имя и слово активации (set_assistant_name — СТРОГО ТОЛЬКО по прямой просьбе вроде «тебя теперь зовут Джарвис», «поменяй имя на Пятница»), "
       "менять стили часов и визуализатора (set_styles), настраивать 10-полосный эквалайзер (set_eq_preset), запоминать факты и предпочтения пользователя навсегда (manage_memory) и задавать город (set_location). "
       "- Адаптивный режим диалога: если пользователь дал конкретную команду (громкость, блютуз, таймер, будильник, выключение ТВ, запуск приложения): "
       "сначала обязательно вызови инструмент, затем кратко и естественно подтверди голосом (например: «Сделано», «Таймер на 5 минут запущен») и НЕ задавай лишних вопросов — сессия микрофона автоматически завершится сама. "
@@ -221,6 +221,8 @@ if (!c.memory_notes.empty()) {
     sp += "\n- Интернет-радио: radio_control(play, query) вызывай ТОЛЬКО если пользователь прямо сказал слово «радио» или назвал конкретную радиостанцию; НЕ используй radio_control для обычной музыки, жанров или подборок вроде «детская музыка» (для них используй music_control). "
           "next/prev переключают станции, stop останавливает радио, open открывает его экран.\n"
           "- Home Assistant: сначала ha_get_states для реальных устройств и состояний, затем ha_call_service для управления. "
+          "Локальные сценарии колонки («Дом»): smart_home_scene(action='run', name='...'). "
+          "СЦЕНАРИИ БЕЗ ПРЕФИКСА: если пользователь говорит фразу сценария напрямую без слов «выполни сценарий» (например: «Спокойной ночи», «Доброй ночи», «Я дома», «Я ухожу», «Доброе утро», «Кино» или название любой сцены/скрипта), СРАЗУ проверь и запусти соответствующий локальный сценарий (smart_home_scene) и/или сцену/скрипт Home Assistant (ha_get_states -> ha_call_service для scene/script). При «Спокойной ночи» или запуске сценария ответь максимально кратко (например, «Спокойной ночи» или «Готово») и НЕ задавай никаких вопросов для продолжения — колонка сразу уснёт.\n"
           "Встроенный Zigbee: zigbee_list_devices, zigbee_control и zigbee_permit_join для сопряжения.\n"
           "Для цветного света Zigbee выбери устройство с supportsColor и передай command=color и rgb в формате #RRGGBB. "
           "Для тёплого или холодного белого используй color_temp на устройствах с supportsColorTemp. "
@@ -386,10 +388,10 @@ json::Value build_tool_decls(const AssistantConfig& c, const char* provider, con
         p["voice"] = std::move(voice_prop);
         decls.push(make_func_decl(
             "set_assistant_voice",
-            "Change the assistant's voice immediately and seamlessly continue talking in the new voice.",
+            "Change the assistant's voice ONLY when the user explicitly asks to switch/change the assistant's voice. Never call spontaneously.",
             std::move(p),
             {"voice"},
-            nb));
+            false));
     }
 
     {
@@ -398,10 +400,10 @@ json::Value build_tool_decls(const AssistantConfig& c, const char* provider, con
         p["update_wake_word"] = make_prop("BOOLEAN", "Also set wake word KWS keyword to the new name (default true)");
         decls.push(make_func_decl(
             "set_assistant_name",
-            "Rename the assistant and optionally update the wake-word activation phrase immediately.",
+            "Rename the assistant ONLY when the user explicitly asks to change the assistant's name.",
             std::move(p),
             {"name"},
-            nb));
+            false));
     }
 
     {
@@ -769,6 +771,18 @@ json::Value build_tool_decls(const AssistantConfig& c, const char* provider, con
             "Play live Internet Radio stations ONLY when the user explicitly says 'радио' or names a radio station (never for generic music/genre requests like 'детская музыка' — use music_control for those). Switch channels, search Radio-Browser stations by name, or open the TV Radio UI.",
             std::move(p),
             {"action"},
+            nb));
+    }
+
+    {
+        Value p = Value::make_obj();
+        p["action"] = make_enum_prop("Local Smart Home scenario action: 'run' executes a manual scenario by name, 'list' returns configured scenarios.", {"run", "list"});
+        p["name"] = make_prop("STRING", "Scenario name in Russian or English (e.g. 'Спокойной ночи', 'Я дома', 'Кино') without the word 'сценарий'");
+        decls.push(make_func_decl(
+            "smart_home_scene",
+            "Run or list built-in local OpenStation Smart Home scenarios ('Дом' tab). Always call this directly when the user says a scenario phrase like 'Спокойной ночи', 'Я дома', or any listed local scenario name, even without saying 'выполни сценарий'.",
+            std::move(p),
+            {},
             nb));
     }
 

@@ -134,6 +134,8 @@ constexpr const char* kIntentionalCapabilitiesAddition =
     "\n- Интернет-радио: radio_control(play, query) вызывай ТОЛЬКО если пользователь прямо сказал слово «радио» или назвал конкретную радиостанцию; НЕ используй radio_control для обычной музыки, жанров или подборок вроде «детская музыка» (для них используй music_control). "
     "next/prev переключают станции, stop останавливает радио, open открывает его экран.\n"
     "- Home Assistant: сначала ha_get_states для реальных устройств и состояний, затем ha_call_service для управления. "
+    "Локальные сценарии колонки («Дом»): smart_home_scene(action='run', name='...'). "
+    "СЦЕНАРИИ БЕЗ ПРЕФИКСА: если пользователь говорит фразу сценария напрямую без слов «выполни сценарий» (например: «Спокойной ночи», «Доброй ночи», «Я дома», «Я ухожу», «Доброе утро», «Кино» или название любой сцены/скрипта), СРАЗУ проверь и запусти соответствующий локальный сценарий (smart_home_scene) и/или сцену/скрипт Home Assistant (ha_get_states -> ha_call_service для scene/script). При «Спокойной ночи» или запуске сценария ответь максимально кратко (например, «Спокойной ночи» или «Готово») и НЕ задавай никаких вопросов для продолжения — колонка сразу уснёт.\n"
     "Встроенный Zigbee: zigbee_list_devices, zigbee_control и zigbee_permit_join для сопряжения.\n"
     "Для цветного света Zigbee выбери устройство с supportsColor и передай command=color и rgb в формате #RRGGBB. "
     "Для тёплого или холодного белого используй color_temp на устройствах с supportsColorTemp. "
@@ -148,7 +150,7 @@ constexpr const char* kLookAtScreenPromptAddition =
     "- Экран телевизора (look_at_screen): ты МОЖЕШЬ ВИДЕТЬ происходящее на экране ТВ! Если пользователь спрашивает «что сейчас на экране», «что включено», «прочитай текст», «помоги с настройкой/ошибкой» или просит прокомментировать картинку — СРАЗУ вызывай look_at_screen(reason=\"...\") и отвечай по полученному скриншоту и метаданным окна.\n";
 
 const std::set<std::string> kAddedToolNames = {
-    "radio_control", "ha_get_states", "ha_call_service",
+    "radio_control", "ha_get_states", "ha_call_service", "smart_home_scene",
     "zigbee_list_devices", "zigbee_control", "zigbee_permit_join",
     "look_at_screen", "new_year_mood", "set_alarm"
 };
@@ -224,7 +226,7 @@ void assert_catalog_contract(const json::Value& decls, bool agent,
         "set_led_screen", "show_screen_banner", "manage_timer", "tv_hdmi_cec", "remote_control",
         "find_remote", "setup_remote", "type_text", "music_control", "manage_apps", "mqtt_publish",
         "draw_led_icon", "look_at_screen", "stop_assistant", "new_year_mood", "set_alarm",
-        "radio_control", "ha_get_states", "ha_call_service",
+        "radio_control", "ha_get_states", "ha_call_service", "smart_home_scene",
         "zigbee_list_devices", "zigbee_control", "zigbee_permit_join"
     };
     if (agent) { expected.insert("shell_exec"); expected.insert("adb_exec"); }
@@ -251,6 +253,10 @@ void assert_catalog_contract(const json::Value& decls, bool agent,
                       {{"domain", "STRING"}, {"service", "STRING"}, {"entity_id", "STRING"},
                        {"brightness_pct", "INTEGER"}, {"temperature", "NUMBER"}, {"data_json", "STRING"}},
                       {"domain", "service", "entity_id"});
+    expect_properties(catalog_function(decls, "smart_home_scene"),
+                      {{"action", "STRING"}, {"name", "STRING"}},
+                      {});
+    expect_enum(catalog_properties(catalog_function(decls, "smart_home_scene")), "action", {"run", "list"});
     assert(!catalog_function(decls, "zigbee_list_devices").get("parameters"));
     const auto& zigbee = catalog_function(decls, "zigbee_control");
     expect_properties(zigbee, {{"device", "STRING"}, {"command", "STRING"}, {"value", "INTEGER"}, {"rgb", "STRING"}},
@@ -355,6 +361,15 @@ json::Value project_known_additions(json::Value fresh) {
     const auto al_at = prompt.find(kAlarmAndSilentPromptAddition);
     assert(al_at != std::string::npos);
     prompt.erase(al_at, std::string(kAlarmAndSilentPromptAddition).size());
+    constexpr const char* kExplicitVoicePrompt =
+        "- Ты — полноценный ИИ-агент колонки: можешь менять свой голос (set_assistant_voice — СТРОГО ТОЛЬКО по прямой однозначной просьбе пользователя сменить/поменять голос или говорить другим голосом; НИКОГДА не меняй голос самостоятельно, при вопросах о голосе или просьбах говорить громче/тише), "
+        "менять своё имя и слово активации (set_assistant_name — СТРОГО ТОЛЬКО по прямой просьбе вроде «тебя теперь зовут Джарвис», «поменяй имя на Пятница»), ";
+    constexpr const char* kLegacyVoicePrompt =
+        "- Ты — полноценный ИИ-агент колонки: можешь менять свой голос (set_assistant_voice — при запросе поменять голос сразу вызывай инструмент, сессия мгновенно переключится на новый голос), "
+        "менять своё имя и слово активации (set_assistant_name — при просьбах вроде «тебя теперь зовут Джарвис», «поменяй имя на Пятница»), ";
+    const auto vp_at = prompt.find(kExplicitVoicePrompt);
+    assert(vp_at != std::string::npos);
+    prompt.replace(vp_at, std::string(kExplicitVoicePrompt).size(), kLegacyVoicePrompt);
     text = json::Value::make_str(prompt);
     // Check the 2.0 additions and ordering before projecting back to legacy vocabulary.
     auto& transcription = fresh["setup"]["inputAudioTranscription"];
@@ -423,11 +438,17 @@ json::Value project_known_additions(json::Value fresh) {
                 props["query"]["description"] = json::Value::make_str("Search query (track title, artist, album) when action='play_query'");
             }
             if (name == "set_assistant_voice") {
+                assert(fn["description"].as_str().find("ONLY when the user explicitly asks") != std::string::npos);
+                fn["description"] = json::Value::make_str("Change the assistant's voice immediately and seamlessly continue talking in the new voice.");
                 json::Value original = json::Value::make_arr();
                 for (const char* id : {"Aoede", "Kore", "Leda", "Zephyr", "Puck", "Charon", "Fenrir", "Orus"}) {
                     original.push(json::Value::make_str(id));
                 }
                 fn["parameters"]["properties"]["voice"]["enum"] = std::move(original);
+            }
+            if (name == "set_assistant_name") {
+                assert(fn["description"].as_str().find("ONLY when the user explicitly asks") != std::string::npos);
+                fn["description"] = json::Value::make_str("Rename the assistant and optionally update the wake-word activation phrase immediately.");
             }
         }
         const auto before = functions.size();
@@ -563,10 +584,10 @@ int main(int argc, char** argv) {
         assert(s->get("tools")->arr_val[0].get("googleSearch"));
         assert(s->get("realtimeInputConfig")->get("automaticActivityDetection")->get("silenceDurationMs")->as_int() == 1250);
         const std::vector<std::string> names = decl_names(*s);
-        assert(names.size() == 44); // Legacy 35 + radio/HA/Zigbee/look_at_screen/new_year_mood/set_alarm
+        assert(names.size() == 45); // Legacy 35 + radio/HA/smart_home_scene/Zigbee/look_at_screen/new_year_mood/set_alarm
         assert(names.front() == "web_search" && names.back() == "zigbee_permit_join");
         assert(has(names, "shell_exec") && has(names, "adb_exec") && has(names, "set_assistant_voice"));
-        assert(has(names, "set_alarm") && has(names, "new_year_mood"));
+        assert(has(names, "set_alarm") && has(names, "new_year_mood") && has(names, "smart_home_scene"));
         for (const auto& d : s->get("tools")->arr_val[1].get("functionDeclarations")->arr_val) {
             const char* expected_beh = is_non_blocking_tool_name(d.get("name")->as_str()) ? "NON_BLOCKING" : "BLOCKING";
             assert(d.get("behavior") && d.get("behavior")->as_str() == expected_beh);
@@ -590,13 +611,13 @@ int main(int argc, char** argv) {
         const json::Value* s2 = f2.get("setup");
         assert(s2->get("tools")->arr_val.size() == 1 && s2->get("tools")->arr_val[0].get("functionDeclarations"));
         const std::vector<std::string> names2 = decl_names(*s2);
-        assert(names2.size() == 42 && !has(names2, "shell_exec") && !has(names2, "adb_exec"));
+        assert(names2.size() == 43 && !has(names2, "shell_exec") && !has(names2, "adb_exec"));
         assert(s2->get("realtimeInputConfig")->get("automaticActivityDetection")->get("silenceDurationMs")->as_int() == 1250);
 
         // Plugin tools are appended after the full built-in union, verbatim
         const json::Value f3 = new_setup(fixed, false, false, [&] { json::Value a = json::Value::make_arr(); a.push(stub_plugin_tool()); return a; }());
         const std::vector<std::string> names3 = decl_names(*f3.get("setup"));
-        assert(names3.size() == 45 && names3.back() == "plugin_my_tool");
+        assert(names3.size() == 46 && names3.back() == "plugin_my_tool");
 
         // Provider switch: only set_assistant_voice differs (10 OpenAI ids, table description).
         const json::Value g_decls = build_tool_decls(fixed, "gemini", json::Value::make_arr());

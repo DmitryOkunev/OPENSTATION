@@ -42,6 +42,8 @@ struct PluginHost {
     std::function<bool(const std::string& kind)> led_indicator;
     // Persistent face on the screen (dialogs and the "face" mode); "" restores the stock face.
     std::function<bool(const std::string& style)> face_style;
+    // Active AI persona ring color (#RRGGBB); "" restores the user's configured LED ring colors.
+    std::function<bool(const std::string& hex_color)> ring_color;
 
     // --- Storage ---
     std::function<bool(const std::string& key, json::Value& out)> kv_get;

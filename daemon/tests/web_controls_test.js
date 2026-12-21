@@ -955,3 +955,115 @@ test("voice volume step control is wired in Web UI HTML and config sync", () => 
   assert.match(app, /alarmVolume:/);
   assert.match(app, /timerVolume:/);
 });
+
+test("LED ring brightness uses 0..100% UI and monochrome 25x16 screen hides color picker & renders white pixels", () => {
+  const html = fs.readFileSync(path.join(__dirname, "../web_ui", "index.html"), "utf8");
+  assert.match(html, /<input[^>]+id="ringBrightness"[^>]+min="0"[^>]+max="100"[^>]+value="63"/);
+  assert.match(html, /<span id="lblBrightness">63%<\/span>/);
+  assert.match(html, /<input type="hidden" id="scrColor" value="#ffffff"\s*\/>/);
+  assert.doesNotMatch(html, /<input type="color" id="scrColor"/);
+
+  const drawSrc = fragment("panel.js", "function draw(canvas,mode,i){", "async function preview(){");
+  const drawn = [];
+  const fakeCtx = {
+    fillStyle: "",
+    clearRect() {},
+    beginPath() {},
+    arc() {},
+    fill() { drawn.push(this.fillStyle); }
+  };
+  const fakeBuf = {
+    fillStyle: "",
+    font: "",
+    clearRect() {},
+    fillRect() {},
+    fillText() {},
+    measureText() { return { width: 10 }; },
+    getImageData() { return { data: new Uint8ClampedArray(25 * 16 * 4) }; }
+  };
+  const facePixels = new Uint8Array(60 * 400 * 3);
+  // Colored green and red pixels from face frames must render as monochrome white rgb(v,v,v)
+  facePixels[0] = 30; facePixels[1] = 240; facePixels[2] = 90;
+  facePixels[3] = 250; facePixels[4] = 20; facePixels[5] = 20;
+  const drawFn = vm.runInNewContext(drawSrc + "\ndraw", {
+    buf: fakeBuf,
+    pixels: facePixels,
+    drawTime() {},
+    stationHHMM: () => "12:00",
+    $: () => ({ value: "#ff0000" })
+  });
+  drawFn({ getContext: () => fakeCtx }, "face", 0);
+  assert.equal(drawn.length, 400);
+  for (const idx of [0, 1]) {
+    const m = drawn[idx].match(/^rgb\((\d+),(\d+),(\d+)\)$/);
+    assert.ok(m, "Expected rgb(...) for active pixel, got " + drawn[idx]);
+    assert.equal(m[1], m[2]);
+    assert.equal(m[2], m[3]);
+    assert.ok(Number(m[1]) > 80);
+  }
+  assert.equal(drawn[2], "#21282a");
+});
+
+test("selective settings reset card is searchable and posts chosen categories to /api/config/reset", async () => {
+  const html = fs.readFileSync(path.join(__dirname, "../web_ui", "index.html"), "utf8");
+  assert.match(html, /id="resetCard"/);
+  for (const sec of ["assistant", "audio", "led_ring", "led_screen", "music", "input", "alarms", "smart_home", "plugins", "network"]) {
+    assert.match(html, new RegExp(`data-reset-sec="${sec}"`));
+  }
+  assert.match(html, /id="resetKeepSecrets"\s+checked/);
+
+  const catalogue = fragment("settings.js", "const entries = [", "// Navigate without");
+  const search = fragment("settings.js", "function normalize(value)", "function render()");
+  const lookup = vm.runInNewContext(catalogue + search + "\nq => findSettings(normalize(q))", {
+    $: () => ({ closest: () => false })
+  });
+  assert.equal(lookup("сброс настроек")[0].id, "resetCard");
+
+  const resetCode = fragment("app.js", "  const RESET_SECTION_LABELS =", '  if ($("btnResetSelectAll"))');
+  const calls = [];
+  const hintNode = { textContent: "" };
+  const runReset = vm.runInNewContext(resetCode + "\nrunSelectiveConfigReset", {
+    window: { confirm: () => true },
+    $: (id) => {
+      if (id === "resetKeepSecrets") return { checked: true };
+      if (id === "resetStatusHint") return hintNode;
+      return null;
+    },
+    api: async (url, method, body) => { calls.push({ url, method, body }); return { ok: true, config: {} }; },
+    applyTelemetry: () => {},
+    syncMusicProvider: () => {},
+    loadHome: () => {},
+    showToast: () => {}
+  });
+  const ok = await runReset(["assistant", "audio"], false);
+  assert.equal(ok, true);
+  assert.equal(calls.length, 1);
+  assert.deepEqual(JSON.parse(JSON.stringify(calls[0])), {
+    url: "/api/config/reset",
+    method: "POST",
+    body: { sections: ["assistant", "audio"], all: false, keepSecrets: true }
+  });
+  assert.match(hintNode.textContent, /Ассистент и голос/);
+});
+
+test("10-band EQ uses rotated cross-browser vertical sliders, screen auto-brightness is visible, and Sound tab exposes mic controls", () => {
+  const html = fs.readFileSync(path.join(__dirname, "../web_ui", "index.html"), "utf8");
+  const css = fs.readFileSync(path.join(__dirname, "../web_ui", "style.css"), "utf8");
+  const appJs = fs.readFileSync(path.join(__dirname, "../web_ui", "app.js"), "utf8");
+
+  assert.doesNotMatch(css, /writing-mode:\s*vertical-lr/);
+  assert.match(css, /\.eq-slider-wrap\s*\{/);
+  assert.match(css, /\.eq-col input\[type="range"\][\s\S]*?transform:\s*rotate\(-90deg\)/);
+  assert.match(appJs, /wrap\.className\s*=\s*"eq-slider-wrap"/);
+
+  const tabSoundIdx = html.indexOf('id="tab-sound"');
+  const tabHomeIdx = html.indexOf('id="tab-home"');
+  assert.ok(tabSoundIdx > 0 && tabHomeIdx > tabSoundIdx);
+  const soundHtml = html.slice(tabSoundIdx, tabHomeIdx);
+  assert.match(soundHtml, /id="detailsSoundMic"/);
+  assert.match(soundHtml, /id="soundMicSensitivity"/);
+
+  const scrAutoIdx = soundHtml.indexOf('id="scrAutoBri"');
+  const otherScreenDetailsIdx = soundHtml.indexOf("Другие настройки экрана");
+  assert.ok(scrAutoIdx > 0 && otherScreenDetailsIdx > scrAutoIdx);
+});

@@ -228,11 +228,14 @@ inline Intent parse(std::string_view text, std::string_view name = {}) {
         }
     }
     q = s;
-    if (take_prefix(q,"запусти сценарий ") || take_prefix(q,"включи сценарий ") || take_prefix(q,"сценарий ")) {
+    if (take_prefix(q,"запусти сценарий ") || take_prefix(q,"включи сценарий ") ||
+        take_prefix(q,"выполни сценарий ") || take_prefix(q,"активируй сценарий ") ||
+        take_prefix(q,"сценарий ")) {
         q = clean(q);
         if (!q.empty() && q.size()<=80) return {Kind::Scene,1,std::string(q)};
     }
-    if (s=="я дома" || s=="спокойной ночи" || s=="кино") return {Kind::Scene,0,std::string(s)};
+    if (s=="я дома" || s=="спокойной ночи" || s=="доброй ночи" || s=="я ухожу" || s=="кино")
+        return {Kind::Scene,0,std::string(s == "доброй ночи" ? "спокойной ночи" : s)};
     auto action = quick_command_from_transcript(s);
     if (action.command != QuickCommand::None) return {Kind::Media,0,{},action};
     auto color=light_color_request(s);
@@ -242,6 +245,15 @@ inline Intent parse(std::string_view text, std::string_view name = {}) {
     if ((on || take_prefix(q,"выключи ")) && single_device_target(q))
         return {on ? Kind::ZigbeeOn : Kind::ZigbeeOff,0,std::string(q)};
     return {};
+}
+
+// Extracts a clean candidate phrase (without wake prefix or question mark) for matching
+// user-created manual smart-home scenarios spoken directly without "выполни сценарий".
+inline std::string scene_candidate_phrase(std::string_view text, std::string_view name = {}) {
+    if (text.find('?') != text.npos) return {};
+    auto s = quick_request(strip_name(text, name));
+    if (s.empty() || s.size() > 80) return {};
+    return std::string(s);
 }
 
 inline bool uses_internet(QuickCommand command) {

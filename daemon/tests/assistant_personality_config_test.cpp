@@ -76,6 +76,27 @@ int main() {
     assert(!power.active(27100, true, true, 1, true));
     power.observe("[T] time=4" + report + "0", 28000);
     assert(!power.active(28000, true, true, 1, false));
+    // AV Receiver (CEC logical address 5) standby pass-through & HPD bounce immunity:
+    {
+        TvPowerPolicy avr;
+        const std::string avr_rep = " <Report Power Status> src: 5, dst: 4, params: 0";
+        avr.observe("[R] time=10" + avr_rep + "0", 1000);
+        assert(avr.active(1500, true, true, 1, false));
+        // Station enters sleep -> latch_standby + AVR briefly drops HPD then re-asserts HPD in standby pass-through
+        avr.latch_standby(2000);
+        assert(!avr.active(2100, true, true, 1, true));
+        avr.on_hpd_lost();
+        assert(!avr.active(4500, true, true, 1, true));
+        // AVR reports Standby (params: 01) -> stays on speakers
+        avr.observe("[R] time=11" + avr_rep + "1", 4800);
+        assert(!avr.active(5000, true, true, 1, true));
+        // External remote wakes AVR/TV >3.5s after standby -> params: 00 unlatches standby and restores HDMI
+        avr.observe("[R] time=12" + avr_rep + "0", 7000);
+        assert(avr.active(7100, true, true, 1, false));
+        // Incoming CEC <Standby> broadcast latches standby immediately
+        avr.observe("[R] time=13 <Standby> src: 5, dst: 15", 9000);
+        assert(!avr.active(9100, true, true, 1, true));
+    }
     assert(defaults.assistant.agent_mode == true);
     assert(defaults.assistant.voice_barge_in_mode == "commands");
     const auto parse_patch = [](const char* text) {

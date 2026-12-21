@@ -100,7 +100,7 @@
 
 namespace {
 
-constexpr const char* kFirmwareVersion = "2.0.19";
+constexpr const char* kFirmwareVersion = "2.0.20";
 constexpr const char* kPostOtaWizardPath = "/data/local/openstation/post_ota_wizard.ver";
 constexpr const char* kLastBootedFwPath = "/data/local/openstation/.last_booted_fw_ver";
 constexpr const char* kVolumeTargetPath = "/data/local/openstation/volume_target";
@@ -152,6 +152,7 @@ using openstation::trim_ws_copy;
 using openstation::is_valid_dns_host;
 using openstation::probe_gemini_live_json;
 using openstation::compute_amp_curve;
+using openstation::compute_tas5825m_curve;
 using openstation::probe_android_stream_music;
 
 namespace {
@@ -1087,6 +1088,9 @@ int main(int argc, char** argv) {
     };
 
     std::atomic<int64_t> tv_power_poke_at_ms{0};
+    std::atomic<int64_t> tv_standby_latch_seq{0};
+    std::atomic<bool> tv_standby_requested{false};
+    std::function<void()> on_tv_standby_route_drop_cb;
 
     auto apply_power_sleep_mode = [&](bool asleep, bool send_cec, bool update_tracker) {
         const int64_t now_ms = steady_ms_now();
@@ -1097,6 +1101,8 @@ int main(int argc, char** argv) {
         }
         if (asleep) {
             LOGI("Power", "Entering sleep mode (send_cec=%d)", send_cec ? 1 : 0);
+            tv_standby_requested.store(true);
+            tv_standby_latch_seq.fetch_add(1);
             if (assistant.is_active()) assistant.stop_session("power_sleep");
             if (wyoming.is_streaming()) wyoming.stop_session();
             if (is_udp_port_bound(8086)) {
@@ -1120,8 +1126,18 @@ int main(int argc, char** argv) {
                 tv_power_poke_at_ms.store(now_ms + 1400);
             }
             send_screen_key(true);
+            if (AudioConfig::tv_on.exchange(false)) {
+                std::function<void()> drop_cb;
+                {
+                    std::lock_guard<std::mutex> lk(power_mu);
+                    drop_cb = on_tv_standby_route_drop_cb;
+                }
+                if (drop_cb) drop_cb();
+            }
         } else {
             LOGI("Power", "Waking from sleep mode (send_cec=%d)", send_cec ? 1 : 0);
+            tv_standby_requested.store(false);
+            tv_standby_latch_seq.fetch_add(1);
             leds.set_sleep_mode(false);
             leds.trigger_flash(0, 212, 255, 320);
             if (is_udp_port_bound(8086)) {
@@ -1165,6 +1181,8 @@ int main(int argc, char** argv) {
                 power_tracker.note_cec_power_tx(now_ms);
                 power_tracker.set_explicit_awake(true, now_ms);
             }
+            tv_standby_requested.store(false);
+            tv_standby_latch_seq.fetch_add(1);
             leds.set_sleep_mode(false);
             send_screen_key(false);
             send_udp_json(8086, payload.dump(-1));
@@ -1188,9 +1206,19 @@ int main(int argc, char** argv) {
                 std::lock_guard<std::mutex> lk(power_mu);
                 power_tracker.note_cec_power_tx(now_ms);
             }
+            tv_standby_requested.store(true);
+            tv_standby_latch_seq.fetch_add(1);
             exec_hdmi_cec_action(act);
             send_udp_json(8086, payload.dump(-1));
             tv_power_poke_at_ms.store(now_ms + 1400);
+            if (AudioConfig::tv_on.exchange(false)) {
+                std::function<void()> drop_cb;
+                {
+                    std::lock_guard<std::mutex> lk(power_mu);
+                    drop_cb = on_tv_standby_route_drop_cb;
+                }
+                if (drop_cb) drop_cb();
+            }
             return;
         }
         exec_hdmi_cec_action(act);
@@ -1242,6 +1270,10 @@ int main(int argc, char** argv) {
         LOGW("AlsaMixer",
              "AMLAUGESOUND card unavailable after boot wait (cards=%s); audio hardware or DTB may be mismatched",
              mixer.cards_summary().c_str());
+    } else if (mixer.codec_family() == "ti_tas5825") {
+        // Reload tas5825m-lo-pvt.bin & tas5825m-mihi-pvt.bin cleanly at daemon startup so any
+        // previous Book 0x8C register writes on 2-004d from older builds are cleared immediately.
+        mixer.reload_amp_defaults();
     }
     ensure_hardvol_passthrough_active(mixer);
     ensure_hwcomposer_video_scaling_fix_active();
@@ -1333,6 +1365,7 @@ int main(int argc, char** argv) {
     // curve so remote, wheel, web UI, and voice all move HDMI gain immediately without touching
     // Android's logical 0..100% UI/AVRCP index.
     HdmiVolumeWorker hdmi_volume_worker([&](int idx) {
+        if (g_stop.load()) return false;
         char sdk[PROP_VALUE_MAX]{};
         __system_property_get("ro.build.version.sdk", sdk);
         if (std::string(sdk) != "28") return false;
@@ -1341,9 +1374,20 @@ int main(int argc, char** argv) {
             "/system/bin/service", "call", "media.audio_policy", "17",
             "i32", "3", "i32", idx_str, "i32", "1024"
         }, 3, 256);
-        const bool ok = !result.timed_out && result.exit_code == 0 &&
-                        result.output.find("Parcel(00000000") != std::string::npos;
-        if (!ok) {
+        bool ok = !result.timed_out && result.exit_code == 0 &&
+                  result.output.find("Parcel(00000000") != std::string::npos;
+        if (!ok && !g_stop.load() && result.exit_code != 143) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(120));
+            if (!g_stop.load()) {
+                result = run_argv_with_timeout({
+                    "/system/bin/service", "call", "media.audio_policy", "17",
+                    "i32", "3", "i32", idx_str, "i32", "1024"
+                }, 3, 256);
+                ok = !result.timed_out && result.exit_code == 0 &&
+                     result.output.find("Parcel(00000000") != std::string::npos;
+            }
+        }
+        if (!ok && !g_stop.load() && result.exit_code != 143) {
             LOGW("Audio", "HDMI policy volume index %s failed (rc=%d): %s",
                  idx_str.c_str(), result.exit_code, result.output.c_str());
         }
@@ -1464,7 +1508,11 @@ int main(int argc, char** argv) {
         const bool ti_codec = (mixer.codec_family() == "ti_tas5825");
         {
             std::lock_guard<std::mutex> clk(cfg_mu);
-            compute_amp_curve(p, cfg.audio, woo, twe, hp, /*split_to_channels=*/!ti_codec);
+            if (ti_codec) {
+                compute_tas5825m_curve(p, cfg.audio, twe, woo, hp);
+            } else {
+                compute_amp_curve(p, cfg.audio, woo, twe, hp, /*split_to_channels=*/true);
+            }
             cfg.audio.woofer_volume = woo;
             cfg.audio.tweeters_volume = twe;
             cfg.audio.headphone_volume = hp;
@@ -1480,11 +1528,14 @@ int main(int argc, char** argv) {
                 if (force_w || force_t) {
                     mixer.set_int("Woofer Analog Playback Volume", kTas5825mAnalogUnityReg, -1);
                     mixer.set_int("Tweeters Analog Playback Volume", kTas5825mAnalogUnityReg, -1);
-                    mixer.set_int("Woofer Digital Playback Volume", kTas5825mDigitalUnityReg, -1);
                     mixer.set_int("Tweeters Digital Playback Volume", kTas5825mDigitalUnityReg, -1);
                 }
+                // On 0008 (TI TAS5825M), 2-004c ("Tweeters") runs the full 2.1 PurePath DSP
+                // (SmartBass + crossover -> SDOUT to 2-004d Woofer). Never write Woofer DSP Playback
+                // Volume (2-004d runs TI default ROM without custom PurePath RAM); use Woofer Digital
+                // Playback Volume (reg 0x4C, unity=207) for relative woofer-vs-tweeter trim only.
                 if (force_w || w != last_applied_woo) {
-                    if (mixer.set_int("Woofer DSP Playback Volume", w, -1)) {
+                    if (mixer.set_int("Woofer Digital Playback Volume", w, -1)) {
                         last_applied_woo = w;
                     }
                 }
@@ -1494,8 +1545,7 @@ int main(int argc, char** argv) {
                     }
                 }
                 if (force_h || h != last_applied_hp) {
-                    int ti_hp = (h <= 0) ? 0 : std::clamp((h * 63 + 127) / 255, 1, 63);
-                    if (mixer.set_int("Headphone HPA Volume", ti_hp, -1)) {
+                    if (mixer.set_int("Headphone HPA Volume", std::clamp(h, 0, 63), -1)) {
                         last_applied_hp = h;
                     }
                 }
@@ -1601,7 +1651,11 @@ int main(int argc, char** argv) {
         const bool ti_codec = (mixer.codec_family() == "ti_tas5825");
         {
             std::lock_guard<std::mutex> clk(cfg_mu);
-            compute_amp_curve(cur_pct, cfg.audio, exp_woo, exp_twe, exp_hp, /*split_to_channels=*/!ti_codec);
+            if (ti_codec) {
+                compute_tas5825m_curve(cur_pct, cfg.audio, exp_twe, exp_woo, exp_hp);
+            } else {
+                compute_amp_curve(cur_pct, cfg.audio, exp_woo, exp_twe, exp_hp, /*split_to_channels=*/true);
+            }
             cfg.audio.woofer_volume = exp_woo;
             cfg.audio.tweeters_volume = exp_twe;
             cfg.audio.headphone_volume = exp_hp;
@@ -1618,12 +1672,10 @@ int main(int argc, char** argv) {
         bool want_hp = !want_muted &&
                        (route_snap == "headphones" || (route_snap == "both" && !want_hdmi) ||
                         (route_snap == "auto" && hp_plugged));
-        const char* kWooVolCtrl = ti_codec ? "Woofer DSP Playback Volume" : "Woofer Master Playback Volume";
+        const char* kWooVolCtrl = ti_codec ? "Woofer Digital Playback Volume" : "Woofer Master Playback Volume";
         const char* kTweVolCtrl = ti_codec ? "Tweeters DSP Playback Volume" : "Tweeters Master Playback Volume";
         const char* kHpVolCtrl = ti_codec ? "Headphone HPA Volume" : "Headphone DAC Playback Volume";
-        const int exp_hw_hp = ti_codec
-            ? ((exp_hp <= 0) ? 0 : std::clamp((exp_hp * 63 + 127) / 255, 1, 63))
-            : exp_hp;
+        const int exp_hw_hp = ti_codec ? std::clamp(exp_hp, 0, 63) : exp_hp;
 
         long hw_w = -1, hw_t = -1, hw_h = -1;
         if (!mixer.get_int(kWooVolCtrl, hw_w) ||
@@ -1632,9 +1684,9 @@ int main(int argc, char** argv) {
             return;
         }
         bool sw_w = want_spk, sw_t = want_spk, sw_h = want_hp;
+        mixer.get_bool("Woofer Master Playback Switch", sw_w);
+        mixer.get_bool("Tweeters Master Playback Switch", sw_t);
         if (!ti_codec) {
-            mixer.get_bool("Woofer Master Playback Switch", sw_w);
-            mixer.get_bool("Tweeters Master Playback Switch", sw_t);
             mixer.get_bool("Headphone Headphone Switch", sw_h);
         } else {
             bool hpa_muted = !want_hp;
@@ -1655,6 +1707,11 @@ int main(int argc, char** argv) {
             long cw1 = -1, ct1 = -1;
             if ((mixer.get_int("Woofer Ch1 Playback Volume", cw1) && cw1 != sy_ch) ||
                 (mixer.get_int("Tweeters Ch1 Playback Volume", ct1) && ct1 != sy_ch)) {
+                ch_drift = true;
+            }
+        } else {
+            long td = -1;
+            if (mixer.get_int("Tweeters Digital Playback Volume", td) && td != kTas5825mDigitalUnityReg) {
                 ch_drift = true;
             }
         }
@@ -1678,7 +1735,6 @@ int main(int argc, char** argv) {
             } else {
                 mixer.set_int("Woofer Analog Playback Volume", kTas5825mAnalogUnityReg, -1);
                 mixer.set_int("Tweeters Analog Playback Volume", kTas5825mAnalogUnityReg, -1);
-                mixer.set_int("Woofer Digital Playback Volume", kTas5825mDigitalUnityReg, -1);
                 mixer.set_int("Tweeters Digital Playback Volume", kTas5825mDigitalUnityReg, -1);
             }
             mixer.set_int(kWooVolCtrl, exp_woo, -1);
@@ -1700,6 +1756,7 @@ int main(int argc, char** argv) {
             if (probe.has_hw_card() && mixer.init(-1)) {
                 LOGI("AlsaMixer", "Hardware card '%s' (card %d) appeared; initializing mixer and routes",
                      mixer.card_id().c_str(), mixer.card_index());
+                if (mixer.codec_family() == "ti_tas5825") mixer.reload_amp_defaults();
                 ensure_hardvol_passthrough_active(mixer);
     ensure_hwcomposer_video_scaling_fix_active();
                 sy_channel_reg.store(openstation::sy6045s_channel_reg_for_volume_tables(
@@ -1898,6 +1955,20 @@ int main(int argc, char** argv) {
         reapply_current_volume_and_route(true, true);
         return true;
     };
+
+    {
+        std::lock_guard<std::mutex> lk(power_mu);
+        on_tv_standby_route_drop_cb = [&]() {
+            bool is_auto = false;
+            {
+                std::lock_guard<std::mutex> clk(cfg_mu);
+                is_auto = (cfg.audio.output_route == "auto");
+            }
+            if (is_auto && !AudioConfig::jack_inserted.load()) {
+                reapply_current_volume_and_route(true, true);
+            }
+        };
+    }
 
     // A real user change (ring, UI, API, remote) updates the persisted startup target; ramp steps do not.
     // Called under vol_apply_mu so a delayed write cannot overwrite a newer choice.
@@ -2309,6 +2380,8 @@ int main(int argc, char** argv) {
         LOGI("Dictation", "Remote voice key -> keyboard dictation");
         return true;
     };
+    std::atomic<int64_t> last_hw_remote_vol_ms{0};
+    std::atomic<int> pre_mute_volume_pct{25};
     inputs.seed_headphone_state(AudioConfig::jack_inserted.load());
     {
         std::lock_guard<std::mutex> lk(cfg_mu);
@@ -2323,6 +2396,7 @@ int main(int argc, char** argv) {
         }
         const bool is_passive_ev =
             (ev == HwEventType::RotaryUp || ev == HwEventType::RotaryDown ||
+             ev == HwEventType::RemoteVolumeUp || ev == HwEventType::RemoteVolumeDown ||
              ev == HwEventType::JackPlugged || ev == HwEventType::JackUnplugged ||
              ev == HwEventType::RemoteAssistantRelease);
         if (!is_passive_ev && !is_mute_switch(ev) && invoke_try_stop_ringing_alert()) {
@@ -2491,6 +2565,33 @@ int main(int argc, char** argv) {
             }
             case HwEventType::RemoteCecPower: {
                 handle_remote_power_toggle(true);
+                break;
+            }
+            case HwEventType::RemoteVolumeUp:
+            case HwEventType::RemoteVolumeDown: {
+                // Handle BLE/IR/CEC remote volume keys (including Yandex Remote 4 / 404) directly
+                // in openstationd so volume works identically on Speakers, Direct TV HDMI, and AV
+                // Receivers (where Android HdmiControlService CEC System Audio Mode otherwise
+                // suppresses AudioService STREAM_MUSIC changes and VOLUME_CHANGED_ACTION).
+                last_hw_remote_vol_ms.store(steady_ms_now());
+                const bool up = (ev == HwEventType::RemoteVolumeUp);
+                const int steps = std::max(1, std::min(5, c.input.rotary_step));
+                const int max_steps = std::max(1, android_vol_max.load());
+                const int delta_pct = std::max(3 * steps, (100 * steps + max_steps / 2) / max_steps);
+                const int cur = volume_osd_pct.load();
+                if (cur > 0) pre_mute_volume_pct.store(cur);
+                step_android_volume_pct(up ? delta_pct : -delta_pct, true);
+                break;
+            }
+            case HwEventType::RemoteVolumeMute: {
+                last_hw_remote_vol_ms.store(steady_ms_now());
+                const int cur = volume_osd_pct.load();
+                if (cur > 0) {
+                    pre_mute_volume_pct.store(cur);
+                    set_android_volume_pct(0, true);
+                } else {
+                    set_android_volume_pct(std::clamp(pre_mute_volume_pct.load(), 2, 100), true);
+                }
                 break;
             }
             case HwEventType::RemoteAssistantRelease: {
@@ -4796,6 +4897,9 @@ int main(int argc, char** argv) {
             default: return {};
         }
     };
+    acb.match_manual_scene = [&](const std::string& phrase) -> std::string {
+        return house.voice(phrase, time(nullptr));
+    };
     acb.speak_local = [&](uint64_t id,const std::string& answer,bool pc) {
         if (steady_ms_now() >= speech_ready_until.load() || !is_udp_port_bound(8086)) return false;
         json::Value msg=json::Value::make_obj();
@@ -4853,6 +4957,7 @@ int main(int argc, char** argv) {
             ctx += "- Home Assistant не настроен (URL/токен не заданы в разделе «Умный дом»).\n";
         }
         ctx += zigbee.get_assistant_summary();
+        ctx += house.get_assistant_summary();
         if (ms.playing && !ms.title.empty()) {
             ctx += "- Встроенная музыка (" + (ms.source_label.empty() ? ms.source : ms.source_label) + ") играет: " + ms.artist + " — " + ms.title + "\n";
             ctx += "Если во время музыки пользователь называет только музыкальную группу или исполнителя, "
@@ -4930,6 +5035,18 @@ int main(int argc, char** argv) {
                                  std::string& out_answer,
                                  std::string& out_err,
                                  const std::atomic<bool>* abort_req) -> bool {
+        auto guarded_tool_fn = [&](const std::string& tname,
+                                   const json::Value& targs,
+                                   const std::atomic<bool>* tabort) -> json::Value {
+            if ((tname == "set_assistant_voice" && openstation::voice_change_conflicts(user_text, acfg.name)) ||
+                (tname == "set_assistant_name" && openstation::assistant_name_change_conflicts(user_text, acfg.name))) {
+                json::Value denied = json::Value::make_obj();
+                denied["ok"] = json::Value::make_bool(false);
+                denied["error"] = json::Value::make_str("Нет прямой просьбы пользователя менять голос или имя. Ответь без переключения.");
+                return denied;
+            }
+            return execute_tool_fn(tname, targs, tabort);
+        };
         return chatgpt_oauth.run_voice_turn(
             acfg.openai_oauth_model,
             acfg.openai_oauth_proxy,
@@ -4937,7 +5054,7 @@ int main(int argc, char** argv) {
             history,
             user_text,
             tools,
-            execute_tool_fn,
+            guarded_tool_fn,
             nullptr,
             out_answer,
             out_err,
@@ -6595,8 +6712,68 @@ int main(int argc, char** argv) {
                 &extra, /*allow_assistant_domains=*/true, &g_stop);
             if (r.body.get("ok") && r.body.get("ok")->as_bool(false)) {
                 leds.trigger_task_icon("sparkle", 80, 220, 255, 3600);
+                if (domain == "scene" || domain == "script" || domain == "automation") {
+                    r.body["stopSession"] = Value::make_bool(true);
+                }
             }
             return r.body;
+        }
+
+        if (name == "smart_home_scene") {
+            std::string action = args.get("action") ? args.get("action")->as_str() : "";
+            std::string scene_name;
+            for (const char* k : {"name", "scene", "query"}) {
+                if (const auto* p = args.get(k); p && p->is_str() && !p->as_str().empty()) {
+                    scene_name = p->as_str();
+                    break;
+                }
+            }
+            if (action.empty()) action = scene_name.empty() ? "list" : "run";
+            if (action == "list") {
+                res["ok"] = Value::make_bool(true);
+                res["scenarios"] = house.manual_scenarios_json();
+                return res;
+            }
+            if (scene_name.empty()) {
+                res["ok"] = Value::make_bool(false);
+                res["error"] = Value::make_str("name is required for action=run");
+                return res;
+            }
+            const std::string msg = house.voice(scene_name, time(nullptr));
+            if (msg == "Запускаю сценарий") {
+                leds.trigger_task_icon("sparkle", 80, 220, 255, 3200);
+                res["ok"] = Value::make_bool(true);
+                res["status"] = Value::make_str(msg);
+                res["stopSession"] = Value::make_bool(true);
+                return res;
+            }
+            if (!msg.empty()) {
+                // If already started on the settled transcript (<2s cooldown) while enabled, report success.
+                bool scene_enabled = false;
+                const Value list = house.manual_scenarios_json();
+                const std::string low_req = openstation::detail::normalize_intent_text(scene_name);
+                for (const auto& item : list.arr_val) {
+                    if (const auto* nm = item.get("name"); nm && nm->is_str() &&
+                        openstation::detail::normalize_intent_text(nm->as_str()) == low_req) {
+                        scene_enabled = item.get("enabled") && item.get("enabled")->as_bool(false);
+                        break;
+                    }
+                }
+                if (scene_enabled) {
+                    leds.trigger_task_icon("sparkle", 80, 220, 255, 3200);
+                    res["ok"] = Value::make_bool(true);
+                    res["status"] = Value::make_str("Запускаю сценарий");
+                    res["stopSession"] = Value::make_bool(true);
+                    return res;
+                }
+                res["ok"] = Value::make_bool(false);
+                res["error"] = Value::make_str(msg);
+                return res;
+            }
+            res["ok"] = Value::make_bool(false);
+            res["error"] = Value::make_str("Локальный сценарий не найден. Проверь сцены Home Assistant через ha_get_states(domain=\"scene\").");
+            res["scenarios"] = house.manual_scenarios_json();
+            return res;
         }
 
         if (name == "zigbee_list_devices") {
@@ -6748,6 +6925,7 @@ int main(int argc, char** argv) {
     };
     pcb.led_indicator = [&](const std::string& kind) -> bool { return leds.led_indicator(kind); };
     pcb.led_face_style = [&](const std::string& style) -> bool { return leds.set_face_style(style); };
+    pcb.led_ring_color = [&](const std::string& hex) -> bool { return leds.set_persona_ring_color(hex); };
     pcb.location = [&]() -> json::Value {
         DaemonConfig c;
         {
@@ -7995,7 +8173,16 @@ fi
                     }
                 }
                 if (req.path == "/api/music/provider" && music::success(result)) {
-                    if (has_provider_id) spotify_music.set_provider(music::str(result, "provider"));
+                    if (has_provider_id) {
+                        const std::string new_prov = music::str(result, "provider");
+                        spotify_music.set_provider(new_prov);
+                        if (new_prov != "spotify") {
+                            spotify_music.pause_if_playing_async();
+                            sync_spotify_led_and_launcher(true);
+                        } else {
+                            send_udp_json(8086, "{\"cmd\":\"music_action\",\"action\":\"PAUSE_ALL\"}");
+                        }
+                    }
                     assistant.invalidate_warm_gemini(true);
                     push_music_provider_to_launcher();
                 }
@@ -8242,6 +8429,161 @@ fi
                 }
                 apply_hw_config(c, inputs.headphone_plugged());
                 return HttpResponse::json(build_status_json().dump(-1));
+            }
+            if (req.method == "POST" && req.path == "/api/config/reset") {
+                if (!req.origin.empty() && req.origin != "http://" + req.host && req.origin != "https://" + req.host) {
+                    return HttpResponse::json("{\"error\":\"origin mismatch\"}", 403);
+                }
+                if (req.body.size() > 8192) {
+                    return HttpResponse::json("{\"error\":\"payload too large\"}", 413);
+                }
+                json::Value v;
+                if (!json::Parser::parse(req.body, v) || !v.is_obj()) {
+                    return HttpResponse::json("{\"error\":\"invalid json\"}", 400);
+                }
+                const bool keep_secrets = v.get("keepSecrets") ? v.get("keepSecrets")->as_bool(true) : true;
+                bool reset_all = v.get("all") && v.get("all")->as_bool(false);
+                std::set<std::string> wanted;
+                if (const auto* arr = v.get("sections"); arr && arr->is_arr()) {
+                    for (const auto& item : arr->arr_val) {
+                        if (!item.is_str()) continue;
+                        const std::string s = item.as_str();
+                        if (s == "all") reset_all = true;
+                        else wanted.insert(s);
+                    }
+                }
+                static const char* const kKnownSections[] = {
+                    "assistant", "audio", "led_ring", "led_screen", "music",
+                    "input", "alarms", "smart_home", "plugins", "network"
+                };
+                if (reset_all) {
+                    for (const char* s : kKnownSections) wanted.insert(s);
+                }
+                std::vector<std::string> applied;
+                for (const char* s : kKnownSections) {
+                    if (wanted.count(s)) applied.push_back(s);
+                }
+                if (applied.empty()) {
+                    return HttpResponse::json("{\"ok\":false,\"error\":\"Выберите хотя бы один раздел для сброса\"}", 400);
+                }
+
+                std::lock_guard<std::mutex> apply_lk(config_apply_mu);
+                DaemonConfig c;
+                {
+                    std::scoped_lock lk(cfg_mu, save_mu);
+                    c = cfg;
+                    if (wanted.count("assistant")) {
+                        AssistantConfig def_ast;
+                        if (keep_secrets) {
+                            def_ast.gemini_api_key = c.assistant.gemini_api_key;
+                            def_ast.gemini_proxy_host = c.assistant.gemini_proxy_host;
+                            def_ast.openai_api_key = c.assistant.openai_api_key;
+                            def_ast.openai_proxy_host = c.assistant.openai_proxy_host;
+                            def_ast.openai_oauth_proxy = c.assistant.openai_oauth_proxy;
+                            def_ast.cloud_api_key = c.assistant.cloud_api_key;
+                            def_ast.cloud_provider = c.assistant.cloud_provider;
+                            def_ast.cloud_workspace = c.assistant.cloud_workspace;
+                            def_ast.cloud_model = c.assistant.cloud_model;
+                            def_ast.pc_address = c.assistant.pc_address;
+                            def_ast.pc_model = c.assistant.pc_model;
+                        }
+                        c.assistant = std::move(def_ast);
+                        c.saved_listeners.clear();
+                    }
+                    if (wanted.count("audio")) {
+                        AudioConfig def_aud;
+                        def_aud.mic_muted = inputs.mic_hardware_muted();
+                        c.audio = std::move(def_aud);
+                        mic_muted_by_assistant.store(false);
+                    }
+                    if (wanted.count("led_ring")) {
+                        c.led_ring = LedRingConfig{};
+                    }
+                    if (wanted.count("led_screen")) {
+                        c.led_screen = LedScreenConfig{};
+                        c.night = NightSchedule{};
+                    }
+                    if (wanted.count("input")) {
+                        c.input = InputConfig{};
+                    }
+                    if (wanted.count("alarms")) {
+                        c.alarms.clear();
+                    }
+                    if (wanted.count("smart_home")) {
+                        c.zigbee = ZigbeeConfig{};
+                        c.wyoming = WyomingConfig{};
+                        MqttConfig def_mqtt;
+                        HomeAssistantConfig def_ha;
+                        if (keep_secrets) {
+                            def_ha = c.home_assistant;
+                            def_mqtt.host = c.mqtt.host;
+                            def_mqtt.port = c.mqtt.port;
+                            def_mqtt.username = c.mqtt.username;
+                            def_mqtt.password = c.mqtt.password;
+                        }
+                        c.mqtt = std::move(def_mqtt);
+                        c.home_assistant = std::move(def_ha);
+                    }
+                    if (wanted.count("network")) {
+                        c.network = NetworkConfig{};
+                        c.location = LocationConfig{};
+                        c.ota = OtaConfig{};
+                        c.device_hostname = "station-max";
+                    }
+                    c.audio.mic_muted |= inputs.mic_hardware_muted();
+                    c.sanitize_and_validate();
+                    if (!cfg.commit(c)) {
+                        return HttpResponse::json("{\"ok\":false,\"error\":\"Не удалось сохранить настройки\"}", 500);
+                    }
+                }
+
+                if (wanted.count("assistant") && !keep_secrets) {
+                    chatgpt_oauth.logout();
+                }
+                if (wanted.count("audio") && !wanted.count("plugins")) {
+                    plugins.reset_plugin_to_defaults("dsp", keep_secrets);
+                    plugins.reset_plugin_to_defaults("volume-curve", keep_secrets);
+                }
+                if (wanted.count("plugins")) {
+                    plugins.reset_all_to_defaults(keep_secrets);
+                    assistant.clear_profile_override();
+                    leds.set_face_style("");
+                    leds.set_persona_ring_color("");
+                }
+                if (wanted.count("music")) {
+                    music_router.select_config("yandex", true, true, false);
+                    spotify_music.set_provider("yandex");
+                    if (!keep_secrets) {
+                        HttpRequest lo;
+                        lo.method = "POST";
+                        lo.path = "/api/music/spotify/logout";
+                        spotify_music.handle(lo);
+                    }
+                    push_music_provider_to_launcher();
+                }
+                if (wanted.count("alarms")) {
+                    RingingAlarm stopped_ring;
+                    stop_ringing_alarm(stopped_ring, {AlarmTarget::Any, "all"});
+                    timers.cancel_timer("all");
+                    {
+                        std::lock_guard<std::mutex> alk(alarm_mu);
+                        snoozed_alarms.clear();
+                    }
+                    leds.set_timer_countdown(0);
+                }
+                if (wanted.count("smart_home")) {
+                    house.reset_rules(time(nullptr));
+                }
+
+                apply_hw_config(c, inputs.headphone_plugged());
+                assistant.invalidate_warm_gemini(true);
+
+                json::Value out = build_status_json();
+                out["ok"] = json::Value::make_bool(true);
+                json::Value arr = json::Value::make_arr();
+                for (const auto& s : applied) arr.push(json::Value::make_str(s));
+                out["resetSections"] = std::move(arr);
+                return HttpResponse::json(out.dump(-1));
             }
             if (req.method == "POST" && req.path == "/api/led/calibrate") {
                 json::Value v;
@@ -9604,10 +9946,22 @@ fi
                     const int64_t now_ms = steady_ms_now();
                     const int64_t command_ms = last_daemon_vol_cmd_ms.load();
                     const int64_t age_ms = now_ms - command_ms;
+                    const int64_t hw_remote_age_ms = now_ms - last_hw_remote_vol_ms.load();
+                    const bool hw_remote_echo =
+                        source && source->is_str() && source->as_str() == "user_volume" &&
+                        hw_remote_age_ms >= 0 && hw_remote_age_ms < 450;
                     const auto* event_time = v.get("eventUptimeMs");
                     const bool stale = event_time && user_event && source->as_str() == "user_volume" &&
                         openstation::stale_volume_event(event_time->as_i64(), command_ms, now_ms);
-                    if (stale || (!user_event && age_ms >= 0 && age_ms < 900)) {
+                    if (hw_remote_echo) {
+                        suppressed = true;
+                        if (const auto* p = v.get("percent"); p && p->is_num()) {
+                            const int android_pct = std::clamp(p->as_int(volume_osd_pct.load()), 0, 100);
+                            if (android_pct != volume_osd_pct.load()) {
+                                resync_android_pct = android_pct;
+                            }
+                        }
+                    } else if (stale || (!user_event && age_ms >= 0 && age_ms < 900)) {
                         suppressed = true;
                     } else {
                         int pct = volume_osd_pct.load();
@@ -9638,10 +9992,15 @@ fi
                     }
                 }
                 if (suppressed) {
+                    if (resync_android_pct >= 0) {
+                        set_android_volume_pct(resync_android_pct, false, nullptr, nullptr, nullptr,
+                                               AndroidVolumeWrite::SyncAndroid);
+                    }
                     return HttpResponse::json("{\"ok\":true,\"suppressed\":true}");
                 }
                 if (resync_android_pct >= 0) {
-                    set_android_volume_pct(resync_android_pct, false, nullptr, nullptr, nullptr, AndroidVolumeWrite::SyncAndroid);
+                    set_android_volume_pct(resync_android_pct, false, nullptr, nullptr, nullptr,
+                                           AndroidVolumeWrite::SyncAndroid);
                 }
                 if (show_osd) {
                     leds.trigger_volume_osd(applied_pct);
@@ -9675,6 +10034,7 @@ fi
                 bool keep_track_title = false;
                 bool clear_track_title = false;
                 bool started_yandex_playback = false;
+                bool pause_spotify_for_yandex = false;
                 std::string full_track_title;
                 {
                     std::lock_guard<std::mutex> lk(music_mu);
@@ -9682,6 +10042,7 @@ fi
                     music_state.update_from_json(v, now_ms);
                     const bool active = music_state.playing && !music_state.paused;
                     started_yandex_playback = !was_playing && active;
+                    pause_spotify_for_yandex = started_yandex_playback || (active && spotify_music.is_live_playing());
                     if (!music_state.title.empty()) {
                         full_track_title = music_state.artist.empty()
                             ? music_state.title
@@ -9702,7 +10063,10 @@ fi
                         keep_track_title = true;
                     }
                 }
-                if (started_yandex_playback) spotify_music.pause_if_playing();
+                if (pause_spotify_for_yandex) {
+                    spotify_music.pause_if_playing();
+                    sync_spotify_led_and_launcher(true);
+                }
                 update_led_music_playing();
                 if (keep_track_title) {
                     leds.set_music_track_title(full_track_title);
@@ -10749,11 +11113,21 @@ fi
             if (enabled_rx && read_first_line(rx_policy) == "1") set_rx('0');
             enabled_rx = false;
         };
-        int64_t poll_at = 0, stable_since = 0;
+        int64_t poll_at = 0, stable_since = 0, seen_latch_seq = tv_standby_latch_seq.load();
         auto history = [] {
             return run_argv_with_timeout({"/system/bin/dumpsys", "-t", "1", "hdmi_control"}, 2, 65536).output;
         };
         while (!g_stop.load()) {
+            const int64_t cur_latch_seq = tv_standby_latch_seq.load();
+            if (cur_latch_seq != seen_latch_seq) {
+                seen_latch_seq = cur_latch_seq;
+                if (tv_standby_requested.load()) {
+                    policy.latch_standby(steady_ms_now());
+                } else {
+                    policy.clear_standby_latch();
+                    poll_at = 0;
+                }
+            }
             bool automatic;
             {
                 std::lock_guard<std::mutex> lk(cfg_mu);
@@ -10763,10 +11137,10 @@ fi
             bool next = false;
             if (plugged) {
                 if (!monitoring) {
-                    policy = {};
                     if (read_first_line(rx_policy) == "0" && ::access(rx_state, R_OK) == 0)
                         enabled_rx = set_rx('1');
                     policy.observe(history(), steady_ms_now(), true);
+                    if (tv_standby_requested.load()) policy.latch_standby(steady_ms_now());
                     monitoring = true;
                     poll_at = 0;
                 }
@@ -10779,6 +11153,9 @@ fi
                     exec_hdmi_cec_action("query_power");
                     std::this_thread::sleep_for(std::chrono::milliseconds(380));
                     policy.observe(history(), steady_ms_now());
+                    if (!policy.standby_latched && tv_standby_requested.load()) {
+                        tv_standby_requested.store(false);
+                    }
                     poll_at = steady_ms_now() + 8000;
                 }
                 const bool ready = read_first_line("/sys/class/amhdmitx/amhdmitx0/ready") != "0";
@@ -10789,8 +11166,12 @@ fi
                 }
                 next = policy.active(steady_ms_now(), true, ready, receiver, hdmi_boost_active());
             } else {
-                if (monitoring) restore_rx();
+                if (monitoring) {
+                    restore_rx();
+                    policy.on_hpd_lost();
+                }
                 monitoring = false;
+                if (!automatic) policy = {};
             }
             const auto now = steady_ms_now();
             if (next != candidate) { candidate = next; stable_since = now; }

@@ -90,8 +90,17 @@ int main(){
         req["rule"]=rule;req["rev"]=V::make_int(1);
         assert(e.request(req,now).status==200);
         assert(local_voice::parse("алиса, я дома","алиса").kind==local_voice::Kind::Scene);
+        assert(local_voice::parse("алиса, спокойной ночи","алиса").kind==local_voice::Kind::Scene);
+        assert(local_voice::parse("алиса, доброй ночи!","алиса").text=="спокойной ночи");
+        assert(local_voice::parse("выполни сценарий спокойной ночи","алиса").text=="спокойной ночи");
+        assert(local_voice::parse("активируй сценарий вечер","алиса").text=="вечер");
         assert(local_voice::parse("запусти сценарий кино").text=="кино");
+        assert(local_voice::scene_candidate_phrase("алиса, кино пожалуйста","алиса")=="кино");
         assert(e.voice("я дома",now)=="Запускаю сценарий");
+        assert(e.voice("Алиса, выполни сценарий «Я дома»!",now+5).empty()); //wake prefix stripped by caller; prefix+quotes stripped here:
+        assert(e.voice("выполни сценарий «Я дома»!",now+5)=="Запускаю сценарий");
+        assert(e.manual_scenarios_json().arr_val.size()==1);
+        assert(e.get_assistant_summary().find("Я дома")!=string::npos);
         assert(e.next(j,now));
         assert(e.voice("я дом",now).empty());
     }
@@ -143,6 +152,8 @@ int main(){
         e.ingest({contact,"Дверь",0,now});
         e.ingest({contact,"Дверь",1,now+7200});
         assert(e.next(j,now+7200)&&!e.next(j,now+7200));
+        e.reset_rules(now+7300);
+        assert(e.request(status,now+7300).body["rules"].arr_val.empty());
     }
     unlink((dir+"/home_rules.json").c_str());
     unlink((dir+"/home_history.json").c_str());

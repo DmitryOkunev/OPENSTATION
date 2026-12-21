@@ -58,4 +58,22 @@ class DspEffectMapperTest {
         assertEquals(1f, cmd.mbcBands[1].ratio, 0.001f)
         assertEquals(0f, cmd.mbcBands[1].thresholdDb, 0.001f)
     }
+
+    @Test fun preEqCutoffsAreStrictlyIncreasingOctaveUpperEdges() {
+        val cutoffs = DspEffectMapper.PRE_EQ_CUTOFF_FREQS
+        assertEquals(10, cutoffs.size)
+        for (i in 1 until cutoffs.size) {
+            assertTrue(cutoffs[i] > cutoffs[i - 1])
+        }
+        assertTrue(cutoffs[0] > 31f && cutoffs[0] < 62f)
+        assertTrue(cutoffs[9] >= 20000f)
+    }
+
+    @Test fun computesPreEqHeadroomOnlyAboveModerateBoosts() {
+        assertEquals(0f, DspEffectMapper.computePreEqHeadroomDb(FloatArray(10) { 0f }), 0.001f)
+        assertEquals(0f, DspEffectMapper.computePreEqHeadroomDb(FloatArray(10) { 3.0f }), 0.001f)
+        val high = FloatArray(10) { if (it == 1) 12f else 0f }
+        val hr = DspEffectMapper.computePreEqHeadroomDb(high)
+        assertTrue(hr < -4.0f && hr >= -6.5f)
+    }
 }

@@ -164,6 +164,8 @@ void InputMonitor::poll_loop() {
     using clock = std::chrono::steady_clock;
     clock::time_point last_home_press_tp{};
     clock::time_point last_power_press_tp{};
+    clock::time_point last_vol_step_tp{};
+    clock::time_point last_vol_mute_tp{};
     clock::time_point last_rescan_tp = clock::now();
 
     while (running_.load()) {
@@ -334,6 +336,26 @@ void InputMonitor::poll_loop() {
                     } else if (ev.code == KEY_PLAYPAUSE || ev.code == KEY_PLAYCD) {
                         if (fds_[i].play_gesture.event(ev.value, ev_now, true, 650, 360) == RemoteGesture::Double && cb_) {
                             cb_(HwEventType::RemotePlayDouble);
+                        }
+                    } else if (!is_cec_input(fds_[i].name) &&
+                               (ev.code == KEY_VOLUMEUP || ev.code == KEY_VOLUMEDOWN) &&
+                               (ev.value == 1 || ev.value == 2)) {
+                        const auto min_gap = (ev.value == 1)
+                                                 ? std::chrono::milliseconds(45)
+                                                 : std::chrono::milliseconds(105);
+                        if (ev_now - last_vol_step_tp >= min_gap) {
+                            last_vol_step_tp = ev_now;
+                            if (cb_) {
+                                cb_(ev.code == KEY_VOLUMEUP ? HwEventType::RemoteVolumeUp
+                                                            : HwEventType::RemoteVolumeDown);
+                            }
+                        }
+                    } else if (!is_cec_input(fds_[i].name) && ev.code == KEY_MUTE && ev.value == 1) {
+                        if (ev_now - last_vol_mute_tp >= std::chrono::milliseconds(250)) {
+                            last_vol_mute_tp = ev_now;
+                            LOGI("InputMonitor", "Remote Mute key detected (%d on %s)",
+                                 ev.code, fds_[i].name.c_str());
+                            if (cb_) cb_(HwEventType::RemoteVolumeMute);
                         }
                     } else if (ev.value == 1 && (ev.code == 172 || ev.code == 102 || ev.code == 174 || ev.code == 171 || ev.code == 377)) {
                         auto hnow = clock::now();

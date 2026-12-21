@@ -29,7 +29,8 @@ inline bool allow_remote_track_shortcut(const std::string& focus) {
 inline bool is_remote_assistant_key(const std::string& name, int code) {
     const bool yandex_remote = name.find("Yandex Remote") != std::string::npos ||
                                name.find("YNDX-0006") != std::string::npos;
-    return yandex_remote && (code == KEY_SEARCH || code == KEY_VOICECOMMAND || code == KEY_ASSISTANT);
+    return yandex_remote && (code == KEY_SEARCH || code == KEY_VOICECOMMAND ||
+                             code == KEY_ASSISTANT || code == 194 /* VOICE_ASSIST in Vendor_7045_Product_1820.kl */);
 }
 
 inline constexpr int kRemotePowerAlt = 152;  // Also KEY_SCREENLOCK on full keyboards.
@@ -43,7 +44,12 @@ template <typename HasKey>
 bool has_remote_keys(HasKey has_key) {
     return has_key(KEY_HOMEPAGE) || has_key(KEY_POWER) || has_key(KEY_POWER2) ||
            has_key(KEY_SLEEP) || has_key(KEY_SUSPEND) ||
-           (has_key(kRemotePowerAlt) && !has_key(KEY_A));
+           ((has_key(kRemotePowerAlt) || (has_key(KEY_VOLUMEUP) && has_key(KEY_VOLUMEDOWN))) &&
+            !has_key(KEY_A));
+}
+
+inline constexpr bool is_remote_volume_key(int code) {
+    return code == KEY_VOLUMEUP || code == KEY_VOLUMEDOWN || code == KEY_MUTE;
 }
 
 inline bool is_cec_input(const std::string& name) {

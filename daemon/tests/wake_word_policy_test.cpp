@@ -211,5 +211,35 @@ int main() {
         assert(!cmd.isolated_music_word(false, 16));
     }
 
+    // 7. High mic_sensitivity (95..100%) over loud music: AGC-compressed music bed (~1000..1250 RMS,
+    // ~25% of 4400 voice peak, well above 0.07*peak) and VQE-attenuated sibilant "тише"/"стоп"
+    // (1-2 voiced vowel frames + >=2 sibilant frames) must still pass isolated_music_word,
+    // while continuous singing/speech at the high level and unvoiced drum hits (voiced=0) stay rejected.
+    {
+        WakeAddressHistory hi_sens;
+        for (int i = 0; i < 24; ++i) hi_sens.push(1050.0f, 42.0f, i % 3 == 0);
+        for (int i = 0; i < 11; ++i) hi_sens.push(4400.0f, 42.0f, true);
+        for (int i = 0; i < 5; ++i) hi_sens.push(1180.0f, 42.0f, false);
+        assert(hi_sens.isolated_music_word(false, 26)); // "громче" / "пауза"
+
+        // Sibilant "тише" / "стоп" where VQE over loud music leaves 2 voiced vowel frames + 3 sibilant frames
+        hi_sens.reset();
+        for (int i = 0; i < 24; ++i) hi_sens.push(980.0f, 42.0f, false);
+        hi_sens.push(3200.0f, 42.0f, false, true);
+        hi_sens.push(3600.0f, 42.0f, false, true);
+        hi_sens.push(4100.0f, 42.0f, true, false);
+        hi_sens.push(3900.0f, 42.0f, true, false);
+        hi_sens.push(2900.0f, 42.0f, false, true);
+        for (int i = 0; i < 5; ++i) hi_sens.push(1100.0f, 42.0f, false);
+        assert(hi_sens.isolated_music_word(false, 17));
+
+        // Pure unvoiced percussion burst (voiced=0, even if sibilant/noisy) must still be rejected
+        hi_sens.reset();
+        for (int i = 0; i < 24; ++i) hi_sens.push(900.0f, 42.0f, false);
+        for (int i = 0; i < 8; ++i) hi_sens.push(4200.0f, 42.0f, false, true);
+        for (int i = 0; i < 5; ++i) hi_sens.push(950.0f, 42.0f, false);
+        assert(!hi_sens.isolated_music_word(false, 26));
+    }
+
     return 0;
 }

@@ -1021,10 +1021,10 @@ EOF
         mount -o ro,remount /vendor 2>/dev/null || mount -o remount,ro /vendor || true
     fi
 done
-if [ -f "/vendor/etc/device_volume_tables.xml" ] && ! grep -q "OPENSTATION_FLAT_VOLUME_CURVE" "/vendor/etc/device_volume_tables.xml" 2>/dev/null; then
+if [ -f "/vendor/etc/device_volume_tables.xml" ] && { ! grep -q "OPENSTATION_FLAT_VOLUME_CURVE" "/vendor/etc/device_volume_tables.xml" 2>/dev/null || ! grep -q "OPENSTATION_HDMI_MEDIA_VOLUME_CURVE" "/vendor/etc/device_volume_tables.xml" 2>/dev/null || grep -q "<volume " "/vendor/etc/device_volume_tables.xml" 2>/dev/null; }; then
     mkdir -p /data/local/openstation/backup
-    if ! grep -q "OPENSTATION_" "/vendor/etc/device_volume_tables.xml" 2>/dev/null; then
-        if [ ! -f "/data/local/openstation/backup/device_volume_tables.xml" ] || grep -q "OPENSTATION_" "/data/local/openstation/backup/device_volume_tables.xml" 2>/dev/null; then
+    if ! grep -q "OPENSTATION_" "/vendor/etc/device_volume_tables.xml" 2>/dev/null && ! grep -q "<volume " "/vendor/etc/device_volume_tables.xml" 2>/dev/null; then
+        if [ ! -f "/data/local/openstation/backup/device_volume_tables.xml" ] || grep -q "OPENSTATION_" "/data/local/openstation/backup/device_volume_tables.xml" 2>/dev/null || grep -q "<volume " "/data/local/openstation/backup/device_volume_tables.xml" 2>/dev/null; then
             cp -f "/vendor/etc/device_volume_tables.xml" "/data/local/openstation/backup/device_volume_tables.xml"
             chmod 644 "/data/local/openstation/backup/device_volume_tables.xml" 2>/dev/null || true
         fi
@@ -1032,7 +1032,7 @@ if [ -f "/vendor/etc/device_volume_tables.xml" ] && ! grep -q "OPENSTATION_FLAT_
     mount -o rw,remount /vendor 2>/dev/null || mount -o remount,rw /vendor
     cat <<'EOF' > "/vendor/etc/device_volume_tables.xml.tmp"
 <?xml version="1.0" encoding="UTF-8"?>
-<!-- OPENSTATION_FLAT_VOLUME_CURVE: prevent Android AudioFlinger double-attenuation on top of hardware amp curve -->
+<!-- OPENSTATION_FLAT_VOLUME_CURVE: prevent Android AudioFlinger double-attenuation on top of hardware amp curve; align HDMI media curve for TV -->
 <volumes>
     <reference name="SPEAKER_VOLUME_CURVE_WITH_EQ_HEADROOM">
         <point>1,0</point>
@@ -1048,6 +1048,14 @@ if [ -f "/vendor/etc/device_volume_tables.xml" ] && ! grep -q "OPENSTATION_FLAT_
     </reference>
     <reference name="HEADSET_VOLUME_CURVE_DEFAULT">
         <point>1,0</point>
+        <point>100,0</point>
+    </reference>
+    <reference name="OPENSTATION_HDMI_MEDIA_VOLUME_CURVE">
+        <point>1,-3800</point>
+        <point>10,-2500</point>
+        <point>20,-1800</point>
+        <point>50,-850</point>
+        <point>70,-425</point>
         <point>100,0</point>
     </reference>
 </volumes>

@@ -404,5 +404,50 @@ int main() {
     assert(!should_allow_wake_interrupt(true, false));
     assert(should_allow_wake_interrupt(true, true));
 
+    // Regression: modulated TTS speech (loud vowel ref=4000 followed by quiet consonant ref=60)
+    // must NOT collapse EchoTracker::gain against the 300 ms peak, otherwise the next vowel
+    // falsely triggers Full Barge-In and makes Alice stutter/chop her own reply.
+    {
+        EchoTracker mod_echo;
+        const std::vector<int16_t> vowel_ref(EchoTracker::kRefFrameSamples, 4000);
+        const std::vector<int16_t> cons_ref(EchoTracker::kRefFrameSamples, 60);
+        for (int i = 0; i < EchoTracker::kLearnFrames; ++i) {
+            mod_echo.feed_reference(vowel_ref.data(), vowel_ref.size());
+            assert(mod_echo.observe(160.0f, 18.0f, true, true)); // gain = 0.04
+        }
+        assert(mod_echo.gain > 0.038f && mod_echo.gain < 0.042f);
+        // Quiet consonant dip while 300 ms peak is still 4000:
+        for (int i = 0; i < 4; ++i) {
+            mod_echo.feed_reference(cons_ref.data(), cons_ref.size());
+            assert(mod_echo.observe(42.0f, 18.0f, true, true));
+        }
+        // Gain must not collapse to 42/4000 = 0.0105; next vowel echo (165) stays explained!
+        assert(mod_echo.gain > 0.035f);
+        mod_echo.feed_reference(vowel_ref.data(), vowel_ref.size());
+        assert(mod_echo.observe(165.0f, 18.0f, true, true));
+    }
+
+    // Explicit voice-change guard: spontaneous / question / volume phrases must be blocked,
+    // while direct voice-switch requests are allowed.
+    assert(voice_change_conflicts("", "алиса"));
+    assert(voice_change_conflicts("Алиса, какая погода сегодня", "алиса"));
+    assert(voice_change_conflicts("Алиса, какой у тебя голос?", "алиса"));
+    assert(voice_change_conflicts("Почему ты поменяла голос?", "алиса"));
+    assert(voice_change_conflicts("Алиса, сделай голос погромче", "алиса"));
+    assert(voice_change_conflicts("Сделай голос тише", "алиса"));
+    assert(voice_change_conflicts("Не меняй голос", "алиса"));
+    assert(voice_change_conflicts("Включи шоу Голос", "алиса"));
+    assert(!voice_change_conflicts("Алиса, смени голос на мужской", "алиса"));
+    assert(!voice_change_conflicts("Поменяй голос пожалуйста", "алиса"));
+    assert(!voice_change_conflicts("Говори мужским голосом", "алиса"));
+    assert(!voice_change_conflicts("Поставь голос Puck", "алиса"));
+    assert(!voice_change_conflicts("Другой голос", "алиса"));
+
+    // Goodnight / bedtime sleep phrases:
+    assert(is_goodnight_or_farewell_sleep_phrase("Алиса, спокойной ночи", "алиса"));
+    assert(is_goodnight_or_farewell_sleep_phrase("Доброй ночи!", "алиса"));
+    assert(is_goodnight_or_farewell_sleep_phrase("Алиса, выполни сценарий спокойной ночи", "алиса"));
+    assert(!is_goodnight_or_farewell_sleep_phrase("Спокойной ночи малыши?", "алиса"));
+
     return 0;
 }

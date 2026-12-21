@@ -2270,6 +2270,14 @@ PluginHost PluginManager::make_host(const std::string& plugin_id) {
     PluginHost h;
     h.plugin_id = [plugin_id]() { return plugin_id; };
 
+    auto is_plugin_enabled = [this, plugin_id]() -> bool {
+        std::lock_guard<std::mutex> lk(mu_);
+        for (const auto& rec : installed_) {
+            if (rec.id == plugin_id) return rec.enabled;
+        }
+        return false;
+    };
+
     h.announce = [this, plugin_id](const std::string& text, const std::string& mode) -> bool {
         if (text.empty()) return false;
         if (mode != "alert" && mode != "announcement" && mode != "preview") return false;
@@ -2281,8 +2289,9 @@ PluginHost PluginManager::make_host(const std::string& plugin_id) {
         }
         return fn ? fn(text, mode) : false;
     };
-    h.apply_assistant_profile = [this, plugin_id](const AssistantProfile& p) -> bool {
+    h.apply_assistant_profile = [this, plugin_id, is_plugin_enabled](const AssistantProfile& p) -> bool {
         if (!has_permission(plugin_id, plugin_perm::kAssistantProfile)) return false;
+        if (!is_plugin_enabled()) return false;
         std::function<bool(const AssistantProfile&)> fn;
         {
             std::lock_guard<std::mutex> lk(mu_);
@@ -2309,9 +2318,10 @@ PluginHost PluginManager::make_host(const std::string& plugin_id) {
         }
         return fn ? fn(voice, text) : false;
     };
-    h.greet = [this, plugin_id](const std::string& greeting) -> bool {
+    h.greet = [this, plugin_id, is_plugin_enabled](const std::string& greeting) -> bool {
         if (greeting.empty()) return false;
         if (!has_permission(plugin_id, plugin_perm::kAssistantProfile)) return false;
+        if (!is_plugin_enabled()) return false;
         std::function<bool(const std::string&)> fn;
         {
             std::lock_guard<std::mutex> lk(mu_);
@@ -2353,15 +2363,32 @@ PluginHost PluginManager::make_host(const std::string& plugin_id) {
         }
         return fn ? fn(kind, std::clamp(duration_ms, 500, 30000)) : false;
     };
-    h.face_style = [this, plugin_id](const std::string& style) -> bool {
+    h.face_style = [this, plugin_id, is_plugin_enabled](const std::string& style) -> bool {
         if (!has_permission(plugin_id, plugin_perm::kLedAnimation)) return false;
         if (!style.empty() && !is_known_face_style(style)) return false;
+        if (!style.empty() && !is_plugin_enabled()) return false;
         std::function<bool(const std::string&)> fn;
         {
             std::lock_guard<std::mutex> lk(mu_);
             fn = cb_.led_face_style;
         }
         return fn ? fn(style) : false;
+    };
+    h.ring_color = [this, plugin_id, is_plugin_enabled](const std::string& hex_color) -> bool {
+        if (!has_permission(plugin_id, plugin_perm::kLedAnimation)) return false;
+        if (!hex_color.empty()) {
+            if (!is_plugin_enabled()) return false;
+            if (hex_color.size() != 7 || hex_color[0] != '#') return false;
+            for (size_t i = 1; i < 7; ++i) {
+                if (!std::isxdigit(static_cast<unsigned char>(hex_color[i]))) return false;
+            }
+        }
+        std::function<bool(const std::string&)> fn;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            fn = cb_.led_ring_color;
+        }
+        return fn ? fn(hex_color) : false;
     };
     h.led_indicator = [this, plugin_id](const std::string& kind) -> bool {
         if (!has_permission(plugin_id, plugin_perm::kLedIndicator)) return false;
@@ -2689,6 +2716,77 @@ void PluginManager::dispatch_event(const std::string& event, const json::Value& 
         } catch (...) {
             LOGW("Plugins", "Event subscriber threw for %s", event.c_str());
         }
+    }
+}
+
+bool PluginManager::reset_plugin_to_defaults(const std::string& plugin_id, bool keep_secrets) {
+    if (!is_valid_plugin_id(plugin_id)) return false;
+    auto lifecycle = lifecycle_mutex(plugin_id);
+    std::unique_lock<std::recursive_mutex> package_lock(*lifecycle);
+
+    std::shared_ptr<INativePlugin> native_ptr;
+    bool target_enabled = false;
+    bool prev_enabled = false;
+    std::map<std::string, json::Value> next_settings;
+    std::function<void()> on_changed;
+
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        auto it = std::find_if(installed_.begin(), installed_.end(),
+                               [&](const InstalledPluginRecord& r) { return r.id == plugin_id; });
+        if (it == installed_.end()) return false;
+        prev_enabled = it->enabled;
+        native_ptr = it->native;
+        target_enabled = native_ptr ? native_ptr->default_enabled() : false;
+        next_settings = default_settings_from_manifest(it->manifest);
+        if (keep_secrets) {
+            for (const auto& kv : it->settings) {
+                if (is_secret_setting(it->manifest, kv.first)) {
+                    next_settings[kv.first] = kv.second;
+                }
+            }
+        }
+        it->enabled = target_enabled;
+        it->settings = next_settings;
+        it->updated_at = static_cast<int64_t>(std::time(nullptr));
+        it->last_error.clear();
+        it->last_status = target_enabled ? "ok" : "bypass";
+        save_state_locked();
+        on_changed = cb_.on_plugins_changed;
+    }
+
+    package_lock.unlock();
+    if (native_ptr) {
+        std::string nerr;
+        if (prev_enabled != target_enabled) {
+            native_ptr->on_set_enabled(target_enabled, nerr);
+        }
+        std::string serr;
+        native_ptr->on_settings_changed(next_settings, serr);
+        if (plugin_id == "live-personas" && !keep_secrets) {
+            native_ptr->on_action("reset", json::Value::make_obj(), next_settings);
+        }
+        std::lock_guard<std::mutex> lk(mu_);
+        for (auto& rec : installed_) {
+            if (rec.id == plugin_id) {
+                rec.settings = next_settings;
+                save_state_locked();
+                break;
+            }
+        }
+    }
+    if (on_changed) on_changed();
+    return true;
+}
+
+void PluginManager::reset_all_to_defaults(bool keep_secrets) {
+    std::vector<std::string> ids;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        for (const auto& rec : installed_) ids.push_back(rec.id);
+    }
+    for (const auto& id : ids) {
+        reset_plugin_to_defaults(id, keep_secrets);
     }
 }
 

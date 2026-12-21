@@ -82,6 +82,10 @@ inline ShortMusicDecision choose_short_music(ShortMusicCommand command,
         if(state->as_str()==required) candidates.push_back(id->as_str());
     }
     if(unknown) return {true,{},"Не удалось определить проигрыватель. Уточни сервис."};
+    // Pausing or stopping when multiple services are playing simultaneously must silence all of them
+    // instead of refusing and leaving audio blasting. Next/Resume remain strict.
+    if(candidates.size()>1 && (command==ShortMusicCommand::Pause || command==ShortMusicCommand::Stop))
+        return {true,{},{}};
     if(candidates.size()>1) return {true,{},"Есть несколько проигрывателей. Уточни сервис."};
     if(candidates.size()==1) return {true,candidates.front(),{}};
     if(command==ShortMusicCommand::Next) return dialogue_context?ShortMusicDecision{false,{},{}}:ShortMusicDecision{true,{},"Что продолжить?"};

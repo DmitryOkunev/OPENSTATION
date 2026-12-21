@@ -184,7 +184,14 @@ struct EchoTracker {
         // only update the gain when a fresh reference is available.
         if (frames_since_active <= 1) {
             const float ratio = mic_rms / peak;
-            if (gain <= 0.0f || ratio <= gain) gain = ratio;
+            // During modulated TTS speech, a brief inter-syllable consonant dip sees low mic_rms
+            // while reference_peak() still holds the 300 ms vowel peak. Compute downward ratio
+            // against the minimum active reference in the 300 ms window so gain never collapses
+            // between syllables and falsely triggers self-barge-in stuttering on the next vowel.
+            const float min_active_ref = reference_min_active(peak);
+            const float down_ratio = mic_rms / std::max(kRefActiveRms, min_active_ref);
+            if (gain <= 0.0f) gain = ratio;
+            else if (down_ratio < gain) gain = std::max(ratio, down_ratio);
             else gain *= 1.002f;
             if (learned < kLearnFrames) ++learned;
         }
@@ -200,6 +207,18 @@ struct EchoTracker {
         float peak = 0.0f;
         for (size_t i = 0; i < ref_count; ++i) peak = std::max(peak, ref_rms[i]);
         return peak;
+    }
+    // Quietest active (>= kRefActiveRms) reference frame in the 300 ms window.
+    float reference_min_active(float fallback) const {
+        float mn = fallback;
+        bool any = false;
+        for (size_t i = 0; i < ref_count; ++i) {
+            if (ref_rms[i] >= kRefActiveRms) {
+                mn = any ? std::min(mn, ref_rms[i]) : ref_rms[i];
+                any = true;
+            }
+        }
+        return any ? mn : fallback;
     }
 
 private:

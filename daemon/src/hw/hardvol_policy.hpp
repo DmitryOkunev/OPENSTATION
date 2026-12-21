@@ -33,6 +33,7 @@ int sy6045s_channel_reg_for_pct(int base_reg, int pct);
 // boards put half of the quiet low end on the Ch1/Ch2 volume (see sy6045s_channel_reg_for_pct).
 void compute_amp_curve(int pct, const AudioConfig& acfg, int& out_woo, int& out_twe, int& out_hp,
                        bool split_to_channels);
+void compute_tas5825m_curve(int pct, const AudioConfig& acfg, int& out_twe_dsp, int& out_woo_dig, int& out_hp_hpa);
 bool read_android_setting_from_xml(const std::string& xml, const std::string& key, int& out_val);
 void probe_android_stream_music(const std::string& route, bool hp_plugged, int& out_pct, int& out_max);
 

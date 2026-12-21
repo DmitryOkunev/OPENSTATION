@@ -519,6 +519,7 @@ void AssistantManager::invalidate_full_barge() {
         pending_full_ = {};
         full_protected_epoch_.store(0);
     }
+    last_full_barge_ms_.store(0, std::memory_order_relaxed);
 }
 
 void AssistantManager::update_config(const AssistantConfig& cfg) {
@@ -869,10 +870,22 @@ void AssistantManager::feed_audio_16k(const int16_t* samples, size_t count, floa
     // AGC) is silence to the gate: it must never cut the reply and commit the echo as a turn.
     bool echo_explained = false;
     float echo_pred = 0.0f;
+    float echo_ref_peak = 0.0f;
     if (playback_active && raw_rms >= 0.0f) {
         std::lock_guard<std::mutex> elk(echo_mu_);
         echo_explained = echo_tracker_.observe(raw_rms, raw_noise, echo_aligned, vqe_input);
         echo_pred = echo_tracker_.predicted();
+        echo_ref_peak = echo_tracker_.reference_peak();
+    }
+    // Non-linear speaker enclosure harmonics passing VQE/Clarity Vx during loud TTS
+    // sit well below real near-end speech (~65..135 raw PCM while reference peak > 1400).
+    // Suppress those low residual tails so Full Barge-In never chops Alice's own speech.
+    if (!echo_explained && playback_active && c.echo_guard && vqe_input &&
+        raw_rms >= 0.0f && echo_ref_peak > 1400.0f) {
+        const float nonlinear_floor = std::min(145.0f, std::max(105.0f, echo_ref_peak * 0.035f));
+        if (raw_rms < nonlinear_floor) {
+            echo_explained = true;
+        }
     }
     // A reply may be over at the DAC while the 700 ms echo guard is
     // still valid. Keep a possible follow-up locally until TurnDone.
@@ -893,13 +906,16 @@ void AssistantManager::feed_audio_16k(const int16_t* samples, size_t count, floa
     std::vector<int16_t> onset;
     {
         std::lock_guard<std::mutex> blk(barge_mu_);
-        const bool eligible = c.full_voice_barge_in() && reply_guard_active &&
+        const int64_t last_barge = last_full_barge_ms_.load(std::memory_order_relaxed);
+        const bool barge_cooldown = (last_barge > 0 && now_ms >= last_barge && (now_ms - last_barge) < 450);
+        const bool allow_full_barge = c.full_voice_barge_in() && !barge_cooldown;
+        const bool eligible = allow_full_barge && reply_guard_active &&
             capture_sid == session_seq_.load() && capture_epoch == full_capture_epoch_.load() &&
             !session_abort_.load() && !mic_muted_.load() && !remote_turn_.load();
         if (eligible && barge_onset_.begin_frame(capture_sid, capture_epoch, now_ms, count))
             barge_in_.reset();
         const auto res = barge_in_.feed(rms, noise_rms, reply_guard_active, vqe_input, c.echo_guard,
-                                       c.full_voice_barge_in(), echo_explained && vqe_input, raw_rms, raw_noise);
+                                       allow_full_barge, echo_explained && vqe_input, raw_rms, raw_noise);
         if (eligible && res != BargeInGate::Result::Pass)
             barge_onset_.observe(samples, count, barge_in_.frame_candidate,
                                  barge_in_.frame_echo_rejected, barge_in_.speech_frames);
@@ -913,6 +929,7 @@ void AssistantManager::feed_audio_16k(const int16_t* samples, size_t count, floa
     }
 
     if (trigger_barge_now) {
+        last_full_barge_ms_.store(now_ms, std::memory_order_relaxed);
         {
             // Serialize with ModelAudio: no old chunk may be enqueued after this clear.
             std::lock_guard<std::mutex> playback_lock(playback_mu_);
@@ -1821,9 +1838,9 @@ json::Value AssistantManager::build_setup_json(const AssistantConfig& c, bool an
         if (std::find(vocab.begin(), vocab.end(), word) == vocab.end()) vocab.push_back(word);
     };
     add_vocab(trim_str(c.name));
-    add_vocab("смени персонажа");
-    add_vocab("позови");
     if (profile_active) {
+        add_vocab("смени персонажа");
+        add_vocab("позови");
         add_vocab(trim_str(profile.name));
         for (const auto& word : profile.vocabulary) add_vocab(word);
     }
@@ -1969,6 +1986,7 @@ bool AssistantManager::route_turn(uint64_t sid, TriggerSource& src, std::string&
         route(oauth_route ? "chatgpt_oauth_codex"
                           : (cfg.routing == "pc" || cfg.routing == "cloud" ? cfg.routing : "local"));
         std::string answer;
+        bool sleep_after_turn = false;
         if (service) {
             answer=text;
             if (style==SessionStyle::Greet) {
@@ -2060,7 +2078,20 @@ bool AssistantManager::route_turn(uint64_t sid, TriggerSource& src, std::string&
                         answer="Эта команда требует интернета.";
                     else if (cb_.quick_command) { cb_.quick_command(intent.media); answer="Готово"; }
                 } else if (intent.kind==Kind::Invalid) answer=intent.text;
-                else if (intent.kind!=Kind::Unknown && cb_.local_command) answer=cb_.local_command(intent);
+                else if (intent.kind!=Kind::Unknown && cb_.local_command) {
+                    answer=cb_.local_command(intent);
+                    if (intent.kind==Kind::Scene && !answer.empty()) sleep_after_turn = true;
+                }
+                if (answer.empty() && intent.kind==Kind::Unknown && cb_.match_manual_scene) {
+                    const std::string cand = local_voice::scene_candidate_phrase(lower, name);
+                    if (!cand.empty()) {
+                        answer = cb_.match_manual_scene(cand);
+                        if (!answer.empty()) sleep_after_turn = true;
+                    }
+                }
+                if (is_goodnight_or_farewell_sleep_phrase(text, name)) {
+                    sleep_after_turn = true;
+                }
                 if (session_abort_ || !running_) return true;
                 if (answer.empty() && oauth_route) {
                     route("chatgpt_oauth_codex");
@@ -2120,7 +2151,7 @@ bool AssistantManager::route_turn(uint64_t sid, TriggerSource& src, std::string&
             text.clear();
             continue;
         }
-        if (oauth_route && started_with_voice && cfg.follow_up_sec > 0 && !mic_muted_.load()) {
+        if (!sleep_after_turn && oauth_route && started_with_voice && cfg.follow_up_sec > 0 && !mic_muted_.load()) {
             // Brief acoustic tail guard before opening follow-up window
             std::this_thread::sleep_for(std::chrono::milliseconds(180));
             {
@@ -2922,8 +2953,17 @@ void AssistantManager::run_turn(uint64_t sid, TriggerSource src, std::string ini
 
             // ToolCalls owns Bluetooth changes. Transcript flushing must be
             // side-effect free even for partial transcripts and questions.
-            self_stop_requested = is_assistant_stop_request(utf8_to_lower_ru(u), recovery_wake_prefix(u, cfg_snap.kws_keywords));
-            if (self_stop_requested) stop_after_turn = true;
+            const auto wake_pfx = recovery_wake_prefix(u, cfg_snap.kws_keywords);
+            self_stop_requested = is_assistant_stop_request(utf8_to_lower_ru(u), wake_pfx);
+            if (self_stop_requested || is_goodnight_or_farewell_sleep_phrase(u, wake_pfx)) {
+                stop_after_turn = true;
+            }
+            if (!announcement && cb_.match_manual_scene) {
+                const std::string cand = local_voice::scene_candidate_phrase(utf8_to_lower_ru(u), wake_pfx);
+                if (!cand.empty() && !cb_.match_manual_scene(cand).empty()) {
+                    stop_after_turn = true;
+                }
+            }
         }
     };
 
@@ -3281,7 +3321,11 @@ void AssistantManager::run_turn(uint64_t sid, TriggerSource src, std::string ini
                     } else if ((name == "bluetooth_control" &&
                                 bluetooth_change_conflicts(request, action.empty() ? "discoverable" : action, wake_name)) ||
                                (name == "set_mic_mute" &&
-                                (!muted || !muted->is_bool() || microphone_change_conflicts(request, muted->as_bool(), wake_name)))) {
+                                (!muted || !muted->is_bool() || microphone_change_conflicts(request, muted->as_bool(), wake_name))) ||
+                               (name == "set_assistant_voice" &&
+                                voice_change_conflicts(request, wake_name)) ||
+                               (name == "set_assistant_name" &&
+                                assistant_name_change_conflicts(request, wake_name))) {
                         res = Value::make_obj();
                         res["ok"] = Value::make_bool(false);
                         res["error"] = Value::make_str(request.empty() ?
@@ -4296,9 +4340,18 @@ void AssistantManager::run_turn(uint64_t sid, TriggerSource src, std::string ini
                 { std::lock_guard<std::mutex> lock(hist_mu_); command_has_context = !conversation_.snapshot().empty(); }
                 // Barge-in clears the previous turn's flags. Set the new
                 // request only after that reset has completed.
+                const auto t_wake = recovery_wake_prefix(t, cfg_snap.kws_keywords);
                 self_stop_requested = !service_text &&
-                    is_assistant_stop_request(t, recovery_wake_prefix(t, cfg_snap.kws_keywords));
-                if (self_stop_requested) stop_after_turn = true;
+                    is_assistant_stop_request(t, t_wake);
+                if (self_stop_requested || (!service_text && is_goodnight_or_farewell_sleep_phrase(t, t_wake))) {
+                    stop_after_turn = true;
+                }
+                if (!service_text && !announcement && cb_.match_manual_scene) {
+                    const std::string cand = local_voice::scene_candidate_phrase(utf8_to_lower_ru(t), t_wake);
+                    if (!cand.empty() && !cb_.match_manual_scene(cand).empty()) {
+                        stop_after_turn = true;
+                    }
+                }
                 command_gate.reset();
                 command_gate.resolved = true;
                 if (!announcement && !service_text) {

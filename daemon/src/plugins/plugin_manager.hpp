@@ -35,6 +35,7 @@ struct PluginCallbacks {
     std::function<bool(const std::string& kind, int duration_ms)> led_animation;
     std::function<bool(const std::string& kind)> led_indicator;
     std::function<bool(const std::string& style)> led_face_style;
+    std::function<bool(const std::string& hex_color)> led_ring_color;
     std::function<json::Value()> location;
     std::function<void(const std::string& event, const json::Value& payload)> broadcast_event;
 };
@@ -155,6 +156,8 @@ public:
     bool handle_http(const HttpRequest& req, HttpResponse& out);
 
     void sync_runtime_all();
+    bool reset_plugin_to_defaults(const std::string& plugin_id, bool keep_secrets);
+    void reset_all_to_defaults(bool keep_secrets);
 
     json::Value get_plugin_json(const std::string& plugin_id) const;
     json::Value get_plugins_json() const;

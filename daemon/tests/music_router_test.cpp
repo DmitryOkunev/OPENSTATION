@@ -117,6 +117,26 @@ int main(){
   assert(success(lr3.select_config("",false,true,true)));
   assert(success(lr3.select("yandex"))&&lr3.selected()=="yandex"&&lr3.is_locked());
  }
+ // Multi-player pause/stop silences all playing services instead of returning ambiguous_player,
+ // while next/resume remain strict when multiple services play concurrently.
+ {
+  std::string m_state[2]={"playing","playing"};
+  int m_calls[2]={0,0};
+  Service ym, sp;
+  ym.id="yandex"; ym.name="Yandex"; ym.actions={"pause","stop","next"};
+  sp.id="spotify"; sp.name="Spotify"; sp.actions={"pause","stop","next"};
+  ym.status=[&](auto){return state(m_state[0].c_str(),"y1");};
+  sp.status=[&](auto){return state(m_state[1].c_str(),"s1");};
+  ym.execute=[&](const std::string& act,const Value&,auto){++m_calls[0];m_state[0]=(act=="pause"?"paused":(act=="stop"?"idle":"playing"));auto v=state(m_state[0].c_str(),"y1");v["confirmed"]=Value::make_bool(true);return v;};
+  sp.execute=[&](const std::string& act,const Value&,auto){++m_calls[1];m_state[1]=(act=="pause"?"paused":(act=="stop"?"idle":"playing"));auto v=state(m_state[1].c_str(),"s1");v["confirmed"]=Value::make_bool(true);return v;};
+  Router mr(lock_path,"yandex",[&]{return std::vector<Service>{ym,sp};});
+  Value next_cmd=Value::make_obj(); next_cmd["action"]=Value::make_str("next");
+  auto rn=mr.execute(next_cmd,nullptr);
+  assert(!success(rn)&&str(rn,"code")=="ambiguous_player"&&m_calls[0]==0&&m_calls[1]==0);
+  Value pause_cmd=Value::make_obj(); pause_cmd["action"]=Value::make_str("pause");
+  auto rp=mr.execute(pause_cmd,nullptr);
+  assert(success(rp)&&field(rp,"silent").as_bool()&&field(rp,"stopSession").as_bool()&&m_calls[0]==1&&m_calls[1]==1&&m_state[0]=="paused"&&m_state[1]=="paused");
+ }
  std::remove(lock_path.c_str());
  std::cout<<"PASS routing, ambiguity, disabled service, cancellation, no fallback, confirmed silence, locked provider\n";
 }

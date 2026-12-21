@@ -710,6 +710,33 @@ bool FramebufferHw::set_face_style(const std::string& style) {
     return true;
 }
 
+bool FramebufferHw::set_persona_ring_color(const std::string& hex_color) {
+    std::string norm;
+    if (!hex_color.empty()) {
+        if (hex_color.size() != 7 || hex_color[0] != '#') return false;
+        norm.reserve(7);
+        norm.push_back('#');
+        for (size_t i = 1; i < 7; ++i) {
+            const unsigned char c = static_cast<unsigned char>(hex_color[i]);
+            if (!std::isxdigit(c)) return false;
+            norm.push_back(static_cast<char>(std::tolower(c)));
+        }
+    }
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (persona_ring_color_ == norm) return true;
+        persona_ring_color_ = norm;
+        if (!norm.empty()) {
+            flash_color_ = parse_hex_color(norm, Rgb{0, 212, 255});
+            flash_until_ = std::chrono::steady_clock::now() + std::chrono::milliseconds(1100);
+        }
+        ++wake_seq_;
+    }
+    cv_.notify_all();
+    LOGI("Framebuffer", "Persona ring color '%s'", norm.empty() ? "<default>" : norm.c_str());
+    return true;
+}
+
 json::Value FramebufferHw::led_state_json() {
     using json::Value;
     Value out = Value::make_obj();
@@ -929,12 +956,14 @@ void FramebufferHw::render_ring(double t_sec, const LedRingConfig& cfg) {
     bool led_ind_active = false;
     bool led_scene_active = false;
     bool ny_active = false;
+    std::string persona_hex;
     {
         std::lock_guard<std::mutex> lk(mu_);
         led_ind_kind = led_indicator_kind_;
         led_ind_active = !led_ind_kind.empty();
         led_scene_active = !led_scene_kind_.empty() && now < led_scene_until_;
         ny_active = new_year_active_ && now < new_year_until_;
+        persona_hex = persona_ring_color_;
         vstate = voice_state_;
         muted = mic_muted_;
         spec = spectrum_;
@@ -988,6 +1017,13 @@ void FramebufferHw::render_ring(double t_sec, const LedRingConfig& cfg) {
 
     float spd = 0.25f + (std::clamp(cfg.speed, 1, 100) / 100.0f) * 2.5f;
 
+    const bool has_persona_col = !persona_hex.empty();
+    const Rgb persona_col = has_persona_col ? parse_hex_color(persona_hex, primary) : primary;
+    if (has_persona_col) {
+        primary = persona_col;
+        secondary = lerp_rgb(persona_col, Rgb{255, 255, 255}, 0.28f);
+    }
+
     // What the ring is showing right now (same priority as the branches below); a change
     // crossfades from the previous ring image instead of jumping.
     std::string ring_key;
@@ -997,11 +1033,11 @@ void FramebufferHw::render_ring(double t_sec, const LedRingConfig& cfg) {
     else if (osd_active) ring_key = "osd";
     else if (bt_active) ring_key = "bt:" + bt_state;
     else if (flash_active) ring_key = "flash";
-    else if (vstate != VoiceVisualState::Idle) ring_key = "voice:" + std::to_string(static_cast<int>(vstate));
+    else if (vstate != VoiceVisualState::Idle) ring_key = "voice:" + std::to_string(static_cast<int>(vstate)) + ":" + persona_hex;
     else if (asleep) ring_key = "sleep";
     else if (muted && cfg.mode != "off") ring_key = "muted";
     else if (ny_active) ring_key = "new_year";
-    else ring_key = "mode:" + cfg.mode;
+    else ring_key = "mode:" + cfg.mode + ":" + persona_hex;
 
     if (led_ind_active) {
         // Host API v3: persistent alert indicator, highest priority ring scene.
@@ -1104,18 +1140,24 @@ void FramebufferHw::render_ring(double t_sec, const LedRingConfig& cfg) {
     } else if (flash_active) {
         for (int i = 0; i < 24; ++i) logical[i] = flash_col;
     } else if (vstate != VoiceVisualState::Idle) {
+        const Rgb listen_lo = has_persona_col ? scale_rgb(persona_col, 0.30f) : Rgb{0, 90, 255};
+        const Rgb listen_hi = has_persona_col ? lerp_rgb(persona_col, Rgb{255, 255, 255}, 0.30f) : Rgb{0, 255, 220};
+        const Rgb think_lo = has_persona_col ? scale_rgb(persona_col, 0.18f) : Rgb{32, 16, 128};
+        const Rgb think_hi = has_persona_col ? persona_col : Rgb{0, 212, 255};
+        const Rgb speak_lo = has_persona_col ? scale_rgb(persona_col, 0.78f) : Rgb{0, 200, 160};
+        const Rgb speak_hi = has_persona_col ? lerp_rgb(persona_col, Rgb{255, 255, 255}, 0.44f) : Rgb{160, 255, 240};
         if (vstate == VoiceVisualState::Listening) {
             double head = std::fmod(t_sec * 18.0, 24.0);
             for (int i = 0; i < 24; ++i) {
                 double d = std::fabs(i - head);
                 d = std::min(d, 24.0 - d);
                 float k = static_cast<float>(std::max(0.15, 1.0 - d / 5.0));
-                logical[i] = lerp_rgb(Rgb{0, 90, 255}, Rgb{0, 255, 220}, k);
+                logical[i] = lerp_rgb(listen_lo, listen_hi, k);
             }
         } else if (vstate == VoiceVisualState::Thinking) {
             for (int i = 0; i < 24; ++i) {
                 float w = 0.5f + 0.5f * std::sin(static_cast<float>(t_sec * 7.0 + i * (2.0 * kPi / 12.0)));
-                logical[i] = lerp_rgb(Rgb{32, 16, 128}, Rgb{0, 212, 255}, w);
+                logical[i] = lerp_rgb(think_lo, think_hi, w);
             }
         } else { // Speaking
             float energy = 0.0f;
@@ -1123,7 +1165,7 @@ void FramebufferHw::render_ring(double t_sec, const LedRingConfig& cfg) {
             energy = std::clamp(energy / 10.0f, 0.2f, 1.0f);
             for (int i = 0; i < 24; ++i) {
                 float w = 0.5f + 0.5f * std::sin(static_cast<float>(t_sec * 5.0 + i * 0.4));
-                logical[i] = scale_rgb(lerp_rgb(Rgb{0, 200, 160}, Rgb{160, 255, 240}, w), energy);
+                logical[i] = scale_rgb(lerp_rgb(speak_lo, speak_hi, w), energy);
             }
         }
     } else if (asleep) {
@@ -1179,10 +1221,18 @@ void FramebufferHw::render_ring(double t_sec, const LedRingConfig& cfg) {
             }
         }
     } else { // "rainbow"
-        float phase = static_cast<float>(t_sec * spd * 45.0);
-        for (int i = 0; i < 24; ++i) {
-            float hue = phase + (360.0f / 24.0f) * i;
-            logical[i] = hsv_to_rgb(hue, 0.95f, 1.0f);
+        if (has_persona_col) {
+            for (int i = 0; i < 24; ++i) {
+                float w = 0.5f + 0.5f * std::sin(static_cast<float>(t_sec * spd * 2.4 - i * (2.0 * kPi / 12.0)));
+                Rgb hi = lerp_rgb(persona_col, Rgb{255, 255, 255}, 0.24f);
+                logical[i] = lerp_rgb(scale_rgb(persona_col, 0.30f), hi, w);
+            }
+        } else {
+            float phase = static_cast<float>(t_sec * spd * 45.0);
+            for (int i = 0; i < 24; ++i) {
+                float hue = phase + (360.0f / 24.0f) * i;
+                logical[i] = hsv_to_rgb(hue, 0.95f, 1.0f);
+            }
         }
     }
 
@@ -1215,11 +1265,14 @@ void FramebufferHw::render_ring(double t_sec, const LedRingConfig& cfg) {
 
     if (fb4_.fd >= 0) {
         std::fill(fb4_.buf.begin(), fb4_.buf.end(), 0);
+        // Physical Station Max top-ring LEDs phys=0..23 are wired counter-clockwise when viewed
+        // from above; invert phys when cfg.clockwise is true so the volume arc and spinner follow
+        // clockwise rotary knob rotation.
         for (int phys = 0; phys < 24; ++phys) {
             int log_idx = (cal_active && cal_mode >= 0)
                               ? phys
-                              : ((cfg.clockwise ? (phys - cfg.ring_offset)
-                                                : (23 - phys - cfg.ring_offset)) % 24 + 24) % 24;
+                              : ((cfg.clockwise ? (23 - phys - cfg.ring_offset)
+                                                : (phys - cfg.ring_offset)) % 24 + 24) % 24;
             Rgb c = cal_active ? logical[phys] : scale_rgb(logical[log_idx], pixel_scale);
             if (cfg.bgr_order_override) {
                 set_pixel(fb4_, static_cast<uint32_t>(phys), 0, c.b, c.g, c.r);
@@ -1398,8 +1451,13 @@ void FramebufferHw::render_screen(double t_sec, const LedScreenConfig& cfg) {
     int bl = std::clamp((bri_pct * max_bl) / 100, 0, max_bl);
     double cur_lux = std::max(0.0, last_lux_.load());
     if (cfg.auto_brightness) {
-        double norm = std::clamp(std::log10(cur_lux + 1.0) / 2.4, 0.05, 1.0);
-        bl = std::clamp(static_cast<int>(norm * max_bl), 1, max_bl);
+        if (bri_pct <= 0) {
+            bl = 0;
+        } else {
+            double norm = std::clamp(std::log10(cur_lux + 1.0) / 2.4, 0.05, 1.0);
+            double scaled = norm * static_cast<double>(max_bl) * (static_cast<double>(bri_pct) / 100.0);
+            bl = std::clamp(static_cast<int>(std::lround(scaled)), 1, max_bl);
+        }
     }
     const bool asleep = sleep_mode_.load();
     const bool sleep_clock = sleep_shows_clock(asleep, cfg.sleep_show_clock, cfg.mode);
@@ -3457,6 +3515,20 @@ void FramebufferHw::render_screen(double t_sec, const LedScreenConfig& cfg) {
     if (scr_curr_frame_.size() != npix) {
         scr_curr_frame_.assign(npix, FloatRgb{});
     }
+    // /sys/class/backlight/fb5 is a virtual fbdev stub on YNDX-00052/00053/0008 (actual_brightness=0);
+    // the physical IS31FL3733 25x16 matrix dims strictly through per-pixel PWM bytes in fb5_.
+    const float scr_bri_scale = (max_bl > 0)
+        ? std::clamp(static_cast<float>(bl_out) / static_cast<float>(max_bl), 0.0f, 1.0f)
+        : 1.0f;
+    auto scale_fb5_chan = [scr_bri_scale, bl_out](float v) -> uint8_t {
+        if (bl_out <= 0 || v <= 0.5f) return 0;
+        int raw = std::clamp(static_cast<int>(std::lround(v)), 0, 255);
+        if (raw <= 0) return 0;
+        int scaled = static_cast<int>(std::lround(static_cast<float>(raw) * scr_bri_scale));
+        if (scaled <= 0 && raw >= 12) scaled = 1;
+        return static_cast<uint8_t>(std::clamp(scaled, 0, 255));
+    };
+
     std::fill(fb5_.buf.begin(), fb5_.buf.end(), 0);
     for (uint32_t y = 0; y < H; ++y) {
         for (uint32_t x = 0; x < W; ++x) {
@@ -3468,9 +3540,9 @@ void FramebufferHw::render_screen(double t_sec, const LedScreenConfig& cfg) {
                 blended.b = perceptual_mix(scr_prev_frame_[idx].b, target[idx].b, alpha);
             }
             scr_curr_frame_[idx] = blended;
-            uint8_t r = static_cast<uint8_t>(std::clamp(static_cast<int>(std::lround(blended.r)), 0, 255));
-            uint8_t g = static_cast<uint8_t>(std::clamp(static_cast<int>(std::lround(blended.g)), 0, 255));
-            uint8_t b = static_cast<uint8_t>(std::clamp(static_cast<int>(std::lround(blended.b)), 0, 255));
+            uint8_t r = scale_fb5_chan(blended.r);
+            uint8_t g = scale_fb5_chan(blended.g);
+            uint8_t b = scale_fb5_chan(blended.b);
             set_pixel(fb5_, x, y, r, g, b);
         }
     }

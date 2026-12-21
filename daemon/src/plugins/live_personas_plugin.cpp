@@ -261,6 +261,7 @@ json::Value LivePersonasPlugin::apply_active(std::map<std::string, json::Value>&
     std::string name;
     std::string voice;
     std::string face;
+    std::string ring_color;
     {
         std::lock_guard<std::mutex> lk(mu_);
         const personas::Persona* p = find_active_locked();
@@ -274,14 +275,16 @@ json::Value LivePersonasPlugin::apply_active(std::map<std::string, json::Value>&
         name = p->name;
         voice = p->voice_name;
         face = face_override_.empty() ? p->face_style : face_override_;
+        ring_color = p->ring_color;
         greeting = p->greeting;
         build_profile_locked(*p, ap);
         settings["activePersona"] = Value::make_str(id);
     }
     // Host calls must never run under the plugin mutex (they take manager locks).
     if (host_.apply_assistant_profile) host_.apply_assistant_profile(ap);
-    // The persona's face stays on the screen in every dialog, not only for the greeting shot.
+    // The persona's face and LED ring color stay active in dialogs and idle modes.
     if (host_.face_style) host_.face_style(face);
+    if (host_.ring_color) host_.ring_color(ring_color);
     if (visuals && host_.led_animation) host_.led_animation(personas::face_scene(face), 8000);
     if (do_greet && host_.greet) host_.greet(greeting);
     Value out = Value::make_obj();
@@ -291,6 +294,7 @@ json::Value LivePersonasPlugin::apply_active(std::map<std::string, json::Value>&
     out["voiceName"] = Value::make_str(voice);
     out["greeting"] = Value::make_str(greeting);
     out["faceStyle"] = Value::make_str(face);
+    out["ringColor"] = Value::make_str(ring_color);
     return out;
 }
 
@@ -353,7 +357,8 @@ bool LivePersonasPlugin::on_set_enabled(bool enabled, std::string& out_error) {
     if (!enabled) {
         if (host_.clear_assistant_profile) host_.clear_assistant_profile();
         if (host_.face_style) host_.face_style("");
-        LOGI("LivePersonas", "Disabled: assistant profile cleared, LED face released");
+        if (host_.ring_color) host_.ring_color("");
+        LOGI("LivePersonas", "Disabled: assistant profile cleared, LED face and ring color released");
         return true;
     }
     Value r = apply_active(dummy, false, true);

@@ -168,9 +168,13 @@ private:
             const double noise = mean(b,0,7);
             const double a = mean(b,start+3,9), c = mean(b,start+33,9);
             // Goertzel energies are squared amplitudes. Clean, low-gain
-            // microphones need not exceed 15 PCM units in every band. Keep
-            // a 3-unit floor, 15 dB SNR and both independent repetitions.
-            if (std::min(a,c) < 9.) {
+            // microphones need not exceed 15 PCM units in every band, and
+            // VOICE_RECOGNITION PDM capture + top-plate near-field coupling
+            // attenuates 100 Hz relative to 225/1000 Hz at 10-35% volume.
+            // Keep a 1.5-unit floor at 100 Hz (3-unit above), 15 dB SNR and
+            // both independent repetitions.
+            const double min_energy = (b == 0) ? 2.25 : 9.;
+            if (std::min(a,c) < min_energy) {
                 weak_hz_ = static_cast<int>(hz[b]);
                 return finish("weak");
             }

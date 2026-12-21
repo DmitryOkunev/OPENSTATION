@@ -957,8 +957,8 @@ void AudioEngine::process_frame(const int16_t* interleaved, size_t frames, int c
                 agc_gain_ = agc_gain_ * 0.92f + ready_gain * 0.08f;
             }
             // Avoid re-amplifying residual noise or saturating on a close
-            // speaker. Keep the existing soft limiter for the leading edge.
-            if (vad && raw_peak > 1.0f)
+            // speaker (especially at mic_sensitivity=100% over loud music), even if NS/VAD is off.
+            if (raw_peak > 1.0f)
                 max_gain = std::clamp(28000.0f / raw_peak, min_gain, max_gain);
             agc_gain_ = std::clamp(agc_gain_, min_gain, max_gain);
 
@@ -2128,6 +2128,11 @@ void AudioEngine::start_room_tone() {
         return;
     }
     auto tone = RoomMeasurement::signal();
+    // Scale quick test-tone playback from -21.7 dBFS (2700 peak) to -11.6 dBFS (8640 peak, matching
+    // PrecisionRoomCalibratorF64's -12 dBFS level) so 100 Hz has ample SNR at 10-35% speaker volume.
+    for (int16_t& s : tone) {
+        s = static_cast<int16_t>(std::clamp<long>(std::lround(static_cast<double>(s) * 3.2), -32767L, 32767L));
+    }
     const int64_t session = room_.start_capture(steady_now_ms());
     if (session >= 0) play_pcm(tone.data(), tone.size(), RoomMeasurement::rate, 1, false, 0, false, session);
 }
