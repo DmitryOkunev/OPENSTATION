@@ -269,8 +269,14 @@ inline json::Value chat_body(const AssistantConfig& cfg, const std::string& text
     using json::Value;
     auto body=Value::make_obj();
     const bool hosted = cfg.routing == "cloud";
-    body["model"]=Value::make_str(hosted ? cfg.cloud_model : cfg.pc_model);
+    body["model"]=Value::make_str(hosted ? cloud_chat::model(cfg.cloud_provider, cfg.cloud_model) : cfg.pc_model);
     body["stream"]=Value::make_bool(false);
+    if (hosted && cfg.cloud_provider == "deepseek") {
+        // Avoid spending the short voice response budget on reasoning alone.
+        auto thinking = Value::make_obj();
+        thinking["type"] = Value::make_str("disabled");
+        body["thinking"] = std::move(thinking);
+    }
     const bool openai = hosted && cfg.cloud_provider == "openai";
     body[openai ? "max_completion_tokens" : "max_tokens"]=Value::make_int(hosted ? 1024 : 320);
     auto messages=Value::make_arr();
@@ -289,7 +295,8 @@ inline bool make_chat_request(const AssistantConfig& cfg, const std::string& tex
     req = HttpClientRequest{};
     if (cfg.routing == "cloud") {
         req.url = cloud_chat::endpoint(cfg.cloud_provider, cfg.cloud_workspace);
-        if (req.url.empty() || cfg.cloud_model.empty() || !cloud_chat::valid_key(cfg.cloud_api_key))
+        if (req.url.empty() || cloud_chat::model(cfg.cloud_provider, cfg.cloud_model).empty() ||
+            !cloud_chat::valid_key(cfg.cloud_api_key))
             return false;
         req.headers["Authorization"] = "Bearer " + cfg.cloud_api_key;
     } else if (cfg.routing == "pc" && valid_pc(cfg.pc_address) && !cfg.pc_model.empty()) {

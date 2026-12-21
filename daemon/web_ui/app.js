@@ -64,8 +64,51 @@
   let currentEqBands = [1.0, 1.5, 1.0, 0.5, 0.0, 0.0, 0.5, 1.0, 1.5, 1.5];
   let currentMemoryNotes = [];
   let switchingListener = false;
-  let stationClockMeta = { offsetMs: 0, utcOffsetSec: null, tz: "", synced: false, source: "" };
+  let stationClockMeta = { offsetMs: 0, utcOffsetSec: null, tz: "", autoTimeZone: true, synced: false, source: "" };
   let browserClockFallbackSent = false;
+
+  function normalizeUiTimezone(tz) {
+    const z = String(tz || "").trim();
+    if (z === "Asia/Almaty" || z === "Asia/Qostanay") return "Etc/GMT-5";
+    if (z === "Europe/Kyiv") return "Europe/Kiev";
+    return z;
+  }
+
+  function applyStationTimeMeta(t) {
+    if (!t || typeof t.epochMs !== "number") return;
+    stationClockMeta.offsetMs = t.epochMs - Date.now();
+    stationClockMeta.utcOffsetSec = (typeof t.utcOffsetSec === "number") ? t.utcOffsetSec : null;
+    stationClockMeta.tz = t.tz || "";
+    if (typeof t.autoTimeZone === "boolean") stationClockMeta.autoTimeZone = t.autoTimeZone;
+    stationClockMeta.synced = !!t.synced;
+    stationClockMeta.source = t.source || "system";
+    renderStationTimeWidget();
+    syncTimezoneControls();
+  }
+
+  function syncTimezoneControls() {
+    const normTz = normalizeUiTimezone(stationClockMeta.tz);
+    const desired = stationClockMeta.autoTimeZone ? "auto" : (normTz || "auto");
+    ["wizTimezone", "sysTimezone"].forEach((id) => {
+      const sel = $(id);
+      if (!sel || document.activeElement === sel) return;
+      if (desired !== "auto" && ![...sel.options].some((o) => o.value === desired)) {
+        const opt = document.createElement("option");
+        opt.value = desired;
+        opt.textContent = desired;
+        sel.appendChild(opt);
+      }
+      if ([...sel.options].some((o) => o.value === desired)) {
+        sel.value = desired;
+      }
+    });
+    const wizHint = $("wizTzHint");
+    if (wizHint && stationClockMeta.tz) {
+      const hhmm = formatStationHMS(false);
+      const modeTxt = stationClockMeta.autoTimeZone ? "авто по IP" : "выбран вручную";
+      wizHint.textContent = `Сейчас на станции: ${hhmm} · ${stationClockMeta.tz} (${modeTxt})`;
+    }
+  }
 
   function formatStationHMS(withSec = true, baseMs = Date.now()) {
     const ms = baseMs + (stationClockMeta.offsetMs || 0);
@@ -104,6 +147,11 @@
       banner.textContent = `${dStr} ${hms} · ${tzTxt} · ${srcLabel}`;
       banner.className = "status-banner " + (stationClockMeta.synced ? "ok" : "warn");
     }
+    const wizHint = $("wizTzHint");
+    if (wizHint && stationClockMeta.tz) {
+      const modeTxt = stationClockMeta.autoTimeZone ? "авто по IP" : "выбран вручную";
+      wizHint.textContent = `Сейчас на станции: ${formatStationHMS(false)} · ${stationClockMeta.tz} (${modeTxt})`;
+    }
   }
   function showRouting() {
     const mode = $("astRouting").value;
@@ -112,7 +160,7 @@
     if ($("astChatGptOAuthFields")) $("astChatGptOAuthFields").hidden = mode !== "chatgpt_oauth";
     $("astRouteHint").textContent = ({
       pc: "Быстрые команды и вопросы на домашнем ПК (голосовой ввод через облачное распознавание Gemini).",
-      cloud: "Быстрые команды и текстовый чат с выбранным облачным провайдером (голос распознаётся через Gemini).",
+      cloud: "Выберите модель для ответов и сохраните её ключ. Для голосовых запросов используйте Gemini или включите распознавание речи DeepSeek.",
       chatgpt_oauth: "Экспериментальный голосовой режим по подписке ChatGPT Plus/Pro (OAuth): нативная голосовая модель OpenAI Realtime через Smart DNS, без VPN и API-ключа (при недоступности Realtime — авто-переход на Codex + озвучку).",
       live: "Прямой голосовой диалог с Gemini Live без промежуточной оффлайн-модели: быстрее отклик, выше точность речи и распознавание экрана ТВ."
     })[mode] || "";
@@ -199,28 +247,44 @@
     }
   }
   let cloudEditing = false;
+  const deepSeekDefaultModel = "deepseek-flash";
+  function deepSeekStatus(c) {
+    if (c?.mode !== "gemini" || c.routing !== "cloud" || c.cloudProvider !== "deepseek") return null;
+    if (!c.cloudKeySet) return { text: "Укажите ключ DeepSeek.", target: "astCloudKey" };
+    if (!c.deepseekVoice && !c.geminiApiKeySet)
+      return { text: "Чат DeepSeek настроен. Для голоса включите распознавание речи DeepSeek или добавьте ключ Gemini.", target: "astDeepSeekVoice" };
+    return { text: c.deepseekVoice ? "Распознавание речи и ответы через DeepSeek" : "Ответы через DeepSeek, распознавание речи через Gemini" };
+  }
   function showCloudProvider() {
     const current = state?.config?.assistant || {};
     const provider = $("astCloudProvider").value;
     const qwen = provider === "qwen";
+    $("astDeepSeekVoiceRow").hidden = provider !== "deepseek";
+    $("astCloudModel").placeholder = provider === "deepseek" ? deepSeekDefaultModel : "Из кабинета провайдера";
     $("astWorkspaceRow").hidden = !qwen;
+    if ($("astCloudOAuthTip")) $("astCloudOAuthTip").hidden = provider !== "openai";
     const same = current.cloudProvider === provider &&
       (!qwen || $("astCloudWorkspace").value.trim() === current.cloudWorkspace);
     $("astCloudKey").placeholder = same && current.cloudKeySet ? "Ключ сохранён" : "Введите ключ API";
-    $("astCloudClear").disabled = !current.cloudKeySet;
+    $("astCloudClear").disabled = !same || !current.cloudKeySet;
+  }
+  function fillCloudProvider(c, provider) {
+    const same = provider === (c.cloudProvider || "deepseek");
+    $("astCloudModel").value = (same && c.cloudModel) || (provider === "deepseek" ? deepSeekDefaultModel : "");
+    $("astDeepSeekVoice").checked = same && provider === "deepseek" && !!c.deepseekVoice;
   }
   function syncCloud(c) {
     if (cloudEditing) return;
     $("astCloudProvider").value = c.cloudProvider || "deepseek";
     $("astCloudWorkspace").value = c.cloudWorkspace || "";
-    $("astCloudModel").value = c.cloudModel || "";
+    fillCloudProvider(c, $("astCloudProvider").value);
     showCloudProvider();
   }
   async function saveCloud(clear) {
     if (configPushInFlight || saveTimer || dirtySections.size) return showToast("Дождитесь сохранения настроек",true);
     const current = state?.config?.assistant || {};
     const provider = $("astCloudProvider").value;
-    const model = $("astCloudModel").value.trim();
+    const model = $("astCloudModel").value.trim() || (provider === "deepseek" ? deepSeekDefaultModel : "");
     const workspace = provider === "qwen" ? $("astCloudWorkspace").value.trim() : "";
     const key = $("astCloudKey").value.trim();
     const patch = {};
@@ -234,17 +298,21 @@
       if (!key && (!current.cloudKeySet || current.cloudProvider !== provider || (current.cloudWorkspace||"") !== workspace))
         return showToast("Введите ключ выбранного провайдера",true);
       if (key && !/^[!-~]+$/.test(key)) return showToast("Проверьте ключ API",true);
-      Object.assign(patch,{cloudProvider:provider,cloudWorkspace:workspace,cloudModel:model});
+      Object.assign(patch, {mode:"gemini", routing:"cloud", cloudProvider:provider, cloudWorkspace:workspace,
+        cloudModel:model, deepseekVoice:provider === "deepseek" && $("astDeepSeekVoice").checked});
       if (key) patch.cloudApiKey = key;
     }
     $("astCloudSave").disabled = $("astCloudClear").disabled = true;
     try {
       const next = await api("/api/config","POST",{assistant:patch});
-      if (!!next.config.assistant.cloudKeySet === clear) throw Error("Проверьте реквизиты модели");
+      const saved = next.config.assistant;
+      if (!!saved.cloudKeySet === clear) throw Error("Проверьте реквизиты модели");
+      if (!clear && (saved.mode !== patch.mode || saved.routing !== patch.routing || saved.cloudProvider !== provider ||
+          !!saved.deepseekVoice !== patch.deepseekVoice)) throw Error("Станция не подтвердила выбор модели или распознавания речи.");
       $("astCloudKey").value = "";
       cloudEditing = false;
       applyTelemetry(next,false);
-      showToast(clear ? "Ключ удалён" : "Настройки облачной модели сохранены");
+      showToast(clear ? "Ключ удалён" : deepSeekStatus(saved)?.text || "Настройки облачной модели сохранены");
     } catch (e) { showToast(e.message,true); }
     finally { $("astCloudSave").disabled = false; showCloudProvider(); }
   }
@@ -1478,6 +1546,7 @@
       el.hidden = !warning;
     });
     if ($("astModeHint")) $("astModeHint").hidden = !isOpenAi;
+    if ($("btnModeToChatGptOAuth")) $("btnModeToChatGptOAuth").hidden = !isOpenAi;
     if ($("wizProviderHint")) $("wizProviderHint").hidden = !isOpenAi;
 
     if ($("astModelLabel")) {
@@ -1588,20 +1657,25 @@
       const isOauthRoute = !!cfgAst && cfgAst.mode === "gemini" && cfgAst.routing === "chatgpt_oauth";
       const oauthLogged = !!ast?.chatgptOAuth?.loggedIn;
       const needsOauth = isOauthRoute && !oauthLogged;
+      const deepSeek = deepSeekStatus(cfgAst);
+      const needsDeepSeek = !!deepSeek?.target;
       const needsKey = !isOauthRoute && isVoiceMode && requiresVoiceKey(pid, cfgAst) && !providerKeySet(pid, cfgAst);
       const goBtn = $("goToVoiceKey");
       if (goBtn) {
-        goBtn.hidden = !(needsKey || needsOauth);
-        goBtn.textContent = needsOauth ? "Войти в ChatGPT" : "Ввести ключ";
-        goBtn.dataset.target = needsOauth ? "btnCgOauthLogin" : "astApiKey";
+        goBtn.hidden = !(needsKey || needsOauth || needsDeepSeek);
+        goBtn.textContent = needsOauth ? "Войти в ChatGPT" : needsDeepSeek ? "Настроить DeepSeek" : "Ввести ключ";
+        goBtn.dataset.target = needsOauth ? "btnCgOauthLogin" : deepSeek?.target || "astApiKey";
       }
-      $("btnAliceTrigger").classList.toggle("btn-accent", !needsKey && !needsOauth);
+      $("btnAliceTrigger").classList.toggle("btn-accent", !needsKey && !needsOauth && !needsDeepSeek);
       $("btnAliceStop").classList.toggle("inactive", !ast?.active);
       if (ast?.lastError) {
         ban.textContent = `Ошибка: ${ast.lastError}`;
         ban.className = "status-banner err";
       } else if (needsOauth) {
         ban.textContent = "Для режима ChatGPT (OAuth) выполните вход в блоке «Модель и способ подключения».";
+        ban.className = "status-banner warn";
+      } else if (needsDeepSeek) {
+        ban.textContent = deepSeek.text;
         ban.className = "status-banner warn";
       } else if (needsKey) {
         ban.textContent = `Для голосового диалога нужен ${prov.keyLabel || "ключ API"}.`;
@@ -1752,19 +1826,18 @@
         const i2cNow = diag.i2cAudio || "кодеки не обнаружены";
         const noDrv = i2cNow.includes("(no-drv)");
         const jtagSyHint = /2-002a:sy6045s\(no-drv\)/i.test(i2cNow) && /2-002b:sy6045s(?!\(no-drv\))/i.test(i2cNow);
-        const bak = diag.backupDtId ? `, в бэкапе misc: ${diag.backupDtId}` : "";
         diagMsg = `Звуковая карта AML-AUGESOUND не найдена — в ALSA активна только заглушка Loopback (${cardsSummary}). ` +
           (jtagSyHint
-            ? `Усилитель SY6045S 2-002a не получил reset GPIO (I2C: ${i2cNow}; DTB: ${dtNow}, rev=${revNow}${bak}) — возможен конфликт драйвера JTAG (gpio-503 при отсутствии jtag=disable в misc) или неисправность шлейфа/питания платы звука; перезагрузите станцию после обновления.`
+            ? `Усилитель SY6045S 2-002a не получил reset GPIO (I2C: ${i2cNow}; DTB: ${dtNow}, rev=${revNow}) — возможен конфликт драйвера JTAG (gpio-503) или неисправность шлейфа/питания платы звука; перезагрузите станцию.`
             : (noDrv
-                ? `Кодеки текущего DTB не привязались на шине I2C (I2C: ${i2cNow}; DTB: ${dtNow}, rev=${revNow}${bak}) — возможен конфликт JTAG (отсутствует jtag=disable в misc), несовпадение ревизии misc (rev35f на плате TI TAS5825M) или отсутствие питания платы звука.`
-                : `Проверьте ревизию misc/DTB (сейчас DTB: ${dtNow}, rev=${revNow}${bak}; I2C: ${i2cNow}; ранние YNDX-0008 на чипах TI vs SY6045S rev3/4/5) или шлейф/питание платы звука.`));
+                ? `Кодеки текущего DTB не привязались на шине I2C (I2C: ${i2cNow}; DTB: ${dtNow}, rev=${revNow}) — возможен конфликт JTAG, несовпадение DTB или отсутствие питания платы звука.`
+                : `Проверьте DTB (сейчас: ${dtNow}, rev=${revNow}; I2C: ${i2cNow}) или шлейф/питание платы звука.`));
         if (playDetail || capDetail) diagMsg += ` [${capDetail || playDetail}]`;
       } else if (hwMissing) {
         const dtNow = diag.dtId ? ` · DTB: ${diag.dtId}` : "";
         const cs = cardsSummary ? ` · карты ALSA: ${cardsSummary}` : "";
         const i2cNow = diag.i2cAudio ? ` · I2C: ${diag.i2cAudio}` : "";
-        diagMsg = `Нет звуковой карты AML-AUGESOUND (/dev/snd/pcmC* отсутствует${dtNow}${cs}${i2cNow}): проверьте ревизию misc/DTB (YNDX-0008 rev1/2 TI vs SY6045S rev3/4/5) или шлейф/питание платы микрофонов и усилителей.`;
+        diagMsg = `Нет звуковой карты AML-AUGESOUND (/dev/snd/pcmC* отсутствует${dtNow}${cs}${i2cNow}): проверьте шлейф или питание платы микрофонов и усилителей.`;
       } else {
         const parts = [];
         const curCaptureMode = cfg.audio?.captureMode || $("captureMode")?.value || "aaudio";
@@ -1886,7 +1959,9 @@
         if (!oa.loggedIn) info.push("Выполните вход в ChatGPT");
         else info.push("ChatGPT OAuth (" + (c.openaiOauthRealtimeModel || "gpt-realtime-2.1-mini") + ")");
       } else if (c.routing !== "live") {
-        if (!c.geminiApiKeySet) info.push("Добавьте ключ Gemini для распознавания голоса");
+        const deepSeek = deepSeekStatus(c);
+        if (deepSeek) info.push(deepSeek.text);
+        else if (!c.geminiApiKeySet) info.push("Добавьте ключ Gemini для распознавания голоса");
         if (c.routing === "cloud") info.push(c.cloudKeySet && c.cloudModel ? "Сохранена модель " + c.cloudModel : "Укажите модель и ключ API");
         if (c.routing === "pc" && !ast.pcConfigured) info.push("Укажите частный IPv4, порт и модель");
       } else if (!c.geminiApiKeySet) {
@@ -1901,7 +1976,6 @@
     applyBootanimState(d.bootanim || {});
     applyOtaState(d.ota || {}, d.firmwareVersion);
     applyWifiAdbState(d.wifiAdb || {}, d);
-    if (typeof handleMiscRepairState === "function") handleMiscRepairState(d.miscRepair);
 
     if (otaPendingRestart && !d.ota?.busy && d.ota?.state !== "restarting") {
       otaPendingRestart = false;
@@ -2142,12 +2216,7 @@
     }
     panel.sync(d,populateInputs);
     if (d && d.time && typeof d.time.epochMs === "number") {
-      stationClockMeta.offsetMs = d.time.epochMs - Date.now();
-      stationClockMeta.utcOffsetSec = (typeof d.time.utcOffsetSec === "number") ? d.time.utcOffsetSec : null;
-      stationClockMeta.tz = d.time.tz || "";
-      stationClockMeta.synced = !!d.time.synced;
-      stationClockMeta.source = d.time.source || "system";
-      renderStationTimeWidget();
+      applyStationTimeMeta(d.time);
       // If station clock was not synced yet (>5 min drift or pre-2025) and browser has valid time,
       // push browser time + TZ once automatically as fallback.
       if (!browserClockFallbackSent && Date.now() > 1735689600000 &&
@@ -2156,7 +2225,7 @@
         let tz = "";
         try { tz = Intl.DateTimeFormat().resolvedOptions().timeZone || ""; } catch {}
         api("/api/system/time/sync", "POST", { epochMs: Date.now(), timeZone: tz, useBrowser: !d.time.synced })
-          .then((res) => { if (res && res.time) { stationClockMeta.offsetMs = res.time.epochMs - Date.now(); stationClockMeta.utcOffsetSec = res.time.utcOffsetSec; stationClockMeta.tz = res.time.tz || ""; stationClockMeta.synced = !!res.time.synced; stationClockMeta.source = res.time.source || ""; renderStationTimeWidget(); } })
+          .then((res) => { if (res && res.time) applyStationTimeMeta(res.time); })
           .catch(() => {});
       }
     }
@@ -2673,42 +2742,64 @@
   init10BandEq();
   initAliceMemoryAndLocation();
   setInterval(renderStationTimeWidget, 1000);
+  async function applyTimezoneSelection(choice, selectEl) {
+    if (!choice) return;
+    if (selectEl) selectEl.disabled = true;
+    try {
+      const payload = choice === "auto"
+        ? { autoTimeZone: true }
+        : { timeZone: choice, manual: true };
+      const res = await api("/api/system/time/sync", "POST", payload);
+      if (res?.time) applyStationTimeMeta(res.time);
+      if (choice === "auto") {
+        const tzLabel = res?.time?.tz ? ` (${res.time.tz})` : "";
+        showToast(`Часовой пояс: авто по IP${tzLabel}`);
+      } else {
+        const label = selectEl?.selectedOptions?.[0]?.textContent || res?.time?.tz || choice;
+        showToast(`Часовой пояс: ${label}`);
+      }
+    } catch (e) {
+      showToast("Ошибка часового пояса: " + e.message, true);
+      syncTimezoneControls();
+    } finally {
+      if (selectEl) selectEl.disabled = false;
+    }
+  }
+  async function syncBrowserTimezone(btn) {
+    if (btn) btn.disabled = true;
+    try {
+      let tz = "";
+      try { tz = Intl.DateTimeFormat().resolvedOptions().timeZone || ""; } catch {}
+      const res = await api("/api/system/time/sync", "POST", { epochMs: Date.now(), timeZone: tz, useBrowser: true, manual: true });
+      if (res?.time) applyStationTimeMeta(res.time);
+      const tzOut = res?.time?.tz || tz;
+      showToast(tzOut ? `Время и пояс взяты с устройства (${tzOut})` : "Время и часовой пояс взяты с вашего устройства");
+    } catch (e) {
+      showToast("Ошибка времени: " + e.message, true);
+    } finally {
+      if (btn) btn.disabled = false;
+    }
+  }
   if ($("btnSyncTimeNtp")) {
     $("btnSyncTimeNtp").addEventListener("click", () => {
       api("/api/system/time/sync", "POST", { ntp: true })
         .then((res) => {
-          if (res?.time) {
-            stationClockMeta.offsetMs = res.time.epochMs - Date.now();
-            stationClockMeta.utcOffsetSec = res.time.utcOffsetSec;
-            stationClockMeta.tz = res.time.tz || "";
-            stationClockMeta.synced = !!res.time.synced;
-            stationClockMeta.source = res.time.source || "sntp";
-            renderStationTimeWidget();
-          }
+          if (res?.time) applyStationTimeMeta(res.time);
           showToast(res?.time?.synced ? `Время синхронизировано (${res.time.localTime})` : "Не удалось связаться с NTP");
         })
         .catch((e) => showToast("Ошибка времени: " + e.message, true));
     });
   }
   if ($("btnSyncTimeBrowser")) {
-    $("btnSyncTimeBrowser").addEventListener("click", () => {
-      let tz = "";
-      try { tz = Intl.DateTimeFormat().resolvedOptions().timeZone || ""; } catch {}
-      api("/api/system/time/sync", "POST", { epochMs: Date.now(), timeZone: tz, useBrowser: true, manual: true })
-        .then((res) => {
-          if (res?.time) {
-            stationClockMeta.offsetMs = res.time.epochMs - Date.now();
-            stationClockMeta.utcOffsetSec = res.time.utcOffsetSec;
-            stationClockMeta.tz = res.time.tz || "";
-            stationClockMeta.synced = !!res.time.synced;
-            stationClockMeta.source = res.time.source || "browser";
-            renderStationTimeWidget();
-          }
-          showToast("Время и часовой пояс взяты с вашего устройства");
-        })
-        .catch((e) => showToast("Ошибка времени: " + e.message, true));
-    });
+    $("btnSyncTimeBrowser").addEventListener("click", () => syncBrowserTimezone($("btnSyncTimeBrowser")));
   }
+  if ($("btnWizTzBrowser")) {
+    $("btnWizTzBrowser").addEventListener("click", () => syncBrowserTimezone($("btnWizTzBrowser")));
+  }
+  ["wizTimezone", "sysTimezone"].forEach((id) => {
+    const el = $(id);
+    if (el) el.addEventListener("change", () => applyTimezoneSelection(el.value, el));
+  });
   $("astRouting").addEventListener("change", () => {
     if ($("astMode") && $("astMode").value !== "gemini") {
       $("astMode").value = "gemini";
@@ -2739,15 +2830,40 @@
       }
     });
   }
-  for (const id of ["astCloudProvider","astCloudWorkspace","astCloudModel","astCloudKey"]) {
+  for (const id of ["astCloudProvider","astCloudWorkspace","astCloudModel","astCloudKey","astDeepSeekVoice"]) {
     $(id).addEventListener("input", () => {
       cloudEditing = true;
       if (id === "astCloudProvider" || id === "astCloudWorkspace") $("astCloudKey").value = "";
+      if (id === "astCloudProvider") fillCloudProvider(state?.config?.assistant || {}, $("astCloudProvider").value);
       showCloudProvider();
     });
   }
   $("astCloudSave").onclick = () => saveCloud(false);
   $("astCloudClear").onclick = () => saveCloud(true);
+  function switchToChatGptOAuthFromHint() {
+    if ($("astMode") && $("astMode").value !== "gemini") {
+      $("astMode").value = "gemini";
+      if ($("wizProvider")) $("wizProvider").value = "gemini";
+      applyProviderFields("gemini");
+    }
+    if ($("astRouting")) {
+      $("astRouting").value = "chatgpt_oauth";
+      $("astRouting").dispatchEvent(new Event("change"));
+    }
+    scheduleConfigPush("assistant");
+    const target = $("astChatGptOAuthFields") || $("assistantRoute");
+    let fold = target?.closest?.("details");
+    while (fold) {
+      fold.open = true;
+      fold = fold.parentElement?.closest?.("details");
+    }
+    if (target && typeof target.scrollIntoView === "function") {
+      target.scrollIntoView({ behavior: "smooth", block: "center" });
+    }
+    showToast("Включён режим ChatGPT по подписке (OAuth) — нажмите «Войти через ChatGPT»");
+  }
+  if ($("btnCloudToChatGptOAuth")) $("btnCloudToChatGptOAuth").onclick = switchToChatGptOAuthFromHint;
+  if ($("btnModeToChatGptOAuth")) $("btnModeToChatGptOAuth").onclick = switchToChatGptOAuthFromHint;
   if ($("btnCgOauthLogin")) {
     $("btnCgOauthLogin").onclick = async () => {
       const btn = $("btnCgOauthLogin");
@@ -3218,10 +3334,16 @@
       showToast("Загрузка заставки на станцию...");
       try {
         const headers = { "Content-Type": "application/zip" };
+        let uploadBody = file;
+        try {
+          if (typeof file.arrayBuffer === "function") {
+            uploadBody = new Uint8Array(await file.arrayBuffer());
+          }
+        } catch {}
         const res = await fetch("/api/bootanim/upload", {
           method: "POST",
           headers,
-          body: file
+          body: uploadBody
         });
         let data = null;
         try { data = await res.json(); } catch {}
@@ -3487,9 +3609,35 @@
     }, { passive: false });
   }
 
-  // APK Installer (drag & drop + progress via /api/apps/install)
+  // APK Installer (drag & drop + resilient 768 KB chunked fetch upload via /api/apps/upload/*
+  // so Android WebViews such as Home Assistant Companion App / Side Door and reverse proxies work reliably)
   let apkInstalling = false;
-  function uploadAndInstallApk(file) {
+  async function readApkBlobSlice(blob) {
+    if (typeof blob.arrayBuffer === "function") {
+      return await blob.arrayBuffer();
+    }
+    return await new Promise((resolve, reject) => {
+      const fr = new FileReader();
+      fr.onload = () => resolve(fr.result);
+      fr.onerror = () => reject(fr.error || new Error("не удалось прочитать файл"));
+      fr.readAsArrayBuffer(blob);
+    });
+  }
+  async function fetchApkWithTimeout(url, opts, timeoutMs) {
+    const hasAc = typeof AbortController === "function";
+    const ac = hasAc ? new AbortController() : null;
+    const timer = ac ? setTimeout(() => ac.abort(), timeoutMs) : null;
+    try {
+      const reqOpts = ac ? Object.assign({}, opts, { signal: ac.signal }) : opts;
+      return await fetch(url, reqOpts);
+    } catch (e) {
+      if (e && e.name === "AbortError") throw new Error("превышен таймаут ожидания");
+      throw e;
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+  }
+  async function uploadAndInstallApk(file) {
     if (!file) return;
     if (apkInstalling) {
       showToast("Установка APK уже выполняется...", true);
@@ -3503,12 +3651,17 @@
       showToast("APK слишком большой (максимум 160 МБ)", true);
       return;
     }
+    if (!file.size || file.size < 256) {
+      showToast("Файл APK пустой или повреждён", true);
+      return;
+    }
 
     apkInstalling = true;
     const progWrap = $("apkProgressWrap");
     const progFill = $("apkProgressFill");
     const progLbl = $("apkProgressLabel");
     const statusBox = $("apkInstallStatus");
+    const totalMb = (file.size / (1024 * 1024)).toFixed(1);
     if (progWrap) progWrap.style.display = "block";
     if (progFill) progFill.style.width = "0%";
     if (progLbl) progLbl.textContent = `Загрузка ${file.name}: 0%`;
@@ -3518,50 +3671,171 @@
       statusBox.textContent = `Передача ${file.name} на станцию...`;
     }
 
-    const xhr = new XMLHttpRequest();
-    xhr.open("POST", "/api/apps/install", true);
-    xhr.timeout = 120000;
-    xhr.setRequestHeader("Content-Type", "application/vnd.android.package-archive");
-
-    xhr.upload.onprogress = (ev) => {
-      if (!ev.lengthComputable) return;
-      const pct = Math.min(100, Math.round((ev.loaded / ev.total) * 100));
-      if (progFill) progFill.style.width = `${pct}%`;
-      if (progLbl) {
-        progLbl.textContent = pct >= 100
-          ? "Файл передан — выполняется установка на станции..."
-          : `Загрузка ${file.name}: ${pct}%`;
-      }
+    let uploadId = "";
+    let finished = false;
+    const parseJsonSafe = async (res) => {
+      try { return await res.json(); } catch { return {}; }
+    };
+    const abortSession = () => {
+      if (!uploadId || finished) return;
+      const id = uploadId;
+      uploadId = "";
+      try {
+        fetch("/api/apps/upload/abort", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ uploadId: id })
+        }).catch(() => {});
+      } catch {}
     };
 
-    xhr.onload = () => {
-      apkInstalling = false;
-      let resp = {};
-      try { resp = JSON.parse(xhr.responseText || "{}"); } catch {}
-      const ok = xhr.status >= 200 && xhr.status < 300 && resp.ok !== false;
+    try {
+      // 1. Initialize chunked upload session
+      const initRes = await fetchApkWithTimeout("/api/apps/upload/init", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ name: file.name || "app.apk", size: file.size })
+      }, 20000);
+      const initData = await parseJsonSafe(initRes);
+      if (!initRes.ok || initData.ok === false || !initData.uploadId) {
+        throw new Error(initData.error || `HTTP ${initRes.status}`);
+      }
+      uploadId = initData.uploadId;
+      const chunkSize = Math.max(65536, Math.min(2 * 1024 * 1024, Number(initData.chunkSize) || 786432));
+
+      // 2. Upload slices via ArrayBuffer -> Uint8Array (WebView & reverse-proxy safe)
+      for (let offset = 0; offset < file.size; offset += chunkSize) {
+        const end = Math.min(file.size, offset + chunkSize);
+        const expectedLen = end - offset;
+        let bytes;
+        try {
+          const buf = await readApkBlobSlice(file.slice(offset, end));
+          bytes = new Uint8Array(buf);
+        } catch (readErr) {
+          throw new Error(`не удалось прочитать файл с устройства (${readErr?.message || "ошибка доступа"})`);
+        }
+        if (bytes.byteLength !== expectedLen) {
+          throw new Error(`браузер не смог прочитать файл целиком (${bytes.byteLength}/${expectedLen} Б)`);
+        }
+
+        let chunkOk = false;
+        let lastErr = null;
+        for (let attempt = 0; attempt < 3; attempt++) {
+          try {
+            const cRes = await fetchApkWithTimeout(
+              `/api/apps/upload/chunk?id=${encodeURIComponent(uploadId)}&offset=${offset}`,
+              {
+                method: "POST",
+                headers: { "Content-Type": "application/octet-stream" },
+                body: bytes
+              },
+              30000
+            );
+            const cData = await parseJsonSafe(cRes);
+            if (cRes.ok && cData.ok !== false) {
+              chunkOk = true;
+              break;
+            }
+            const msg = cData.error || `HTTP ${cRes.status}`;
+            if (cRes.status >= 400 && cRes.status < 500 && cRes.status !== 408 && cRes.status !== 429) {
+              throw Object.assign(new Error(msg), { fatal: true });
+            }
+            lastErr = new Error(msg);
+          } catch (e) {
+            if (e && e.fatal) throw e;
+            lastErr = e;
+          }
+          if (attempt < 2) {
+            await new Promise((r) => setTimeout(r, 600 * (attempt + 1)));
+          }
+        }
+        if (!chunkOk) {
+          throw lastErr || new Error("обрыв передачи части файла");
+        }
+
+        const pct = Math.min(100, Math.round((end / file.size) * 100));
+        const loadedMb = (end / (1024 * 1024)).toFixed(1);
+        if (progFill) progFill.style.width = `${pct}%`;
+        if (progLbl) {
+          progLbl.textContent = pct >= 100
+            ? "Файл передан — выполняется установка на станции..."
+            : `Загрузка ${file.name}: ${pct}% (${loadedMb} / ${totalMb} МБ)`;
+        }
+      }
+
+      // 3. Commit upload and start async pm install on station
+      if (progFill) progFill.style.width = "100%";
+      if (progLbl) progLbl.textContent = "Файл передан — выполняется установка на станции...";
+      if (statusBox) {
+        statusBox.className = "status-banner live";
+        statusBox.textContent = `Установка ${file.name} на станции...`;
+      }
+      const finRes = await fetchApkWithTimeout("/api/apps/upload/finish", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ uploadId })
+      }, 25000);
+      const finData = await parseJsonSafe(finRes);
+      if (!finRes.ok || finData.ok === false) {
+        throw new Error(finData.error || finData.output || `HTTP ${finRes.status}`);
+      }
+      finished = true;
+
+      // 4. Poll async install status so reverse proxies never time out during pm install
+      let finalResp = finData;
+      if (finData.state === "installing") {
+        let pollFails = 0;
+        for (let tick = 0; tick < 230; tick++) {
+          await new Promise((r) => setTimeout(r, 1000));
+          try {
+            const stRes = await fetchApkWithTimeout(
+              `/api/apps/upload/status?id=${encodeURIComponent(finData.jobId || uploadId)}`,
+              { method: "GET" },
+              15000
+            );
+            const stData = await parseJsonSafe(stRes);
+            if (!stRes.ok) {
+              throw new Error(stData.error || `HTTP ${stRes.status}`);
+            }
+            pollFails = 0;
+            if (stData.state !== "installing") {
+              finalResp = stData;
+              break;
+            }
+          } catch (pe) {
+            pollFails++;
+            if (pollFails >= 6) throw pe;
+          }
+        }
+        if (finalResp.state === "installing") {
+          throw new Error("превышено время ожидания установки APK");
+        }
+      }
+
+      const ok = finalResp.ok !== false && finalResp.state !== "error";
       if (progFill) progFill.style.width = ok ? "100%" : "0%";
       if (statusBox) {
         statusBox.className = "status-banner " + (ok ? "ok" : "err");
         if (ok) {
-          setSpriteText(statusBox, "check", `Приложение ${file.name} установлено${resp.output ? ": " + resp.output.trim() : ""}`);
+          setSpriteText(statusBox, "check", `Приложение ${file.name} установлено${finalResp.output ? ": " + finalResp.output.trim() : ""}`);
         } else {
-          statusBox.textContent = `Ошибка установки: ${resp.output || resp.error || "HTTP " + xhr.status}`;
+          statusBox.textContent = `Ошибка установки: ${finalResp.output || finalResp.error || "неизвестная ошибка"}`;
         }
       }
       showToast(ok ? `${file.name} установлено!` : "Не удалось установить APK", !ok, ok ? "check" : "cross");
       if (ok) loadApps();
-    };
-
-    xhr.onerror = xhr.ontimeout = () => {
-      apkInstalling = false;
+    } catch (err) {
+      abortSession();
+      const reason = (err && err.message) ? String(err.message) : "ошибка соединения";
+      if (progFill) progFill.style.width = "0%";
       if (statusBox) {
         statusBox.className = "status-banner err";
-        statusBox.textContent = "Ошибка передачи APK или превышен таймаут ожидания";
+        statusBox.textContent = `Ошибка передачи APK: ${reason}`;
       }
       showToast("Ошибка передачи APK на станцию", true);
-    };
-
-    xhr.send(file);
+    } finally {
+      apkInstalling = false;
+    }
   }
 
   if ($("btnChooseApk") && $("apkFileInput")) {
@@ -4412,6 +4686,7 @@
     if ($("wizDnsHost") && document.activeElement !== $("wizDnsHost") && dnsHost) {
       $("wizDnsHost").value = dnsHost;
     }
+    syncTimezoneControls();
     if ($("wizNetBanner")) {
       const dnsLabel = dnsMode === "hostname" && dnsHost ? `DNS: ${dnsHost}` : dnsMode === "off" ? "Защищённый DNS: выкл." : "DNS: авто";
       setSpriteText($("wizNetBanner"), "check", `Автономный режим · IP: ${d.ip || "local"} · ${dnsLabel}`);
@@ -4475,10 +4750,14 @@
       const keyRequired = requiresVoiceKey(wPid, cfg.assistant);
       const wIsOauth = wPid === "gemini" && cfg.assistant?.routing === "chatgpt_oauth";
       const wOauthLogged = !!d.assistant?.chatgptOAuth?.loggedIn;
-      const wSig = [wPid, wKeySet, keyRequired, wIsOauth, wOauthLogged, wProv.keyLabel || ""].join(":");
+      const deepSeek = wPid === "gemini" ? deepSeekStatus(cfg.assistant) : null;
+      const wSig = [wPid, wKeySet, keyRequired, wIsOauth, wOauthLogged, wProv.keyLabel || "", deepSeek?.text].join(":");
       if (wSig !== wizBannerSig) {
         wizBannerSig = wSig;
-        if (wIsOauth) {
+        if (deepSeek) {
+          $("wizGeminiBanner").className = "status-banner " + (deepSeek.target ? "warn" : "ok");
+          $("wizGeminiBanner").textContent = deepSeek.text + " · Настройки в разделе «Алиса → Обработка запросов».";
+        } else if (wIsOauth) {
           $("wizGeminiBanner").className = "status-banner " + (wOauthLogged ? "ok" : "warn");
           $("wizGeminiBanner").textContent = wOauthLogged
             ? "✓ Вход в ChatGPT (OAuth) выполнен — ключ Gemini не требуется."
@@ -4499,9 +4778,10 @@
       const cKeySet = providerKeySet(cPid, cfg.assistant);
       const cIsOauth = cPid === "gemini" && cfg.assistant?.routing === "chatgpt_oauth";
       const cOauthLogged = !!d.assistant?.chatgptOAuth?.loggedIn;
+      const deepSeek = deepSeekStatus(cfg.assistant);
       const checks = [
         { ok: true, txt: "Станция в сети и готова" },
-        cIsOauth
+        deepSeek ? { ok: !deepSeek.target, txt: deepSeek.text } : cIsOauth
           ? { ok: cOauthLogged, txt: cOauthLogged ? "ChatGPT по подписке (OAuth) подключён" : "ChatGPT (OAuth): требуется вход в разделе «Алиса»" }
           : (!cKeySet && !requiresVoiceKey(cPid, cfg.assistant)
             ? { ok: true, txt: "Для местных команд ключ Gemini не нужен" }
@@ -6176,256 +6456,7 @@
     });
   }
 
-  // ===================== Wi-Fi / Bluetooth Misc Revision Repair =====================
-  let selectedMiscRevision = "";
-  let selectedRestoreDt = "";
-  let miscInfo = null;
-  let miscStatusRequest = 0;
-  let miscModalAutoShown = false;
-  let miscFlashInFlight = false;
-
-  function formatMiscRevLabel(rev) {
-    if (rev === "0008_00052") return "0008 / 00052 (Intel)";
-    if (rev === "0008_ti") return "ранняя 0008 (TI)";
-    if (rev === "00053") return "00053 (Realtek / Unisoc)";
-    return "не определена";
-  }
-
-  function miscBlockReason(mr) {
-    if (!mr?.miscReadable) return "Не удалось прочитать misc. Обновите диагностику.";
-    if (mr.miscKind === "other") return "В misc есть служебная команда. Запись недоступна.";
-    if (mr.flashing || miscFlashInFlight) return "Запись уже выполняется.";
-    if (state?.ota?.busy || state?.ota?.awaitingBoot) return "Дождитесь завершения обновления.";
-    return "";
-  }
-
-  function savedProfileActive(mr) {
-    return !!mr?.restoreDtId && mr.restoreDtId === mr.currentDtId && mr.loadedDtId === mr.restoreDtId;
-  }
-
-  function selectMiscRevision(rev, restoreDt = "") {
-    selectedRestoreDt = restoreDt;
-    $("btnMiscRestore").classList.toggle("active",!!restoreDt);
-    $("btnMiscRestore").setAttribute("aria-pressed",String(!!restoreDt));
-    selectedMiscRevision = (rev === "0008_00052" || rev === "00053" || rev === "0008_ti") ? rev : "";
-    document.querySelectorAll("#miscRevCards .misc-rev-card").forEach((c) => {
-      c.classList.toggle("active", !restoreDt && c.dataset.rev === selectedMiscRevision);
-    });
-    if ($("miscTiVariantRow")) $("miscTiVariantRow").style.display = selectedMiscRevision === "0008_ti" && !restoreDt ? "" : "none";
-    if ($("btnMiscFlashConfirm")) {
-      $("btnMiscFlashConfirm").disabled = !selectedMiscRevision || !!miscBlockReason(miscInfo);
-      $("btnMiscFlashConfirm").textContent = restoreDt ? "Восстановить и перезагрузить" : "Прошить misc и перезагрузить";
-    }
-  }
-
-  function renderMiscDiagIntoModal(mr) {
-    if (!mr) return;
-    miscInfo = mr;
-    const block = miscBlockReason(mr);
-    const restore = $("btnMiscRestore");
-    const hasSaved = !!(mr.restoreDtId && mr.restoreRevision);
-    const same = savedProfileActive(mr);
-    if (selectedRestoreDt && (!hasSaved || mr.restoreDtId !== selectedRestoreDt || same))
-      selectMiscRevision("");
-    restore.hidden = !hasSaved || same;
-    restore.disabled = !!block || !hasSaved || same;
-    restore.textContent = "Выбрать " + formatMiscRevLabel(mr.restoreRevision);
-    const source = mr.restoreFromImage ? "Профиль из старой копии misc" : "Профиль до изменения";
-    $("miscRestoreHint").textContent = block || (same
-      ? "Сохранённый профиль " + mr.restoreDtId + " уже активен."
-      : hasSaved ? source + " — " + mr.restoreDtId + ". Восстановится только профиль оборудования. Заводская ОС не устанавливается."
-      : "Прежний профиль не удалось подтвердить. Выберите его вручную ниже, только если точно знаете, какой работал до смены. По номеру 0008 определить профиль нельзя.");
-    $("btnMiscFlashConfirm").disabled = !selectedMiscRevision || !!block;
-    const rec = mr.recommendedRevision || "";
-    if ($("miscRec0008")) $("miscRec0008").style.display = rec === "0008_00052" ? "inline-flex" : "none";
-    if ($("miscRec00053")) $("miscRec00053").style.display = rec === "00053" ? "inline-flex" : "none";
-    if ($("miscRecTi")) $("miscRecTi").style.display = rec === "0008_ti" ? "inline-flex" : "none";
-
-    const badge = $("miscModalBadge");
-    if (badge) {
-      if (mr.flashing || miscFlashInFlight) {
-        badge.textContent = "Прошивка misc...";
-        badge.className = "badge warn";
-      } else if (mr.needsRepair) {
-        badge.textContent = "Требуется проверка";
-        badge.className = "badge warn";
-      } else {
-        badge.textContent = "Wi-Fi и BT работают";
-        badge.className = "badge ok";
-      }
-    }
-
-    const diag = $("miscDiagBanner");
-    if (diag) {
-      const chipLabel = mr.chip === "intel" ? "Intel 7265" : (mr.chip === "realtek" ? "Realtek 8822ES" : (mr.chip === "unisoc" ? "Unisoc UWE5621" : "не определён"));
-      diag.textContent =
-        `Wi-Fi: ${mr.wifiOk ? "OK" : "не работает"} · Bluetooth: ${mr.btOk ? "OK" : "не работает"} · ` +
-        `DT: ${mr.currentDtId || "?"} (${formatMiscRevLabel(mr.currentRevision)})` +
-        (mr.loadedDtId && mr.loadedDtId !== mr.currentDtId ? ` · загружен DTB ${mr.loadedDtId}` : "") +
-        ` · Чип: ${chipLabel}` +
-        (rec ? ` · Рекомендуется: ${formatMiscRevLabel(rec)}` : "") +
-        (mr.tiAudio && rec !== "0008_ti"
-          ? " · Нет ответа от усилителей. Это не подтверждает наличие TI. Не меняйте профиль только из-за отсутствия звука."
-          : "");
-      diag.className = "status-banner " + (mr.needsRepair ? "warn" : "ok");
-    }
-    const legacy = $("miscLegacyBanner");
-    if (legacy) {
-      const isLegacy = mr.miscKind === "legacy";
-      legacy.style.display = isLegacy ? "" : "none";
-      if (isLegacy && $("miscLegacyText")) {
-        $("miscLegacyText").textContent =
-          `В misc записан старый образ: он подменяет параметры загрузки (серийник ${mr.legacySerial || "шаблонный"}, ` +
-          "без MAC-адреса, recovery и сброс к заводским не работают). Универсальный misc оставит станции её собственный " +
-          "серийник и MAC, ревизия платы сохранится. Изменения применятся после перезагрузки.";
-      }
-    }
-
-  }
-
-  function openMiscRepairModal(mr) {
-    const modal = $("miscRepairModal");
-    if (!modal) return;
-    selectMiscRevision("");
-    renderMiscDiagIntoModal(mr || {});
-    modal.querySelector(".misc-modal-body").scrollTop = 0;
-    if ($("miscFlashBanner")) {
-      $("miscFlashBanner").style.display = "none";
-      $("miscFlashBanner").textContent = "";
-    }
-    modal.style.display = "flex";
-  }
-
-  async function closeMiscRepairModal(sendDismiss) {
-    if (miscFlashInFlight) return;
-    ++miscStatusRequest;
-    const modal = $("miscRepairModal");
-    if (modal) modal.style.display = "none";
-    miscModalAutoShown = true;
-    try { sessionStorage.setItem("os_misc_dismissed", "1"); } catch {}
-    if (sendDismiss) {
-      try { await api("/api/misc/dismiss", "POST", {}); } catch {}
-    }
-  }
-
-  function handleMiscRepairState(mr) {
-    if (!mr) return;
-    if ($("miscStatusHint")) {
-      const chipLabel = mr.chip === "intel" ? "Intel" : (mr.chip === "realtek" ? "Realtek" : (mr.chip === "unisoc" ? "Unisoc" : "не определён"));
-      const kind = { legacy: "старый образ", universal: "универсальный", empty: "пусто (штатно)" }[mr.miscKind] || "";
-      $("miscStatusHint").textContent =
-        `DT: ${mr.currentDtId || "?"} · чип: ${chipLabel} · Wi-Fi: ${mr.wifiOk ? "OK" : "Нет"} · BT: ${mr.btOk ? "OK" : "Нет"}` +
-        (kind ? ` · misc: ${kind}` : "");
-    }
-    if ($("miscRepairModal")?.style.display === "flex") {
-      renderMiscDiagIntoModal(mr);
-    }
-    let locallyDismissed = false;
-    try { locallyDismissed = sessionStorage.getItem("os_misc_dismissed") === "1"; } catch {}
-    if (mr.showPopup && !miscModalAutoShown && !locallyDismissed && !miscFlashInFlight) {
-      miscModalAutoShown = true;
-      selectedMiscRevision = "";
-      openMiscRepairModal(mr);
-    }
-  }
-
-  document.querySelectorAll("#miscRevCards .misc-rev-card").forEach((card) => {
-    card.addEventListener("click", () => selectMiscRevision(card.dataset.rev || ""));
-  });
-  $("btnMiscRestore").onclick = () => {
-    if (!miscBlockReason(miscInfo) && miscInfo.restoreDtId && !savedProfileActive(miscInfo))
-      selectMiscRevision(miscInfo.restoreRevision,miscInfo.restoreDtId);
-  };
-  async function openMiscSettings(chooseSaved) {
-    if (miscFlashInFlight) return;
-    const request = ++miscStatusRequest;
-    openMiscRepairModal(state?.miscRepair);
-    try {
-      const fresh = await api("/api/misc/status");
-      if (request !== miscStatusRequest) return;
-      if (state) state.miscRepair = fresh;
-      renderMiscDiagIntoModal(fresh);
-      if (chooseSaved && !selectedMiscRevision && !$("btnMiscRestore").disabled)
-        selectMiscRevision(fresh.restoreRevision,fresh.restoreDtId);
-    } catch {
-      if (request === miscStatusRequest) renderMiscDiagIntoModal({});
-    }
-  }
-  $("btnOpenMiscModal").onclick = () => openMiscSettings(false);
-  $("btnOpenMiscRestore").onclick = () => openMiscSettings(true);
-  if ($("btnMiscClose")) $("btnMiscClose").addEventListener("click", () => closeMiscRepairModal(true));
-  if ($("btnMiscDismiss")) $("btnMiscDismiss").addEventListener("click", () => closeMiscRepairModal(true));
-  if ($("btnMiscConvert")) {
-    $("btnMiscConvert").addEventListener("click", async () => {
-      const btn = $("btnMiscConvert");
-      btn.disabled = true;
-      try {
-        const r = await api("/api/misc/convert", "POST", { confirm: true });
-        showToast(r.converted ? "misc переведён на универсальный — перезагрузите станцию" : (r.detail || "Без изменений"));
-        const fresh = await api("/api/misc/status");
-        if (state) state.miscRepair = fresh;
-        renderMiscDiagIntoModal(fresh);
-      } catch (e) {
-        showToast("Ошибка: " + (e?.message || e), true);
-      } finally {
-        btn.disabled = false;
-      }
-    });
-  }
-  if ($("btnMiscFlashConfirm")) {
-    $("btnMiscFlashConfirm").addEventListener("click", async () => {
-      if (!selectedMiscRevision || miscBlockReason(miscInfo)) return;
-      const restoring = !!selectedRestoreDt;
-      const rev = selectedMiscRevision;
-      const label = formatMiscRevLabel(rev);
-      const body = { revision: rev, confirm: true };
-      if (restoring) body.dtId = selectedRestoreDt;
-      else if (rev === "0008_ti") body.dtId = $("miscTiVariant").value;
-      const target = label + (body.dtId ? " · " + body.dtId : "");
-      const message = (restoring ? "Вернуть сохранённый профиль " : "Установить профиль вручную ") +
-        target + "?\n\nСейчас — " + (miscInfo.loadedDtId || miscInfo.currentDtId || "неизвестно") +
-        ".\nСтанция сразу перезагрузится. При неверном выборе могут пропасть Wi-Fi, Bluetooth и звук. " +
-        "Проверьте доступ по Ethernet. Продолжить?";
-      if (!confirm(message)) return;
-      miscFlashInFlight = true;
-      $("btnMiscRestore").disabled = $("btnMiscConvert").disabled = $("btnMiscClose").disabled = true;
-      $("miscTiVariant").disabled = true;
-      document.querySelectorAll("#miscRevCards button").forEach(el => {el.disabled = true;});
-      $("btnMiscFlashConfirm").disabled = true;
-      if ($("btnMiscDismiss")) $("btnMiscDismiss").disabled = true;
-      const fb = $("miscFlashBanner");
-      if (fb) {
-        fb.style.display = "block";
-        fb.className = "status-banner warn";
-        fb.textContent = `Прошивка misc для ревизии ${formatMiscRevLabel(selectedMiscRevision)}...`;
-      }
-      try {
-        const r = await api(restoring ? "/api/misc/restore" : "/api/misc/flash", "POST", body);
-        if (!r.ok) throw Error(r.error || "Запись отменена");
-        if (fb) {
-          fb.className = "status-banner ok";
-          fb.textContent = r.rebooting
-            ? `misc прошит (${formatMiscRevLabel(selectedMiscRevision)}), станция перезагружается (~35 сек)...`
-            : `misc прошит: ${r.detail || "OK"}`;
-        }
-        showToast("misc прошит, станция перезагружается...");
-      } catch (e) {
-        miscFlashInFlight = false;
-        $("btnMiscConvert").disabled = $("btnMiscClose").disabled = false;
-        $("miscTiVariant").disabled = false;
-        document.querySelectorAll("#miscRevCards button").forEach(el => {el.disabled = false;});
-        selectMiscRevision("");
-        renderMiscDiagIntoModal(miscInfo || {});
-        if ($("btnMiscDismiss")) $("btnMiscDismiss").disabled = false;
-        if (fb) {
-          fb.className = "status-banner err";
-          fb.textContent = "Ошибка прошивки misc: " + (e?.message || e);
-        }
-        showToast("Ошибка прошивки misc: " + (e?.message || e), true);
-      }
-    });
-  }
-
+  // ===================== Media Receivers =====================
   const mediaReceiverRows = [
     ["airplay", "Airplay", "В AirPlay на устройстве в той же сети выберите «Яндекс станция Макс»."],
   ];

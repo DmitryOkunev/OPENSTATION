@@ -66,6 +66,7 @@ class SoundCloudPlayer(private val context: Context) {
     private var savedPausedPosMs = 0L
     private var savedPausedTrackId = ""
     private var consecutiveErrors = 0
+    private var startup = SoundCloudStartup(0L)
     private var currentArtwork: Bitmap? = null
     private var currentArtworkTrackId = ""
 
@@ -174,7 +175,7 @@ class SoundCloudPlayer(private val context: Context) {
     }
 
     private fun currentGainLocked(): Float =
-        (if (assistantDucked) 0.16f else 1.0f) * (if (focusDucked) 0.25f else 1.0f)
+        AssistantMusicDuck.gain(assistantDucked, focusDucked)
 
     private fun applyVolumeLocked() {
         val g = currentGainLocked()
@@ -331,11 +332,13 @@ class SoundCloudPlayer(private val context: Context) {
         index: Int,
         resumeSeekMs: Long = 0L,
         prePrepared: SoundCloudStreamProxy.PreparedStream? = null,
-        preCodecLabel: String = ""
+        preCodecLabel: String = "",
+        window: SoundCloudStartup = SoundCloudStartup(SystemClock.elapsedRealtime())
     ) {
         val gen = playGen.incrementAndGet()
         stopTicker()
         val track: SoundCloudStreamProxy.ScTrack
+        val hasAlternative: Boolean
         synchronized(lock) {
             if (index !in queue.indices) {
                 isBuffering = false
@@ -345,6 +348,8 @@ class SoundCloudPlayer(private val context: Context) {
             }
             currentIndex = index
             track = queue[index]
+            startup = window
+            hasAlternative = index + 1 < queue.size && consecutiveErrors < 2
             seenIds.add(track.id)
             currentTrack = track
             isPlaying = false
@@ -368,6 +373,14 @@ class SoundCloudPlayer(private val context: Context) {
             updateMediaSessionLocked()
         }
         emitSnapshot(forceDaemon = true)
+
+        // Start before resolve and HLS discovery. Starting a new timer per decoder left
+        // both network calls unbounded and allowed silence to grow with the queue.
+        mainHandler.postDelayed({
+            if (playGen.get() == gen && !released && !yieldedToExternal) {
+                handleTrackFailure(gen, track, "Превышено время загрузки трека SoundCloud", timeout = true)
+            }
+        }, window.timeoutMs(SystemClock.elapsedRealtime(), hasAlternative))
 
         submitNet {
             if (released || playGen.get() != gen || yieldedToExternal) return@submitNet
@@ -436,7 +449,7 @@ class SoundCloudPlayer(private val context: Context) {
                         durationsSec = durations,
                         segment = { idx ->
                             if (released || playGen.get() != gen || yieldedToExternal) null
-                            else proxy.segment(token, idx)
+                            else proxy.segment(token, idx, prefetchFirst = resumeSeekMs == 0L)
                         },
                         onPrepared = {
                             var ok = false
@@ -475,18 +488,6 @@ class SoundCloudPlayer(private val context: Context) {
                     fmp4Player = fmp4
                     lastReportedDurMs = maxOf(fmp4.durationMs, track.durationMs)
                     fmp4.setVolume(currentGainLocked())
-                    mainHandler.postDelayed({
-                        if (playGen.get() != gen || released || yieldedToExternal) return@postDelayed
-                        submitWorker {
-                            val timedOut = synchronized(lock) {
-                                playGen.get() == gen && isBuffering && !isPaused && fmp4Player === fmp4
-                            }
-                            if (timedOut) {
-                                Log.w(TAG, "SoundCloud fMP4 prepare timeout for ${track.id}")
-                                handleTrackFailure(gen, track, "Превышено время загрузки трека SoundCloud")
-                            }
-                        }
-                    }, 24_000L)
                     try {
                         fmp4.start(resumeSeekMs)
                     } catch (t: Throwable) {
@@ -562,18 +563,6 @@ class SoundCloudPlayer(private val context: Context) {
                     }
                     true
                 }
-                mainHandler.postDelayed({
-                    if (playGen.get() != gen || released || yieldedToExternal) return@postDelayed
-                    submitWorker {
-                        val timedOut = synchronized(lock) {
-                            playGen.get() == gen && isBuffering && !isPaused && mediaPlayer === mp
-                        }
-                        if (timedOut) {
-                            Log.w(TAG, "SoundCloud prepare timeout for ${track.id}, isHls=${prepared.isHls}")
-                            handleTrackFailure(gen, track, "Превышено время загрузки трека SoundCloud")
-                        }
-                    }
-                }, 24_000L)
                 try {
                     mp.setDataSource(dataSourceUrl)
                     mp.prepareAsync()
@@ -607,14 +596,25 @@ class SoundCloudPlayer(private val context: Context) {
         }
     }
 
-    private fun handleTrackFailure(gen: Long, failedTrack: SoundCloudStreamProxy.ScTrack, msg: String) {
+    private fun handleTrackFailure(
+        gen: Long, failedTrack: SoundCloudStreamProxy.ScTrack, msg: String, timeout: Boolean = false
+    ) {
         submitWorker {
-            if (playGen.get() != gen || released || yieldedToExternal) return@submitWorker
             val nextIdx: Int
-            val errCount: Int
+            val window: SoundCloudStartup
             synchronized(lock) {
-                errCount = ++consecutiveErrors
-                nextIdx = if (currentIndex + 1 < queue.size && errCount < 3) currentIndex + 1 else -1
+                if (playGen.get() != gen || released || yieldedToExternal || isPaused) return@submitWorker
+                if (timeout && !isBuffering) return@submitWorker
+                // Invalidate even the last attempt: a late resolve or decoder callback
+                // must never start sound after a terminal error.
+                if (!playGen.compareAndSet(gen, gen + 1)) return@submitWorker
+                val now = SystemClock.elapsedRealtime()
+                window = if (isBuffering) startup else SoundCloudStartup(now)
+                val retry = window.canRetry(now, ++consecutiveErrors)
+                nextIdx = if (currentIndex + 1 < queue.size && retry) currentIndex + 1 else -1
+                activePrepared = null
+                activePreparedTrackId = ""
+                proxy.invalidateStreams()
                 if (nextIdx < 0) {
                     releaseMediaPlayerLocked()
                     abandonFocusLocked()
@@ -627,7 +627,7 @@ class SoundCloudPlayer(private val context: Context) {
             }
             if (nextIdx >= 0) {
                 Log.i(TAG, "Skipping unplayable track ${failedTrack.id}, next=$nextIdx")
-                startTrackAtLocked(nextIdx)
+                startTrackAtLocked(nextIdx, window = window)
             } else {
                 stopTicker()
                 emitSnapshot(forceDaemon = true)
@@ -833,6 +833,9 @@ class SoundCloudPlayer(private val context: Context) {
         stopTicker()
         submitWorker {
             synchronized(lock) {
+                // A play request already queued on worker may have started resolving
+                // between stop() and this cleanup. Invalidate that generation too.
+                playGen.incrementAndGet()
                 releaseMediaPlayerLocked()
                 abandonFocusLocked()
                 proxy.invalidateStreams()

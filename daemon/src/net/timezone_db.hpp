@@ -154,8 +154,12 @@ inline bool tzdata_zone_offset_sec(const std::string& zone, const std::string& p
 // Kazakhstan unified all regions to permanent UTC+5 on 2024-03-01.
 // Android 9 ships frozen 2018 tzdata where Asia/Almaty and Asia/Qostanay still report UTC+6 (+06).
 // When the active OS tzdata reports the stale +06 offset, remap to POSIX Etc/GMT-5 (UTC+5).
+// Modern browsers also report Europe/Kyiv which Android 9 tzdata only indexes under Europe/Kiev.
 inline std::string canonical_system_timezone_for_db(const std::string& zone, const std::string& db_path,
                                                     int64_t at_unix_sec) {
+    if (zone == "Europe/Kyiv" && !timezone_in_db(zone, db_path) && timezone_in_db("Europe/Kiev", db_path)) {
+        return "Europe/Kiev";
+    }
     if (zone == "Asia/Almaty" || zone == "Asia/Qostanay") {
         int32_t cur_off = 0;
         if (at_unix_sec >= 1709233200LL && tzdata_zone_offset_sec(zone, db_path, at_unix_sec, cur_off) &&
@@ -173,7 +177,9 @@ inline std::string canonical_system_timezone(const std::string& zone, int64_t at
 
 inline bool timezone_available(const std::string& zone) {
     // Android uses the downloaded database if it exists, otherwise the system copy.
-    return timezone_in_db(zone, active_tzdata_path());
+    const std::string db = active_tzdata_path();
+    const std::string eff = canonical_system_timezone_for_db(zone, db, static_cast<int64_t>(std::time(nullptr)));
+    return timezone_in_db(eff, db);
 }
 
 // Re-sync libc localtime_r() with Android's persist.sys.timezone property whenever it changes.

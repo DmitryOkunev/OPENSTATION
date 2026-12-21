@@ -412,7 +412,7 @@ class YandexMusicPlayer(private val context: Context) {
 
     private fun applyPlayerVolumeLocked() {
         val mp = mediaPlayer ?: return
-        val g = (if (assistantDucked) 0.16f else 1.0f) * (if (focusDucked) 0.25f else 1.0f)
+        val g = AssistantMusicDuck.gain(assistantDucked, focusDucked)
         try {
             mp.setVolume(g, g)
         } catch (_: Throwable) {}

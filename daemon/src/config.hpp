@@ -144,6 +144,7 @@ struct AssistantConfig {
     std::string cloud_workspace;
     std::string cloud_model;
     std::string cloud_api_key;
+    bool deepseek_voice = false; // Explicit permission to send voice input to DeepSeek
     std::string listener = "Общий";
     bool quick_commands = false; // legacy offline ASR
     bool quick_music_commands = true; // local stop/next during active music only

@@ -26,7 +26,7 @@ OpenStation Max превращает **Яндекс Станцию Макс** (`
    - Клавиатура OpenStation. **Важно:** `scripts/build_firmware.ps1` по умолчанию оставляет `firmware/OpenStationIME.apk` без пересборки (для совместимости OTA со старых версий v1.3.x), если не передан `-RebuildIme`.
 
 4. **`service_flash/` + `src_flasher/` (`OpenStationFlasher.exe`):**
-   - GUI-инсталлятор на C#/.NET (`src_flasher/OpenStationFlasher.cs`) оборачивает Python PyInstaller движок (`service_flash/flash_service.py`), `pyamlboot` / `update.exe`, драйверы WorldCup USB (`1B8E:C003`) и базовые разделы `YAOSX 1.99` (`service_flash/OpenStationMax-base-1.99-partitions.zip`: `boot.img`, `dtbo.img`, `odm.img`, `product.img`).
+   - GUI-инсталлятор на C#/.NET (`src_flasher/OpenStationFlasher.cs`) оборачивает Python PyInstaller движок (`service_flash/flash_service.py`), `pyamlboot` / `update.exe`, драйверы WorldCup USB (`1B8E:C003`) и разделы из комплекта [«Сервисная база 1.99»](../THIRD_PARTY.md#сервисная-база-199) (`service_flash/OpenStationMax-base-1.99-partitions.zip` с образами `boot.img`, `dtbo.img`, `odm.img`, `product.img`).
    - Прошивает через 7-пиновый сервисный USB-порт: `boot`, `dtbo`, `odm`, `product`, `vbmeta`, `vendor`, `system`, затем `after_ubt.bat` (`store init`, `amlmmc enc`, `setenv silent 0`, `setenv lock 10000000`, `setenv avb2 0`, `saveenv`).
    - С версии 2.0.4 `flash_service.py` **никогда не пишет `misc`** и **не стирает `data`** (`--wipe-data` есть только в `scripts/flash_service_port.ps1`, но не в GUI/Python потоке `run_flash`). Отдельная утилита ремонта профиля — `POST_FIX_MISC.bat` / `scripts/post_fix_misc.ps1`; встроенные данные для распознавания профиля остаются в `openstationd`.
 

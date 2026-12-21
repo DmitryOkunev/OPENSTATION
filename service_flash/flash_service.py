@@ -1335,7 +1335,7 @@ def verify_base_compatibility(rom_dir):
     with open(manifest_path, "r", encoding="utf-8-sig") as mf:
         manifest = json.load(mf)
     if manifest.get("device") != "yandexstation_2" or str(manifest.get("baseSource", "")).strip().lower() != "yaosx 1.99":
-        raise RuntimeError("База ROM не подтверждена как YAOSX 1.99 для Станции Макс; запись не начата")
+        raise RuntimeError("Манифест не подтверждает, что это комплект «Сервисная база 1.99» для Станции Макс. Запись не начата.")
 
 
 def run_after_ubt():

@@ -951,7 +951,12 @@ void WakeWordEngine::worker_loop() {
                 if (!stop_samples_left) clear_stop_stream();
             }
             if (worker_generation != queue_generation_.load() || paused_ || !running_) break;
-            if ((pb_poll_cnt++ & 15U) == 0U) {
+            // The player can be audible over HDMI before ALSA reports speaker
+            // activity. A real media state is authoritative at PCM boundaries.
+            if (music_active) {
+                speaker_playing = true;
+                pb_poll_cnt = 0;
+            } else if ((pb_poll_cnt++ & 15U) == 0U) {
                 speaker_playing = is_speaker_playback_running();
             }
 
@@ -1132,7 +1137,7 @@ void WakeWordEngine::worker_loop() {
                             const bool is_pause = (hit == "music_pause");
                             const bool is_louder = (hit == "music_louder");
                             const bool is_quieter = (hit == "music_quieter");
-                            const bool is_stop = (music_active && hit == "стоп");
+                            const bool is_stop = (cur_cfg.quick_music_commands && music_active && hit == "стоп");
                             if (is_next || is_pause || is_louder || is_quieter || is_stop) {
                                 const bool is_vol = is_louder || is_quieter;
                                 const int64_t cooldown_ms = is_vol ? 700 : 1500;
@@ -1162,7 +1167,7 @@ void WakeWordEngine::worker_loop() {
                                     if (std::isfinite(start) && start >= 0 && start <= submitted/16000.f)
                                         ago = static_cast<int>(submitted/16) - int(start*1000.f);
                                 }
-                                const auto decision = address.check(ago, speaker_playing, cur_cfg.mic_sensitivity);
+                                const auto decision = address.check(ago, speaker_playing, cur_cfg.mic_sensitivity, music_active);
                                 if (decision != WakeAddressHistory::Decision::Accept) {
                                     if (decision == WakeAddressHistory::Decision::Mention) ++ignored_mentions_;
                                     else ++ignored_noise_;

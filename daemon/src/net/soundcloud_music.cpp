@@ -2,6 +2,7 @@
 
 #include "assistant/assistant_intents.hpp"
 #include "net/http_client.hpp"
+#include "net/soundcloud_selection.hpp"
 #include "net/soundcloud_track_match.hpp"
 #include "system/station_helpers.hpp"
 #include "utils/logger.hpp"
@@ -996,38 +997,42 @@ HttpResponse SoundCloudMusic::voice_command(const Value& args, const std::atomic
     }
 
     if (act == "play_query") {
-        if (query.empty()) {
+        const auto search = soundcloud::voice::make_search(query, artist, title, is_sc_url(query));
+        if (search.text.empty() || (!search.direct && soundcloud::voice::key(search.text).empty())) {
             return error_json("Уточните, что именно включить в SoundCloud.", 400);
         }
-        Value browse_in = Value::make_obj();
-        browse_in["section"] = Value::make_str("search");
-        browse_in["query"] = Value::make_str(query);
-        const auto br = post_browse(browse_in);
-        Value parsed;
-        if (br.status != 200 || !json::Parser::parse(std::string(br.body.begin(), br.body.end()), parsed)) {
-            if (br.status == 404) return error_json("Ссылка в SoundCloud не найдена.", 404);
-            return error_json("Поиск SoundCloud не ответил.", br.status >= 400 ? br.status : 502);
+        const auto started = Clock::now();
+        const auto alternate = search.alternate();
+        soundcloud::voice::Selection matches;
+        for (int attempt = 0; attempt < 2; ++attempt) {
+            if (shutdown_.load() || (abort && abort->load())) return error_json("Команда отменена", 499);
+            Value browse_in = Value::make_obj();
+            browse_in["section"] = Value::make_str("search");
+            browse_in["query"] = Value::make_str(attempt == 0 ? search.text : alternate);
+            const auto br = post_browse(browse_in);
+            Value parsed;
+            if (br.status != 200 || !json::Parser::parse(std::string(br.body.begin(), br.body.end()), parsed)) {
+                if (br.status == 404) return error_json("Ссылка в SoundCloud не найдена.", 404);
+                return error_json("Поиск SoundCloud не ответил.", br.status >= 400 ? br.status : 502);
+            }
+            const auto* arr = parsed.get("items");
+            if (arr && arr->is_arr()) matches = soundcloud::voice::select(search, *arr);
+            // Retry an optional band name or alternate spelling only on a
+            // fast, empty search. Never retry a blocked result or direct link.
+            if (!matches.queue.arr_val.empty() || matches.matched_unavailable || alternate.empty() ||
+                alternate == search.text || alternate.size() > 256 ||
+                Clock::now() - started > std::chrono::milliseconds(1500)) break;
         }
-        const auto* arr = parsed.get("items");
-        if (!arr || !arr->is_arr() || arr->arr_val.empty()) {
-            return error_json("В SoundCloud не найдены треки по запросу.", 404);
-        }
-        Value first;
-        Value queue = Value::make_arr();
-        for (const auto& item : arr->arr_val) {
-            if (!item.get("playable") || !item.get("playable")->as_bool(false)) continue;
-            if (first.is_null()) first = item;
-            queue.push(item);
-        }
-        if (first.is_null()) {
+        if (matches.queue.arr_val.empty()) {
+            if (!matches.matched_unavailable) return error_json("В SoundCloud нет подходящих треков по запросу.", 404);
             return error_json("Найденные треки SoundCloud защищены DRM или недоступны.", 403);
         }
         if (shutdown_.load() || (abort && abort->load())) return error_json("Команда отменена", 499);
         Value cmd_in = Value::make_obj();
         cmd_in["action"] = Value::make_str("play");
-        cmd_in["track"] = first;
-        cmd_in["queue"] = queue;
-        cmd_in["sourceLabel"] = Value::make_str("SoundCloud · " + query);
+        cmd_in["track"] = matches.queue.arr_val.front();
+        cmd_in["queue"] = std::move(matches.queue);
+        cmd_in["sourceLabel"] = Value::make_str("SoundCloud · " + search.text);
         return post_command(cmd_in);
     }
 
@@ -1174,7 +1179,8 @@ Value SoundCloudMusic::music_command(const std::string& action, const Value& arg
     if (response.status != 200) {
         Value err = Value::make_obj();
         err["ok"] = Value::make_bool(false);
-        err["code"] = Value::make_str("soundcloud_error");
+        err["code"] = Value::make_str(action == "play_query" && response.status == 404
+                                         ? "no_matching_track" : "soundcloud_error");
         const auto* msg = result.get("error");
         err["error"] = Value::make_str((msg && msg->is_str() && !msg->as_str().empty()) ? msg->as_str() : "Ошибка SoundCloud");
         err["silent"] = Value::make_bool(false);

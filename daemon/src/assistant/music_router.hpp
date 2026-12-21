@@ -173,7 +173,9 @@ public:
    do{
     if(abort&&abort->load())break;
     Value after=state(s,abort,true);const auto st=str(after,"state");
-    if(success(after)){
+    // Buffering counts as an active player for transport routing, but a
+    // changed cover or track ID does not mean that audio has started.
+    if(success(after) && !field(after,"buffering").as_bool()){
      if(action=="next"||action=="prev"||action=="dislike")confirmed=st=="playing"&&!str(after,"itemId").empty()&&str(after,"itemId")!=str(before,"itemId");
      else if(action=="pause"||action=="stop")confirmed=st=="paused"||st=="idle";
      else if(action=="play_pause")confirmed=st!=(str(before,"state"))&&(st=="playing"||st=="paused");

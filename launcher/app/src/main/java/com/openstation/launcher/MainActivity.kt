@@ -204,7 +204,6 @@ class MainActivity : Activity() {
         screensaverOverlay.open()
         handler.removeCallbacks(saverIdleRunnable)
     }
-    private val miscRepairHelper by lazy { MiscRepairDialogHelper(this, handler) }
     private val easeOutCubic = PathInterpolator(0.22f, 1f, 0.36f, 1f)
 
     // Root stage & multi-screen morph architecture
@@ -643,7 +642,6 @@ class MainActivity : Activity() {
         stationHeroBitmap = null
         try { otaDialog?.dismiss() } catch (_: Throwable) {}
         otaDialog = null
-        miscRepairHelper.dismissIfShowing()
         try { unregisterReceiver(pkgReceiver) } catch (_: Throwable) {}
         try { unregisterReceiver(musicStateReceiver) } catch (_: Throwable) {}
         try { unregisterReceiver(clockReceiver) } catch (_: Throwable) {}
@@ -2446,15 +2444,11 @@ class MainActivity : Activity() {
             closeHomeCustomizationMenu(immediate = true)
             openSetupWizard(manual = true)
         }
-        val diag = makeSettingTile(R.drawable.ic_hw_chip, "Диагностика", "Wi-Fi и Bluetooth") {
-            closeHomeCustomizationMenu(immediate = true)
-            miscRepairHelper.showManual()
-        }
         val androidSettings = makeSettingTile(R.drawable.ic_settings, "Android", "Настройки ТВ") {
             closeHomeCustomizationMenu(immediate = true)
             launchPackageName("com.android.tv.settings")
         }
-        panel.addView(rowOf(listOf(tileCec.root, updates.root, wizard.root, diag.root, androidSettings.root)))
+        panel.addView(rowOf(listOf(tileCec.root, updates.root, wizard.root, androidSettings.root)))
         return panel
     }
 
@@ -3935,7 +3929,6 @@ class MainActivity : Activity() {
                     }
                     val daemonMusic = root.optJSONObject("music")
                     val daemonOta = root.optJSONObject("ota")
-                    val miscRepairObj = root.optJSONObject("miscRepair")
                     val screenVisStyle = cfg?.optJSONObject("ledScreen")?.optString("visualizerStyle", "") ?: ""
                     if (screenVisStyle.isNotEmpty() && visualizerStyles.any { it.first == screenVisStyle }) {
                         LiveOrbState.updateStyles(null, screenVisStyle, null)
@@ -4019,7 +4012,6 @@ class MainActivity : Activity() {
                             renderMusicSnapshot(YmPlayerSnapshot.fromJson(daemonMusic))
                         }
                         applyOtaUi(daemonOta)
-                        miscRepairHelper.handleDaemonState(miscRepairObj)
                         syncPills()
                         if (::eqWidgetController.isInitialized) {
                             eqWidgetController.syncFromDaemon(eqPreset, eqBandsJson, eqBassBoost)

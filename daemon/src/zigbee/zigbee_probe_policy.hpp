@@ -221,7 +221,7 @@ inline ZigbeeProbeResult probe_zigbee_hardware(const ZigbeeProbePaths& paths, bo
         out.diagnostic_error =
             "На плате YNDX-00053 есть Zigbee, но загружен DTB" +
             (out.loaded_dt_id.empty() ? std::string("") : (" (" + out.loaded_dt_id + ")")) +
-            " без Zigbee UART — проверьте раздел «Авторемонт Wi-Fi / BT / misc».";
+            " без Zigbee UART.";
     } else if (out.dt_present) {
         out.diagnostic_error =
             "В DTB найден узел Zigbee, но порт UART (/dev/zigbee_uart, /dev/lp_uart, /dev/ttyS4) ещё не готов.";

@@ -539,9 +539,9 @@ textarea { resize: vertical; line-height: 1.45; }
 }
 
 .input-send-row { display: flex; align-items: center; gap: 8px; }
-.input-send-row input { flex: 1; min-width: 0; }
+.input-send-row input, .input-send-row select { flex: 1; min-width: 0; }
 .input-send-row.with-actions { flex-wrap: wrap; }
-.input-send-row.with-actions input { flex: 1 1 12rem; }
+.input-send-row.with-actions input, .input-send-row.with-actions select { flex: 1 1 12rem; }
 .input-send-row.with-actions button { flex: 1 0 auto; }
 
 .apps-grid {
@@ -1818,60 +1818,6 @@ body.offline .content { opacity: 0.45; pointer-events: none; }
   .toast { bottom: calc(148px + env(safe-area-inset-bottom)); }
 }
 
-/* Wi-Fi / Bluetooth Misc Revision Repair Modal */
-.misc-backdrop { z-index: 960; }
-.misc-modal { max-width: 640px; }
-.misc-modal-body {
-  padding: 18px 22px;
-  display: flex;
-  flex-direction: column;
-  gap: 14px;
-  overflow-y: auto;
-}
-.misc-rev-grid {
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 12px;
-}
-/* After the base rule: inside the earlier mobile block it lost the cascade and never applied. */
-@media (max-width: 760px) {
-  .misc-rev-grid { grid-template-columns: minmax(0, 1fr); }
-}
-.misc-rev-card {
-  text-align: left;
-  padding: 14px 16px;
-  border-radius: 18px;
-  border: 1px solid rgba(255, 255, 255, 0.16);
-  background: rgba(255, 255, 255, 0.04);
-  color: var(--text);
-  font-family: var(--font);
-  cursor: pointer;
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-  transition: border-color 0.2s ease, background 0.2s ease, transform 0.15s ease;
-}
-.misc-rev-card:hover {
-  border-color: rgba(var(--accent-rgb), 0.45);
-  background: rgba(var(--accent-rgb), 0.08);
-  transform: translateY(-1px);
-}
-.misc-rev-card.active {
-  border-color: var(--accent);
-  background: rgba(var(--accent-rgb), 0.16);
-  box-shadow: 0 0 0 1px rgba(var(--accent-rgb), 0.35), 0 8px 24px rgba(var(--accent-rgb), 0.16);
-}
-.misc-rev-title { font-size: 0.96rem; font-weight: 700; color: #fff; }
-.misc-rev-sub { font-size: 0.80rem; color: #cbd5e1; }
-.misc-modal-warn {
-  padding: 12px 14px;
-  border-radius: 14px;
-  background: rgba(245, 158, 11, 0.12);
-  border: 1px solid rgba(245, 158, 11, 0.36);
-  color: #fde68a;
-  font-size: 0.84rem;
-  line-height: 1.45;
-}
 #astModel[disabled], #astModel[readonly] {
   opacity: 0.72;
   cursor: not-allowed;
@@ -2163,12 +2109,3 @@ body.os-alert-visible :is(.sidebar, .appbar), body.os-alert-visible .wizard-back
 .room-panel .js-room-info { margin: 10px 0; color: #d3e6fd; }
 .room-panel .js-room-info:empty { display: none; }
 .room-panel .hint { margin: 8px 0; }
-
-.misc-restore {margin:12px 0;padding:14px;border:1px solid #80d5f64d;border-radius:16px;background:#48aaff0c}
-.misc-restore h3,.misc-manual-title {margin:0 0 8px;font-size:1rem}
-#miscRestoreHint {font-size:.87rem;line-height:1.45;color:#d7e3f3;margin:0 0 10px;overflow-wrap:anywhere}
-#btnMiscRestore {max-width:100%;white-space:normal;overflow-wrap:anywhere}
-#btnMiscRestore.active {border-color:#6ce4f9;color:#91f5ff;background:#15546d}
-#btnMiscRestore[hidden] {display:none}
-#miscRepairModal .wizard-footer {flex-wrap:wrap}
-#btnMiscFlashConfirm {white-space:normal}

@@ -741,9 +741,11 @@ class WizardHeroGlyphView(
         alpha: Int = 255
     ) {
         if (bmp == null || bmp.isRecycled || sizePx <= 2f) return
-        val half = sizePx * 0.5f
+        val scale = sizePx / max(bmp.width, bmp.height)
+        val halfWidth = bmp.width * scale * 0.5f
+        val halfHeight = bmp.height * scale * 0.5f
         srcRect.set(0, 0, bmp.width, bmp.height)
-        dstRect.set(-half, -half, half, half)
+        dstRect.set(-halfWidth, -halfHeight, halfWidth, halfHeight)
         spritePaint.alpha = alpha.coerceIn(0, 255)
         canvas.save()
         canvas.translate(cx, cy)

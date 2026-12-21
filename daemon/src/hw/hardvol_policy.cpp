@@ -26,12 +26,10 @@
 
 namespace openstation {
 
-MiscRepairUiState g_misc_repair_state;
-
 namespace {
 
 // Serializes everything that may pulse /vendor/bin/wifi_power or reload Wi-Fi modules
-// (misc diagnosis with power-up, wireless repair, RTL8822ES self-heal) across daemon threads.
+// (wireless repair, RTL8822ES self-heal) across daemon threads.
 std::mutex g_wireless_hw_mu;
 
 constexpr const char* kRtwHealStatePath = "/data/local/openstation/.rtw_heal_state";
@@ -97,7 +95,7 @@ void save_rtw_heal_state(const std::string& boot_id, int heals, double healed_at
 
 hw::RtwHealInputs probe_rtw_state() {
     hw::RtwHealInputs in;
-    in.realtek_chip = (hw::detail::scan_buses_once(hw::MiscPaths{}) == hw::WirelessChip::Realtek);
+    in.realtek_chip = (hw::scan_wireless_buses_once() == hw::WirelessChip::Realtek);
     in.driver_loaded = kernel_module_loaded("88x2es");
     struct stat st {};
     in.wlan0_present = (::stat("/sys/class/net/wlan0", &st) == 0);
@@ -112,7 +110,7 @@ hw::RtwHealInputs probe_rtw_state() {
 // RTL8822ES (00053 Realtek) watchdog: if 88x2es lost its SDIO chip during boot (bSurpriseRemoved),
 // do the verified clean reload. Polls for a few minutes after start; no-op on Intel/Unisoc boards.
 void watch_realtek_sdio_health() {
-    if (hw::detail::scan_buses_once(hw::MiscPaths{}) != hw::WirelessChip::Realtek) return;
+    if (hw::scan_wireless_buses_once() != hw::WirelessChip::Realtek) return;
 
     const std::string boot_id = current_boot_id();
     int heals = 0;
@@ -160,7 +158,7 @@ void repair_wireless_hardware_if_needed() {
         return s;
     };
 
-    const auto chip = hw::detect_wireless_chip(hw::MiscPaths{}, /*try_wifi_power=*/true);
+    const auto chip = hw::detect_wireless_chip(hw::HwBusPaths{}, /*try_wifi_power=*/true);
     if (chip == hw::WirelessChip::Unknown) return;
 
     const bool had_wlan0 = path_exists("/sys/class/net/wlan0");
@@ -280,75 +278,7 @@ void repair_wireless_hardware_if_needed() {
     }
 }
 
-hw::MiscRepairReport refresh_misc_repair_status(bool allow_power_up) {
-    hw::MiscRepairReport rep;
-    {
-        std::lock_guard<std::mutex> hw_lk(g_wireless_hw_mu);
-        rep = hw::diagnose_misc_status(hw::MiscPaths{}, allow_power_up);
-    }
-    std::lock_guard<std::mutex> lk(g_misc_repair_state.mu);
-    if (!g_misc_repair_state.flashing) {
-        g_misc_repair_state.report = rep;
-        g_misc_repair_state.initialized = true;
-    }
-    return g_misc_repair_state.report;
-}
-
-json::Value build_misc_repair_json(int64_t uptime_sec) {
-    using json::Value;
-    hw::MiscRepairReport rep;
-    bool init = false;
-    bool dismissed = false;
-    bool flashing = false;
-    std::string flash_status;
-    std::string flash_error;
-    {
-        std::lock_guard<std::mutex> lk(g_misc_repair_state.mu);
-        rep = g_misc_repair_state.report;
-        init = g_misc_repair_state.initialized;
-        dismissed = g_misc_repair_state.dismissed;
-        flashing = g_misc_repair_state.flashing;
-        flash_status = g_misc_repair_state.flash_status;
-        flash_error = g_misc_repair_state.flash_error;
-    }
-    const bool show_popup =
-        init && rep.needs_repair && !dismissed && !flashing &&
-        (flash_status != "flashed_rebooting") &&
-        (uptime_sec >= 12) &&
-        (rep.chip == hw::WirelessChip::Unknown ||
-         rep.reboot_suppressed_by_guard ||
-         !rep.wifi_ok || !rep.bt_ok || !rep.dt_matches);
-    Value mr = Value::make_obj();
-    mr["initialized"] = Value::make_bool(init);
-    mr["wifiOk"] = Value::make_bool(rep.wifi_ok);
-    mr["btOk"] = Value::make_bool(rep.bt_ok);
-    mr["dtMatches"] = Value::make_bool(rep.dt_matches);
-    mr["needsRepair"] = Value::make_bool(rep.needs_repair);
-    mr["showPopup"] = Value::make_bool(show_popup);
-    mr["dismissed"] = Value::make_bool(dismissed);
-    mr["flashing"] = Value::make_bool(flashing);
-    mr["chip"] = Value::make_str(hw::chip_name(rep.chip));
-    mr["currentDtId"] = Value::make_str(rep.current_dt_id);
-    mr["loadedDtId"] = Value::make_str(rep.loaded_dt_id);
-    mr["tiAudio"] = Value::make_bool(rep.ti_audio);
-    mr["targetDtId"] = Value::make_str(rep.target_dt_id);
-    mr["currentRevision"] = Value::make_str(rep.current_revision);
-    mr["recommendedRevision"] = Value::make_str(rep.recommended_revision);
-    mr["currentMiscRevision"] = Value::make_str(rep.current_misc_revision);
-    mr["miscKind"] = Value::make_str(rep.misc_kind);
-    mr["miscReadable"] = Value::make_bool(rep.misc_readable);
-    mr["restoreDtId"] = Value::make_str(rep.restore_dt_id);
-    mr["restoreRevision"] = Value::make_str(hw::revision_id_for_target(hw::saved_misc_target(rep.restore_dt_id)));
-    mr["restoreFromImage"] = Value::make_bool(rep.restore_from_image);
-    mr["legacySerial"] = Value::make_str(rep.legacy_misc_serial);
-    mr["blockDevice"] = Value::make_str(rep.block_device);
-    mr["flashStatus"] = Value::make_str(flash_status);
-    mr["flashError"] = Value::make_str(flash_error);
-    mr["detail"] = Value::make_str(rep.detail);
-    return mr;
-}
-
-void startup_misc_and_wireless_hardware() {
+void startup_wireless_hardware() {
     for (int wait_i = 0; wait_i < 90 && !g_stop.load(); ++wait_i) {
         const bool ota_busy = file_exists_plain("/data/local/openstation/ota_apply.sh");
         char boot[PROP_VALUE_MAX] {};
@@ -363,27 +293,11 @@ void startup_misc_and_wireless_hardware() {
     }
     if (g_stop.load()) return;
 
-    refresh_misc_repair_status(/*allow_power_up=*/true);
     repair_wireless_hardware_if_needed();
-    auto rep = refresh_misc_repair_status(/*allow_power_up=*/false);
-    if (rep.needs_repair) {
-        LOGW("Hardware",
-             "Wireless hardware check flagged mismatch/failure (wifi=%d bt=%d dt_match=%d chip=%s cur_dt=%s rec_rev=%s); auto-flash disabled, awaiting UI/manual action if needed",
-             rep.wifi_ok ? 1 : 0, rep.bt_ok ? 1 : 0, rep.dt_matches ? 1 : 0,
-             hw::chip_name(rep.chip), rep.current_dt_id.c_str(), rep.recommended_revision.c_str());
-    }
-
     watch_realtek_sdio_health();
 }
 
 bool repair_jtag_audio_conflict_if_needed() {
-    const auto misc_jtag = hw::ensure_misc_jtag_disabled(hw::MiscPaths{});
-    if (misc_jtag.wrote_flash) {
-        LOGI("Audio", "Persistent misc jtag=disable fix applied: %s", misc_jtag.detail.c_str());
-    } else if (misc_jtag.action == hw::MiscRepairAction::Failed) {
-        LOGW("Audio", "Persistent misc jtag=disable check failed: %s", misc_jtag.detail.c_str());
-    }
-
     auto path_exists = [](const char* p) {
         struct stat st {};
         return ::lstat(p, &st) == 0;

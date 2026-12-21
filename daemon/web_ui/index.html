@@ -626,9 +626,9 @@
               <label for="astRouting">Режим встроенного ассистента</label>
               <select id="astRouting">
                 <option value="live">Gemini Live (прямой голосовой ИИ)</option>
-                <option value="chatgpt_oauth">ChatGPT по подписке (OAuth · голос · экспериментально)</option>
+                <option value="chatgpt_oauth">ChatGPT по подписке Plus/Pro (вход OAuth · без API-ключа · эксп.)</option>
                 <option value="pc">Локальный ИИ на домашнем ПК (облачное распознавание речи)</option>
-                <option value="cloud">Сторонняя облачная модель (DeepSeek / GLM / Qwen / OpenAI)</option>
+                <option value="cloud">Сторонняя облачная модель по API-ключу (DeepSeek / GLM / Qwen / OpenAI)</option>
               </select>
             </div>
             <p class="hint" id="astRouteHint"></p>
@@ -650,8 +650,12 @@
                   <option value="deepseek">DeepSeek</option>
                   <option value="glm">GLM (Z.ai)</option>
                   <option value="qwen">Qwen (Alibaba Cloud)</option>
-                  <option value="openai">OpenAI</option>
+                  <option value="openai">OpenAI (по API-ключу)</option>
                 </select>
+              </div>
+              <div id="astCloudOAuthTip" class="status-banner warn" hidden style="margin:8px 0 12px">
+                <div style="margin-bottom:8px">Здесь нужен платный <strong>API-ключ OpenAI</strong>. Для голосового режима по подписке <strong>ChatGPT Plus / Pro</strong> без API-ключа выберите режим OAuth:</div>
+                <button type="button" class="btn btn-sm btn-accent" id="btnCloudToChatGptOAuth">Подключить ChatGPT по подписке (OAuth)</button>
               </div>
               <div id="astWorkspaceRow" hidden>
                 <div class="form-row">
@@ -668,8 +672,17 @@
                 <label for="astCloudKey">Ключ API</label>
                 <input id="astCloudKey" type="password" maxlength="512" autocomplete="new-password" />
               </div>
+              <div id="astDeepSeekVoiceRow" hidden>
+                <div class="form-row toggle-row">
+                  <div>
+                    <label for="astDeepSeekVoice">Распознавать речь через DeepSeek</label>
+                    <div class="hint">Станция отправит запись голосового запроса в DeepSeek. Используется тот же ключ. Распознавание оплачивается отдельно. Если выключить, для голоса нужен ключ Gemini.</div>
+                  </div>
+                  <input type="checkbox" id="astDeepSeekVoice" />
+                </div>
+              </div>
               <p class="hint">Используйте доверенную сеть. Панель передаёт ключ на колонку по HTTP. Запросы к провайдеру идут по HTTPS и могут быть платными. При смене провайдера или пространства укажите новый ключ.</p>
-              <button type="button" class="btn btn-accent" id="astCloudSave">Сохранить модель и ключ</button>
+              <button type="button" class="btn btn-accent" id="astCloudSave">Сохранить и выбрать модель</button>
               <button type="button" class="btn" id="astCloudClear">Удалить ключ</button>
             </div>
             <div id="astChatGptOAuthFields" hidden>
@@ -848,7 +861,7 @@
                 <button class="btn btn-sm" id="btnTestWeather" type="button"><img class="sp-ico" src="/sprites/sun.svg" alt="" aria-hidden="true" /> Погода</button>
               </div>
               <div class="hint" id="weatherTestResult" style="margin-top:4px;"></div>
-              <div class="hint">Часовой пояс: откройте на ТВ «Настройки → Дата и время». В автоматическом режиме он определяется по IP (VPN может повлиять на результат); для ручного выбора выключите автоматический часовой пояс.</div>
+              <div class="hint">Часовой пояс можно выбрать в мастере настройки или в разделе «Система → Время и часовой пояс» (поддерживается автоопределение по IP и ручной выбор).</div>
             </div>
 
             <div class="form-row">
@@ -956,12 +969,13 @@
                   <div class="form-row">
                     <label for="astMode">Режим ассистента</label>
                     <select id="astMode">
-                      <option value="gemini">Встроенный ассистент</option>
-                      <option value="openai">ChatGPT (OpenAI Realtime)</option>
+                      <option value="gemini">Встроенный ассистент (Gemini Live / ChatGPT OAuth)</option>
+                      <option value="openai">ChatGPT по API-ключу (OpenAI Realtime API)</option>
                       <option value="wyoming">Home Assistant (Wyoming)</option>
                       <option value="off">Выкл</option>
                     </select>
-                    <div class="hint" id="astModeHint" hidden>Платный бэкенд OpenAI Realtime. Нужен API-ключ тарифа не ниже Build и доступ из поддерживаемой страны. Подписчики Pro/Business могут забрать бесплатные API-кредиты: ChatGPT → Settings → Billing.</div>
+                    <div class="hint" id="astModeHint" hidden>Платный бэкенд OpenAI Realtime по API-ключу (тариф не ниже Build). Для входа по подписке ChatGPT Plus/Pro без API-ключа выберите «Встроенный ассистент» и режим «ChatGPT по подписке (OAuth)».</div>
+                    <button type="button" class="btn btn-sm btn-accent" id="btnModeToChatGptOAuth" hidden style="margin-top:6px;">Перейти на ChatGPT по подписке (OAuth)</button>
                   </div>
                   <div class="form-row">
                     <label for="astModel" id="astModelLabel">Модель Gemini Live</label>
@@ -1565,6 +1579,35 @@
                   <span class="badge" id="stationTimeBadge">--:--</span>
                 </div>
                 <div class="status-banner" id="stationTimeBanner">Синхронизация часов станции...</div>
+                <div class="form-row" style="margin-top:8px;">
+                  <label for="sysTimezone">Часовой пояс</label>
+                  <select id="sysTimezone">
+                    <option value="auto">Авто (по IP)</option>
+                    <option value="Europe/Kaliningrad">UTC+2 · Калининград</option>
+                    <option value="Europe/Moscow">UTC+3 · Москва, Санкт-Петербург</option>
+                    <option value="Europe/Minsk">UTC+3 · Минск</option>
+                    <option value="Europe/Samara">UTC+4 · Самара, Ижевск</option>
+                    <option value="Asia/Yekaterinburg">UTC+5 · Екатеринбург, Уфа, Челябинск</option>
+                    <option value="Etc/GMT-5">UTC+5 · Казахстан (Астана, Алматы)</option>
+                    <option value="Asia/Tashkent">UTC+5 · Ташкент</option>
+                    <option value="Asia/Omsk">UTC+6 · Омск</option>
+                    <option value="Asia/Bishkek">UTC+6 · Бишкек</option>
+                    <option value="Asia/Novosibirsk">UTC+7 · Новосибирск, Томск</option>
+                    <option value="Asia/Krasnoyarsk">UTC+7 · Красноярск, Кемерово</option>
+                    <option value="Asia/Irkutsk">UTC+8 · Иркутск, Улан-Удэ</option>
+                    <option value="Asia/Yakutsk">UTC+9 · Якутск, Чита</option>
+                    <option value="Asia/Vladivostok">UTC+10 · Владивосток, Хабаровск</option>
+                    <option value="Asia/Magadan">UTC+11 · Магадан, Южно-Сахалинск</option>
+                    <option value="Asia/Kamchatka">UTC+12 · Петропавловск-Камчатский</option>
+                    <option value="Asia/Baku">UTC+4 · Баку</option>
+                    <option value="Asia/Tbilisi">UTC+4 · Тбилиси</option>
+                    <option value="Asia/Yerevan">UTC+4 · Ереван</option>
+                    <option value="Europe/Kiev">UTC+2/+3 · Киев</option>
+                    <option value="Europe/Berlin">UTC+1/+2 · Берлин, Центральная Европа</option>
+                    <option value="Europe/London">UTC+0/+1 · Лондон</option>
+                    <option value="UTC">UTC+0 · Всемирное время (UTC)</option>
+                  </select>
+                </div>
                 <div class="btn-row">
                   <button type="button" class="btn btn-sm btn-accent" id="btnSyncTimeNtp">Синхронизировать (NTP)</button>
                   <button type="button" class="btn btn-sm" id="btnSyncTimeBrowser">Взять с этого устройства</button>
@@ -1676,7 +1719,7 @@
                 <button class="btn btn-sm btn-danger" id="btnRebootStation" type="button"><img class="sp-ico" src="/sprites/power.svg" alt="" aria-hidden="true" /> Перезагрузить</button>
               </div>
               <details class="adv-details">
-                <summary>Кнопки, пульт и сервис (misc)</summary>
+                <summary>Кнопки, пульт и сервис</summary>
                 <div class="adv-details-body">
                   <div class="grid-2-tight">
                     <div class="form-row">
@@ -1752,10 +1795,7 @@
                   <div class="btn-row">
                     <button class="btn btn-sm" id="btnRestartWifiAdb" type="button"><img class="sp-ico" src="/sprites/refresh.svg" alt="" aria-hidden="true" /> Перезапустить ADB</button>
                     <button class="btn btn-sm" id="btnRestartDaemon" type="button"><img class="sp-ico" src="/sprites/refresh.svg" alt="" aria-hidden="true" /> Перезапустить сервис</button>
-                    <button class="btn btn-sm" id="btnOpenMiscModal" type="button"><img class="sp-ico" src="/sprites/wrench.svg" alt="" aria-hidden="true" /> Wi-Fi / BT (misc)</button>
-                    <button class="btn btn-sm" id="btnOpenMiscRestore" type="button">Вернуть заводской misc</button>
                   </div>
-                  <div class="hint" id="miscStatusHint" style="margin-top:6px;">Ревизия беспроводного модуля: проверка...</div>
                 </div>
               </details>
             </div>
@@ -1905,7 +1945,7 @@
             </div>
           </div>
           <div class="wizard-header-actions">
-            <span class="badge ok" id="wizFwBadge">v2.0.17</span>
+            <span class="badge ok" id="wizFwBadge">v2.0.18</span>
             <button class="btn btn-sm" id="btnWizClose" type="button" title="Свернуть мастер" aria-label="Свернуть мастер"><img class="sp-ico sp-ico-btn" src="/sprites/close.svg" alt="" aria-hidden="true" /></button>
           </div>
         </div>
@@ -1950,8 +1990,8 @@
                 <img src="/sprites/wifi.png" alt="Wi-Fi" class="wiz-sprite-img wiz-anim-pulse" />
               </div>
               <div class="wiz-sprite-copy">
-                <div class="wiz-sprite-title">Сеть, Private DNS и ADB-агент</div>
-                <div class="wiz-sprite-sub">Локальный доступ по Wi-Fi/RJ45, защита DNS и root-управление станцией.</div>
+                <div class="wiz-sprite-title">Сеть, часовой пояс и Private DNS</div>
+                <div class="wiz-sprite-sub">Локальный доступ по Wi-Fi/RJ45, точный часовой пояс, защита DNS и root-управление станцией.</div>
               </div>
             </div>
             <div class="status-banner ok" id="wizNetBanner"><img class="sp-ico" src="/sprites/check.svg" alt="" aria-hidden="true" /> Станция в сети (компьютер больше не нужен).</div>
@@ -1971,6 +2011,39 @@
                 <input type="text" id="wizDnsHost" placeholder="free.pereval.top (пусто = авто)" value="free.pereval.top" />
                 <button class="btn btn-sm" id="btnWizApplyDns" type="button">Сохранить DNS</button>
               </div>
+            </div>
+            <div class="form-row" style="margin-top:12px;">
+              <label for="wizTimezone"><span>Часовой пояс станции</span></label>
+              <div class="input-send-row with-actions">
+                <select id="wizTimezone">
+                  <option value="auto">Авто (по IP)</option>
+                  <option value="Europe/Kaliningrad">UTC+2 · Калининград</option>
+                  <option value="Europe/Moscow">UTC+3 · Москва, Санкт-Петербург</option>
+                  <option value="Europe/Minsk">UTC+3 · Минск</option>
+                  <option value="Europe/Samara">UTC+4 · Самара, Ижевск</option>
+                  <option value="Asia/Yekaterinburg">UTC+5 · Екатеринбург, Уфа, Челябинск</option>
+                  <option value="Etc/GMT-5">UTC+5 · Казахстан (Астана, Алматы)</option>
+                  <option value="Asia/Tashkent">UTC+5 · Ташкент</option>
+                  <option value="Asia/Omsk">UTC+6 · Омск</option>
+                  <option value="Asia/Bishkek">UTC+6 · Бишкек</option>
+                  <option value="Asia/Novosibirsk">UTC+7 · Новосибирск, Томск</option>
+                  <option value="Asia/Krasnoyarsk">UTC+7 · Красноярск, Кемерово</option>
+                  <option value="Asia/Irkutsk">UTC+8 · Иркутск, Улан-Удэ</option>
+                  <option value="Asia/Yakutsk">UTC+9 · Якутск, Чита</option>
+                  <option value="Asia/Vladivostok">UTC+10 · Владивосток, Хабаровск</option>
+                  <option value="Asia/Magadan">UTC+11 · Магадан, Южно-Сахалинск</option>
+                  <option value="Asia/Kamchatka">UTC+12 · Петропавловск-Камчатский</option>
+                  <option value="Asia/Baku">UTC+4 · Баку</option>
+                  <option value="Asia/Tbilisi">UTC+4 · Тбилиси</option>
+                  <option value="Asia/Yerevan">UTC+4 · Ереван</option>
+                  <option value="Europe/Kiev">UTC+2/+3 · Киев</option>
+                  <option value="Europe/Berlin">UTC+1/+2 · Берлин, Центральная Европа</option>
+                  <option value="Europe/London">UTC+0/+1 · Лондон</option>
+                  <option value="UTC">UTC+0 · Всемирное время (UTC)</option>
+                </select>
+                <button class="btn btn-sm" id="btnWizTzBrowser" type="button">Как на телефоне</button>
+              </div>
+              <div class="hint" id="wizTzHint">Часы на экране станции и будильники будут идти по выбранному часовому поясу.</div>
             </div>
             <div class="wiz-agent-card">
               <div>
@@ -2004,7 +2077,7 @@
           <div class="wiz-pane" id="wizStep4">
             <div class="wiz-sprite-hero">
               <div class="wiz-sprite-stage">
-                <img src="/sprites/alice.png" alt="Алиса" class="wiz-sprite-img wiz-anim-spin-slow" />
+                <img src="/sprites/alice.png" alt="Алиса" class="wiz-sprite-img wiz-anim-pulse" />
               </div>
               <div class="wiz-sprite-copy">
                 <div class="wiz-sprite-title">Голосовой ассистент «<span class="js-ast-name">Алиса</span>»</div>
@@ -2033,10 +2106,10 @@
             <div class="form-row">
               <label for="wizProvider">Бэкенд ассистента</label>
               <select id="wizProvider">
-                <option value="gemini">Встроенный ассистент (включая Gemini Live)</option>
-                <option value="openai">ChatGPT (OpenAI Realtime)</option>
+                <option value="gemini">Встроенный ассистент (Gemini Live / ChatGPT по подписке OAuth)</option>
+                <option value="openai">ChatGPT по API-ключу (OpenAI Realtime API)</option>
               </select>
-              <div class="hint" id="wizProviderHint" hidden>Платный бэкенд OpenAI Realtime. Нужен API-ключ тарифа не ниже Build и доступ из поддерживаемой страны. Подписчики Pro/Business могут забрать бесплатные API-кредиты: ChatGPT → Settings → Billing.</div>
+              <div class="hint" id="wizProviderHint" hidden>Платный бэкенд OpenAI Realtime по API-ключу (тариф не ниже Build). Если у вас подписка ChatGPT Plus/Pro без API-ключа, выберите «Встроенный ассистент» и подключите ChatGPT (OAuth) на вкладке «Алиса → Обработка запросов».</div>
             </div>
             <!-- The key field is shared by both backends; app.js sets its label and
                  placeholder from assistant.providers[] of the selected provider. -->
@@ -2210,7 +2283,7 @@
           <div class="wiz-pane" id="wizStep7">
             <div class="wiz-sprite-trio">
               <img src="/sprites/station.png" alt="Станция Макс" class="wiz-sprite-img wiz-anim-float" />
-              <img src="/sprites/alice.png" alt="Алиса" class="wiz-sprite-img wiz-anim-spin-slow" />
+              <img src="/sprites/alice.png" alt="Алиса" class="wiz-sprite-img wiz-anim-pulse" />
               <img src="/sprites/ota.png" alt="OTA" class="wiz-sprite-img wiz-anim-float" />
             </div>
             <div class="status-banner" id="wizStep5Banner">Проверьте настройки перед сохранением.</div>
@@ -2243,92 +2316,6 @@
             <button class="btn btn-accent" id="btnWizNext" type="button">Далее <img class="sp-ico" src="/sprites/arrow_right.svg" alt="" aria-hidden="true" /></button>
             <button class="btn btn-accent" id="btnWizFinish" type="button" style="display:none;"><img class="sp-ico" src="/sprites/sparkle.svg" alt="" aria-hidden="true" /> Начать работу</button>
           </div>
-        </div>
-      </div>
-    </div>
-  </div>
-
-  <!-- WI-FI / BLUETOOTH MISC REVISION REPAIR MODAL -->
-  <div class="wizard-backdrop misc-backdrop" id="miscRepairModal" style="display:none;">
-    <div class="wizard-modal misc-modal" role="dialog" aria-modal="true" aria-labelledby="miscModalTitle">
-      <div class="wizard-layer">
-        <div class="wizard-header">
-          <div class="wiz-title-group">
-            <div>
-              <div class="wiz-title-row">
-                <h2 id="miscModalTitle">Профиль станции (misc)</h2>
-                <span class="badge warn" id="miscModalBadge">Проверка misc</span>
-              </div>
-              <div class="sub">Здесь меняется профиль оборудования. Прошивка и пользовательские данные сохраняются.</div>
-            </div>
-          </div>
-          <div class="wizard-header-actions">
-            <button class="btn btn-sm" id="btnMiscClose" type="button" title="Закрыть" aria-label="Закрыть"><img class="sp-ico sp-ico-btn" src="/sprites/close.svg" alt="" aria-hidden="true" /></button>
-          </div>
-        </div>
-
-        <div class="misc-modal-body">
-          <div class="status-banner" id="miscDiagBanner">Диагностика беспроводных интерфейсов...</div>
-          <div class="status-banner warn" id="miscLegacyBanner" style="display:none; margin-top:8px;">
-            <div id="miscLegacyText"></div>
-            <button class="btn btn-sm" id="btnMiscConvert" type="button" style="margin-top:8px;">Перевести на универсальный misc</button>
-          </div>
-
-          <section class="misc-restore" aria-labelledby="miscRestoreHeading">
-            <h3 id="miscRestoreHeading">Вернуть заводской misc</h3>
-            <p id="miscRestoreHint" role="status">Проверяем сохранённый профиль…</p>
-            <button type="button" class="btn btn-sm" id="btnMiscRestore" disabled>Выбрать сохранённый профиль</button>
-          </section>
-          <h3 class="misc-manual-title">Выбрать профиль вручную</h3>
-          <div class="misc-rev-grid" id="miscRevCards">
-            <button class="misc-rev-card" type="button" data-rev="0008_00052" id="miscRevCard0008">
-              <div class="row-between">
-                <span class="misc-rev-title">Ревизия 00052 / 0008 (SY6045S)</span>
-                <span class="badge ok" id="miscRec0008" style="display:none;">Рекомендуется</span>
-              </div>
-              <div class="misc-rev-sub">Intel Wi-Fi/BT · DT <code>g12a_s905x2_rev35f</code></div>
-              <div class="hint">Для 00052 и 0008 с SY6045S. Выберите для возврата после TI, если раньше работал rev35f.</div>
-            </button>
-
-            <button class="misc-rev-card" type="button" data-rev="0008_ti" id="miscRevCardTi">
-              <div class="row-between">
-                <span class="misc-rev-title">Ранняя 0008 (TI)</span>
-                <span class="badge ok" id="miscRecTi" style="display:none;">Рекомендуется</span>
-              </div>
-              <div class="misc-rev-sub">Усилители TI TAS5825M · DT <code id="miscTiDtLabel">g12a_s905x2_rev3f</code></div>
-              <div class="hint">Только для подтверждённой платы TI. Номер 0008 и отсутствие звука не определяют тип усилителя.</div>
-            </button>
-
-            <button class="misc-rev-card" type="button" data-rev="00053" id="miscRevCard00053">
-              <div class="row-between">
-                <span class="misc-rev-title">Ревизия 00053</span>
-                <span class="badge ok" id="miscRec00053" style="display:none;">Рекомендуется</span>
-              </div>
-              <div class="misc-rev-sub">Realtek / Unisoc · DT <code>g12a_s905x2_rev376f</code></div>
-              <div class="hint">Поздние платы ревизии 00053.</div>
-            </button>
-          </div>
-
-          <div class="form-row" id="miscTiVariantRow" style="display:none;margin-top:8px;">
-            <label for="miscTiVariant">Вариант TI для вашей платы</label>
-            <select id="miscTiVariant">
-              <option value="rev3f">rev3f</option>
-              <option value="rev3">rev3</option>
-              <option value="pvt">pvt</option>
-              <option value="dvt">dvt</option>
-            </select>
-          </div>
-
-          <div class="misc-modal-warn">
-            <b>Можно потерять Wi-Fi, Bluetooth и звук.</b> Подключите Ethernet и убедитесь, что панель доступна по кабелю. Не меняйте профиль удалённо без запасного доступа. После подтверждения станция перезагрузится. Не отключайте питание.
-          </div>
-
-          <div class="status-banner" id="miscFlashBanner" style="display:none;"></div>
-        </div>
-
-        <div class="wizard-footer">
-          <button class="btn btn-sm" id="btnMiscDismiss" type="button">Позже</button>
-          <button class="btn btn-accent" id="btnMiscFlashConfirm" type="button" disabled><img class="sp-ico" src="/sprites/energy.svg" alt="" aria-hidden="true" /> Прошить misc и перезагрузить</button>
         </div>
       </div>
     </div>

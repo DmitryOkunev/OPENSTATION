@@ -101,8 +101,9 @@ void run_stale_almaty_check() {
 }  // namespace
 
 int main() {
-    const std::string synth_db = write_synthetic_tzdata({"America/New_York", "Europe/Moscow"});
+    const std::string synth_db = write_synthetic_tzdata({"America/New_York", "Europe/Kiev", "Europe/Moscow"});
     run_common_checks(synth_db.c_str());
+    assert(openstation::canonical_system_timezone_for_db("Europe/Kyiv", synth_db, 1797647000LL) == "Europe/Kiev");
     ::unlink(synth_db.c_str());
     run_stale_almaty_check();
 
@@ -111,6 +112,7 @@ int main() {
         run_common_checks(android_db);
         assert(openstation::canonical_system_timezone_for_db("Asia/Almaty", android_db, 1797647000LL) == "Etc/GMT-5");
         assert(openstation::canonical_system_timezone_for_db("Asia/Qostanay", android_db, 1797647000LL) == "Etc/GMT-5");
+        assert(openstation::canonical_system_timezone_for_db("Europe/Kyiv", android_db, 1797647000LL) == "Europe/Kiev");
         assert(openstation::canonical_system_timezone_for_db("Europe/Moscow", android_db, 1797647000LL) == "Europe/Moscow");
     }
     return 0;

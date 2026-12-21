@@ -14,6 +14,7 @@ import android.graphics.PorterDuffColorFilter
 import android.graphics.RadialGradient
 import android.graphics.RectF
 import android.graphics.Shader
+import android.graphics.Typeface
 import android.graphics.drawable.ClipDrawable
 import android.graphics.drawable.GradientDrawable
 import android.graphics.drawable.LayerDrawable
@@ -64,6 +65,7 @@ class SpatialScreensaverOverlay(
     companion object {
         private const val PREFS_UI = "openstation_ui"
         private const val AUTO_CYCLE_MS = 90_000L
+        private val mediumTypeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
     }
 
     val rootOverlay: FrameLayout
@@ -303,7 +305,7 @@ class SpatialScreensaverOverlay(
             text = ""
             setTextColor(Color.parseColor("#E0F2FE"))
             textSize = 13f
-            typeface = YandexFonts.displayMedium(context)
+            typeface = mediumTypeface
             letterSpacing = 0.03f
         }
         assistantPill.addView(tvAssistantPill)
@@ -334,7 +336,7 @@ class SpatialScreensaverOverlay(
             SpriteIcons.setBadge(this, R.drawable.ic_sp_sparkle, "Северное сияние", 14, 6)
             setTextColor(Color.parseColor("#F1F5F9"))
             textSize = 13.5f
-            typeface = YandexFonts.displayBold(context)
+            typeface = Typeface.DEFAULT_BOLD
             letterSpacing = 0.04f
             gravity = Gravity.END
         }
@@ -346,7 +348,7 @@ class SpatialScreensaverOverlay(
             )
             setTextColor(Color.parseColor("#99CBD5E1"))
             textSize = 11f
-            typeface = YandexFonts.textMedium(context)
+            typeface = mediumTypeface
             gravity = Gravity.END
             setPadding(0, dp(2), 0, dp(6))
         }
@@ -403,7 +405,7 @@ class SpatialScreensaverOverlay(
             text = "00:00"
             setTextColor(Color.parseColor("#FAFFFFFF"))
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 108f)
-            typeface = YandexFonts.displayMedium(context)
+            typeface = mediumTypeface
             fontFeatureSettings = "tnum"
             letterSpacing = -0.02f
             isSingleLine = true
@@ -419,7 +421,7 @@ class SpatialScreensaverOverlay(
             text = "00"
             setTextColor(Color.parseColor("#DBE2E8F0"))
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 21f)
-            typeface = YandexFonts.displayMedium(context)
+            typeface = mediumTypeface
             fontFeatureSettings = "tnum"
             letterSpacing = 0.03f
             isSingleLine = true
@@ -458,7 +460,7 @@ class SpatialScreensaverOverlay(
             text = ""
             setTextColor(Color.parseColor("#F1F5F9"))
             textSize = 12f
-            typeface = YandexFonts.displayBold(context)
+            typeface = Typeface.DEFAULT_BOLD
             letterSpacing = 0.06f
             setPadding(dp(14), dp(7), dp(14), dp(7))
             background = GradientDrawable(
@@ -474,7 +476,7 @@ class SpatialScreensaverOverlay(
             visibility = View.GONE
             setTextColor(Color.parseColor("#E0F2FE"))
             textSize = 12f
-            typeface = YandexFonts.displayMedium(context)
+            typeface = mediumTypeface
             letterSpacing = 0.02f
             isSingleLine = true
             maxLines = 1
@@ -573,7 +575,7 @@ class SpatialScreensaverOverlay(
             SpriteIcons.setBadge(this, R.drawable.ic_sp_dot_ok, "ЯНДЕКС МУЗЫКА", 10, 6)
             setTextColor(Color.parseColor("#7DD3FC"))
             textSize = 10f
-            typeface = YandexFonts.displayBold(context)
+            typeface = Typeface.DEFAULT_BOLD
             letterSpacing = 0.05f
             maxLines = 1
             ellipsize = TextUtils.TruncateAt.END
@@ -598,7 +600,7 @@ class SpatialScreensaverOverlay(
             text = ""
             setTextColor(Color.parseColor("#FFFFFF"))
             textSize = 18f
-            typeface = YandexFonts.displayBold(context)
+            typeface = Typeface.DEFAULT_BOLD
             maxLines = 1
             ellipsize = TextUtils.TruncateAt.MARQUEE
             marqueeRepeatLimit = -1
@@ -609,7 +611,7 @@ class SpatialScreensaverOverlay(
             text = ""
             setTextColor(Color.parseColor("#CBD5E1"))
             textSize = 12.5f
-            typeface = YandexFonts.textMedium(context)
+            typeface = mediumTypeface
             maxLines = 1
             ellipsize = TextUtils.TruncateAt.END
             setPadding(0, 0, 0, dp(7))
@@ -638,7 +640,7 @@ class SpatialScreensaverOverlay(
             )
             setTextColor(Color.parseColor("#CBE2E8F0"))
             textSize = 11.5f
-            typeface = YandexFonts.displayMedium(context)
+            typeface = mediumTypeface
             letterSpacing = 0.04f
             setPadding(dp(14), dp(6), dp(14), dp(6))
             background = GradientDrawable().apply {

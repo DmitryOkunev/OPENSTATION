@@ -358,7 +358,7 @@ function zigbeePanel(api) {
   const grid=createElement("div"), select=createElement("select"), errors=[], state={};
   const nodes={zbDevicesGrid:grid, zigbeeCard:{}, zbChannelSelect:select};
   const document={createElement, activeElement:null, addEventListener(event,fn){this[event]=fn;}};
-  const code=fragment("app.js",'let lastZigbeeSig = "";',"// ===================== Wi-Fi / Bluetooth Misc");
+  const code=fragment("app.js",'let lastZigbeeSig = "";',"// ===================== Media Receivers");
   const apiMethods=vm.runInNewContext(code+"\n({apply:applyZigbeeState,refresh:refreshZigbee})",{
     $:id=>nodes[id],document,house:{zigbee(){}},api,state,showToast:(s,error)=>{if(error)errors.push(s);},
     setTimeout:fn=>fn()
@@ -544,24 +544,6 @@ test("volume keeps the latest edit, respects the night cap and rolls back a fail
   assert.equal(ui.$("volQuick").value,12);
 });
 
-test("misc restore requires readable state and a matching active profile to skip writing",()=>{
-  const source = fragment("app.js","function miscBlockReason(", "function selectMiscRevision(");
-  const scope = {state:{ota:{}},miscFlashInFlight:false};
-  vm.runInNewContext(source,scope);
-  const {miscBlockReason,savedProfileActive} = scope;
-  const dt = "g12a_s905x2_rev35f";
-  const mr = {miscReadable:true,miscKind:"empty",currentDtId:dt,loadedDtId:dt};
-  assert.ok(miscBlockReason({}));
-  assert.ok(miscBlockReason({...mr,miscKind:"other"}));
-  assert.ok(miscBlockReason({...mr,flashing:true}));
-  assert.equal(miscBlockReason(mr),"");
-  assert.equal(savedProfileActive(mr),false);
-  assert.equal(savedProfileActive({...mr,restoreDtId:dt}),true);
-  assert.equal(savedProfileActive({...mr,restoreDtId:dt,loadedDtId:"g12a_s905x2_rev3f"}),false);
-  scope.state.ota.awaitingBoot=true;
-  assert.ok(miscBlockReason(mr));
-});
-
 test("microphone status distinguishes playback, loopback and an idle echo estimator", () => {
   const label = vm.runInNewContext(fragment("app.js", "function micInputLabel", "// ===================== Бэкенд ассистента") + "\nmicInputLabel");
   const e = { backend: "aaudio_1ch_16k_vqe", channels: 1, sampleRate: 16000, aecEngine: "WebRTC AEC3",
@@ -642,6 +624,62 @@ test("ChatGPT OAuth status shows reconnect/errors, stops stale polls, and uses r
   assert.equal(telemetries[0][1], false);
 });
 
+test("DeepSeek voice is opt-in and cloud save selects the route with its own API key", async () => {
+  const html = fs.readFileSync(path.join(__dirname, "../web_ui/index.html"), "utf8");
+  assert.match(html, /<input type="checkbox" id="astDeepSeekVoice"\s*\/>/);
+  const code = fragment("app.js", "let cloudEditing = false", "function syncProfiles(");
+  const fields = {};
+  const state = {config: {assistant: {mode:"openai", routing:"live", cloudProvider:"deepseek"}}};
+  const sent = [], toasts = [];
+  const ctx = {
+    state, $: id => fields[id] ||= {value:"", checked:false},
+    configPushInFlight: false, saveTimer: null, dirtySections: new Set(),
+    showToast: msg => toasts.push(msg),
+    api: async (url, method, {assistant}) => {
+      assert.equal(url, "/api/config");
+      assert.equal(method, "POST");
+      sent.push(assistant);
+      const {cloudApiKey, ...safe} = assistant;
+      return {config: {assistant: {...safe, cloudKeySet: true}}};
+    },
+    applyTelemetry: next => { state.config = next.config; }
+  };
+  vm.runInNewContext(code, ctx);
+  ctx.syncCloud(state.config.assistant);
+  assert.equal(fields.astCloudModel.value, "deepseek-flash");
+  assert.equal(fields.astDeepSeekVoice.checked, false);
+  assert.equal(fields.astDeepSeekVoiceRow.hidden, false);
+  fields.astCloudModel.value = "";
+  fields.astCloudKey.value = "test-key";
+  await ctx.saveCloud(false);
+  assert.equal(sent[0].cloudModel, "deepseek-flash");
+  assert.equal(sent[0].cloudApiKey, "test-key");
+  assert.equal(sent[0].routing, "cloud");
+  assert.equal(sent[0].mode, "gemini");
+  assert.equal(sent[0].deepseekVoice, false);
+  assert.equal(sent[0].geminiApiKey, undefined);
+  assert.equal(fields.astCloudKey.value, "");
+  assert.equal(ctx.deepSeekStatus(state.config.assistant).target, "astDeepSeekVoice");
+  fields.astDeepSeekVoice.checked = true;
+  await ctx.saveCloud(false);
+  assert.equal(sent[1].deepseekVoice, true);
+  assert.equal(sent[1].cloudApiKey, undefined);
+  assert.equal(ctx.deepSeekStatus(state.config.assistant).target, undefined);
+  assert.doesNotMatch(toasts.at(-1), /Gemini|test-key/);
+  assert.equal(ctx.deepSeekStatus({...state.config.assistant, mode:"openai"}), null);
+  assert.equal(ctx.deepSeekStatus({...state.config.assistant, cloudKeySet:false}).target, "astCloudKey");
+  fields.astCloudProvider.value = "glm";
+  ctx.fillCloudProvider(state.config.assistant, "glm");
+  ctx.showCloudProvider();
+  assert.equal(fields.astDeepSeekVoiceRow.hidden, true);
+  assert.equal(fields.astDeepSeekVoice.checked, false);
+  assert.equal(fields.astCloudModel.value, "");
+  assert.equal(fields.astCloudClear.disabled, true);
+  fields.astCloudModel.value = "custom-id";
+  await ctx.saveCloud(false);
+  assert.equal(sent.length, 2, "provider switch must require a new key");
+});
+
 test("voicesForProvider uses voiceProvider so ChatGPT OAuth OpenAI voices never pollute Gemini", () => {
   const code = fragment("app.js", "const FALLBACK_PROVIDERS =", "function setBlockVisible(");
   const ctx = {
@@ -687,4 +725,147 @@ test("plugins setPersonaVoiceContext switches to OpenAI voices for ChatGPT OAuth
   assert.equal(ctx.personaVoiceContext.provider, "openai");
   assert.equal(ctx.personaVoiceContext.voiceName, "coral");
   assert.deepEqual(ctx.personaVoiceContext.voices.map(v => v.id), ["marin", "coral"]);
+});
+
+test("chunked APK uploader retries transient chunk failure, polls async install, and surfaces exact errors", async () => {
+  const code = fragment("app.js", "let apkInstalling = false", 'if ($("btnChooseApk")');
+  const nodes = {
+    apkProgressWrap: { style: {} },
+    apkProgressFill: { style: {} },
+    apkProgressLabel: { textContent: "" },
+    apkInstallStatus: { style: {}, className: "", textContent: "" }
+  };
+  const calls = [];
+  const toasts = [];
+  let appsLoaded = 0;
+  let chunk1Fails = 1;
+  let statusPolls = 0;
+
+  const rawBytes = new Uint8Array(150000);
+  rawBytes.set([0x50, 0x4b, 0x03, 0x04], 0);
+  const fakeFile = {
+    name: "Vimu.Media.Player.12.50.apk",
+    size: rawBytes.length,
+    slice(start, end) {
+      const view = rawBytes.slice(start, end);
+      return { async arrayBuffer() { return view.buffer; } };
+    }
+  };
+
+  const ctx = {
+    $: id => nodes[id] || null,
+    Uint8Array,
+    AbortController,
+    setTimeout: fn => { fn(); return 1; },
+    clearTimeout: () => {},
+    encodeURIComponent,
+    setSpriteText: (el, _icon, txt) => { el.textContent = txt; },
+    showToast: (msg, err = false) => toasts.push([msg, err]),
+    loadApps: () => { appsLoaded++; },
+    fetch: async (url, opts = {}) => {
+      calls.push([opts.method || "GET", url, opts.body ? opts.body.byteLength || opts.body.length : 0]);
+      if (url === "/api/apps/upload/init") {
+        return { ok: true, status: 200, async json() { return { ok: true, uploadId: "apk_test_1", chunkSize: 65536 }; } };
+      }
+      if (url.startsWith("/api/apps/upload/chunk")) {
+        if (url.includes("offset=65536") && chunk1Fails-- > 0) {
+          throw new Error("transient wifi drop");
+        }
+        return { ok: true, status: 200, async json() { return { ok: true }; } };
+      }
+      if (url === "/api/apps/upload/finish") {
+        return { ok: true, status: 200, async json() { return { ok: true, state: "installing", jobId: "apk_test_1" }; } };
+      }
+      if (url.startsWith("/api/apps/upload/status")) {
+        statusPolls++;
+        if (statusPolls === 1) {
+          return { ok: true, status: 200, async json() { return { ok: true, state: "installing" }; } };
+        }
+        return { ok: true, status: 200, async json() { return { ok: true, state: "done", output: "Success" }; } };
+      }
+      return { ok: true, status: 200, async json() { return { ok: true }; } };
+    }
+  };
+  const upload = vm.runInNewContext(code + "\nuploadAndInstallApk", ctx);
+  await upload(fakeFile);
+
+  assert.equal(appsLoaded, 1);
+  assert.equal(nodes.apkProgressFill.style.width, "100%");
+  assert.match(nodes.apkInstallStatus.textContent, /установлено: Success/);
+  assert.equal(toasts.at(-1)[1], false);
+  // 150000 bytes / 65536 = 3 chunks + 1 retry on chunk 1 = 4 chunk POSTs
+  assert.equal(calls.filter(c => c[1].startsWith("/api/apps/upload/chunk")).length, 4);
+  assert.equal(statusPolls, 2);
+
+  // Fatal 400 on chunk 0 immediately aborts session and shows exact server reason (no retries)
+  const abortCalls = [];
+  ctx.fetch = async (url) => {
+    if (url === "/api/apps/upload/init") {
+      return { ok: true, status: 200, async json() { return { ok: true, uploadId: "apk_bad", chunkSize: 65536 }; } };
+    }
+    if (url.startsWith("/api/apps/upload/chunk")) {
+      return { ok: false, status: 400, async json() { return { ok: false, error: "Invalid APK file" }; } };
+    }
+    if (url === "/api/apps/upload/abort") {
+      abortCalls.push(url);
+      return { ok: true, status: 200, async json() { return { ok: true }; } };
+    }
+    return { ok: false, status: 500, async json() { return {}; } };
+  };
+  await upload(fakeFile);
+  assert.equal(abortCalls.length, 1);
+  assert.match(nodes.apkInstallStatus.textContent, /Invalid APK file/);
+});
+
+test("setup wizard and system tab expose timezone selectors with auto/manual API sync", async () => {
+  const html = fs.readFileSync(path.join(__dirname, "../web_ui/index.html"), "utf8");
+  assert.match(html, /id="wizTimezone"/);
+  assert.match(html, /id="btnWizTzBrowser"/);
+  assert.match(html, /id="wizTzHint"/);
+  assert.match(html, /id="sysTimezone"/);
+  assert.match(html, /id="astCloudOAuthTip"/);
+  assert.match(html, /id="btnCloudToChatGptOAuth"/);
+  assert.match(html, /id="btnModeToChatGptOAuth"/);
+  assert.doesNotMatch(html, /miscRepairModal|btnOpenMiscModal|btnOpenMiscRestore/i);
+
+  const tzHelpers = fragment("app.js", "  function normalizeUiTimezone(", "  function formatStationHMS(");
+
+  const makeSelect = (vals) => {
+    const opts = vals.map((v) => ({ value: v, textContent: v }));
+    return {
+      value: vals[0],
+      disabled: false,
+      options: opts,
+      appendChild(o) { opts.push(o); }
+    };
+  };
+  const wizSel = makeSelect(["auto", "Europe/Moscow", "Etc/GMT-5", "Europe/Kiev", "Asia/Yekaterinburg"]);
+  const sysSel = makeSelect(["auto", "Europe/Moscow", "Etc/GMT-5", "Europe/Kiev", "Asia/Yekaterinburg"]);
+  const wizHint = { textContent: "" };
+  const ctx = {
+    stationClockMeta: { offsetMs: 0, utcOffsetSec: 10800, tz: "", autoTimeZone: true, synced: false, source: "" },
+    $: (id) => ({ wizTimezone: wizSel, sysTimezone: sysSel, wizTzHint: wizHint }[id] || null),
+    document: { activeElement: null, createElement: () => ({ value: "", textContent: "" }) },
+    formatStationHMS: () => "12:34",
+    renderStationTimeWidget: () => {}
+  };
+  vm.runInNewContext(tzHelpers, ctx);
+
+  assert.equal(ctx.normalizeUiTimezone("Asia/Almaty"), "Etc/GMT-5");
+  assert.equal(ctx.normalizeUiTimezone("Europe/Kyiv"), "Europe/Kiev");
+
+  ctx.applyStationTimeMeta({ epochMs: Date.now(), utcOffsetSec: 18000, tz: "Asia/Yekaterinburg", autoTimeZone: false, synced: true, source: "sntp" });
+  assert.equal(wizSel.value, "Asia/Yekaterinburg");
+  assert.equal(sysSel.value, "Asia/Yekaterinburg");
+  assert.match(wizHint.textContent, /12:34 · Asia\/Yekaterinburg \(выбран вручную\)/);
+
+  ctx.applyStationTimeMeta({ epochMs: Date.now(), utcOffsetSec: 10800, tz: "Europe/Moscow", autoTimeZone: true, synced: true, source: "sntp" });
+  assert.equal(wizSel.value, "auto");
+  assert.equal(sysSel.value, "auto");
+  assert.match(wizHint.textContent, /авто по IP/);
+
+  // Custom non-preset IANA zone dynamically appends an option without breaking select state
+  ctx.applyStationTimeMeta({ epochMs: Date.now(), utcOffsetSec: 32400, tz: "Asia/Tokyo", autoTimeZone: false, synced: true, source: "sntp" });
+  assert.equal(wizSel.value, "Asia/Tokyo");
+  assert.equal(sysSel.value, "Asia/Tokyo");
 });

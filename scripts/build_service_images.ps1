@@ -1,12 +1,12 @@
 ﻿<#
 .SYNOPSIS
-  Сборка заводских системных образов OpenStation Max (vbmeta.img, vendor.img, system.img)
+  Сборка сервисных образов OpenStation Max (vbmeta.img, vendor.img, system.img)
   для прошивки через 7-пиновый сервисный порт (Amlogic USB Boot).
 .DESCRIPTION
-  Использует базовые образы от разблокированной прошивки YAOSX 1.99 (vbmeta.img, vendor.img, system.img)
+  Использует комплект «Сервисная база 1.99» (происхождение описано в THIRD_PARTY.md)
   и подключённую по ADB root-станцию (или совместимое устройство) для монтирования ext4 без WSL:
     - вшивает OpenStationLauncher.apk и OpenStationIME.apk в /system/app/
-    - вшивает openstationd, VAD/KWS-модели, libonnxruntime/libsherpa-onnx, ym_app.tar.gz, VERSION,
+    - вшивает openstationd, VAD/KWS-модели, libonnxruntime/libsherpa-onnx, VERSION,
       firmware_manifest.json и чистый config.default.json (без секретов) в /system/openstation/
     - настраивает default-permissions-openstation.xml, prop.default (persist.sys.usb.config=adb,
       persist/service.adb.tcp.port=5555, yndx.intercept.*) и vendor/build.prop
@@ -70,7 +70,7 @@ function Resolve-BaseRomDir {
         }
         return $tmpBase
     }
-    throw "Не найдены базовые образы YAOSX 1.99 (vbmeta.img, vendor.img, system.img). Поместите их в base_rom\ или передайте -BaseDir <путь>."
+    throw "Не найдены файлы комплекта «Сервисная база 1.99» (vbmeta.img, vendor.img, system.img). Поместите их в base_rom\ или передайте -BaseDir <путь>."
 }
 
 function Resolve-AdbExecutable {
@@ -233,8 +233,7 @@ $RequiredAssets = @(
     @{ Name = "models/ru-vosk-small/decoder.onnx"; Path = "$RootDir\assets\alice\models\ru-vosk-small\decoder.onnx"; Mode = 0x1A4 },
     @{ Name = "models/ru-vosk-small/joiner.int8.onnx"; Path = "$RootDir\assets\alice\models\ru-vosk-small\joiner.int8.onnx"; Mode = 0x1A4 },
     @{ Name = "models/ru-vosk-small/tokens.txt"; Path = "$RootDir\assets\alice\models\ru-vosk-small\tokens.txt"; Mode = 0x1A4 },
-    @{ Name = "cacert.pem"; Path = "$RootDir\assets\alice\cacert.pem"; Mode = 0x1A4 },
-    @{ Name = "ym_app.tar.gz"; Path = "$RootDir\assets\ym_app.tar.gz"; Mode = 0x1A4 }
+    @{ Name = "cacert.pem"; Path = "$RootDir\assets\alice\cacert.pem"; Mode = 0x1A4 }
 )
 foreach ($a in $RequiredAssets) {
     if (-not (Test-Path $a.Path)) { throw "Отсутствует обязательный ассет: $($a.Path)" }
@@ -344,7 +343,7 @@ try {
     [System.IO.File]::WriteAllText((Join-Path $StageDir "VERSION"), ($Version.Trim() + "`n"), [System.Text.UTF8Encoding]::new($false))
 
     # Самодостаточный неблокирующий блок для /vendor/bin/rc_local.sh внутри ROM:
-    # - На чистом /data разворачивает openstationd, библиотеки, модели, ym_app, firmware_manifest.json и config.default.json
+    # - На чистом /data разворачивает openstationd, библиотеки, модели, firmware_manifest.json и config.default.json
     # - Никогда не откатывает более новую OTA-версию openstationd на /data (ver_gt) и никогда не затирает config.json пользователя
     # - На старте убирает Setup/FallbackHome, держит ADB USB ConfigFS (0x4e40) + TCP 5555, задаёт права/IME/Launcher и стартует openstationd
     $rcBlock = @'
@@ -439,28 +438,6 @@ export DOWNLOAD_CACHE=${DOWNLOAD_CACHE:-/data/cache}
         chmod 644 "$OS_DATA/$f"
       fi
     done
-
-    if [ -f "$OS_SYS/ym_app.tar.gz" ]; then
-      SYS_YM_SZ=$(wc -c < "$OS_SYS/ym_app.tar.gz" 2>/dev/null | tr -d ' \r\n')
-      CUR_YM_STAMP=$(cat "$OS_DATA/ym_app/.ym_stamp" 2>/dev/null | tr -d ' \r\n')
-      if [ ! -f "$OS_DATA/ym_app/index.html" ] || [ "$CUR_YM_STAMP" != "$SYS_YM_SZ" ] || [ "$NEED_SEED_BIN" -eq 1 ]; then
-        cp -f "$OS_SYS/ym_app.tar.gz" "$OS_DATA/ym_app.tar.gz"
-        chmod 644 "$OS_DATA/ym_app.tar.gz"
-        rm -rf "$OS_DATA/ym_app.new"
-        mkdir -p "$OS_DATA/ym_app.new"
-        if ! tar -xzf "$OS_DATA/ym_app.tar.gz" -C "$OS_DATA/ym_app.new" 2>/dev/null; then
-          gzip -dc "$OS_DATA/ym_app.tar.gz" | tar -xf - -C "$OS_DATA/ym_app.new" 2>/dev/null || true
-        fi
-        if [ -f "$OS_DATA/ym_app.new/index.html" ]; then
-          echo "$SYS_YM_SZ" > "$OS_DATA/ym_app.new/.ym_stamp"
-          chmod -R a+rX "$OS_DATA/ym_app.new"
-          rm -rf "$OS_DATA/ym_app"
-          mv "$OS_DATA/ym_app.new" "$OS_DATA/ym_app"
-        else
-          rm -rf "$OS_DATA/ym_app.new"
-        fi
-      fi
-    fi
 
     if [ ! -s "$OS_DATA/config.json" ] && [ -f "$OS_SYS/config.default.json" ]; then
       cp -f "$OS_SYS/config.default.json" "$OS_DATA/config.json"
@@ -803,16 +780,9 @@ export DOWNLOAD_CACHE=${DOWNLOAD_CACHE:-/data/cache}
 '@ -replace "`r`n", "`n"
     [System.IO.File]::WriteAllText((Join-Path $StageDir "rc_block.sh"), ($rcBlock.TrimEnd() + "`n"), [System.Text.UTF8Encoding]::new($false))
 
-    $postMiscSrc = Join-Path $RootDir "scripts\post_fix_misc.sh"
-    if (-not (Test-Path $postMiscSrc)) { throw "Отсутствует обязательный post-script: $postMiscSrc" }
-    $postMiscLf = ([System.IO.File]::ReadAllText($postMiscSrc, [System.Text.UTF8Encoding]::new($false))) -replace "`r`n", "`n"
-    $postMiscStaged = Join-Path $StageDir "post_fix_misc.sh"
-    [System.IO.File]::WriteAllText($postMiscStaged, $postMiscLf, [System.Text.UTF8Encoding]::new($false))
-
     # Собираем payload.tar через Python tarfile с чёткими POSIX правами (0:0, LF)
     $tarFilesList = @(
         @{ src = (Join-Path $StageDir "rc_block.sh"); arc = "meta/rc_block.sh"; mode = 420 },
-        @{ src = $postMiscStaged; arc = "meta/post_fix_misc.sh"; mode = 493 },
         @{ src = (Join-Path $StageDir "default-permissions-openstation.xml"); arc = "meta/default-permissions-openstation.xml"; mode = 420 },
         @{ src = $LauncherApk; arc = "app/OpenStationLauncher/OpenStationLauncher.apk"; mode = 420 },
         @{ src = $ImeApk; arc = "app/OpenStationIME/OpenStationIME.apk"; mode = 420 },
@@ -1042,16 +1012,6 @@ EOF
     chmod 644 "$MNT/etc/device_volume_tables.xml.tmp"
     mv -f "$MNT/etc/device_volume_tables.xml.tmp" "$MNT/etc/device_volume_tables.xml"
     chcon u:object_r:vendor_configs_file:s0 "$MNT/etc/device_volume_tables.xml" 2>/dev/null || true
-fi
-
-# Установка автономного post-script проверки и авто-ремонта misc (/vendor/bin/post_fix_misc.sh)
-if [ -f "$BUILD/payload/meta/post_fix_misc.sh" ]; then
-    tr -d '\r' < "$BUILD/payload/meta/post_fix_misc.sh" > "$BUILD/post_fix_misc.sh.tmp"
-    sh -n "$BUILD/post_fix_misc.sh.tmp" || { echo "post_fix_misc.sh syntax check failed" >&2; exit 1; }
-    chown 0:2000 "$BUILD/post_fix_misc.sh.tmp"
-    chmod 755 "$BUILD/post_fix_misc.sh.tmp"
-    mv -f "$BUILD/post_fix_misc.sh.tmp" "$MNT/bin/post_fix_misc.sh"
-    chcon u:object_r:vendor_file:s0 "$MNT/bin/post_fix_misc.sh" 2>/dev/null || true
 fi
 
 # Патч /vendor/lib64/hw/hwcomposer.amlogic.so (Issue #21): разрешить переход к LegacyVideoPlane (/dev/amvideo)
@@ -1305,7 +1265,7 @@ chown 0:0 "$MNT/system/etc/default-permissions/default-permissions-openstation.x
 chmod 644 "$MNT/system/etc/default-permissions/default-permissions-openstation.xml"
 chcon u:object_r:system_file:s0 "$MNT/system/etc/default-permissions/default-permissions-openstation.xml" 2>/dev/null || true
 
-# Полезная нагрузка OpenStation (демон, библиотеки, VAD/KWS модели, cacert, ym_app.tar.gz, config.default.json, manifest)
+# Полезная нагрузка OpenStation (демон, библиотеки, VAD/KWS модели, cacert, config.default.json, manifest)
 mkdir -p "$MNT/system/openstation"
 cp -rf "$BUILD/payload/openstation/." "$MNT/system/openstation/"
 chown -R 0:0 "$MNT/system/openstation"

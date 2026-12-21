@@ -281,6 +281,9 @@ void DaemonConfig::sanitize_and_validate() {
     utf8_truncate(assistant.cloud_model, 128);
     if (!is_one_of(assistant.cloud_provider, {"deepseek","glm","qwen","openai"}))
         assistant.cloud_provider.clear();
+    if (assistant.cloud_provider != "deepseek") assistant.deepseek_voice = false;
+    if (assistant.routing == "cloud" || !assistant.cloud_model.empty())
+        assistant.cloud_model = cloud_chat::model(assistant.cloud_provider, assistant.cloud_model);
     if (assistant.cloud_provider != "qwen" || assistant.cloud_workspace.size() > 96)
         assistant.cloud_workspace.clear();
     if (cloud_chat::endpoint(assistant.cloud_provider, assistant.cloud_workspace).empty() ||
@@ -288,7 +291,7 @@ void DaemonConfig::sanitize_and_validate() {
     if (!is_one_of(assistant.mode, {"gemini", "openai", "wyoming", "off"})) {
         assistant.mode = "gemini";
     }
-    if (assistant.mode == "gemini" && assistant.openai_api_key.empty() == false &&
+    if (assistant.mode == "gemini" && assistant.routing == "live" && !assistant.openai_api_key.empty() &&
         assistant.gemini_api_key.empty()) {
         LOGW("Config", "mode=gemini but only an OpenAI key is set: the config was probably switched by an older launcher");
     }
@@ -605,6 +608,7 @@ json::Value DaemonConfig::to_json() const {
     ast["cloudProvider"] = Value::make_str(assistant.cloud_provider);
     ast["cloudWorkspace"] = Value::make_str(assistant.cloud_workspace);
     ast["cloudModel"] = Value::make_str(assistant.cloud_model);
+    ast["deepseekVoice"] = Value::make_bool(assistant.deepseek_voice);
     ast["cloudApiKey"] = Value::make_str(assistant.cloud_api_key);
     ast["listener"] = Value::make_str(assistant.listener);
     auto names=Value::make_arr();
@@ -862,6 +866,7 @@ void DaemonConfig::from_json(const json::Value& v) {
         if (auto* x = ast->get("cloudProvider"); x && x->is_str()) assistant.cloud_provider = x->as_str();
         if (auto* x = ast->get("cloudWorkspace"); x && x->is_str()) assistant.cloud_workspace = x->as_str();
         if (auto* x = ast->get("cloudModel"); x && x->is_str()) assistant.cloud_model = x->as_str();
+        if (auto* x = ast->get("deepseekVoice"); x && x->is_bool()) assistant.deepseek_voice = x->as_bool();
         if (old_endpoint != cloud_chat::endpoint(assistant.cloud_provider, assistant.cloud_workspace))
             assistant.cloud_api_key.clear();
         if (auto* x = ast->get("cloudApiKey"); x && x->is_str() && !x->as_str().empty())

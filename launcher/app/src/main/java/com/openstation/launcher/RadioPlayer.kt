@@ -198,7 +198,7 @@ class RadioPlayer(
     }
 
     private fun currentGainLocked(): Float =
-        (if (assistantDucked) 0.16f else 1.0f) * (if (focusDucked) 0.25f else 1.0f)
+        AssistantMusicDuck.gain(assistantDucked, focusDucked)
 
     private fun applyVolumeLocked() {
         val g = currentGainLocked()

@@ -3,7 +3,7 @@
 #include "config.hpp"
 #include "hw/alsa_mixer.hpp"
 #include "hw/hardvol_curves.hpp"
-#include "hw/misc_repair.hpp"
+#include "hw/hw_bus_probe.hpp"
 #include "utils/json_min.hpp"
 
 #include <cstddef>
@@ -13,23 +13,9 @@
 
 namespace openstation {
 
-struct MiscRepairUiState {
-    std::mutex mu;
-    hw::MiscRepairReport report;
-    bool initialized = false;
-    bool dismissed = false;
-    bool flashing = false;
-    std::string flash_status;
-    std::string flash_error;
-};
-
-extern MiscRepairUiState g_misc_repair_state;
-
 void repair_wireless_hardware_if_needed();
 bool repair_jtag_audio_conflict_if_needed();
-hw::MiscRepairReport refresh_misc_repair_status(bool allow_power_up);
-json::Value build_misc_repair_json(int64_t uptime_sec);
-void startup_misc_and_wireless_hardware();
+void startup_wireless_hardware();
 
 bool ensure_hardvol_passthrough_active(AlsaMixer& mixer);
 bool ensure_hwcomposer_video_scaling_fix_active();

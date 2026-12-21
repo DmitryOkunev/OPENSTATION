@@ -13,6 +13,21 @@ int main() {
     assert(idle_name_score("▁я н де к с @яндекс",85) == .5f);
     assert(idle_name_score("▁а ли са :0.75 @алиса",85) == .5f);
     using Decision = WakeAddressHistory::Decision;
+    // Delayed result after the music has already dropped in volume. An
+    // identical continuous passage, transient or non-music TV clip stays vetoed.
+    {
+        WakeAddressHistory delayed;
+        for (int i = 0; i < 40; ++i) delayed.push(180, 40, true);
+        for (int i = 0; i < 16; ++i) delayed.push(1900, 40, true);
+        for (int i = 0; i < 30; ++i) delayed.push(150, 40, true);
+        assert(delayed.check(10000, true, 85) == Decision::Mention);
+        assert(delayed.check(10000, true, 85, true) == Decision::Accept);
+        for (int i = 0; i < 96; ++i) delayed.push(1900, 40, true);
+        assert(delayed.check(-1, true, 85, true) == Decision::Mention);
+        delayed.push(8000, 40, true);
+        for (int i = 0; i < 30; ++i) delayed.push(1900, 40, true);
+        assert(!delayed.delayed_foreground_call());
+    }
     WakeAddressHistory h;
     auto frames = [&](int n, float rms, bool voice) {
         while (n-- > 0) h.push(rms, 40.f, voice);

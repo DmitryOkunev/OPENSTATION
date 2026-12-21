@@ -4,6 +4,16 @@
 #include <string_view>
 
 namespace openstation::cloud_chat {
+
+// Keep custom model IDs. Legacy Chat / Reasoner names no longer identify
+// supported API models. Flash is suitable for short spoken replies.
+inline std::string model(std::string_view provider, const std::string& id) {
+    if (provider == "deepseek" &&
+        (id.empty() || id == "deepseek-chat" || id == "deepseek-reasoner"))
+        return "deepseek-flash";
+    return id;
+}
+
 // No user-defined URLs. Workspace is a single DNS label followed by a region.
 inline std::string endpoint(std::string_view provider, const std::string& workspace) {
     if (provider == "deepseek") return "https://api.deepseek.com/chat/completions";

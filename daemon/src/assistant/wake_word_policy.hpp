@@ -189,7 +189,29 @@ struct WakeAddressHistory {
         return isolated_music_word(next, next ? 35 : 17);
     }
 
-    Decision check(int start_ago_ms, bool playback, int sensitivity = 0) const {
+    // On a long music stream the decoder can return an old token timestamp.
+    // Its last chunk may contain only the music bed, with the caller in what
+    // would otherwise be considered preceding conversation. Require a sustained
+    // foreground syllable bracketed by quieter audio, not a single drum hit.
+    bool delayed_foreground_call() const {
+        if (count < 52) return false;
+        float peak = 0.f;
+        for (int i = 0; i < 52; ++i) peak = std::max(peak, ago(i).level);
+        int end = 0;
+        while (end < 38 && ago(end).level < peak * .35f) ++end;
+        if (end < 8 || end >= 38) return false;
+        int begin = end, strong = 0;
+        while (begin < count && begin - end <= 32 && ago(begin).level >= peak * .35f) {
+            const auto& f = ago(begin++);
+            if (f.audible && f.voiced && f.level >= peak * .5f) ++strong;
+        }
+        if (strong < 6 || begin - end > 32 || begin + 8 > count) return false;
+        for (int i = begin; i < begin + 8; ++i)
+            if (ago(i).level >= peak * .35f) return false;
+        return true;
+    }
+
+    Decision check(int start_ago_ms, bool playback, int sensitivity = 0, bool music = false) const {
         int audible = 0, voiced = 0, whisper_sibilant = 0;
         const int span = std::clamp(start_ago_ms / 32 + 3, 38, capacity);
         float peak = 0;
@@ -212,6 +234,7 @@ struct WakeAddressHistory {
         const bool uncertain = start_ago_ms < 0 || start_ago_ms > 2000;
         if ((playback || uncertain) && sensitivity < 80) return Decision::Accept;
         if (uncertain && count < 52) return Decision::Accept;
+        if (uncertain && music && playback && delayed_foreground_call()) return Decision::Accept;
         // Look immediately BEFORE the first keyword token, allowing 96 ms
         // of alignment uncertainty. A pause or clear foreground onset
         // separates an address from background conversation.

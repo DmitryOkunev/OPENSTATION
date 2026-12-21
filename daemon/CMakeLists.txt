@@ -200,6 +200,9 @@ if(OPENSTATION_BUILD_TESTS)
         wake_recovery_test
         music_speech_gate_test
         music_router_test
+        artist_request_test
+        soundcloud_selection_test
+        deepseek_voice_test
         music_reply_policy_test
         ws_extra_headers_test
         resampler_16_24_test
@@ -221,6 +224,7 @@ if(OPENSTATION_BUILD_TESTS)
         ha_client_test
         hardvol_policy_test
         hdmi_route_worker_test
+        http_chunked_test
         http_origin_policy_test
         hwcomposer_patch_test
         json_min_test
@@ -232,7 +236,6 @@ if(OPENSTATION_BUILD_TESTS)
         face_styles_test
         alerts_logic_test
         local_address_test
-        misc_universal_test
         loopback_channels_test
         ota_health_test
         playback_gap_policy_test
@@ -325,10 +328,6 @@ if(OPENSTATION_BUILD_TESTS)
             src/hw/framebuffer_hw.cpp
         )
         target_link_libraries(framebuffer_scroll_test PRIVATE m)
-
-        openstation_add_test(misc_repair_test
-            tests/misc_repair_test.cpp
-        )
 
         openstation_add_test(webrtc_apm_filter_test
             tests/webrtc_apm_filter_test.cpp

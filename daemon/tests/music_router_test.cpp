@@ -7,6 +7,21 @@
 using namespace openstation;using namespace openstation::music;
 Value state(const char* st,const char* id="a"){Value v=Value::make_obj();v["ok"]=Value::make_bool(true);v["state"]=Value::make_str(st);v["itemId"]=Value::make_str(id);return v;}
 int main(){
+ {
+  int polls=0;
+  Service sc;sc.id="soundcloud";sc.actions={"play_query"};
+  sc.status=[&](auto){
+   ++polls;
+   auto s=state("playing",polls==1?"old":"new");
+   s["buffering"]=Value::make_bool(polls==2);
+   return s;
+  };
+  sc.execute=[](auto,const Value&,auto){return state("playing","new");};
+  Router pending("","soundcloud",[&]{return std::vector<Service>{sc};});
+  Value play=Value::make_obj();play["action"]=Value::make_str("play_query");
+  auto confirmed=pending.execute(play,nullptr);
+  assert(success(confirmed)&&field(confirmed,"silent").as_bool()&&polls==3);
+ }
  Value envelope=error("shell_failed","shell failed"),partial=error("partial","Дизлайк сохранён, но переход не подтверждён");
  partial["rating_confirmed"]=Value::make_bool(true);envelope["json"]=partial;
  auto unwrapped=unwrap_plugin_result(envelope);

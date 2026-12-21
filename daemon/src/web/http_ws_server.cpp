@@ -1,4 +1,5 @@
 #include "web/http_ws_server.hpp"
+#include "web/http_chunked.hpp"
 #include "web/http_origin_policy.hpp"
 #include "web/connect_room.hpp"
 #include "utils/logger.hpp"
@@ -115,9 +116,13 @@ const char* status_text(int code) {
         case 403: return "Forbidden";
         case 404: return "Not Found";
         case 405: return "Method Not Allowed";
+        case 408: return "Request Timeout";
         case 409: return "Conflict";
         case 413: return "Payload Too Large";
         case 500: return "Internal Server Error";
+        case 501: return "Not Implemented";
+        case 502: return "Bad Gateway";
+        case 503: return "Service Unavailable";
         default: return "OK";
     }
 }
@@ -462,6 +467,7 @@ void HttpWsServer::handle_connection(std::shared_ptr<ConnSlot> slot) {
     // Parse headers
     size_t content_length = 0;
     bool is_chunked = false;
+    bool expect_continue = false;
     bool is_ws = false;
     std::string ws_key;
     std::string ws_protocol;
@@ -482,6 +488,10 @@ void HttpWsServer::handle_connection(std::shared_ptr<ConnSlot> slot) {
                 std::string lv = v;
                 for (char& c : lv) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
                 if (lv.find("chunked") != std::string::npos) is_chunked = true;
+            } else if (k == "expect") {
+                std::string lv = v;
+                for (char& c : lv) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+                if (lv.find("100-continue") != std::string::npos) expect_continue = true;
             } else if (k == "host") {
                 req.host = v;
             } else if (k == "origin") {
@@ -665,10 +675,22 @@ void HttpWsServer::handle_connection(std::shared_ptr<ConnSlot> slot) {
         return;
     }
 
-    if (is_chunked) {
-        write_http_response(HttpResponse::json("{\"error\":\"chunked transfer-encoding not supported\"}", 501));
-        return;
-    }
+    // Graceful early error close: half-close write side and briefly drain unread
+    // client upload bytes so Linux sends FIN instead of TCP RST (preserving HTTP error status).
+    auto write_early_error = [&](const HttpResponse& r) {
+        write_http_response(r);
+        ::shutdown(cfd, SHUT_WR);
+        const auto drain_dl = std::chrono::steady_clock::now() + std::chrono::milliseconds(150);
+        char discard[4096];
+        size_t drained = 0;
+        while (drained < 262144 && std::chrono::steady_clock::now() < drain_dl) {
+            struct pollfd pfd {cfd, POLLIN, 0};
+            if (::poll(&pfd, 1, 25) <= 0) break;
+            ssize_t n = ::recv(cfd, discard, sizeof(discard), MSG_DONTWAIT);
+            if (n <= 0) break;
+            drained += static_cast<size_t>(n);
+        }
+    };
 
     // Reject unauthorized cross-origin mutating API requests BEFORE reading or staging huge bodies to flash.
     if (req.method != "OPTIONS" && req.path.rfind("/api/", 0) == 0 && api_cb_) {
@@ -676,7 +698,7 @@ void HttpWsServer::handle_connection(std::shared_ptr<ConnSlot> slot) {
         if (is_mutating && !is_allowed_same_origin(req.origin, req.host)) {
             LOGW("HttpServer", "Rejected %s %s: origin='%s' host='%s'",
                  req.method.c_str(), req.path.c_str(), req.origin.c_str(), req.host.c_str());
-            write_http_response(HttpResponse::json("{\"error\":\"forbidden origin\"}", 403));
+            write_early_error(HttpResponse::json("{\"error\":\"forbidden origin\"}", 403));
             return;
         }
     }
@@ -686,65 +708,134 @@ void HttpWsServer::handle_connection(std::shared_ptr<ConnSlot> slot) {
                                 ? (160ULL * 1024ULL * 1024ULL)
                                 : ((req.method == "POST" && req.path == "/api/bootanim/upload")
                                        ? (24ULL * 1024ULL * 1024ULL)
-                                       : 2097152ULL);
-    if (content_length > max_body) {
+                                       : ((req.method == "POST" && req.path == "/api/apps/upload/chunk")
+                                              ? (4ULL * 1024ULL * 1024ULL)
+                                              : 2097152ULL));
+    if (!is_chunked && content_length > max_body) {
         char ebuf[96];
         snprintf(ebuf, sizeof(ebuf), "{\"error\":\"file too large (max %llu MB)\"}", max_body / (1024ULL * 1024ULL));
-        write_http_response(HttpResponse::json(ebuf, 413));
+        write_early_error(HttpResponse::json(ebuf, 413));
         return;
     }
 
-    const auto body_deadline = std::chrono::steady_clock::now() +
-                               std::chrono::seconds(content_length > 262144 ? 120 : 15);
-    if (leftover.size() > content_length) leftover.resize(content_length);
+    if (expect_continue && leftover.empty()) {
+        static const char kContinue[] = "HTTP/1.1 100 Continue\r\n\r\n";
+        if (!send_all(cfd, kContinue, sizeof(kContinue) - 1)) return;
+    }
 
-    if (req.method == "POST" && req.path == "/api/apps/install" && content_length > 0) {
+    const bool is_large_upload = is_chunked || content_length > 262144 ||
+                                 (req.method == "POST" && (req.path == "/api/apps/install" ||
+                                                           req.path == "/api/bootanim/upload" ||
+                                                           req.path == "/api/apps/upload/chunk"));
+    const auto body_deadline = std::chrono::steady_clock::now() +
+                               std::chrono::seconds(is_large_upload ? 180 : 15);
+    if (!is_chunked && leftover.size() > content_length) leftover.resize(content_length);
+
+    if (req.method == "POST" && req.path == "/api/apps/install" && (is_chunked || content_length > 0)) {
         static std::atomic<uint64_t> upload_seq{0};
         ::mkdir("/data/local/openstation/app_upload_tmp", 0755);
         std::string ufile = "/data/local/openstation/app_upload_tmp/upload_" +
                             std::to_string(upload_seq.fetch_add(1) + 1) + ".apk";
         FILE* fp = ::fopen(ufile.c_str(), "wb");
         if (!fp) {
-            write_http_response(HttpResponse::json("{\"ok\":false,\"error\":\"failed to open upload staging file\"}", 500));
+            write_early_error(HttpResponse::json("{\"ok\":false,\"error\":\"failed to open upload staging file\"}", 500));
             return;
         }
         guard.upload_tmp_file = ufile;
         size_t written = 0;
-        if (!leftover.empty()) {
-            if (::fwrite(leftover.data(), 1, leftover.size(), fp) != leftover.size()) {
-                ::fclose(fp);
-                write_http_response(HttpResponse::json("{\"ok\":false,\"error\":\"disk write failed\"}", 500));
+        if (is_chunked) {
+            auto rd = [&](void* dst, size_t cap) -> ssize_t {
+                return recv_with_deadline(dst, cap, body_deadline);
+            };
+            auto sink = [&](const char* data, size_t len) -> bool {
+                return ::fwrite(data, 1, len, fp) == len;
+            };
+            const ChunkedStatus cst = read_chunked_body(rd, leftover, max_body, sink, written);
+            ::fflush(fp);
+            ::fsync(::fileno(fp));
+            ::fclose(fp);
+            if (cst == ChunkedStatus::TooLarge) {
+                char ebuf[96];
+                snprintf(ebuf, sizeof(ebuf), "{\"ok\":false,\"error\":\"file too large (max %llu MB)\"}",
+                         max_body / (1024ULL * 1024ULL));
+                write_early_error(HttpResponse::json(ebuf, 413));
                 return;
             }
-            written += leftover.size();
-            leftover.clear();
-        }
-        std::vector<char> io_buf(65536);
-        bool io_err = false;
-        bool io_timeout = false;
-        while (written < content_length && running_.load()) {
-            size_t want = std::min(io_buf.size(), content_length - written);
-            ssize_t n = recv_with_deadline(io_buf.data(), want, body_deadline);
-            if (n == -2) { io_timeout = true; break; }
-            if (n <= 0) { io_err = true; break; }
-            if (::fwrite(io_buf.data(), 1, static_cast<size_t>(n), fp) != static_cast<size_t>(n)) {
-                io_err = true;
-                break;
+            if (cst == ChunkedStatus::Timeout) {
+                write_early_error(HttpResponse::json("{\"ok\":false,\"error\":\"upload timeout\"}", 408));
+                return;
             }
-            written += static_cast<size_t>(n);
+            if (cst == ChunkedStatus::SinkError) {
+                write_early_error(HttpResponse::json("{\"ok\":false,\"error\":\"disk write failed\"}", 500));
+                return;
+            }
+            if (cst != ChunkedStatus::Ok) {
+                write_early_error(HttpResponse::json("{\"ok\":false,\"error\":\"incomplete or malformed chunked upload\"}", 400));
+                return;
+            }
+            req.body_file = ufile;
+        } else {
+            if (!leftover.empty()) {
+                if (::fwrite(leftover.data(), 1, leftover.size(), fp) != leftover.size()) {
+                    ::fclose(fp);
+                    write_early_error(HttpResponse::json("{\"ok\":false,\"error\":\"disk write failed\"}", 500));
+                    return;
+                }
+                written += leftover.size();
+                leftover.clear();
+            }
+            std::vector<char> io_buf(65536);
+            bool io_err = false;
+            bool io_timeout = false;
+            while (written < content_length && running_.load()) {
+                size_t want = std::min(io_buf.size(), content_length - written);
+                ssize_t n = recv_with_deadline(io_buf.data(), want, body_deadline);
+                if (n == -2) { io_timeout = true; break; }
+                if (n <= 0) { io_err = true; break; }
+                if (::fwrite(io_buf.data(), 1, static_cast<size_t>(n), fp) != static_cast<size_t>(n)) {
+                    io_err = true;
+                    break;
+                }
+                written += static_cast<size_t>(n);
+            }
+            ::fflush(fp);
+            ::fsync(::fileno(fp));
+            ::fclose(fp);
+            if (io_timeout) {
+                write_early_error(HttpResponse::json("{\"ok\":false,\"error\":\"upload timeout\"}", 408));
+                return;
+            }
+            if (io_err || written != content_length) {
+                write_early_error(HttpResponse::json("{\"ok\":false,\"error\":\"incomplete request body\"}", 400));
+                return;
+            }
+            req.body_file = ufile;
         }
-        ::fflush(fp);
-        ::fsync(::fileno(fp));
-        ::fclose(fp);
-        if (io_timeout) {
-            write_http_response(HttpResponse::json("{\"ok\":false,\"error\":\"upload timeout\"}", 408));
+    } else if (is_chunked) {
+        size_t total = 0;
+        auto rd = [&](void* dst, size_t cap) -> ssize_t {
+            return recv_with_deadline(dst, cap, body_deadline);
+        };
+        auto sink = [&](const char* data, size_t len) -> bool {
+            req.body.append(data, len);
+            return true;
+        };
+        const ChunkedStatus cst = read_chunked_body(rd, leftover, max_body, sink, total);
+        if (cst == ChunkedStatus::TooLarge) {
+            char ebuf[96];
+            snprintf(ebuf, sizeof(ebuf), "{\"error\":\"file too large (max %llu MB)\"}",
+                     max_body / (1024ULL * 1024ULL));
+            write_early_error(HttpResponse::json(ebuf, 413));
             return;
         }
-        if (io_err || written != content_length) {
-            write_http_response(HttpResponse::json("{\"ok\":false,\"error\":\"incomplete request body\"}", 400));
+        if (cst == ChunkedStatus::Timeout) {
+            write_early_error(HttpResponse::json("{\"error\":\"request body timeout\"}", 408));
             return;
         }
-        req.body_file = ufile;
+        if (cst != ChunkedStatus::Ok) {
+            write_early_error(HttpResponse::json("{\"error\":\"incomplete or malformed chunked body\"}", 400));
+            return;
+        }
     } else {
         req.body = std::move(leftover);
         if (content_length > req.body.size()) {
@@ -761,11 +852,11 @@ void HttpWsServer::handle_connection(std::shared_ptr<ConnSlot> slot) {
             req.body.append(dst_ptr, static_cast<size_t>(n));
         }
         if (io_timeout) {
-            write_http_response(HttpResponse::json("{\"error\":\"request body timeout\"}", 408));
+            write_early_error(HttpResponse::json("{\"error\":\"request body timeout\"}", 408));
             return;
         }
         if (req.body.size() != content_length) {
-            write_http_response(HttpResponse::json("{\"error\":\"incomplete request body\"}", 400));
+            write_early_error(HttpResponse::json("{\"error\":\"incomplete request body\"}", 400));
             return;
         }
     }

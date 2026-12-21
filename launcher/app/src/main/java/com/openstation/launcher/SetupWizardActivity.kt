@@ -4,6 +4,7 @@ import android.animation.ObjectAnimator
 import android.animation.ValueAnimator
 import android.app.Activity
 import android.app.AlertDialog
+import android.app.Dialog
 import android.content.Context
 import android.content.Intent
 import android.graphics.Bitmap
@@ -53,10 +54,50 @@ class SetupWizardActivity : Activity() {
             "Доступ к OpenAI через VPN формально нарушает его условия — в августе 2026 массово блокировали аккаунты. Продолжайте на свой риск."
         private const val OPENAI_KEY_PLACEHOLDER = "sk-proj-..."
         private const val PROVIDER_PATCH_GRACE_MS = 4000L
+
+        private data class TimezonePreset(
+            val id: String,
+            val shortLabel: String,
+            val fullLabel: String,
+        )
+
+        private val TIMEZONE_PRESETS =
+            listOf(
+                TimezonePreset("", "Авто (по IP)", "Автоматически по IP-адресу"),
+                TimezonePreset("Europe/Kaliningrad", "Калининград (+2)", "UTC+2 · Калининград"),
+                TimezonePreset("Europe/Moscow", "Москва (+3)", "UTC+3 · Москва, Санкт-Петербург"),
+                TimezonePreset("Europe/Minsk", "Минск (+3)", "UTC+3 · Минск"),
+                TimezonePreset("Europe/Samara", "Самара (+4)", "UTC+4 · Самара, Ижевск"),
+                TimezonePreset("Asia/Yekaterinburg", "Екатеринбург (+5)", "UTC+5 · Екатеринбург, Уфа, Челябинск"),
+                TimezonePreset("Etc/GMT-5", "Казахстан (+5)", "UTC+5 · Казахстан (Астана, Алматы)"),
+                TimezonePreset("Asia/Tashkent", "Ташкент (+5)", "UTC+5 · Ташкент"),
+                TimezonePreset("Asia/Omsk", "Омск (+6)", "UTC+6 · Омск"),
+                TimezonePreset("Asia/Bishkek", "Бишкек (+6)", "UTC+6 · Бишкек"),
+                TimezonePreset("Asia/Novosibirsk", "Новосибирск (+7)", "UTC+7 · Новосибирск, Томск"),
+                TimezonePreset("Asia/Krasnoyarsk", "Красноярск (+7)", "UTC+7 · Красноярск, Кемерово"),
+                TimezonePreset("Asia/Irkutsk", "Иркутск (+8)", "UTC+8 · Иркутск, Улан-Удэ"),
+                TimezonePreset("Asia/Yakutsk", "Якутск (+9)", "UTC+9 · Якутск, Чита"),
+                TimezonePreset("Asia/Vladivostok", "Владивосток (+10)", "UTC+10 · Владивосток, Хабаровск"),
+                TimezonePreset("Asia/Magadan", "Магадан (+11)", "UTC+11 · Магадан, Южно-Сахалинск"),
+                TimezonePreset("Asia/Kamchatka", "Камчатка (+12)", "UTC+12 · Петропавловск-Камчатский"),
+                TimezonePreset("Asia/Baku", "Баку (+4)", "UTC+4 · Баку"),
+                TimezonePreset("Asia/Tbilisi", "Тбилиси (+4)", "UTC+4 · Тбилиси"),
+                TimezonePreset("Asia/Yerevan", "Ереван (+4)", "UTC+4 · Ереван"),
+                TimezonePreset("Europe/Kiev", "Киев (+2/+3)", "UTC+2/+3 · Киев"),
+                TimezonePreset("Europe/Berlin", "Берлин (+1/+2)", "UTC+1/+2 · Берлин, Центральная Европа"),
+                TimezonePreset("Europe/London", "Лондон (+0/+1)", "UTC+0/+1 · Лондон"),
+                TimezonePreset("UTC", "UTC+0", "UTC+0 · Всемирное время (UTC)"),
+            )
+
+        private fun normalizeTimezoneId(raw: String): String =
+            when (raw.trim()) {
+                "Asia/Almaty", "Asia/Qostanay" -> "Etc/GMT-5"
+                "Europe/Kyiv" -> "Europe/Kiev"
+                else -> raw.trim()
+            }
     }
 
     private val handler = Handler(Looper.getMainLooper())
-    private val miscRepairHelper by lazy { MiscRepairDialogHelper(this, handler) }
     private var currentStep = 1
     private var prevStep = 1
     private var manualLaunch = false
@@ -93,6 +134,8 @@ class SetupWizardActivity : Activity() {
     private lateinit var wifiHeroView: WizardHeroGlyphView
     private lateinit var tvWifiStatus: TextView
     private lateinit var btnWifiDnsToggle: TextView
+    private lateinit var btnWifiTimezone: TextView
+    private lateinit var tvWifiTimeNow: TextView
     private lateinit var ivQrScreen2: ImageView
     private lateinit var tvQrUrlScreen2: TextView
 
@@ -153,6 +196,10 @@ class SetupWizardActivity : Activity() {
     private var curAgentMode = true
     private var curDnsMode = ""
     private var curDnsHost = ""
+    private var curTimezone = ""
+    private var curAutoTimezone = true
+    private var curLocalHHMM = ""
+    private var tzDialog: Dialog? = null
     private var curOtaState = "idle"
     private var curOtaBusy = false
     private var curOtaLatest = ""
@@ -293,10 +340,14 @@ class SetupWizardActivity : Activity() {
         spriteAnimators.forEach { it.cancel() }
         remoteAutoSearching = false
         try {
+            tzDialog?.dismiss()
+        } catch (_: Throwable) {
+        }
+        tzDialog = null
+        try {
             StationAudioService.instance?.bleRemoteManager?.stopScan()
         } catch (_: Throwable) {
         }
-        miscRepairHelper.dismissIfShowing()
         super.onPause()
     }
 
@@ -781,8 +832,8 @@ class SetupWizardActivity : Activity() {
                 clipChildren = false
                 layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
             }
-        rightCol.addView(makeScreenTitle("Шаг 2 · Wi-Fi и Интернет"))
-        rightCol.addView(makeScreenSub("Интернет нужен для Алисы, Яндекс Музыки и автоматических обновлений."))
+        rightCol.addView(makeScreenTitle("Шаг 2 · Wi-Fi, сеть и часовой пояс"))
+        rightCol.addView(makeScreenSub("Интернет нужен для Алисы, Яндекс Музыки и обновлений, а часовой пояс — для часов и будильников."))
 
         val btnRow =
             LinearLayout(this).apply {
@@ -790,8 +841,8 @@ class SetupWizardActivity : Activity() {
                 clipChildren = false
                 layoutParams =
                     LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
-                        topMargin = dp(14)
-                        bottomMargin = dp(16)
+                        topMargin = dp(12)
+                        bottomMargin = dp(8)
                     }
             }
         btnRow.addView(
@@ -813,17 +864,38 @@ class SetupWizardActivity : Activity() {
                 applyPrivateDns(if (useComss) "hostname" else "opportunistic", if (useComss) "dns.comss.one" else "")
             }.apply {
                 SpriteIcons.setStart(this, R.drawable.ic_sp_shield, 15, 6)
-                (layoutParams as LinearLayout.LayoutParams).marginEnd = dp(10)
             }
         btnRow.addView(btnWifiDnsToggle)
-        btnRow.addView(
-            makeActionPill("Чип Wi-Fi/BT") {
-                miscRepairHelper.showManual()
-            }.apply {
-                SpriteIcons.setStart(this, R.drawable.ic_sp_wrench, 15, 6)
-            },
-        )
         rightCol.addView(btnRow)
+
+        val tzRow =
+            LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                clipChildren = false
+                layoutParams =
+                    LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                        bottomMargin = dp(12)
+                    }
+            }
+        btnWifiTimezone =
+            makeActionPill("Часовой пояс: Авто") {
+                openTimezonePickerDialog()
+            }.apply {
+                SpriteIcons.setStart(this, R.drawable.ic_sp_timer, 15, 6)
+                (layoutParams as LinearLayout.LayoutParams).marginEnd = dp(10)
+            }
+        tvWifiTimeNow =
+            TextView(this).apply {
+                text = ""
+                setTextColor(Color.parseColor("#94A3B8"))
+                textSize = 11.5f
+                maxLines = 1
+                ellipsize = TextUtils.TruncateAt.END
+            }
+        tzRow.addView(btnWifiTimezone)
+        tzRow.addView(tvWifiTimeNow)
+        rightCol.addView(tzRow)
 
         val qrTuple = makeCompactQrBox("Мастер в телефоне — удобно вставить API-ключ")
         ivQrScreen2 = qrTuple.first
@@ -2065,6 +2137,188 @@ class SetupWizardActivity : Activity() {
         }
     }
 
+    private fun timezoneShortLabel(rawTz: String): String {
+        val norm = normalizeTimezoneId(rawTz)
+        return TIMEZONE_PRESETS.firstOrNull { it.id == norm && it.id.isNotEmpty() }?.shortLabel
+            ?: rawTz.substringAfter('/').replace('_', ' ').ifBlank { "Авто" }
+    }
+
+    private fun openTimezonePickerDialog() {
+        if (isFinishing || isDestroyed) return
+        try {
+            tzDialog?.dismiss()
+        } catch (_: Throwable) {
+        }
+        val dlg = Dialog(this, android.R.style.Theme_Black_NoTitleBar_Fullscreen)
+        dlg.window?.setBackgroundDrawable(GradientDrawable().apply { setColor(Color.parseColor("#CC070B14")) })
+
+        val outer =
+            FrameLayout(this).apply {
+                setPadding(dp(36), dp(24), dp(36), dp(24))
+                layoutParams = ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
+            }
+        val card =
+            LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                setPadding(dp(22), dp(18), dp(22), dp(16))
+                background =
+                    GradientDrawable().apply {
+                        setColor(Color.parseColor("#F2111827"))
+                        setStroke(dp(1), Color.parseColor("#3DFFFFFF"))
+                        cornerRadius = dp(20).toFloat()
+                    }
+                layoutParams =
+                    FrameLayout.LayoutParams(dp(520), ViewGroup.LayoutParams.MATCH_PARENT, Gravity.CENTER)
+            }
+
+        card.addView(
+            TextView(this).apply {
+                text = "Выбор часового пояса"
+                setTextColor(Color.parseColor("#F8FAFC"))
+                textSize = 18f
+                typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
+            },
+        )
+        val curSummary =
+            buildString {
+                if (curLocalHHMM.isNotBlank()) append("Сейчас на станции: $curLocalHHMM")
+                if (curTimezone.isNotBlank()) {
+                    if (isNotEmpty()) append(" · ")
+                    append(curTimezone)
+                }
+                if (isEmpty()) append("Выберите город или автоопределение по IP")
+            }
+        card.addView(
+            TextView(this).apply {
+                text = curSummary
+                setTextColor(Color.parseColor("#94A3B8"))
+                textSize = 12f
+                setPadding(0, dp(3), 0, dp(12))
+            },
+        )
+
+        val scroll =
+            ScrollView(this).apply {
+                isVerticalScrollBarEnabled = true
+                layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f)
+            }
+        val listBox =
+            LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                clipChildren = false
+                clipToPadding = false
+                setPadding(dp(2), dp(2), dp(2), dp(4))
+            }
+
+        val normCur = normalizeTimezoneId(curTimezone)
+        var initialFocus: View? = null
+        TIMEZONE_PRESETS.forEach { preset ->
+            val isSelected =
+                if (preset.id.isEmpty()) curAutoTimezone else (!curAutoTimezone && normCur == preset.id)
+            val rowBtn =
+                TextView(this).apply {
+                    text = if (isSelected) "✓  ${preset.fullLabel}" else preset.fullLabel
+                    setTextColor(Color.parseColor(if (isSelected) "#0B0F17" else "#F8FAFC"))
+                    textSize = 13.5f
+                    typeface = if (isSelected) Typeface.DEFAULT_BOLD else Typeface.create("sans-serif-medium", Typeface.NORMAL)
+                    gravity = Gravity.CENTER_VERTICAL or Gravity.START
+                    setPadding(dp(16), dp(10), dp(16), dp(10))
+                    setBackgroundResource(if (isSelected) R.drawable.bg_pill_gold else R.drawable.bg_pill)
+                    isFocusable = true
+                    isFocusableInTouchMode = true
+                    layoutParams =
+                        LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                            bottomMargin = dp(7)
+                        }
+                    setOnFocusChangeListener { v, hasFocus ->
+                        v.animate().scaleX(if (hasFocus) 1.015f else 1f).scaleY(if (hasFocus) 1.015f else 1f).setDuration(110L).start()
+                    }
+                    setOnClickListener {
+                        dlg.dismiss()
+                        if (preset.id.isEmpty()) {
+                            applyTimezone("", auto = true, toastLabel = "Авто (по IP)")
+                        } else {
+                            applyTimezone(preset.id, auto = false, toastLabel = preset.fullLabel)
+                        }
+                    }
+                }
+            if (isSelected && initialFocus == null) initialFocus = rowBtn
+            listBox.addView(rowBtn)
+        }
+        scroll.addView(listBox)
+        card.addView(scroll)
+
+        val closeBtn =
+            makeActionPill("Закрыть") { dlg.dismiss() }.apply {
+                layoutParams =
+                    LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                        topMargin = dp(10)
+                        gravity = Gravity.END
+                    }
+            }
+        card.addView(closeBtn)
+        outer.addView(card)
+        dlg.setContentView(outer)
+        dlg.setOnDismissListener {
+            if (tzDialog === dlg) tzDialog = null
+            if (!isFinishing && !isDestroyed && currentStep == 2) {
+                btnWifiTimezone.requestFocus()
+            }
+        }
+        tzDialog = dlg
+        dlg.show()
+        (initialFocus ?: listBox.getChildAt(0))?.let { target ->
+            target.post {
+                target.requestFocus()
+                scroll.requestChildRectangleOnScreen(target, android.graphics.Rect(0, 0, target.width, target.height), false)
+            }
+        }
+    }
+
+    private fun applyTimezone(
+        tzId: String,
+        auto: Boolean,
+        toastLabel: String,
+    ) {
+        curAutoTimezone = auto
+        if (!auto && tzId.isNotBlank()) curTimezone = tzId
+        renderPolledStatus(postOtaPending = false)
+        thread(isDaemon = true) {
+            val payload =
+                if (auto) {
+                    JSONObject().put("autoTimeZone", true).toString()
+                } else {
+                    JSONObject().put("timeZone", tzId).put("manual", true).toString()
+                }
+            var appliedTz = tzId
+            var appliedHHMM = curLocalHHMM
+            val ok =
+                httpPostJson("http://127.0.0.1:8080/api/system/time/sync", payload) { resp ->
+                    val timeObj = resp.optJSONObject("time")
+                    if (timeObj != null) {
+                        val tz = timeObj.optString("tz", "").trim()
+                        if (tz.isNotEmpty()) appliedTz = tz
+                        val hhmm = timeObj.optString("localHHMM", "").trim()
+                        if (hhmm.isNotEmpty()) appliedHHMM = hhmm
+                    }
+                    resp.optBoolean("ok")
+                }
+            handler.post {
+                if (isFinishing || isDestroyed) return@post
+                if (ok) {
+                    curAutoTimezone = auto
+                    if (appliedTz.isNotBlank()) curTimezone = appliedTz
+                    if (appliedHHMM.isNotBlank()) curLocalHHMM = appliedHHMM
+                    val extra = if (auto && appliedTz.isNotBlank()) " · ${timezoneShortLabel(appliedTz)}" else ""
+                    Toast.makeText(this, "Часовой пояс: $toastLabel$extra", Toast.LENGTH_SHORT).show()
+                } else {
+                    Toast.makeText(this, "Не удалось изменить часовой пояс.", Toast.LENGTH_SHORT).show()
+                }
+                pollDaemonStatus()
+            }
+        }
+    }
+
     private fun completeSetupAndClose() {
         if (savingSetup) return
         savingSetup = true
@@ -2138,12 +2392,15 @@ class SetupWizardActivity : Activity() {
                     val root = JSONObject(txt)
                     StationCapabilities.syncFromDaemonOnce()
                     val fw = root.optString("firmwareVersion", BuildConfig.VERSION_NAME)
-                    val miscRepairObj = root.optJSONObject("miscRepair")
                     val postOtaPendingRaw = root.optBoolean("postOtaWizardPending", false)
                     val postOtaVer = root.optString("postOtaWizardVersion", "").trim()
                     val postOtaPending = OtaUiGuard.shouldLaunchUpdateComplete(postOtaPendingRaw, postOtaVer, fw)
                     val dnsMode = root.optString("privateDnsMode", "")
                     val dnsHost = root.optString("privateDnsHost", "")
+                    val timeObj = root.optJSONObject("time")
+                    val polledTz = timeObj?.optString("tz", "")?.trim() ?: ""
+                    val polledAutoTz = timeObj?.optBoolean("autoTimeZone", curAutoTimezone) ?: curAutoTimezone
+                    val polledHHMM = timeObj?.optString("localHHMM", "")?.trim() ?: ""
                     val ota = root.optJSONObject("ota")
                     val cfg = root.optJSONObject("config")
                     val setupDone = cfg?.optBoolean("setupCompleted", false) ?: false
@@ -2186,6 +2443,9 @@ class SetupWizardActivity : Activity() {
                         curFwVersion = fw
                         curDnsMode = dnsMode
                         curDnsHost = dnsHost
+                        if (polledTz.isNotEmpty()) curTimezone = polledTz
+                        curAutoTimezone = polledAutoTz
+                        if (polledHHMM.isNotEmpty()) curLocalHHMM = polledHHMM
                         curOtaState = ota?.optString("state", "idle") ?: "idle"
                         curOtaBusy = ota?.optBoolean("busy", false) ?: false
                         curOtaLatest = ota?.optString("latestVersion", "") ?: ""
@@ -2267,7 +2527,6 @@ class SetupWizardActivity : Activity() {
                         activePromptPreset = AssistantPersonalities.keyForPrompt(astCfg?.optString("systemPrompt", "") ?: "")
 
                         renderPolledStatus(postOtaPending)
-                        miscRepairHelper.handleDaemonState(miscRepairObj)
                     }
                 }
             } catch (_: Throwable) {
@@ -2321,6 +2580,21 @@ class SetupWizardActivity : Activity() {
         val comssOn = curDnsMode == "hostname" && curDnsHost.equals("dns.comss.one", ignoreCase = true)
         SpriteIcons.setBadge(btnWifiDnsToggle, R.drawable.ic_sp_shield, if (comssOn) "DNS: comss.one" else "DNS: Авто", 15, 6)
         btnWifiDnsToggle.setTextColor(Color.parseColor(if (comssOn) "#6EE7B7" else "#E2E8F0"))
+        val tzShort = timezoneShortLabel(curTimezone)
+        val tzPillText =
+            if (curAutoTimezone) {
+                if (curTimezone.isNotBlank()) "Пояс: Авто ($tzShort)" else "Пояс: Авто"
+            } else {
+                "Пояс: $tzShort"
+            }
+        SpriteIcons.setBadge(btnWifiTimezone, R.drawable.ic_sp_timer, tzPillText, 15, 6)
+        btnWifiTimezone.setTextColor(Color.parseColor(if (!curAutoTimezone && curTimezone.isNotBlank()) "#6EE7B7" else "#E2E8F0"))
+        tvWifiTimeNow.text =
+            when {
+                curLocalHHMM.isNotBlank() && curTimezone.isNotBlank() -> "$curLocalHHMM · $curTimezone"
+                curLocalHHMM.isNotBlank() -> curLocalHHMM
+                else -> ""
+            }
 
         // Screen 3 OTA
         otaHeroView.otaProgress = if (curOtaBusy) curOtaPct else 0

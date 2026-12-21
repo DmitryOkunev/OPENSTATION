@@ -97,7 +97,7 @@ int main() {
         assert(format_cards_summary({}) == "none");
     }
 
-    // 5. Bootloader DT id extraction from misc backup blob + i2c modalias parsing
+    // 5. Bootloader DT id extraction from blob + i2c modalias parsing
     {
         static constexpr char kBlob[] =
             "uboot-command\0\0\0setenv bootargs \"init=/init androidboot.hardware.revision=3 androidboot.hardware.amlogic_dt_id=g12a_s905x2_rev3\"";

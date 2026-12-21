@@ -557,7 +557,7 @@ class SoundCloudStreamProxy {
         return ensurePlaylist(entry)?.takeIf { entries[token] === entry }
     }
 
-    internal fun segment(token: String, index: Int): ByteArray? {
+    internal fun segment(token: String, index: Int, prefetchFirst: Boolean = true): ByteArray? {
         val entry = entries[token] ?: return null
         val parsed = playlist(token) ?: return null
         val key = when (index) {
@@ -565,9 +565,14 @@ class SoundCloudStreamProxy {
             in parsed.segments.indices -> index.toString()
             else -> return null
         }
+        // The init map and the first fragment are independent requests. Fetch
+        // them together on startup, without fetching fragment zero on a seek.
+        if (index == -1 && prefetchFirst && parsed.segments.isNotEmpty()) {
+            prefetchSegmentAsync(entry, parsed, "0")
+        }
         val data = fetchOrCachedSegment(entry, parsed, key) ?: return null
         if (entries[token] !== entry) return null
-        if (index + 1 in parsed.segments.indices) {
+        if (index >= 0 && index + 1 in parsed.segments.indices) {
             prefetchSegmentAsync(entry, parsed, (index + 1).toString())
         }
         return data

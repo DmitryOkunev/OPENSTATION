@@ -1,7 +1,9 @@
 #include "assistant/listening_deadline.hpp"
 #include "net/http_client.hpp"
 #include "assistant/assistant_manager.hpp"
+#include "assistant/deepseek_voice.hpp"
 #include "assistant/short_music_command.hpp"
+#include "assistant/artist_request.hpp"
 #include "assistant/volume_command.hpp"
 #include "assistant/command_transcript_gate.hpp"
 #include "assistant/assistant_catalog.hpp"
@@ -533,6 +535,7 @@ void AssistantManager::update_config(const AssistantConfig& cfg) {
             (!uses_openai(cfg) && (cfg.routing != cfg_.routing ||
             cfg.cloud_provider != cfg_.cloud_provider || cfg.cloud_workspace != cfg_.cloud_workspace ||
             cfg.cloud_model != cfg_.cloud_model || cfg.cloud_api_key != cfg_.cloud_api_key ||
+            cfg.deepseek_voice != cfg_.deepseek_voice ||
             cfg.openai_oauth_realtime_model != cfg_.openai_oauth_realtime_model ||
             cfg.openai_oauth_model != cfg_.openai_oauth_model ||
             cfg.openai_oauth_proxy != cfg_.openai_oauth_proxy ||
@@ -778,9 +781,11 @@ void AssistantManager::feed_audio_16k(const int16_t* samples, size_t count, floa
         }
 
         const bool stock_active = is_stock_wake_active(c);
+        // Media playback changes the acoustic environment even when the user has
+        // disabled standalone controls. Only quick commands may wake a stock tap.
         const bool music = idle && !playback_active && !alarm_ringing &&
-            c.quick_music_commands && c.wake_word_enabled && cb_.is_music_playing && cb_.is_music_playing();
-        if (music || command_listening || (command_barge && wake_during_reply) ||
+            c.wake_word_enabled && cb_.is_music_playing && cb_.is_music_playing();
+        if ((music && c.quick_music_commands) || command_listening || (command_barge && wake_during_reply) ||
             ((idle || wake_during_reply) &&
              (!stock_active ? (c.wake_word_enabled || (idle && c.quick_commands)) : (idle && c.quick_commands)))) {
             wake_word_.set_paused(false);
@@ -1904,6 +1909,7 @@ bool AssistantManager::route_turn(uint64_t sid, TriggerSource& src, std::string&
     }
     const bool started_with_voice = (src != TriggerSource::Text);
     bool auto_followup = false;
+    ArtistRequestContext cloud_artist;
     for (unsigned turn=0; turn<8 && running_ && !session_abort_; ++turn) {
         route(oauth_route ? "chatgpt_oauth_codex"
                           : (cfg.routing == "pc" || cfg.routing == "cloud" ? cfg.routing : "local"));
@@ -1917,11 +1923,17 @@ bool AssistantManager::route_turn(uint64_t sid, TriggerSource& src, std::string&
         } else {
             if (src!=TriggerSource::Text) {
                 const bool oauth_logged = oauth_route && cb_.is_chatgpt_oauth_logged_in && cb_.is_chatgpt_oauth_logged_in();
+                const bool deepseek_stt = deepseek_voice::selected(cfg);
                 if (cfg.gemini_api_key.empty() && live_route) {
                     answer="Добавьте ключ Gemini API в веб-панели для общения с ассистентом.";
                 } else if (oauth_route && !oauth_logged) {
                     answer="Выполните вход в ChatGPT через веб-панель в разделе Алиса.";
-                } else if (!cb_.transcribe_audio && !(oauth_logged && cb_.transcribe_oauth_audio)) {
+                } else if (deepseek_stt && !cloud_chat::valid_key(cfg.cloud_api_key)) {
+                    answer="Укажите ключ DeepSeek в веб-панели.";
+                } else if (cfg.routing == "cloud" && cfg.cloud_provider == "deepseek" &&
+                           !deepseek_stt && cfg.gemini_api_key.empty()) {
+                    answer="Включите распознавание речи DeepSeek в веб-панели или добавьте ключ Gemini.";
+                } else if (!deepseek_stt && !cb_.transcribe_audio && !(oauth_logged && cb_.transcribe_oauth_audio)) {
                     answer="Облачное распознавание речи недоступно.";
                 } else {
                     const int fu_ms = std::clamp(cfg.follow_up_sec, 2, 10) * 1000;
@@ -1934,10 +1946,12 @@ bool AssistantManager::route_turn(uint64_t sid, TriggerSource& src, std::string&
                         set_state(AssistantState::Thinking);
                         std::string stt_err;
                         bool stt_ok = false;
-                        if (oauth_logged && cb_.transcribe_oauth_audio) {
+                        if (deepseek_stt) {
+                            stt_ok = deepseek_voice::transcribe(cfg, pcm, text, stt_err, &session_abort_);
+                        } else if (oauth_logged && cb_.transcribe_oauth_audio) {
                             stt_ok = cb_.transcribe_oauth_audio(pcm, text, stt_err, &session_abort_) && !trim_str(text).empty();
                         }
-                        if (!stt_ok && !session_abort_ && !cfg.gemini_api_key.empty() && cb_.transcribe_audio) {
+                        if (!deepseek_stt && !stt_ok && !session_abort_ && !cfg.gemini_api_key.empty() && cb_.transcribe_audio) {
                             std::string g_err;
                             stt_ok = cb_.transcribe_audio(pcm, text, g_err) && !trim_str(text).empty();
                             if (!stt_ok && stt_err.empty()) stt_err = g_err;
@@ -1945,7 +1959,7 @@ bool AssistantManager::route_turn(uint64_t sid, TriggerSource& src, std::string&
                         if (!stt_ok) {
                             LOGW("Assistant", "Cloud STT failed: %s", stt_err.c_str());
                             if (auto_followup) return true;
-                            answer = (!oauth_logged && cfg.gemini_api_key.empty())
+                            answer = deepseek_stt ? stt_err : (!oauth_logged && cfg.gemini_api_key.empty())
                                 ? "Для голосового ввода нужен вход в ChatGPT или ключ Gemini API."
                                 : "Не удалось разобрать речь.";
                         }
@@ -1976,7 +1990,17 @@ bool AssistantManager::route_turn(uint64_t sid, TriggerSource& src, std::string&
                     if (pos!=std::string::npos) intent.text=text.substr(pos,intent.text.size());
                 }
                 if (session_abort_ || !running_) return true;
-                if (intent.kind==Kind::Media) {
+                // A text-only cloud completion cannot control a real player.
+                // Route explicit requests locally, after successful transcription.
+                const auto artist = cfg.routing == "cloud" && cb_.execute_tool
+                    ? cloud_artist.resolve(text, cfg.kws_keywords, cb_.is_music_playing && cb_.is_music_playing(), steady_now_ms())
+                    : std::string();
+                if (!artist.empty()) {
+                    SessionToolCallScope tool_scope;
+                    const auto result = cb_.execute_tool("music_control", artist_play_args(artist), &session_abort_);
+                    answer = artist_play_error(result);
+                    if (answer.empty()) return true;
+                } else if (intent.kind==Kind::Media) {
                     if (uses_internet(intent.media.command) && !gemini && cfg.routing!="cloud" && !oauth_route)
                         answer="Эта команда требует интернета.";
                     else if (cb_.quick_command) { cb_.quick_command(intent.media); answer="Готово"; }
@@ -2642,6 +2666,7 @@ void AssistantManager::run_turn(uint64_t sid, TriggerSource src, std::string ini
     CommandTranscriptGate command_gate;
     GeminiSessionEvents gemini_events;
     bool command_has_context = !replay_context.empty();
+    ArtistRequestContext artist_context;
     // Keep the interruption target for the entire ASR turn, even if the final
     // transcript arrives later than the short acoustic stop grace window.
     bool input_interrupted_reply = steady_now_ms() < named_reply_stop_until_ms_.load();
@@ -2973,6 +2998,7 @@ void AssistantManager::run_turn(uint64_t sid, TriggerSource src, std::string ini
         // Provider-neutral dispatch of one LiveEvent. Returns false to stop
         // processing the rest of the frame (the legacy handlers' early returns).
         auto reset_after_interrupt = [&]() {
+            artist_context.clear();
             input_interrupted_reply = reply_started || had_interaction ||
                 steady_now_ms() < named_reply_stop_until_ms_.load();
             command_gate.reset();
@@ -3155,13 +3181,13 @@ void AssistantManager::run_turn(uint64_t sid, TriggerSource src, std::string ini
                         } else {
                             SessionToolCallScope tool_scope;
                             // Search services keepalives while waiting; other tools retain their existing budget.
-                            const bool cancellable = openai || name == "web_search" || name == "manage_apps";
+                            const bool cancellable = openai || name == "web_search" || name == "manage_apps" || name == "music_control";
                             if (cancellable) {
                                 tool_abort_.store(false);
                                 if (name_interrupt_pending_.load()) tool_abort_.store(true);
                                 tool_deadline_ms_.store(steady_now_ms() + (name == "web_search" ? 25000 : name == "manage_apps" ? 20000 : 10000));
                             }
-                            res = name == "web_search" ? execute_search(name, args) :
+                            res = (name == "web_search" || name == "music_control") ? execute_search(name, args) :
                                 (cb_.execute_tool ? cb_.execute_tool(name, args, cancellable ? &tool_abort_ : nullptr)
                                                   : json::Value::make_obj());
                             if (cancellable) tool_deadline_ms_.store(0);
@@ -3575,6 +3601,35 @@ void AssistantManager::run_turn(uint64_t sid, TriggerSource src, std::string ini
                 session_done = true;
                 return true;
             }
+            // Only a settled, current transcript enters this path. Discard the
+            // provider's speculative play_my_wave tool just like a short command.
+            if (cb_.execute_tool) {
+                const auto artist = artist_context.resolve(text, cfg_snap.kws_keywords,
+                    cb_.is_music_playing && cb_.is_music_playing(), steady_now_ms());
+                if (!artist.empty()) {
+                    flush_live_user();
+                    music_speech.discard();
+                    if (cb_.clear_playback) cb_.clear_playback();
+                    set_state(AssistantState::Thinking);
+                    const auto args = artist_play_args(artist);
+                    tool_abort_.store(session_abort_.load() || name_interrupt_pending_.load());
+                    tool_deadline_ms_.store(steady_now_ms() + 10000);
+                    auto result = execute_search("music_control", args);
+                    tool_deadline_ms_.store(0);
+                    if (session_abort_.load() || name_interrupt_pending_.load()) return true;
+                    {
+                        std::lock_guard<std::mutex> lock(hist_mu_);
+                        live_model_text_.clear();
+                        if (active_context_turn)
+                            conversation_.record_tool_receipt(active_context_turn, "artist-play",
+                                ConversationContext::tool_receipt("music_control", args, result));
+                    }
+                    command_error_reply = artist_play_error(result);
+                    silent_turn = true;
+                    session_done = true;
+                    return true;
+                }
+            }
             if (!cb_.short_music_command) return false;
             const auto command = short_music_command(text, cfg_snap.kws_keywords);
             if (command == ShortMusicCommand::None) return false;
@@ -3606,6 +3661,8 @@ void AssistantManager::run_turn(uint64_t sid, TriggerSource src, std::string ini
         };
         auto flush_command_gate = [&]() -> bool {
             command_gate.resolved = true;
+            if (command_gate.text.empty() || !command_gate.ready(openai, steady_now_ms()))
+                artist_context.clear();
             if (!command_gate.text.empty() && command_gate.ready(openai, steady_now_ms()) &&
                 route_short_command(command_gate.text)) {
                 command_gate.held.clear();
@@ -3663,6 +3720,7 @@ void AssistantManager::run_turn(uint64_t sid, TriggerSource src, std::string ini
             }
             const bool gate_enabled = !announcement && !command_error_mode && (cb_.short_music_command || cb_.execute_tool) && (!openai || cfg_snap.openai_transcription);
             if (ev.kind == K::Interrupted || ev.kind == K::TurnDropped) {
+                artist_context.clear();
                 command_gate.reset();
                 search_question.clear();
             }
@@ -4121,6 +4179,7 @@ void AssistantManager::run_turn(uint64_t sid, TriggerSource src, std::string ini
                     active_context_turn = conversation_.append("user", t);
                 }
                 set_state(AssistantState::Thinking);
+                artist_context.clear();
                 search_question = service_text ? std::string() : t;
                 if (!service_text && route_short_command(t)) break;
                 if (!send_client_text(t)) {

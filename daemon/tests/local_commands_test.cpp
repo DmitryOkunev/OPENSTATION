@@ -175,6 +175,21 @@ int main() {
         test.from_json(update);
         assert(a.cloud_api_key.empty());
     }
+    {
+        DaemonConfig cloud;
+        json::Value patch;
+        assert(json::Parser::parse(R"({"assistant":{"routing":"cloud","cloudApiKey":"test-key","cloudModel":"deepseek-chat"}})",patch));
+        cloud.from_json(patch);
+        assert(!cloud.assistant.deepseek_voice && cloud.assistant.cloud_model == "deepseek-flash");
+        assert(json::Parser::parse(R"({"assistant":{"deepseekVoice":true}})",patch));
+        cloud.from_json(patch);
+        DaemonConfig reloaded;
+        reloaded.from_json(cloud.to_json());
+        assert(reloaded.assistant.deepseek_voice && reloaded.assistant.cloud_api_key == "test-key");
+        assert(json::Parser::parse(R"({"assistant":{"cloudProvider":"glm"}})",patch));
+        reloaded.from_json(patch);
+        assert(!reloaded.assistant.deepseek_voice && reloaded.assistant.cloud_api_key.empty());
+    }
     json::Value reply;
     assert(chat_answer(reply).empty());
     assert(json::Parser::parse(R"({"choices":[{"message":{"content":"Привет!"}}]})",reply));

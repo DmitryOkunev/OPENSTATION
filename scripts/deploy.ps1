@@ -645,13 +645,6 @@ if (-not $SkipBuild) {
         if ($LASTEXITCODE -ne 0) { throw "CMake configure failed" }
     }
 
-    $localXlamAsar = if ($env:LOCALAPPDATA) { "$env:LOCALAPPDATA\Programs\YandexMusicMod-XLam\resources\app.asar" } else { "" }
-    if ((-not (Test-Path "$RootDir\assets\ym_app.tar.gz")) -and (Test-Path "$RootDir\scripts\prepare_ym_app.py") -and $localXlamAsar -and (Test-Path $localXlamAsar)) {
-        Write-Host "Подготовка архива Яндекс Музыки (XLam Mod)..." -ForegroundColor Gray
-        & python "$RootDir\scripts\prepare_ym_app.py"
-        if ($LASTEXITCODE -ne 0) { throw "prepare_ym_app.py failed" }
-    }
-
     & $cmake --build $buildDir
     if ($LASTEXITCODE -ne 0) { throw "CMake build failed" }
     $stripExe = Get-ChildItem "$ndk\toolchains\llvm\prebuilt\*\bin\llvm-strip.exe" -ErrorAction SilentlyContinue | Select-Object -First 1
@@ -902,7 +895,7 @@ fi
 '@
 Push-DeviceFile $DaemonBin "/data/local/openstation/openstationd" "755"
 
-Write-Host "Синхронизация моделей Алисы, cacert и плеера Яндекс Музыки..." -ForegroundColor Gray
+Write-Host "Синхронизация моделей Алисы и cacert..." -ForegroundColor Gray
 $assetSpecs = @(
     @{ Local = "$RootDir\assets\alice\lib\arm64-v8a\libonnxruntime.so"; Remote = "/data/local/openstation/lib/libonnxruntime.so"; Mode = "755" },
     @{ Local = "$RootDir\assets\alice\lib\arm64-v8a\libsherpa-onnx-c-api.so"; Remote = "/data/local/openstation/lib/libsherpa-onnx-c-api.so"; Mode = "755" },
@@ -911,8 +904,7 @@ $assetSpecs = @(
     @{ Local = "$RootDir\assets\alice\models\ru-vosk-small\decoder.onnx"; Remote = "/data/local/openstation/models/ru-vosk-small/decoder.onnx"; Mode = "644" },
     @{ Local = "$RootDir\assets\alice\models\ru-vosk-small\joiner.int8.onnx"; Remote = "/data/local/openstation/models/ru-vosk-small/joiner.int8.onnx"; Mode = "644" },
     @{ Local = "$RootDir\assets\alice\models\ru-vosk-small\tokens.txt"; Remote = "/data/local/openstation/models/ru-vosk-small/tokens.txt"; Mode = "644" },
-    @{ Local = "$RootDir\assets\alice\cacert.pem"; Remote = "/data/local/openstation/cacert.pem"; Mode = "644" },
-    @{ Local = "$RootDir\assets\ym_app.tar.gz"; Remote = "/data/local/openstation/ym_app.tar.gz"; Mode = "644" }
+    @{ Local = "$RootDir\assets\alice\cacert.pem"; Remote = "/data/local/openstation/cacert.pem"; Mode = "644" }
 )
 
 $probeLines = @(
@@ -923,22 +915,17 @@ foreach ($sp in $assetSpecs) {
     $probeLines += "if [ -f `"$r`" ]; then echo `"$r=`$(wc -c < `"$r`" | tr -d ' \r\n')`"; else echo `"$r=-1`"; fi"
     $probeLines += "if [ -f `"$r`" ]; then echo `"HASH:$r=`$(sha256sum `"$r`" | cut -d ' ' -f1)`"; else echo `"HASH:$r=missing`"; fi"
 }
-$probeLines += 'if [ -f /data/local/openstation/ym_app/.ym_stamp ] && [ -f /data/local/openstation/ym_app/index.html ]; then echo "YM_STAMP=$(cat /data/local/openstation/ym_app/.ym_stamp | tr -d ''\r\n '')"; else echo "YM_STAMP=-1"; fi'
 $probeOut = (Invoke-AdbSh ($probeLines -join "`n") | Out-String) -split "\r?\n"
 $remoteSizes = @{}
 $remoteHashes = @{}
-$ymStamp = "missing"
 foreach ($ln in $probeOut) {
     if ($ln -match '^HASH:(.+)=([0-9a-fA-F]{64}|missing)$') {
         $remoteHashes[$Matches[1].Trim()] = $Matches[2].ToLowerInvariant()
-    } elseif ($ln -match '^YM_STAMP=([0-9a-fA-F]{64})$') {
-        $ymStamp = $Matches[1].ToLowerInvariant()
     } elseif ($ln -match '^(.+)=(-?\d+)$') {
         $remoteSizes[$Matches[1].Trim()] = [int64]$Matches[2]
     }
 }
 
-$ymTgzChanged = $false
 foreach ($sp in $assetSpecs) {
     if (-not (Test-Path $sp.Local)) {
         Write-Host "ПРЕДУПРЕЖДЕНИЕ: локальный файл отсутствует: $($sp.Local)" -ForegroundColor DarkYellow
@@ -951,35 +938,6 @@ foreach ($sp in $assetSpecs) {
     if ($locSize -ne $remSize -or $locHash -ne $remHash) {
         Write-Host "  -> push $(Split-Path -Leaf $sp.Local) ($locSize bytes)" -ForegroundColor Gray
         Push-DeviceFile $sp.Local $sp.Remote $sp.Mode
-        if ($sp.Remote.EndsWith("ym_app.tar.gz")) { $ymTgzChanged = $true }
-    }
-}
-
-if (Test-Path "$RootDir\assets\ym_app.tar.gz") {
-    $ymTgzHash = (Get-FileHash "$RootDir\assets\ym_app.tar.gz" -Algorithm SHA256).Hash.ToLowerInvariant()
-    if ($ymTgzChanged -or ($ymStamp -ne $ymTgzHash)) {
-        Write-Host "Распаковка плеера Яндекс Музыки на устройстве..." -ForegroundColor Gray
-        Invoke-AdbSh @"
-set -e
-rm -rf /data/local/openstation/ym_app.new
-mkdir -p /data/local/openstation/ym_app.new
-if ! tar -xzf /data/local/openstation/ym_app.tar.gz -C /data/local/openstation/ym_app.new 2>/dev/null; then
-    gzip -dc /data/local/openstation/ym_app.tar.gz | tar -xf - -C /data/local/openstation/ym_app.new
-fi
-echo "$ymTgzHash" > /data/local/openstation/ym_app.new/.ym_stamp
-chmod -R a+rX /data/local/openstation/ym_app.new
-rm -rf /data/local/openstation/ym_app.prev
-if [ -d /data/local/openstation/ym_app ]; then
-    mv /data/local/openstation/ym_app /data/local/openstation/ym_app.prev
-fi
-if ! mv /data/local/openstation/ym_app.new /data/local/openstation/ym_app; then
-    if [ -d /data/local/openstation/ym_app.prev ]; then
-        mv /data/local/openstation/ym_app.prev /data/local/openstation/ym_app
-    fi
-    exit 1
-fi
-rm -rf /data/local/openstation/ym_app.prev
-"@
     }
 }
 
@@ -1875,18 +1833,6 @@ Invoke-AdbSh "rm -f /data/local/openstation/pause_usb_guard"
 $usbFinalCheck = (Invoke-AdbSh $usbProbeScript | Out-String).Trim()
 if ($usbFinalCheck -ne "OK") {
     throw "USB/ADB проверка после Фазы 5c не пройдена: $usbFinalCheck"
-}
-
-$postMiscSh = Join-Path $RootDir "scripts\post_fix_misc.sh"
-if (Test-Path $postMiscSh) {
-    $postMiscRaw = ([System.IO.File]::ReadAllText($postMiscSh, [System.Text.UTF8Encoding]::new($false))) -replace "`r`n", "`n"
-    $b64PostMisc = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($postMiscRaw))
-    Invoke-AdbSh "mkdir -p /data/local/openstation && echo $b64PostMisc | base64 -d > /data/local/openstation/post_fix_misc.sh && chmod 755 /data/local/openstation/post_fix_misc.sh"
-    $miscFixOut = (Invoke-AdbSh "sh /data/local/openstation/post_fix_misc.sh --check" | Out-String).Trim()
-    Write-Host "[Wi-Fi/BT misc] $miscFixOut" -ForegroundColor Gray
-    if ($miscFixOut -match "RESULT=NEEDS_REPAIR") {
-        Write-Host "[!] Обнаружено несовпадение Wi-Fi/BT DTB (misc). На станции/в веб-интерфейсе появится окно выбора ревизии, либо запустите POST_FIX_MISC.bat." -ForegroundColor Yellow
-    }
 }
 
 if (-not $NoReboot) {

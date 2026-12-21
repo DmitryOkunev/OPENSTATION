@@ -25,7 +25,7 @@
 #include "utils/base64.hpp"
 #include "hw/hardvol_policy.hpp"
 #include "hw/input_monitor.hpp"
-#include "hw/misc_repair.hpp"
+#include "hw/hw_bus_probe.hpp"
 #include "hw/uinput_keys.hpp"
 #include "net/adb_manager.hpp"
 #include "net/ha_client.hpp"
@@ -99,7 +99,7 @@
 
 namespace {
 
-constexpr const char* kFirmwareVersion = "2.0.17";
+constexpr const char* kFirmwareVersion = "2.0.18";
 constexpr const char* kPostOtaWizardPath = "/data/local/openstation/post_ota_wizard.ver";
 constexpr const char* kLastBootedFwPath = "/data/local/openstation/.last_booted_fw_ver";
 constexpr const char* kVolumeTargetPath = "/data/local/openstation/volume_target";
@@ -128,11 +128,7 @@ using openstation::spawn_detached;
 using openstation::file_exists_plain;
 using openstation::write_text_file_atomic;
 using openstation::schedule_daemon_restart;
-using openstation::MiscRepairUiState;
-using openstation::g_misc_repair_state;
-using openstation::refresh_misc_repair_status;
-using openstation::build_misc_repair_json;
-using openstation::startup_misc_and_wireless_hardware;
+using openstation::startup_wireless_hardware;
 using openstation::normalize_cec_action;
 using openstation::exec_hdmi_cec_action;
 using openstation::get_query_param;
@@ -518,7 +514,7 @@ int main(int argc, char** argv) {
     }
     Logger::instance().init("/data/local/openstation/openstationd.log");
     LOGI("Main", "=== OpenStation Max Daemon v%s starting ===", kFirmwareVersion);
-    std::thread misc_startup_thread(startup_misc_and_wireless_hardware);
+    std::thread wireless_startup_thread(startup_wireless_hardware);
     std::thread remove_test_tts([] {
         constexpr char marker[] = "/data/local/openstation/.legacy_test_tts_removed";
         constexpr char package[] = "com.k2fsa.sherpa.onnx.tts.engine";
@@ -680,6 +676,53 @@ int main(int argc, char** argv) {
     std::mutex apps_mu;
     json::Value apps_cache = json::Value::make_arr();
 
+    // Chunked APK upload sessions + async install state (works reliably through reverse
+    // proxies such as Home Assistant Side Door / Ingress / Nginx and Android WebViews).
+    struct ApkUploadSession {
+        std::string path;
+        std::string name;
+        size_t expected_size = 0;
+        size_t received_bytes = 0;
+        std::chrono::steady_clock::time_point last_activity;
+    };
+    struct ApkInstallJob {
+        std::string state = "installing"; // installing | done | error
+        bool ok = false;
+        std::string output;
+        std::string error;
+        std::chrono::steady_clock::time_point updated_at;
+    };
+    std::mutex apk_upload_mu;
+    std::unordered_map<std::string, ApkUploadSession> apk_upload_sessions;
+    std::unordered_map<std::string, ApkInstallJob> apk_install_jobs;
+    std::thread apk_install_thread;
+    std::atomic<uint64_t> apk_upload_seq{0};
+    auto is_valid_upload_id = [](const std::string& id) -> bool {
+        if (id.size() < 4 || id.size() > 64) return false;
+        for (unsigned char ch : id) {
+            if (!std::isalnum(ch) && ch != '_' && ch != '-') return false;
+        }
+        return true;
+    };
+    auto prune_apk_uploads_locked = [&]() {
+        const auto now = std::chrono::steady_clock::now();
+        for (auto it = apk_upload_sessions.begin(); it != apk_upload_sessions.end();) {
+            if ((now - it->second.last_activity) > std::chrono::minutes(10)) {
+                ::unlink(it->second.path.c_str());
+                it = apk_upload_sessions.erase(it);
+            } else {
+                ++it;
+            }
+        }
+        for (auto it = apk_install_jobs.begin(); it != apk_install_jobs.end();) {
+            if (it->second.state != "installing" && (now - it->second.updated_at) > std::chrono::minutes(15)) {
+                it = apk_install_jobs.erase(it);
+            } else {
+                ++it;
+            }
+        }
+    };
+
     // Android audio-focus helper paths (see FocusHelper.java). The helper holds
     // AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK while the assistant is active so that
     // other players (Bluetooth A2DP sink, Yandex Music) duck themselves without
@@ -759,7 +802,15 @@ int main(int argc, char** argv) {
     std::string last_announced_music_banner;
     std::atomic<bool> music_duck_active{false};
     std::atomic<bool> music_duck_udp_active{false};
+    std::mutex music_duck_udp_mu;
+    auto send_music_duck = [](bool duck) {
+        json::Value dcmd = json::Value::make_obj();
+        dcmd["cmd"] = json::Value::make_str("music_duck");
+        dcmd["duck"] = json::Value::make_bool(duck);
+        send_udp_json(8086, dcmd.dump(-1));
+    };
     auto set_music_duck = [&](bool duck) {
+        std::lock_guard<std::mutex> lock(music_duck_udp_mu);
         music_duck_active.store(duck);
         if (FILE* f = fopen(kFocusFlag, "w")) {
             fputs(duck ? "1\n" : "0\n", f);
@@ -768,12 +819,7 @@ int main(int argc, char** argv) {
         const bool helper_ok = focus_helper_alive();
         const bool want_udp = duck && !helper_ok;
         if (music_duck_udp_active.exchange(want_udp) != want_udp) {
-            if (is_udp_port_bound(8086)) {
-                json::Value dcmd = json::Value::make_obj();
-                dcmd["cmd"] = json::Value::make_str("music_duck");
-                dcmd["duck"] = json::Value::make_bool(want_udp);
-                send_udp_json(8086, dcmd.dump(-1));
-            }
+            if (is_udp_port_bound(8086)) send_music_duck(want_udp);
         }
     };
     set_music_duck(false);
@@ -1153,7 +1199,7 @@ int main(int argc, char** argv) {
     }
     if (!mixer.is_open()) {
         LOGW("AlsaMixer",
-             "AMLAUGESOUND card unavailable after boot wait (cards=%s); audio hardware or DTB/misc may be mismatched",
+             "AMLAUGESOUND card unavailable after boot wait (cards=%s); audio hardware or DTB may be mismatched",
              mixer.cards_summary().c_str());
     }
     ensure_hardvol_passthrough_active(mixer);
@@ -2504,6 +2550,7 @@ int main(int argc, char** argv) {
     std::mutex time_sync_mu;
     std::string time_sync_source = "system";
     int64_t time_sync_epoch = 0;
+    std::atomic<bool> auto_tz_cached{true};
 
     auto apply_system_timezone = [&](const std::string& raw_zone) -> bool {
         if (raw_zone.empty() || !timezone_available(raw_zone)) return false;
@@ -2606,6 +2653,7 @@ int main(int argc, char** argv) {
         if (!browser_tz.empty() && timezone_available(browser_tz)) {
             if (manual_override) {
                 run_argv_with_timeout({"/system/bin/settings", "put", "global", "auto_time_zone", "0"}, 4, 64);
+                auto_tz_cached.store(false);
             }
             const std::string eff_tz = openstation::canonical_system_timezone(browser_tz);
             char current[PROP_VALUE_MAX]{};
@@ -2655,6 +2703,7 @@ int main(int argc, char** argv) {
         t["localHHMM"] = Value::make_str(hhmm);
         t["localDate"] = Value::make_str(ymd);
         t["tz"] = Value::make_str(tz_prop);
+        t["autoTimeZone"] = Value::make_bool(auto_tz_cached.load());
         t["utcOffsetSec"] = Value::make_int(static_cast<int64_t>(tm_loc.tm_gmtoff));
         t["synced"] = Value::make_bool(now_s >= 1735689600);
         t["source"] = Value::make_str(src);
@@ -2688,6 +2737,9 @@ int main(int argc, char** argv) {
                 ShellResult setting = run_argv_with_timeout(
                     {"/system/bin/settings", "get", "global", "auto_time_zone"}, 4, 64);
                 automatic = setting.exit_code == 0 && trim_ws_copy(setting.output) == "1";
+                if (setting.exit_code == 0) {
+                    auto_tz_cached.store(automatic);
+                }
                 ShellResult at_setting = run_argv_with_timeout(
                     {"/system/bin/settings", "get", "global", "auto_time"}, 4, 64);
                 if (at_setting.exit_code == 0 && !trim_ws_copy(at_setting.output).empty()) {
@@ -4222,6 +4274,11 @@ int main(int argc, char** argv) {
         ctx += zigbee.get_assistant_summary();
         if (ms.playing && !ms.title.empty()) {
             ctx += "- Встроенная музыка (" + (ms.source_label.empty() ? ms.source : ms.source_label) + ") играет: " + ms.artist + " — " + ms.title + "\n";
+            ctx += "Если во время музыки пользователь называет только музыкальную группу или исполнителя, "
+                   "включи песню этого исполнителя через music_control с action=play_query, query и artist. "
+                   "После вопроса об уточнении слова «любая песня» относятся к последнему названному "
+                   "исполнителю. Не заменяй его чартом, волной или текущим треком. "
+                   "Вопрос о группе и отрицание не являются просьбой включить её.\n";
         }
         ctx += "\n" + music_router.instructions() + "\n";
         {
@@ -6163,7 +6220,7 @@ int main(int argc, char** argv) {
         if (stages == 0) rt["androidBackend"] = json::Value::make_str("DynamicsProcessing недоступен");
         if (stages == 1) rt["androidBackend"] = json::Value::make_str("Только PreEQ и лимитер");
     };
-    const bool ti_bound = hw::detail::scan_i2c_audio(hw::MiscPaths{}).tas_bound;
+    const bool ti_bound = hw::scan_i2c_audio().tas_bound;
     dsp_host.use_ti = [&mixer, ti_bound]() { return ti_bound || mixer.codec_family() == "ti_tas5825"; };
     dsp_host.send_launcher_dsp = [&](const json::Value& payload) -> bool {
         if (!is_udp_port_bound(8086)) return false;
@@ -6758,7 +6815,6 @@ fi
             static std::once_flag diag_once;
             static std::string cached_dt_id;
             static std::string cached_hw_rev;
-            static std::string cached_backup_dt_id;
             static std::string cached_i2c_audio;
             static std::string cached_loaded_dt_id;
             std::call_once(diag_once, [&]() {
@@ -6775,15 +6831,12 @@ fi
                 if (__system_property_get("ro.boot.hardware.revision", buf) > 0) {
                     cached_hw_rev = buf;
                 }
-                const std::string bak_blob = openstation::hw::read_text_bounded("/data/local/openstation/misc_backup.img", 2048);
-                cached_backup_dt_id = openstation::hw::extract_amlogic_dt_id_from_blob(bak_blob);
                 cached_i2c_audio = openstation::hw::scan_sysfs_i2c_audio_codecs();
             });
             Value diag = Value::make_obj();
             diag["dtId"] = Value::make_str(cached_dt_id);
             diag["loadedDtId"] = Value::make_str(cached_loaded_dt_id);
             diag["hwRevision"] = Value::make_str(cached_hw_rev);
-            diag["backupDtId"] = Value::make_str(cached_backup_dt_id);
             diag["i2cAudio"] = Value::make_str(cached_i2c_audio);
             std::string csum = eng_json.get("cardsSummary") ? eng_json.get("cardsSummary")->as_str() : "";
             if (csum.empty() && mixer_json.get("cardsSummary")) csum = mixer_json.get("cardsSummary")->as_str();
@@ -6870,7 +6923,6 @@ fi
         );
         bt["deviceName"] = Value::make_str("OpenStation Max");
         root["bluetooth"] = std::move(bt);
-        root["miscRepair"] = build_misc_repair_json(up);
 
         {
             std::lock_guard<std::mutex> lk(last_weather_mu);
@@ -6935,7 +6987,7 @@ fi
     std::atomic<int> capture_retries{0}, launcher_retries{0};
     auto health_report = [&]() {
         stability::Snapshot s;
-        const auto amps = hw::detail::scan_i2c_audio(hw::MiscPaths{});
+        const auto amps = hw::scan_i2c_audio();
         s.revision = mixer.hw_revision();
         s.ti = amps.tas_bound;
         s.ti_total = amps.tas_total;
@@ -7507,119 +7559,6 @@ fi
                 );
                 bt["deviceName"] = json::Value::make_str("OpenStation Max");
                 return HttpResponse::json(bt.dump(-1));
-            }
-            if (req.method == "GET" && req.path == "/api/misc/status") {
-                refresh_misc_repair_status(/*allow_power_up=*/false);
-                auto up_s = std::chrono::duration_cast<std::chrono::seconds>(
-                                std::chrono::steady_clock::now() - start_tp)
-                                .count();
-                return HttpResponse::json(build_misc_repair_json(up_s).dump(-1));
-            }
-            if (req.method == "POST" && req.path == "/api/misc/dismiss") {
-                {
-                    std::lock_guard<std::mutex> lk(g_misc_repair_state.mu);
-                    g_misc_repair_state.dismissed = true;
-                }
-                return HttpResponse::json("{\"ok\":true}");
-            }
-            if (req.method == "POST" && req.path == "/api/misc/convert") {
-                json::Value v;
-                if (!json::Parser::parse(req.body, v) || !v.is_obj() ||
-                    !(v.get("confirm") && v.get("confirm")->as_bool(false))) {
-                    return HttpResponse::json("{\"ok\":false,\"error\":\"explicit user confirmation required\"}", 400);
-                }
-                auto rep = openstation::hw::convert_legacy_misc_to_universal(openstation::hw::MiscPaths{});
-                refresh_misc_repair_status(/*allow_power_up=*/false);
-                json::Value out = json::Value::make_obj();
-                out["ok"] = json::Value::make_bool(rep.action != openstation::hw::MiscRepairAction::Failed);
-                out["converted"] = json::Value::make_bool(rep.wrote_flash);
-                out["detail"] = json::Value::make_str(rep.detail);
-                out["targetDtId"] = json::Value::make_str(rep.target_dt_id);
-                LOGI("Hardware", "misc convert request: %s", rep.detail.c_str());
-                return HttpResponse::json(out.dump(-1), rep.action == openstation::hw::MiscRepairAction::Failed ? 500 : 200);
-            }
-            if (req.method == "POST" && (req.path == "/api/misc/flash" || req.path == "/api/misc/restore")) {
-                const bool restoring = req.path == "/api/misc/restore";
-                if (ota.is_busy() || file_exists_plain("/data/local/openstation/ota_apply.sh") ||
-                    file_exists_plain("/data/local/openstation/ota_trial"))
-                    return HttpResponse::json(R"({"error":"Дождитесь завершения обновления станции."})", 409);
-                json::Value v;
-                if (!json::Parser::parse(req.body, v) || !v.is_obj()) {
-                    return HttpResponse::json("{\"ok\":false,\"error\":\"invalid json\"}", 400);
-                }
-                const bool confirmed = v.get("confirm") && v.get("confirm")->as_bool(false);
-                if (!confirmed) {
-                    return HttpResponse::json("{\"ok\":false,\"error\":\"explicit user confirmation required\"}", 400);
-                }
-                std::string rev = v.get("revision") && v.get("revision")->is_str()
-                    ? v.get("revision")->as_str() : "";
-                auto target = openstation::hw::parse_misc_revision(rev);
-                std::string dt_override = v.get("dtId") && v.get("dtId")->is_str() ? v.get("dtId")->as_str() : "";
-                if (restoring) {
-                    // The client must confirm the same exact saved profile still on disk.
-                    if (!v.get("confirm")->is_bool() || openstation::hw::saved_misc_target(dt_override) != target)
-                        return HttpResponse::json(R"({"error":"Подтвердите сохранённый профиль станции."})", 400);
-                } else if (target != openstation::hw::MiscTarget::Ti0008 ||
-                           openstation::hw::ti_hw_rev_for_dt(dt_override) == 0) {
-                    dt_override.clear();
-                }
-                if (target == openstation::hw::MiscTarget::None) {
-                    return HttpResponse::json("{\"ok\":false,\"error\":\"unknown hardware revision (use 0008_00052, 0008_ti or 00053)\"}", 400);
-                }
-                {
-                    std::lock_guard<std::mutex> lk(g_misc_repair_state.mu);
-                    if (g_misc_repair_state.flashing) {
-                        return HttpResponse::json("{\"ok\":false,\"error\":\"misc flash already in progress\"}", 409);
-                    }
-                    g_misc_repair_state.flashing = true;
-                    g_misc_repair_state.flash_status = "flashing";
-                    g_misc_repair_state.flash_error.clear();
-                }
-                auto rep = openstation::hw::flash_verified_misc_target(
-                    target,
-                    openstation::hw::MiscPaths{},
-                    /*allow_reboot=*/false, nullptr, dt_override, restoring);
-                if (rep.action == openstation::hw::MiscRepairAction::Failed || !rep.wrote_flash) {
-                    {
-                        std::lock_guard<std::mutex> lk(g_misc_repair_state.mu);
-                        g_misc_repair_state.flashing = false;
-                        g_misc_repair_state.flash_status = "failed";
-                        g_misc_repair_state.flash_error = rep.detail;
-                    }
-                    json::Value er = json::Value::make_obj();
-                    er["ok"] = json::Value::make_bool(false);
-                    er["error"] = json::Value::make_str(rep.detail.empty() ? "misc flash failed" : rep.detail);
-                    return HttpResponse::json(er.dump(-1), 500);
-                }
-                {
-                    std::lock_guard<std::mutex> lk(g_misc_repair_state.mu);
-                    g_misc_repair_state.report = rep;
-                    g_misc_repair_state.initialized = true;
-                    g_misc_repair_state.dismissed = true;
-                    g_misc_repair_state.flash_status = "flashed_rebooting";
-                    g_misc_repair_state.flash_error.clear();
-                }
-                LOGW("Hardware", "User-confirmed misc flash complete (%s -> %s); rebooting...",
-                     openstation::hw::revision_id_for_target(target).c_str(), rep.target_dt_id.c_str());
-                std::thread([]() {
-                    ::sync();
-                    std::this_thread::sleep_for(std::chrono::milliseconds(800));
-                    ::sync();
-                    const int rc = std::system("/system/bin/reboot >/dev/null 2>&1");
-                    if (rc != 0) {
-                        std::lock_guard<std::mutex> lk(g_misc_repair_state.mu);
-                        g_misc_repair_state.flashing = false;
-                        g_misc_repair_state.flash_status = "reboot_failed";
-                        g_misc_repair_state.flash_error = "Reboot command returned non-zero status";
-                    }
-                }).detach();
-                json::Value okr = json::Value::make_obj();
-                okr["ok"] = json::Value::make_bool(true);
-                okr["rebooting"] = json::Value::make_bool(true);
-                okr["revision"] = json::Value::make_str(openstation::hw::revision_id_for_target(target));
-                okr["targetDtId"] = json::Value::make_str(rep.target_dt_id);
-                okr["detail"] = json::Value::make_str(rep.detail);
-                return HttpResponse::json(okr.dump(-1));
             }
             if (req.path == "/api/plugins" && req.method == "GET") {
                 return HttpResponse::json(plugins.get_plugins_json().dump(-1));
@@ -8593,17 +8532,59 @@ fi
                 std::string tz_req;
                 bool use_browser = false;
                 bool manual_sync = false;
+                bool has_auto_tz = false;
+                bool auto_tz_req = false;
                 if (json::Parser::parse(req.body, v) && v.is_obj()) {
                     if (const auto* e = v.get("epochMs"); e && e->is_num()) browser_ms = e->as_i64(0);
-                    if (const auto* z = v.get("timeZone"); z && z->is_str()) tz_req = z->as_str();
+                    if (const auto* z = v.get("timeZone"); z && z->is_str()) tz_req = trim_ws_copy(z->as_str());
                     if (const auto* b = v.get("useBrowser"); b && b->is_bool()) use_browser = b->as_bool(false);
                     if (const auto* m = v.get("manual"); m && m->is_bool()) manual_sync = m->as_bool(false);
+                    if (const auto* a = v.get("autoTimeZone"); a && a->is_bool()) {
+                        has_auto_tz = true;
+                        auto_tz_req = a->as_bool(false);
+                    }
                 }
-                bool ok = sync_wall_clock_now(true, browser_ms, tz_req, use_browser, manual_sync);
-                if (tz_req.empty() && !use_browser) {
+                if (has_auto_tz && auto_tz_req && tz_req.empty() && browser_ms == 0 && !use_browser) {
+                    run_argv_with_timeout({"/system/bin/settings", "put", "global", "auto_time_zone", "1"}, 4, 64);
+                    auto_tz_cached.store(true);
                     const std::string det = detect_timezone_by_ip(&g_stop);
                     if (!det.empty() && timezone_available(det)) {
                         apply_system_timezone(det);
+                    } else {
+                        openstation::refresh_process_timezone(false);
+                    }
+                    json::Value out = json::Value::make_obj();
+                    out["ok"] = json::Value::make_bool(true);
+                    out["detected"] = json::Value::make_bool(!det.empty());
+                    out["time"] = build_time_json();
+                    return HttpResponse::json(out.dump(-1));
+                }
+                if (manual_sync && !tz_req.empty() && browser_ms == 0 && !use_browser) {
+                    if (!timezone_available(tz_req)) {
+                        json::Value err = json::Value::make_obj();
+                        err["ok"] = json::Value::make_bool(false);
+                        err["error"] = json::Value::make_str("Неизвестный часовой пояс: " + tz_req);
+                        err["time"] = build_time_json();
+                        return HttpResponse::json(err.dump(-1), 400);
+                    }
+                    run_argv_with_timeout({"/system/bin/settings", "put", "global", "auto_time_zone", "0"}, 4, 64);
+                    auto_tz_cached.store(false);
+                    const bool tz_ok = apply_system_timezone(tz_req);
+                    if (tz_ok) {
+                        LOGI("Timezone", "Manually selected timezone %s", tz_req.c_str());
+                    }
+                    json::Value out = json::Value::make_obj();
+                    out["ok"] = json::Value::make_bool(tz_ok);
+                    out["time"] = build_time_json();
+                    return HttpResponse::json(out.dump(-1));
+                }
+                bool ok = sync_wall_clock_now(true, browser_ms, tz_req, use_browser, manual_sync);
+                if (tz_req.empty() && !use_browser) {
+                    if (auto_tz_cached.load()) {
+                        const std::string det = detect_timezone_by_ip(&g_stop);
+                        if (!det.empty() && timezone_available(det)) {
+                            apply_system_timezone(det);
+                        }
                     }
                 } else {
                     openstation::refresh_process_timezone(false);
@@ -9031,6 +9012,236 @@ fi
                     sr.timed_out,
                     sr.output);
             };
+            if (req.method == "POST" && req.path == "/api/apps/upload/init") {
+                json::Value v;
+                if (!json::Parser::parse(req.body, v) || !v.is_obj()) {
+                    return HttpResponse::json("{\"ok\":false,\"error\":\"invalid json\"}", 400);
+                }
+                const std::string name = v.get("name") && v.get("name")->is_str() ? trim_ws_copy(v.get("name")->as_str()) : "";
+                const int64_t raw_size = v.get("size") && v.get("size")->is_num() ? v.get("size")->as_int(-1) : -1;
+                constexpr size_t kMaxApkSize = 160ULL * 1024ULL * 1024ULL;
+                constexpr size_t kChunkSize = 768ULL * 1024ULL;
+                if (raw_size < 256 || static_cast<uint64_t>(raw_size) > kMaxApkSize) {
+                    return HttpResponse::json("{\"ok\":false,\"error\":\"APK file size out of range (256 B .. 160 MB)\"}", 400);
+                }
+                ::mkdir("/data/local/openstation/app_upload_tmp", 0755);
+                std::string uid;
+                std::string upath;
+                {
+                    std::lock_guard<std::mutex> lk(apk_upload_mu);
+                    prune_apk_uploads_locked();
+                    if (apk_upload_sessions.size() >= 4) {
+                        // Drop oldest idle session so legitimate retries never jam the slot limit
+                        auto oldest = apk_upload_sessions.begin();
+                        for (auto it = apk_upload_sessions.begin(); it != apk_upload_sessions.end(); ++it) {
+                            if (it->second.last_activity < oldest->second.last_activity) oldest = it;
+                        }
+                        ::unlink(oldest->second.path.c_str());
+                        apk_upload_sessions.erase(oldest);
+                    }
+                    const uint64_t seq = apk_upload_seq.fetch_add(1) + 1;
+                    uid = "apk_" + std::to_string(static_cast<long long>(std::time(nullptr))) + "_" + std::to_string(seq);
+                    upath = "/data/local/openstation/app_upload_tmp/" + uid + ".apk";
+                    FILE* fp = ::fopen(upath.c_str(), "wb");
+                    if (!fp) {
+                        return HttpResponse::json("{\"ok\":false,\"error\":\"failed to create upload staging file\"}", 500);
+                    }
+                    ::fclose(fp);
+                    ApkUploadSession s;
+                    s.path = upath;
+                    s.name = name;
+                    s.expected_size = static_cast<size_t>(raw_size);
+                    s.received_bytes = 0;
+                    s.last_activity = std::chrono::steady_clock::now();
+                    apk_upload_sessions[uid] = std::move(s);
+                }
+                json::Value out = json::Value::make_obj();
+                out["ok"] = json::Value::make_bool(true);
+                out["uploadId"] = json::Value::make_str(uid);
+                out["chunkSize"] = json::Value::make_int(static_cast<int64_t>(kChunkSize));
+                return HttpResponse::json(out.dump(-1), 200);
+            }
+            if (req.method == "POST" && req.path == "/api/apps/upload/chunk") {
+                const std::string uid = get_query_param(req.query, "id");
+                const std::string off_s = get_query_param(req.query, "offset");
+                if (!is_valid_upload_id(uid) || off_s.empty()) {
+                    return HttpResponse::json("{\"ok\":false,\"error\":\"missing upload id or offset\"}", 400);
+                }
+                char* endp = nullptr;
+                unsigned long long off_ull = std::strtoull(off_s.c_str(), &endp, 10);
+                if (!endp || *endp != '\0') {
+                    return HttpResponse::json("{\"ok\":false,\"error\":\"invalid offset\"}", 400);
+                }
+                const size_t offset = static_cast<size_t>(off_ull);
+                if (req.body.empty()) {
+                    return HttpResponse::json("{\"ok\":false,\"error\":\"empty chunk\"}", 400);
+                }
+                if (offset == 0 && req.body.size() >= 4 &&
+                    !(req.body[0] == 'P' && req.body[1] == 'K' && req.body[2] == 3 && req.body[3] == 4)) {
+                    std::lock_guard<std::mutex> lk(apk_upload_mu);
+                    auto it = apk_upload_sessions.find(uid);
+                    if (it != apk_upload_sessions.end()) {
+                        ::unlink(it->second.path.c_str());
+                        apk_upload_sessions.erase(it);
+                    }
+                    return HttpResponse::json("{\"ok\":false,\"error\":\"Invalid APK file (expected ZIP/APK archive)\"}", 400);
+                }
+                std::lock_guard<std::mutex> lk(apk_upload_mu);
+                auto it = apk_upload_sessions.find(uid);
+                if (it == apk_upload_sessions.end()) {
+                    return HttpResponse::json("{\"ok\":false,\"error\":\"upload session expired or not found\"}", 404);
+                }
+                ApkUploadSession& sess = it->second;
+                if (offset > sess.received_bytes || offset > sess.expected_size ||
+                    req.body.size() > sess.expected_size - offset) {
+                    return HttpResponse::json("{\"ok\":false,\"error\":\"chunk offset out of bounds\"}", 400);
+                }
+                FILE* fp = ::fopen(sess.path.c_str(), "r+b");
+                if (!fp) {
+                    return HttpResponse::json("{\"ok\":false,\"error\":\"failed to open staging file\"}", 500);
+                }
+                if (::fseeko(fp, static_cast<off_t>(offset), SEEK_SET) != 0 ||
+                    ::fwrite(req.body.data(), 1, req.body.size(), fp) != req.body.size()) {
+                    ::fclose(fp);
+                    return HttpResponse::json("{\"ok\":false,\"error\":\"disk write failed\"}", 500);
+                }
+                ::fflush(fp);
+                ::fclose(fp);
+                if (offset + req.body.size() > sess.received_bytes) {
+                    sess.received_bytes = offset + req.body.size();
+                }
+                sess.last_activity = std::chrono::steady_clock::now();
+                json::Value out = json::Value::make_obj();
+                out["ok"] = json::Value::make_bool(true);
+                out["received"] = json::Value::make_int(static_cast<int64_t>(sess.received_bytes));
+                out["expected"] = json::Value::make_int(static_cast<int64_t>(sess.expected_size));
+                return HttpResponse::json(out.dump(-1), 200);
+            }
+            if (req.method == "POST" && req.path == "/api/apps/upload/abort") {
+                json::Value v;
+                std::string uid = get_query_param(req.query, "id");
+                if (uid.empty() && json::Parser::parse(req.body, v) && v.is_obj() &&
+                    v.get("uploadId") && v.get("uploadId")->is_str()) {
+                    uid = v.get("uploadId")->as_str();
+                }
+                if (is_valid_upload_id(uid)) {
+                    std::lock_guard<std::mutex> lk(apk_upload_mu);
+                    auto it = apk_upload_sessions.find(uid);
+                    if (it != apk_upload_sessions.end()) {
+                        ::unlink(it->second.path.c_str());
+                        apk_upload_sessions.erase(it);
+                    }
+                }
+                return HttpResponse::json("{\"ok\":true}", 200);
+            }
+            if (req.method == "POST" && req.path == "/api/apps/upload/finish") {
+                json::Value v;
+                if (!json::Parser::parse(req.body, v) || !v.is_obj() ||
+                    !v.get("uploadId") || !v.get("uploadId")->is_str()) {
+                    return HttpResponse::json("{\"ok\":false,\"error\":\"missing uploadId\"}", 400);
+                }
+                const std::string uid = v.get("uploadId")->as_str();
+                if (!is_valid_upload_id(uid)) {
+                    return HttpResponse::json("{\"ok\":false,\"error\":\"invalid uploadId\"}", 400);
+                }
+                std::string apk_path;
+                size_t expected_size = 0;
+                std::thread prev_thread;
+                {
+                    std::lock_guard<std::mutex> lk(apk_upload_mu);
+                    prune_apk_uploads_locked();
+                    for (const auto& kv : apk_install_jobs) {
+                        if (kv.second.state == "installing") {
+                            return HttpResponse::json("{\"ok\":false,\"error\":\"another APK installation is already running\"}", 409);
+                        }
+                    }
+                    auto it = apk_upload_sessions.find(uid);
+                    if (it == apk_upload_sessions.end()) {
+                        return HttpResponse::json("{\"ok\":false,\"error\":\"upload session not found\"}", 404);
+                    }
+                    if (it->second.received_bytes != it->second.expected_size) {
+                        return HttpResponse::json("{\"ok\":false,\"error\":\"upload incomplete\"}", 400);
+                    }
+                    apk_path = it->second.path;
+                    expected_size = it->second.expected_size;
+                    apk_upload_sessions.erase(it);
+                    if (apk_install_thread.joinable()) {
+                        prev_thread.swap(apk_install_thread);
+                    }
+                }
+                if (prev_thread.joinable()) prev_thread.join();
+
+                struct stat ust {};
+                uint8_t magic[4] = {};
+                FILE* fp = ::fopen(apk_path.c_str(), "rb");
+                if (fp) {
+                    ::fsync(::fileno(fp));
+                }
+                const size_t n = fp ? ::fread(magic, 1, 4, fp) : 0;
+                if (fp) ::fclose(fp);
+                if (::stat(apk_path.c_str(), &ust) != 0 ||
+                    static_cast<size_t>(ust.st_size) != expected_size ||
+                    ust.st_size < 256 || n < 4 ||
+                    magic[0] != 'P' || magic[1] != 'K' || magic[2] != 3 || magic[3] != 4) {
+                    ::unlink(apk_path.c_str());
+                    return HttpResponse::json("{\"ok\":false,\"error\":\"Invalid APK file (expected ZIP/APK archive)\"}", 400);
+                }
+
+                {
+                    std::lock_guard<std::mutex> lk(apk_upload_mu);
+                    ApkInstallJob job;
+                    job.state = "installing";
+                    job.updated_at = std::chrono::steady_clock::now();
+                    apk_install_jobs[uid] = std::move(job);
+                    apk_install_thread = std::thread([&apps_mu, &apps_cache, &leds, &apk_upload_mu, &apk_install_jobs, uid, apk_path]() {
+                        ApkInstallOutcome res = install_apk_file(apk_path, "", 210);
+                        ::unlink(apk_path.c_str());
+                        if (res.ok) {
+                            {
+                                std::lock_guard<std::mutex> alk(apps_mu);
+                                apps_cache = json::Value::make_arr();
+                            }
+                            json::Value rcmd = json::Value::make_obj();
+                            rcmd["cmd"] = json::Value::make_str("refresh_apps");
+                            send_udp_json(8086, rcmd.dump(-1));
+                            leds.trigger_flash(16, 210, 129, 900);
+                        } else {
+                            leds.trigger_flash(255, 85, 85, 700);
+                        }
+                        std::lock_guard<std::mutex> jlk(apk_upload_mu);
+                        auto jit = apk_install_jobs.find(uid);
+                        if (jit != apk_install_jobs.end()) {
+                            jit->second.ok = res.ok;
+                            jit->second.state = res.ok ? "done" : "error";
+                            jit->second.output = res.timed_out ? (res.output + "\n[timeout]") : res.output;
+                            jit->second.error = res.ok ? "" : (jit->second.output.empty() ? "install failed" : jit->second.output);
+                            jit->second.updated_at = std::chrono::steady_clock::now();
+                        }
+                    });
+                }
+                json::Value out = json::Value::make_obj();
+                out["ok"] = json::Value::make_bool(true);
+                out["state"] = json::Value::make_str("installing");
+                out["jobId"] = json::Value::make_str(uid);
+                return HttpResponse::json(out.dump(-1), 200);
+            }
+            if (req.method == "GET" && req.path == "/api/apps/upload/status") {
+                const std::string uid = get_query_param(req.query, "id");
+                if (!is_valid_upload_id(uid)) {
+                    return HttpResponse::json("{\"ok\":false,\"error\":\"invalid job id\"}", 400);
+                }
+                std::lock_guard<std::mutex> lk(apk_upload_mu);
+                auto it = apk_install_jobs.find(uid);
+                if (it == apk_install_jobs.end()) {
+                    return HttpResponse::json("{\"ok\":false,\"error\":\"install job not found\"}", 404);
+                }
+                json::Value out = json::Value::make_obj();
+                out["ok"] = json::Value::make_bool(it->second.state == "installing" ? true : it->second.ok);
+                out["state"] = json::Value::make_str(it->second.state);
+                if (!it->second.output.empty()) out["output"] = json::Value::make_str(it->second.output);
+                if (!it->second.error.empty()) out["error"] = json::Value::make_str(it->second.error);
+                return HttpResponse::json(out.dump(-1), 200);
+            }
             if (req.method == "POST" && req.path == "/api/apps/install") {
                 const bool has_file = !req.body_file.empty();
                 std::string apk_path = has_file ? req.body_file : "/data/local/openstation/app_upload_tmp/upload.apk";
@@ -9752,7 +9963,6 @@ fi
     auto last_ws_tp = std::chrono::steady_clock::now();
     auto last_mqtt_tp = std::chrono::steady_clock::now();
 
-    std::thread misc_late_thread;
     std::thread plugin_sched_thread;
     std::string prev_ws_telemetry;
     int ws_idle_ticks = 0;
@@ -9861,6 +10071,14 @@ fi
             reconcile_volume_if_drifted();
         }
         bool v_act = assistant.is_active() || audio.is_playback_or_tail_active(250);
+        // Renew fallback ducking for dictation and Wyoming even without voice_level events.
+        // A lost stop packet or daemon exit then releases the players after four seconds.
+        static auto last_duck_refresh = now;
+        if (music_duck_udp_active.load() && now - last_duck_refresh >= std::chrono::seconds(1)) {
+            std::lock_guard<std::mutex> lock(music_duck_udp_mu);
+            if (music_duck_udp_active.load()) send_music_duck(true);
+            last_duck_refresh = now;
+        }
         leds.set_timer_countdown(timers.next_remaining_sec());
         if ((v_act && (now - last_voice_udp_tp) >= std::chrono::milliseconds(45)) ||
             (!v_act && prev_voice_active)) {
@@ -9947,8 +10165,6 @@ fi
                 }
                 if (empty_dns) refresh_private_dns_cache();
                 dns_late_probed = true;
-                if (misc_late_thread.joinable()) misc_late_thread.join();
-                misc_late_thread = std::thread([]() { refresh_misc_repair_status(/*allow_power_up=*/true); });
             }
             if (monitor && dns_late_probed && !g_stop.load()) {
                 bool auto_dns_on = true;
@@ -10027,6 +10243,18 @@ fi
     if (spec_udp_fd >= 0) ::close(spec_udp_fd);
     Logger::instance().set_sink(nullptr);
     http.stop();
+    {
+        std::thread jt;
+        {
+            std::lock_guard<std::mutex> lk(apk_upload_mu);
+            for (const auto& kv : apk_upload_sessions) {
+                ::unlink(kv.second.path.c_str());
+            }
+            apk_upload_sessions.clear();
+            jt.swap(apk_install_thread);
+        }
+        if (jt.joinable()) jt.join();
+    }
     room_worker.join();
     tv_power_worker.join();
     home_worker.join();
@@ -10062,8 +10290,7 @@ fi
     if (power_sync_thread.joinable()) power_sync_thread.join();
     if (dns_init_thread.joinable()) dns_init_thread.join();
     if (dns_auto_thread.joinable()) dns_auto_thread.join();
-    if (misc_late_thread.joinable()) misc_late_thread.join();
-    if (misc_startup_thread.joinable()) misc_startup_thread.join();
+    if (wireless_startup_thread.joinable()) wireless_startup_thread.join();
     if (ensure_launcher_ble_perms.joinable()) ensure_launcher_ble_perms.join();
     if (geo_thread.joinable()) geo_thread.join();
     if (timezone_thread.joinable()) timezone_thread.join();

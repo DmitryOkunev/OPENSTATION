@@ -127,6 +127,29 @@ class StationAudioService : Service() {
     private var visualizer: Visualizer? = null
     private val visualizerLock = Any()
     private val handler = Handler(Looper.getMainLooper())
+    private val assistantMusicDuck = AssistantMusicDuck { duck ->
+        musicPlayer.setDuck(duck)
+        radioPlayer.setDuck(duck)
+        soundCloudPlayer.setDuck(duck)
+    }
+    private var duckCheckPending = false
+    private val checkVoiceDuck = object : Runnable {
+        override fun run() {
+            if (!running) return
+            val remaining = assistantMusicDuck.refresh(SystemClock.elapsedRealtime())
+            duckCheckPending = remaining > 0
+            if (duckCheckPending) handler.postDelayed(this, remaining)
+        }
+    }
+
+    private fun updateVoiceDuck(state: String) {
+        val received = SystemClock.elapsedRealtime()
+        handler.post {
+            if (!running || SystemClock.elapsedRealtime() - received >= AssistantMusicDuck.TIMEOUT_MS) return@post
+            assistantMusicDuck.voice(state, received)
+            if (!duckCheckPending) checkVoiceDuck.run()
+        }
+    }
     private var wakeLock: PowerManager.WakeLock? = null
     private var overlayManager: AliceOverlayManager? = null
     private var volumeOverlayManager: VolumeOverlayManager? = null
@@ -572,6 +595,7 @@ class StationAudioService : Service() {
 
     override fun onDestroy() {
         running = false
+        handler.removeCallbacks(checkVoiceDuck)
         volumeSyncThread?.interrupt()
         volumeSyncThread = null
         panel.close()
@@ -1050,9 +1074,12 @@ class StationAudioService : Service() {
                 }
                 "music_duck" -> {
                     val duck = obj.optBoolean("duck", false)
-                    musicPlayer.setDuck(duck)
-                    radioPlayer.setDuck(duck)
-                    soundCloudPlayer.setDuck(duck)
+                    val received = SystemClock.elapsedRealtime()
+                    handler.post {
+                        if (!running || (duck && SystemClock.elapsedRealtime() - received >= AssistantMusicDuck.TIMEOUT_MS)) return@post
+                        assistantMusicDuck.focus(duck, received)
+                        if (!duckCheckPending) checkVoiceDuck.run()
+                    }
                 }
                 "music_action" -> {
                     val act = obj.optString("action", "")
@@ -1077,6 +1104,7 @@ class StationAudioService : Service() {
                 }
                 "assistant_event" -> {
                     val st = obj.optString("state", "idle")
+                    if (obj.optString("kind") == "state") updateVoiceDuck(st)
                     val lu = obj.optString("liveUser", "")
                     val lm = obj.optString("liveModel", "")
                     val lastM = obj.optString("lastModel", "")
@@ -1085,6 +1113,7 @@ class StationAudioService : Service() {
                 }
                 "voice_level" -> {
                     val st = obj.optString("state", "")
+                    updateVoiceDuck(st)
                     val tts = obj.optDouble("ttsRms", 0.0).toFloat()
                     val mic = obj.optDouble("micRms", 0.0).toFloat()
                     LiveOrbState.updateVoiceLevel(st, tts, mic)

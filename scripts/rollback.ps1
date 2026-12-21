@@ -1,6 +1,6 @@
 ﻿<#
 .SYNOPSIS
-  Полный откат OpenStation Max и возврат к стоковой прошивке Яндекса.
+  Восстановление отдельных файлов и настроек из доступных резервных копий.
 #>
 [CmdletBinding()]
 param(
@@ -396,10 +396,10 @@ if ($UninstallApps) {
 }
 
 if (-not $NoReboot) {
-    Write-Host "[4/4] Перезагрузка в стоковую прошивку Яндекса..." -ForegroundColor Yellow
+    Write-Host "[4/4] Перезагрузка станции..." -ForegroundColor Yellow
     Invoke-Adb @("reboot")
 } else {
     Write-Host "[4/4] Перезагрузка пропущена (-NoReboot)." -ForegroundColor Gray
 }
 
-Write-Host "=== Откат завершён ===" -ForegroundColor Green
+Write-Host "=== Сценарий завершён. Полный заводской образ не восстанавливался. ===" -ForegroundColor Green
