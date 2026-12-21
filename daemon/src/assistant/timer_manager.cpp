@@ -113,6 +113,7 @@ void TimerManager::worker_loop() {
         std::vector<TimerEntry> expired;
         {
             std::unique_lock<std::mutex> lk(mu_);
+            if (!running_.load()) break;
             if (timers_.empty()) {
                 cv_.wait(lk, [&] { return !running_.load() || !timers_.empty(); });
             } else {

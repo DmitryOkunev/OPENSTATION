@@ -24,9 +24,16 @@ inline std::string key(const std::string& value) {
         const auto c = static_cast<unsigned char>(text[i]);
         if (c < 128 && !std::isalnum(c)) { space = true; continue; }
         if (text.compare(i, 3, "—") == 0 || text.compare(i, 3, "–") == 0 ||
-            text.compare(i, 3, "“") == 0 || text.compare(i, 3, "”") == 0) {
+            text.compare(i, 3, "“") == 0 || text.compare(i, 3, "”") == 0 ||
+            text.compare(i, 3, "’") == 0 || text.compare(i, 3, "‘") == 0 ||
+            text.compare(i, 3, "…") == 0) {
             space = true;
             i += 2;
+            continue;
+        }
+        if (text.compare(i, 2, "«") == 0 || text.compare(i, 2, "»") == 0) {
+            space = true;
+            ++i;
             continue;
         }
         if (space && !out.empty()) out += ' ';

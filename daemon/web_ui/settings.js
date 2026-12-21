@@ -292,7 +292,7 @@
     const hits = [];
     for (const [id, label, aliases, kind] of entries) {
       const target = $(id);
-      if (!target || target.closest("[hidden]")) continue;
+      if (!target || (id !== "haLocalCard" && target.closest("[hidden]"))) continue;
       const panel = target.closest(".panel");
       const section = panel ? document.querySelector('#tabNav [data-tab="' + panel.id.slice(4) + '"]')?.dataset.title : "Управление";
       const rank = q ? matches(terms, normalize(label), normalize(aliases), normalize(section || "")) : 1;

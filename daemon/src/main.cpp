@@ -38,6 +38,7 @@
 #include "net/zigbee_mqtt.hpp"
 #include "net/zigbee_control.hpp"
 #include "net/spotify_music.hpp"
+#include "net/external_media_session.hpp"
 #include "net/soundcloud_music.hpp"
 #include "net/timezone_db.hpp"
 #include "net/web_tools.hpp"
@@ -99,7 +100,7 @@
 
 namespace {
 
-constexpr const char* kFirmwareVersion = "2.0.18";
+constexpr const char* kFirmwareVersion = "2.0.19";
 constexpr const char* kPostOtaWizardPath = "/data/local/openstation/post_ota_wizard.ver";
 constexpr const char* kLastBootedFwPath = "/data/local/openstation/.last_booted_fw_ver";
 constexpr const char* kVolumeTargetPath = "/data/local/openstation/volume_target";
@@ -494,6 +495,9 @@ int main(int argc, char** argv) {
         return (error == EACCES || error == EAGAIN) ? 0 : 1;
     }
 
+    // Clear TZ once before worker threads spawn so Bionic tzset() tracks persist.sys.timezone
+    // without needing unsafe multithreaded setenv("TZ", ...).
+    ::unsetenv("TZ");
     openstation::refresh_process_timezone(true);
     signal(SIGINT, on_signal);
     signal(SIGTERM, on_signal);
@@ -624,6 +628,8 @@ int main(int argc, char** argv) {
                  cfg.audio.pdm_gain, cfg.assistant.pre_roll_ms);
         }
         write_text_file_atomic(kMicV3MigratedPath, "1\n");
+        // Mark v4 migration done on fresh installs so Boot 2 does not downgrade default pdm_gain 3->2.
+        write_text_file_atomic("/data/local/openstation/.mic_v4_208", "1\n");
     } else if (!file_exists_plain("/data/local/openstation/.mic_v4_208")) {
         // Undo only the v2.0.5-v2.0.7 automatic pdm_gain 2->3 overdrive bump while keeping manual overrides above 3.
         if (cfg.audio.pdm_gain == 3) {
@@ -732,7 +738,7 @@ int main(int argc, char** argv) {
     static constexpr const char* kFocusPid = "/data/local/openstation/focus_helper.pid";
 
     auto focus_helper_alive = [&]() -> bool {
-        FILE* f = fopen(kFocusPid, "r");
+        FILE* f = fopen(kFocusPid, "re");
         if (!f) return false;
         long pid = 0;
         const bool ok = (fscanf(f, "%ld", &pid) == 1);
@@ -741,7 +747,7 @@ int main(int argc, char** argv) {
         if (::kill(static_cast<pid_t>(pid), 0) != 0) return false;
         char cpath[64];
         snprintf(cpath, sizeof(cpath), "/proc/%ld/cmdline", pid);
-        FILE* cf = fopen(cpath, "rb");
+        FILE* cf = fopen(cpath, "rbe");
         if (!cf) return false;
         char cbuf[256] {};
         const size_t n = fread(cbuf, 1, sizeof(cbuf) - 1, cf);
@@ -756,10 +762,10 @@ int main(int argc, char** argv) {
         if (stat(kFocusDex, &st) == 0 && st.st_size == static_cast<off_t>(kFocusHelperDexSize)) {
             return;
         }
-        if (FILE* f = fopen(kFocusDex, "wb")) {
+        if (FILE* f = fopen(kFocusDex, "wbe")) {
             const size_t n = fwrite(kFocusHelperDex, 1, kFocusHelperDexSize, f);
-            fclose(f);
-            if (n == kFocusHelperDexSize) {
+            const bool flush_ok = (fflush(f) == 0) && (fclose(f) == 0);
+            if (n == kFocusHelperDexSize && flush_ok) {
                 chmod(kFocusDex, 0644);
             } else {
                 LOGW("Main", "Focus helper dex write failed: %zu/%zu", n, kFocusHelperDexSize);
@@ -784,16 +790,44 @@ int main(int argc, char** argv) {
                                                              : 300;
         next_focus_launch_ms = now_ms + static_cast<int64_t>(backoff_sec) * 1000;
         ++focus_launch_failures;
-        char cmd[512];
-        snprintf(cmd, sizeof(cmd),
-                 "env -u LD_LIBRARY_PATH ANDROID_DATA=/data ANDROID_ROOT=/system "
-                 "CLASSPATH=%s nohup /system/bin/app_process "
-                 "/system/bin FocusHelper %s </dev/null >/data/local/openstation/focus.log 2>&1 &",
-                 kFocusDex, kFocusFlag);
-        int rc = std::system(cmd);
-        if (rc != 0) {
-            LOGW("Main", "Focus helper start rc=%d", rc);
+        // Double-fork and close all inherited FDs >= 3 so FocusHelper never holds port 8080 or daemon logs.
+        pid_t p1 = ::fork();
+        if (p1 < 0) {
+            LOGW("Main", "Focus helper fork failed: errno=%d", errno);
+            return;
         }
+        if (p1 == 0) {
+            pid_t p2 = ::fork();
+            if (p2 < 0) _exit(1);
+            if (p2 == 0) {
+                ::setsid();
+                int dn = ::open("/dev/null", O_RDONLY);
+                if (dn >= 0) {
+                    ::dup2(dn, STDIN_FILENO);
+                    if (dn > 2) ::close(dn);
+                }
+                int lfd = ::open("/data/local/openstation/focus.log", O_WRONLY | O_CREAT | O_TRUNC, 0644);
+                if (lfd >= 0) {
+                    ::dup2(lfd, STDOUT_FILENO);
+                    ::dup2(lfd, STDERR_FILENO);
+                    if (lfd > 2) ::close(lfd);
+                }
+                long max_fd = ::sysconf(_SC_OPEN_MAX);
+                if (max_fd < 1024) max_fd = 1024;
+                if (max_fd > 65536) max_fd = 65536;
+                for (int fd = 3; fd < static_cast<int>(max_fd); ++fd) ::close(fd);
+                ::unsetenv("LD_LIBRARY_PATH");
+                ::setenv("ANDROID_DATA", "/data", 1);
+                ::setenv("ANDROID_ROOT", "/system", 1);
+                ::setenv("CLASSPATH", kFocusDex, 1);
+                ::execl("/system/bin/app_process", "app_process", "/system/bin",
+                        "FocusHelper", kFocusFlag, static_cast<char*>(nullptr));
+                _exit(127);
+            }
+            _exit(0);
+        }
+        int wst = 0;
+        while (::waitpid(p1, &wst, 0) < 0 && errno == EINTR) {}
     };
 
     // Live native Yandex Music state pushed by StationAudioService (/api/music/state)
@@ -812,7 +846,7 @@ int main(int argc, char** argv) {
     auto set_music_duck = [&](bool duck) {
         std::lock_guard<std::mutex> lock(music_duck_udp_mu);
         music_duck_active.store(duck);
-        if (FILE* f = fopen(kFocusFlag, "w")) {
+        if (FILE* f = fopen(kFocusFlag, "we")) {
             fputs(duck ? "1\n" : "0\n", f);
             fclose(f);
         }
@@ -825,11 +859,18 @@ int main(int argc, char** argv) {
     set_music_duck(false);
     ensure_focus_helper();
 
+    std::function<void(json::Value&)> enrich_music_json_cb;
     auto get_music_json = [&]() -> json::Value {
-        std::lock_guard<std::mutex> lk(music_mu);
-        json::Value j = music_state.to_json();
+        json::Value j;
+        {
+            std::lock_guard<std::mutex> lk(music_mu);
+            j = music_state.to_json();
+        }
         if (music_duck_active.load()) {
             j["ducked"] = json::Value::make_bool(true);
+        }
+        if (enrich_music_json_cb) {
+            enrich_music_json_cb(j);
         }
         return j;
     };
@@ -1241,6 +1282,10 @@ int main(int argc, char** argv) {
     }
 
     std::mutex vol_apply_mu;
+    std::atomic<bool> alarm_vol_override_active{false};
+    auto effective_vol_cap = [&]() {
+        return alarm_vol_override_active.load() ? 100 : night_cap.load();
+    };
     int last_applied_woo = -1;
     int last_applied_twe = -1;
     int last_applied_hp = -1;
@@ -1259,13 +1304,14 @@ int main(int argc, char** argv) {
 
     auto push_hdmi_route_to_launcher = [&](const std::string& route, int pct, bool sync_vol = true) {
         if (!is_udp_port_bound(8086)) return;
-        const int clamped = std::clamp(pct, 0, night_cap.load());
+        const int eff_cap = effective_vol_cap();
+        const int clamped = std::clamp(pct, 0, eff_cap);
         json::Value rcmd = json::Value::make_obj();
         rcmd["cmd"] = json::Value::make_str("audio_route");
         rcmd["route"] = json::Value::make_str(route);
         rcmd["hdmiActive"] = json::Value::make_bool(uses_hdmi(route));
         rcmd["hdmiCompensate"] = json::Value::make_bool(
-            route == "hdmi" && !AudioConfig::hdmi_max && night_cap.load() == 100);
+            route == "hdmi" && !AudioConfig::hdmi_max && eff_cap == 100);
         rcmd["percent"] = json::Value::make_int(clamped);
         send_udp_json(8086, rcmd.dump(-1));
 
@@ -1412,7 +1458,7 @@ int main(int argc, char** argv) {
                                     int* out_woo = nullptr,
                                     int* out_twe = nullptr,
                                     int* out_hp = nullptr) {
-        int p = std::clamp(pct, 0, night_cap.load());
+        int p = std::clamp(pct, 0, effective_vol_cap());
         int woo = 3, twe = 3, hp = 0;
         std::string route_snap;
         const bool ti_codec = (mixer.codec_family() == "ti_tas5825");
@@ -1668,15 +1714,19 @@ int main(int argc, char** argv) {
     };
 
     std::atomic<bool> ext_music_playing{false};
+    std::atomic<bool> ext_session_playing{false};
+    std::function<bool()> is_spotify_playing_cb;
     auto update_led_music_playing = [&]() {
         bool ym_playing = false;
         {
             std::lock_guard<std::mutex> lk(music_mu);
             ym_playing = music_state.playing && !music_state.paused;
         }
-        leds.set_music_playing(ym_playing || ext_music_playing.load());
-        // Playback started by the launcher is a "first sound" too.
-        if ((ym_playing || ext_music_playing.load()) && startup_ramp_trigger) startup_ramp_trigger();
+        const bool sp_playing = is_spotify_playing_cb && is_spotify_playing_cb();
+        const bool any_playing = ym_playing || sp_playing || ext_session_playing.load() || ext_music_playing.load();
+        leds.set_music_playing(any_playing);
+        // Playback started by the launcher, Spotify, or an external Android player is a "first sound" too.
+        if (any_playing && startup_ramp_trigger) startup_ramp_trigger();
     };
 
     auto playback_eq = [&](const DaemonConfig& c){
@@ -1873,12 +1923,13 @@ int main(int argc, char** argv) {
                                       int* out_twe = nullptr,
                                       int* out_hp = nullptr,
                                       AndroidVolumeWrite source = AndroidVolumeWrite::User) {
-        int clamped = std::clamp(pct, 0, night_cap.load());
+        const int cap = (source == AndroidVolumeWrite::AlarmAlert) ? 100 : effective_vol_cap();
+        int clamped = std::clamp(pct, 0, cap);
         int prev = clamped;
         bool sent_udp = false;
         {
             std::lock_guard<std::mutex> lk(vol_apply_mu);
-            const auto plan = plan_android_volume_write(source, volume_osd_pct.load(), pct, night_cap.load(),
+            const auto plan = plan_android_volume_write(source, volume_osd_pct.load(), pct, cap,
                                                         startup_ramp_cancel.load() || g_stop.load());
             if (!plan) return volume_osd_pct.load();
             prev = plan->previous_pct;
@@ -1936,7 +1987,7 @@ int main(int argc, char** argv) {
         const int cap=active?n.volume:100;
         const bool limit_changed = night_cap.exchange(cap) != cap;
         leds.night_light_limit.store(active?n.light:100);
-        if(volume_osd_pct.load()>cap)set_android_volume_pct(cap,false,nullptr,nullptr,nullptr,AndroidVolumeWrite::Internal);
+        if(!alarm_vol_override_active.load() && volume_osd_pct.load()>cap)set_android_volume_pct(cap,false,nullptr,nullptr,nullptr,AndroidVolumeWrite::Internal);
         if (limit_changed) {
             std::string route;
             { std::lock_guard<std::mutex> lk(cfg_mu); route = cfg.audio.effective_route(); }
@@ -1964,7 +2015,7 @@ int main(int argc, char** argv) {
             std::lock_guard<std::mutex> lk(vol_apply_mu);
             last_daemon_vol_cmd_ms.store(steady_ms_now());
             prev = volume_osd_pct.load();
-            clamped = std::clamp(prev + delta_pct, 0, night_cap.load());
+            clamped = std::clamp(prev + delta_pct, 0, effective_vol_cap());
             note_user_volume(clamped);
             volume_osd_pct.store(clamped);
             apply_curve_unlocked(clamped, true, true, false, out_woo, out_twe, out_hp);
@@ -2004,6 +2055,7 @@ int main(int argc, char** argv) {
     // Smooth start: the daemon comes up at audio.startup_volume and ramps to the
     // remembered target on the first sound (TTS, chime or launcher playback).
     auto maybe_start_startup_ramp = [&]() {
+        if (alarm_vol_override_active.load()) return;
         if (!startup_ramp_pending.exchange(false)) return;
         const int target = openstation::startup_boot_target(startup_volume_target.load(), startup_max_pct.load());
         const int from = volume_osd_pct.load();
@@ -2073,6 +2125,7 @@ int main(int argc, char** argv) {
         int android_pct = volume_osd_pct.load();
         int android_max = android_vol_max.load();
         probe_android_stream_music(route, hp, android_pct, android_max);
+        if (android_max > 0) android_vol_max.store(android_max);
         const int want = set_android_volume_pct(android_pct, false, nullptr, nullptr, nullptr,
                                                 AndroidVolumeWrite::SyncAndroid);
         LOGI("Audio", "Post-boot Android volume sync: %d%% -> %d%%", android_pct, want);
@@ -2650,7 +2703,7 @@ int main(int argc, char** argv) {
             }
         }
 
-        if (!browser_tz.empty() && timezone_available(browser_tz)) {
+        if (!browser_tz.empty() && timezone_available(browser_tz) && (manual_override || auto_tz_cached.load())) {
             if (manual_override) {
                 run_argv_with_timeout({"/system/bin/settings", "put", "global", "auto_time_zone", "0"}, 4, 64);
                 auto_tz_cached.store(false);
@@ -2804,10 +2857,12 @@ int main(int argc, char** argv) {
     struct SnoozedAlarm {
         AlarmEntry alarm;
         time_t fire_epoch = 0;
+        std::chrono::steady_clock::time_point fire_steady{};
     };
     std::mutex alarm_mu;
     bool alarm_ringing = false;
     RingingAlarm ringing_alarm;
+    int alarm_saved_vol_pct = -1; // pre-alert station volume to restore once stopped (guarded by alarm_mu)
     std::vector<SnoozedAlarm> snoozed_alarms; // in-memory only
     std::function<bool(const openstation::AlarmMusicPlan&)> start_alarm_music_cb;
     std::function<void()> pause_alarm_music_cb;
@@ -2834,6 +2889,38 @@ int main(int argc, char** argv) {
         return o;
     };
 
+    auto apply_alert_volume = [&](bool is_timer) {
+        int target = 0;
+        {
+            std::lock_guard<std::mutex> lk(cfg_mu);
+            target = is_timer ? cfg.audio.timer_volume : cfg.audio.alarm_volume;
+        }
+        target = std::clamp(target, 0, 100);
+        if (target <= 0) return;
+        {
+            std::lock_guard<std::mutex> lk(alarm_mu);
+            if (alarm_saved_vol_pct < 0) {
+                alarm_saved_vol_pct = volume_osd_pct.load();
+            }
+        }
+        alarm_vol_override_active.store(true);
+        set_android_volume_pct(target, false, nullptr, nullptr, nullptr, AndroidVolumeWrite::AlarmAlert);
+        LOGI(is_timer ? "Timer" : "Alarm", "Applied dedicated %s volume: %d%%", is_timer ? "timer" : "alarm", target);
+    };
+    auto restore_alert_volume = [&]() {
+        int prev_vol = -1;
+        {
+            std::lock_guard<std::mutex> lk(alarm_mu);
+            prev_vol = alarm_saved_vol_pct;
+            alarm_saved_vol_pct = -1;
+        }
+        alarm_vol_override_active.store(false);
+        if (prev_vol >= 0) {
+            set_android_volume_pct(prev_vol, false, nullptr, nullptr, nullptr, AndroidVolumeWrite::Internal);
+            LOGI("Alarm", "Restored station volume after alert: %d%%", prev_vol);
+        }
+    };
+
     timers.start([&](const TimerEntry& t) {
         auto now = std::chrono::steady_clock::now();
         {
@@ -2842,6 +2929,7 @@ int main(int argc, char** argv) {
             ringing_alarm = RingingAlarm{t.id, t.label, "", "chime", now, now + std::chrono::seconds(3),
                                          true, false, -1, "", false};
         }
+        apply_alert_volume(true);
         LOGI("Timer", "Timer #%d (%s) fired -> repeating alert active", t.id, t.label.c_str());
         leds.trigger_flash(255, 140, 0, 2200);
         leds.trigger_screen_text("ТАЙМЕР: " + t.label, 255, 165, 0, 6000);
@@ -2857,6 +2945,7 @@ int main(int argc, char** argv) {
     });
 
     std::mutex alarm_worker_mu;
+    std::atomic<uint64_t> alarm_start_gen{0};
     std::thread alarm_start_thread;
     std::thread alarm_stop_thread;
 
@@ -2868,6 +2957,7 @@ int main(int argc, char** argv) {
             ringing_alarm = RingingAlarm{a.id, a.label, a.time, a.sound, now, now + std::chrono::seconds(4),
                                          false, a.morning, -1, a.music_query, false};
         }
+        apply_alert_volume(false);
         LOGI("Alarm", "Alarm %d (%s) fired: %s (sound=%s query='%s')",
              a.id, a.time.c_str(), a.label.c_str(), a.sound.c_str(), a.music_query.c_str());
         std::string banner="БУДИЛЬНИК "+a.time+(a.label.empty()?"":" "+a.label);
@@ -2882,6 +2972,7 @@ int main(int argc, char** argv) {
         const auto plan = openstation::classify_alarm_music(a);
         if (plan.kind != openstation::AlarmMusicKind::Chime) {
             const int alarm_id = a.id;
+            const uint64_t my_gen = alarm_start_gen.fetch_add(1) + 1;
             std::function<bool(const openstation::AlarmMusicPlan&)> start_cb;
             {
                 std::lock_guard<std::mutex> lk(alarm_mu);
@@ -2890,36 +2981,40 @@ int main(int argc, char** argv) {
             std::thread prev_start;
             {
                 std::lock_guard<std::mutex> wlk(alarm_worker_mu);
-                prev_start.swap(alarm_start_thread);
+                prev_start = std::move(alarm_start_thread);
             }
             if (prev_start.joinable()) prev_start.join();
-            std::thread next_start([&, alarm_id, plan, start_cb]() {
-                if (g_stop.load()) return;
-                bool ok = start_cb ? start_cb(plan) : false;
-                if (!ok && !g_stop.load() && (plan.kind == openstation::AlarmMusicKind::MyWave ||
-                            plan.kind == openstation::AlarmMusicKind::CalmWave)) {
-                    json::Value p = json::Value::make_obj();
-                    p["cmd"] = json::Value::make_str("play_my_wave");
-                    p["mood"] = json::Value::make_str(
-                        plan.kind == openstation::AlarmMusicKind::CalmWave ? "calm" : "any");
-                    p["openUi"] = json::Value::make_bool(false);
-                    if (ensure_launcher_service_udp(8086)) {
-                        ok = send_udp_json(8086, p.dump(-1));
-                    }
+            std::lock_guard<std::mutex> wlk(alarm_worker_mu);
+            if (!g_stop.load()) {
+                try {
+                    alarm_start_thread = std::thread([&, alarm_id, my_gen, plan, start_cb]() {
+                        if (g_stop.load() || alarm_start_gen.load() != my_gen) return;
+                        bool ok = start_cb ? start_cb(plan) : false;
+                        if (!ok && !g_stop.load() && alarm_start_gen.load() == my_gen &&
+                            (plan.kind == openstation::AlarmMusicKind::MyWave ||
+                             plan.kind == openstation::AlarmMusicKind::CalmWave)) {
+                            json::Value p = json::Value::make_obj();
+                            p["cmd"] = json::Value::make_str("play_my_wave");
+                            p["mood"] = json::Value::make_str(
+                                plan.kind == openstation::AlarmMusicKind::CalmWave ? "calm" : "any");
+                            p["openUi"] = json::Value::make_bool(false);
+                            if (ensure_launcher_service_udp(8086)) {
+                                ok = send_udp_json(8086, p.dump(-1));
+                            }
+                        }
+                        if (!ok && !g_stop.load() && alarm_start_gen.load() == my_gen) {
+                            LOGW("Alarm", "Music alarm %d failed to start playback ('%s') -> falling back to station chime",
+                                 alarm_id, plan.query.c_str());
+                            std::lock_guard<std::mutex> lk(alarm_mu);
+                            if (alarm_ringing && !ringing_alarm.is_timer && ringing_alarm.id == alarm_id) {
+                                ringing_alarm.fallback_chime = true;
+                                ringing_alarm.next_beep = std::chrono::steady_clock::now();
+                            }
+                        }
+                    });
+                } catch (...) {
+                    LOGW("Alarm", "Failed to spawn alarm music thread for alarm %d", alarm_id);
                 }
-                if (!ok && !g_stop.load()) {
-                    LOGW("Alarm", "Music alarm %d failed to start playback ('%s') -> falling back to station chime",
-                         alarm_id, plan.query.c_str());
-                    std::lock_guard<std::mutex> lk(alarm_mu);
-                    if (alarm_ringing && !ringing_alarm.is_timer && ringing_alarm.id == alarm_id) {
-                        ringing_alarm.fallback_chime = true;
-                        ringing_alarm.next_beep = std::chrono::steady_clock::now();
-                    }
-                }
-            });
-            {
-                std::lock_guard<std::mutex> wlk(alarm_worker_mu);
-                alarm_start_thread = std::move(next_start);
             }
         }
         if (http.ws_client_count() > 0) {
@@ -2933,6 +3028,43 @@ int main(int argc, char** argv) {
         }
     };
 
+    auto pause_alarm_music_async = [&](const RingingAlarm& stopped) {
+        if (stopped.is_timer ||
+            !(stopped.sound == "wave" || stopped.sound == "calm" || stopped.sound == "music" ||
+              !stopped.music_query.empty())) {
+            return;
+        }
+        std::function<void()> pause_cb;
+        {
+            std::lock_guard<std::mutex> lk(alarm_mu);
+            pause_cb = pause_alarm_music_cb;
+        }
+        if (pause_cb && !g_stop.load()) {
+            std::thread prev_stop;
+            {
+                std::lock_guard<std::mutex> wlk(alarm_worker_mu);
+                prev_stop = std::move(alarm_stop_thread);
+            }
+            if (prev_stop.joinable()) prev_stop.join();
+            std::lock_guard<std::mutex> wlk(alarm_worker_mu);
+            if (!g_stop.load()) {
+                try {
+                    alarm_stop_thread = std::thread([pause_cb]() {
+                        if (!g_stop.load()) pause_cb();
+                    });
+                } catch (...) {}
+            }
+        }
+        json::Value pr = json::Value::make_obj();
+        pr["cmd"] = json::Value::make_str("radio_action");
+        pr["action"] = json::Value::make_str("PAUSE");
+        send_udp_json(8086, pr.dump(-1));
+        json::Value p = json::Value::make_obj();
+        p["cmd"] = json::Value::make_str("music_action");
+        p["action"] = json::Value::make_str("PAUSE");
+        send_udp_json(8086, p.dump(-1));
+    };
+
     // Stops the ringing alarm or timer; returns it via out param (false if nothing was ringing).
     auto stop_ringing_alarm = [&](RingingAlarm& out, const AlertRequest& request = {}) -> bool {
         {
@@ -2942,38 +3074,10 @@ int main(int argc, char** argv) {
             alarm_ringing = false;
             out = ringing_alarm;
         }
+        alarm_start_gen.fetch_add(1);
         audio.clear_playback_queue();
-        if (!out.is_timer &&
-            (out.sound == "wave" || out.sound == "calm" || out.sound == "music" || !out.music_query.empty())) {
-            std::function<void()> pause_cb;
-            {
-                std::lock_guard<std::mutex> lk(alarm_mu);
-                pause_cb = pause_alarm_music_cb;
-            }
-            if (pause_cb && !g_stop.load()) {
-                std::thread prev_stop;
-                {
-                    std::lock_guard<std::mutex> wlk(alarm_worker_mu);
-                    prev_stop.swap(alarm_stop_thread);
-                }
-                if (prev_stop.joinable()) prev_stop.join();
-                std::thread next_stop([pause_cb]() {
-                    if (!g_stop.load()) pause_cb();
-                });
-                {
-                    std::lock_guard<std::mutex> wlk(alarm_worker_mu);
-                    alarm_stop_thread = std::move(next_stop);
-                }
-            }
-            json::Value pr = json::Value::make_obj();
-            pr["cmd"] = json::Value::make_str("radio_action");
-            pr["action"] = json::Value::make_str("PAUSE");
-            send_udp_json(8086, pr.dump(-1));
-            json::Value p = json::Value::make_obj();
-            p["cmd"] = json::Value::make_str("music_action");
-            p["action"] = json::Value::make_str("PAUSE");
-            send_udp_json(8086, p.dump(-1));
-        }
+        pause_alarm_music_async(out);
+        restore_alert_volume();
         return true;
     };
     {
@@ -2986,52 +3090,75 @@ int main(int argc, char** argv) {
 
     auto alarm_tick = [&]() {
         auto steady_now = std::chrono::steady_clock::now();
+        bool still_ringing = false;
         bool beep_now = false;
         bool is_timer_now = false;
+        bool morning_flash = false;
+        int morning_s = 0;
         std::string timer_lbl;
+        bool timed_out_restore = false;
+        RingingAlarm timed_out_alarm;
         {
             // Repeating chime until stopped (timers every 3s, chime alarms every 4s); auto-stop after 10 min.
             std::lock_guard<std::mutex> lk(alarm_mu);
             if (alarm_ringing) {
-                if(ringing_alarm.morning){
-                    auto s=std::chrono::duration_cast<std::chrono::seconds>(steady_now-ringing_alarm.started).count();
-                    if(s>=0&&s<=45&&s!=ringing_alarm.light_step){
-                        ringing_alarm.light_step=static_cast<int>(s);
-                        leds.trigger_flash(12+s*5,3+s*3,s,1150);
+                if (ringing_alarm.morning) {
+                    auto s = std::chrono::duration_cast<std::chrono::seconds>(steady_now - ringing_alarm.started).count();
+                    if (s >= 0 && s <= 45 && s != ringing_alarm.light_step) {
+                        ringing_alarm.light_step = static_cast<int>(s);
+                        morning_flash = true;
+                        morning_s = static_cast<int>(s);
                     }
                 }
                 if (steady_now - ringing_alarm.started >= std::chrono::minutes(10)) {
                     alarm_ringing = false;
-                } else if ((ringing_alarm.is_timer || ringing_alarm.fallback_chime ||
-                            (ringing_alarm.sound == "chime" && ringing_alarm.music_query.empty())) &&
-                           steady_now >= ringing_alarm.next_beep) {
-                    const int gap_sec = ringing_alarm.is_timer ? 3 : 4;
-                    ringing_alarm.next_beep = steady_now + std::chrono::seconds(gap_sec);
-                    beep_now = true;
-                    is_timer_now = ringing_alarm.is_timer;
-                    timer_lbl = ringing_alarm.label;
-                }
-                if (beep_now && !assistant.is_active()) {
-                    audio.play_timer_alarm();
-                    if (is_timer_now) {
-                        leds.trigger_flash(255, 140, 0, 1600);
-                        leds.trigger_screen_text("ТАЙМЕР: " + (timer_lbl.empty() ? std::string("ВРЕМЯ!") : timer_lbl),
-                                                 255, 165, 0, 2600);
+                    timed_out_restore = true;
+                    timed_out_alarm = ringing_alarm;
+                } else {
+                    still_ringing = true;
+                    if ((ringing_alarm.is_timer || ringing_alarm.fallback_chime ||
+                         (ringing_alarm.sound == "chime" && ringing_alarm.music_query.empty())) &&
+                        steady_now >= ringing_alarm.next_beep) {
+                        const int gap_sec = ringing_alarm.is_timer ? 3 : 4;
+                        ringing_alarm.next_beep = steady_now + std::chrono::seconds(gap_sec);
+                        beep_now = true;
+                        is_timer_now = ringing_alarm.is_timer;
+                        timer_lbl = ringing_alarm.label;
                     }
-                } else if (beep_now && is_timer_now) {
-                    leds.trigger_flash(255, 140, 0, 1200);
                 }
-                return;
             }
         }
-        time_t now = std::time(nullptr);
+        // Release alarm_mu before calling assistant/audio/leds to prevent lock-order inversions.
+        if (morning_flash) {
+            leds.trigger_flash(12 + morning_s * 5, 3 + morning_s * 3, morning_s, 1150);
+        }
+        if (timed_out_restore) {
+            alarm_start_gen.fetch_add(1);
+            audio.clear_playback_queue();
+            pause_alarm_music_async(timed_out_alarm);
+            restore_alert_volume();
+            return;
+        }
+        if (still_ringing) {
+            if (beep_now && !assistant.is_active()) {
+                audio.play_timer_alarm();
+                if (is_timer_now) {
+                    leds.trigger_flash(255, 140, 0, 1600);
+                    leds.trigger_screen_text("ТАЙМЕР: " + (timer_lbl.empty() ? std::string("ВРЕМЯ!") : timer_lbl),
+                                             255, 165, 0, 2600);
+                }
+            } else if (beep_now && is_timer_now) {
+                leds.trigger_flash(255, 140, 0, 1200);
+            }
+            return;
+        }
         {
             AlarmEntry due;
             bool has_due = false;
             {
                 std::lock_guard<std::mutex> lk(alarm_mu);
                 for (auto it = snoozed_alarms.begin(); it != snoozed_alarms.end(); ++it) {
-                    if (now >= it->fire_epoch) {
+                    if (steady_now >= it->fire_steady) {
                         due = it->alarm;
                         has_due = true;
                         snoozed_alarms.erase(it);
@@ -3044,12 +3171,16 @@ int main(int argc, char** argv) {
                 return;
             }
         }
+        time_t now = std::time(nullptr);
+        // Never fire wall-clock alarms before NTP/RTC sync (prevents 1970-01-01 03:00 MSK false triggers).
+        if (now < 1700000000LL) return;
         int64_t minute = static_cast<int64_t>(now) / 60;
         if (minute == last_alarm_minute) return;
         // Examine every minute since the last check (within the catch-up window): a stalled loop
         // or a daemon restart (OTA) spanning the alarm minute must not swallow the alarm.
         AlarmEntry due;
         bool has_due = false;
+        bool has_more_in_due_minute = false;
         int64_t due_minute = 0;
         for (int64_t m = openstation::alarm_scan_from(last_alarm_minute, minute); m <= minute && !has_due; ++m) {
             const time_t at = static_cast<time_t>(m * 60);
@@ -3059,15 +3190,23 @@ int main(int argc, char** argv) {
             for (const auto& a : cfg.alarms) {
                 if (!openstation::alarm_matches(a, lt) ||
                     openstation::alarm_already_fired(alarm_fired, a.id, m)) continue;
-                due = a;
-                due_minute = m;
-                has_due = true;
-                break;
+                if (!has_due) {
+                    due = a;
+                    due_minute = m;
+                    has_due = true;
+                } else {
+                    has_more_in_due_minute = true;
+                    break;
+                }
             }
         }
-        // Fire at most one alarm per tick; the next tick continues after the minute just handled.
-        last_alarm_minute = has_due ? due_minute : minute;
-        if (!has_due) return;
+        // Fire at most one alarm per tick; if another alarm shares due_minute, keep due_minute
+        // eligible on the next scan so same-minute alarms are never skipped.
+        if (!has_due) {
+            last_alarm_minute = minute;
+            return;
+        }
+        last_alarm_minute = has_more_in_due_minute ? (due_minute - 1) : due_minute;
         if (due_minute < minute) {
             LOGW("Alarm", "Alarm %d (%s) fired %lld min late after a missed check", due.id, due.time.c_str(),
                  static_cast<long long>(minute - due_minute));
@@ -3450,6 +3589,7 @@ int main(int argc, char** argv) {
     acb.speaker_fifo_active = [&]() { return audio.is_playing(); };
     acb.is_music_playing = [&]() {
         // The capture thread must not poll services or run network commands.
+        if (spotify_music.is_live_playing() || ext_session_playing.load()) return true;
         std::lock_guard<std::mutex> lk(music_mu);
         return music_state.playing && !music_state.paused && !music_state.buffering &&
                steady_ms_now() - music_state.updated_ms <= 5000;
@@ -3963,6 +4103,377 @@ int main(int argc, char** argv) {
         }return all;
     };
     music::Router music_router("/data/local/openstation/music-selection.json",spotify_music.legacy_provider(),music_registry);
+    struct ExternalMediaState {
+        ExternalMediaSession snap;
+        int64_t updated_ms = 0;
+        int64_t pos_updated_ms = 0;
+        uint64_t seq = 0;
+    };
+    std::mutex ext_media_mu;
+    ExternalMediaState ext_media_state;
+    auto copy_app_labels_map = [&]() {
+        std::map<std::string, std::string> labels;
+        std::lock_guard<std::mutex> lk(apps_mu);
+        if (apps_cache.is_arr()) {
+            for (const auto& item : apps_cache.arr_val) {
+                const std::string p = item.get("package") ? item.get("package")->as_str() : "";
+                const std::string l = item.get("label") ? item.get("label")->as_str() : "";
+                if (!p.empty() && !l.empty()) labels[p] = l;
+            }
+        }
+        return labels;
+    };
+    auto external_media_snapshot_json = [&](json::Value& out, int64_t now_ms, int64_t& out_updated_ms, uint64_t& out_seq) -> bool {
+        std::lock_guard<std::mutex> lk(ext_media_mu);
+        const auto& s = ext_media_state.snap;
+        if (!s.active && !s.playing && !s.paused && !s.buffering) return false;
+        int64_t pos = s.position_ms;
+        if (s.playing && ext_media_state.pos_updated_ms > 0 && now_ms > ext_media_state.pos_updated_ms) {
+            const double rate = (s.speed > 0.1f && s.speed <= 4.0f) ? static_cast<double>(s.speed) : 1.0;
+            pos += static_cast<int64_t>(static_cast<double>(now_ms - ext_media_state.pos_updated_ms) * rate);
+        }
+        out = json::Value::make_obj();
+        out["playing"] = json::Value::make_bool(s.playing);
+        out["paused"] = json::Value::make_bool(s.paused);
+        out["buffering"] = json::Value::make_bool(s.buffering);
+        out["sourceType"] = json::Value::make_str("external");
+        out["sourceLabel"] = json::Value::make_str(s.source_label.empty() ? "Плеер" : s.source_label);
+        out["externalPackage"] = json::Value::make_str(s.package);
+        out["trackId"] = json::Value::make_str(s.track_id);
+        out["title"] = json::Value::make_str(s.title.empty() ? s.source_label : s.title);
+        out["artist"] = json::Value::make_str(s.artist);
+        out["album"] = json::Value::make_str(s.album);
+        out["coverUrl"] = json::Value::make_str("");
+        out["durationMs"] = json::Value::make_int(0);
+        out["positionMs"] = json::Value::make_int(std::max<int64_t>(0, pos));
+        out["liked"] = json::Value::make_bool(false);
+        out["shuffle"] = json::Value::make_bool(false);
+        out["spotifyLinked"] = json::Value::make_bool(spotify_music.is_linked());
+        out["seq"] = json::Value::make_int(static_cast<int64_t>(ext_media_state.seq));
+        out["updatedMs"] = json::Value::make_int(ext_media_state.updated_ms);
+        out_updated_ms = ext_media_state.updated_ms;
+        out_seq = ext_media_state.seq;
+        return true;
+    };
+    auto clear_external_media_state = [&]() -> bool {
+        bool changed = false;
+        {
+            std::lock_guard<std::mutex> lk(ext_media_mu);
+            if (ext_media_state.snap.active || ext_media_state.snap.playing ||
+                ext_media_state.snap.paused || ext_media_state.snap.buffering) {
+                ext_media_state.snap = ExternalMediaSession{};
+                ext_media_state.updated_ms = steady_ms_now();
+                ext_media_state.pos_updated_ms = ext_media_state.updated_ms;
+                ++ext_media_state.seq;
+                changed = true;
+            }
+        }
+        ext_session_playing.store(false);
+        return changed;
+    };
+    is_spotify_playing_cb = [&]() { return spotify_music.is_live_playing(); };
+    enrich_music_json_cb = [&](json::Value& j) {
+        const std::string pref = music_router.selected();
+        j["preferredProvider"] = json::Value::make_str(pref);
+        j["preferredProviderLocked"] = json::Value::make_bool(music_router.is_locked());
+        j["spotifyLinked"] = json::Value::make_bool(spotify_music.is_linked());
+        const bool local_playing = (j.get("playing") && j.get("playing")->as_bool(false) &&
+                                    !(j.get("paused") && j.get("paused")->as_bool(false))) ||
+                                   (j.get("buffering") && j.get("buffering")->as_bool(false));
+        if (local_playing) return;
+
+        const int64_t now_ms = steady_ms_now();
+        const int64_t local_updated = j.get("updatedMs") ? j.get("updatedMs")->as_i64(0) : 0;
+        const bool local_paused = j.get("paused") && j.get("paused")->as_bool(false);
+
+        json::Value sp;
+        int64_t sp_updated = 0;
+        uint64_t sp_seq = 0;
+        const bool has_sp = spotify_music.live_snapshot_json(sp, now_ms, sp_updated, sp_seq);
+        const bool sp_playing = has_sp && sp.get("playing") && sp.get("playing")->as_bool(false);
+
+        json::Value ext;
+        int64_t ext_updated = 0;
+        uint64_t ext_seq = 0;
+        const bool has_ext = external_media_snapshot_json(ext, now_ms, ext_updated, ext_seq);
+        const bool ext_playing = has_ext &&
+                                 ((ext.get("playing") && ext.get("playing")->as_bool(false)) ||
+                                  (ext.get("buffering") && ext.get("buffering")->as_bool(false)));
+
+        json::Value* chosen = nullptr;
+        if (sp_playing) {
+            chosen = &sp;
+        } else if (ext_playing) {
+            chosen = &ext;
+        } else {
+            // Among paused candidates, prefer the most recently active one (and honor Spotify preference).
+            int64_t best_ts = local_paused ? local_updated : -1;
+            if (has_sp && (sp_updated >= best_ts || !local_paused || pref == "spotify")) {
+                chosen = &sp;
+                best_ts = sp_updated;
+            }
+            if (has_ext && (ext_updated > best_ts || (!local_paused && chosen == nullptr))) {
+                chosen = &ext;
+            }
+        }
+        if (!chosen) return;
+
+        // Preserve Yandex Music account fields so setup wizard / Web UI auth banners never flicker.
+        const json::Value* keep_auth = j.get("hasAuth");
+        const json::Value* keep_login = j.get("userLogin");
+        const json::Value* keep_plus = j.get("hasPlus");
+        const bool had_auth = keep_auth && keep_auth->as_bool(false);
+        const std::string had_login = keep_login ? keep_login->as_str() : "";
+        const bool had_plus = keep_plus && keep_plus->as_bool(false);
+        const bool ducked = j.get("ducked") && j.get("ducked")->as_bool(false);
+        j = std::move(*chosen);
+        j["preferredProvider"] = json::Value::make_str(pref);
+        j["preferredProviderLocked"] = json::Value::make_bool(music_router.is_locked());
+        j["hasAuth"] = json::Value::make_bool(had_auth);
+        j["userLogin"] = json::Value::make_str(had_login);
+        j["hasPlus"] = json::Value::make_bool(had_plus);
+        if (ducked) j["ducked"] = json::Value::make_bool(true);
+    };
+    auto push_music_provider_to_launcher = [&]() {
+        if (!is_udp_port_bound(8086)) return;
+        json::Value cmd = json::Value::make_obj();
+        cmd["cmd"] = json::Value::make_str("music_provider");
+        cmd["provider"] = json::Value::make_str(music_router.selected());
+        cmd["locked"] = json::Value::make_bool(music_router.is_locked());
+        send_udp_json(8086, cmd.dump(-1));
+    };
+    std::mutex spotify_sync_mu;
+    uint64_t last_pushed_spotify_seq = 0;
+    bool last_pushed_spotify_playing = false;
+    std::string last_announced_spotify_banner;
+    auto sync_spotify_led_and_launcher = [&](bool force_push = false) {
+        update_led_music_playing();
+        const int64_t now_ms = steady_ms_now();
+        json::Value sp;
+        int64_t sp_updated = 0;
+        uint64_t sp_seq = 0;
+        const bool has_sp = spotify_music.live_snapshot_json(sp, now_ms, sp_updated, sp_seq);
+        const bool sp_playing = has_sp && sp.get("playing") && sp.get("playing")->as_bool(false);
+        const std::string banner = spotify_music.live_track_banner();
+
+        bool should_push_udp = false;
+        bool should_banner = false;
+        {
+            std::lock_guard<std::mutex> slk(spotify_sync_mu);
+            if (force_push || sp_seq != last_pushed_spotify_seq || sp_playing != last_pushed_spotify_playing) {
+                last_pushed_spotify_seq = sp_seq;
+                last_pushed_spotify_playing = sp_playing;
+                should_push_udp = true;
+            }
+            if (sp_playing && !banner.empty()) {
+                const std::string key = (sp.get("trackId") ? sp.get("trackId")->as_str() : "") + "|" + banner;
+                if (key != last_announced_spotify_banner) {
+                    last_announced_spotify_banner = key;
+                    should_banner = true;
+                }
+            } else if (!sp_playing) {
+                last_announced_spotify_banner.clear();
+            }
+        }
+        if (sp_playing && !banner.empty()) {
+            leds.set_music_track_title(banner);
+            if (should_banner) {
+                bool skip_banner_for_track_vis = false;
+                {
+                    std::lock_guard<std::mutex> clk(cfg_mu);
+                    skip_banner_for_track_vis =
+                        cfg.led_screen.auto_music_visualizer &&
+                        cfg.led_screen.visualizer_style == "track_title" &&
+                        cfg.led_screen.mode != "off";
+                }
+                if (!skip_banner_for_track_vis) {
+                    leds.trigger_music_track_banner(banner);
+                }
+            }
+        }
+        if (should_push_udp && is_udp_port_bound(8086)) {
+            json::Value u = has_sp ? std::move(sp) : json::Value::make_obj();
+            u["cmd"] = json::Value::make_str("spotify_state");
+            if (!has_sp) {
+                u["playing"] = json::Value::make_bool(false);
+                u["paused"] = json::Value::make_bool(false);
+                u["sourceType"] = json::Value::make_str("idle");
+                u["sourceLabel"] = json::Value::make_str("Spotify");
+                u["spotifyLinked"] = json::Value::make_bool(spotify_music.is_linked());
+            }
+            send_udp_json(8086, u.dump(-1));
+        }
+    };
+    std::mutex ext_sync_mu;
+    uint64_t last_pushed_ext_seq = 0;
+    bool last_pushed_ext_playing = false;
+    std::string last_announced_ext_banner;
+    auto sync_external_media_led_and_launcher = [&](bool force_push = false) {
+        update_led_music_playing();
+        const int64_t now_ms = steady_ms_now();
+        json::Value ext;
+        int64_t ext_updated = 0;
+        uint64_t ext_seq = 0;
+        const bool has_ext = external_media_snapshot_json(ext, now_ms, ext_updated, ext_seq);
+        const bool ext_playing = has_ext &&
+                                 ((ext.get("playing") && ext.get("playing")->as_bool(false)) ||
+                                  (ext.get("buffering") && ext.get("buffering")->as_bool(false)));
+        std::string banner;
+        if (ext_playing) {
+            const std::string t = ext.get("title") ? ext.get("title")->as_str() : "";
+            const std::string a = ext.get("artist") ? ext.get("artist")->as_str() : "";
+            if (!t.empty()) banner = a.empty() ? t : (a + " - " + t);
+        }
+
+        bool should_push_udp = false;
+        bool should_banner = false;
+        {
+            std::lock_guard<std::mutex> slk(ext_sync_mu);
+            if (force_push || ext_seq != last_pushed_ext_seq || ext_playing != last_pushed_ext_playing) {
+                last_pushed_ext_seq = ext_seq;
+                last_pushed_ext_playing = ext_playing;
+                should_push_udp = true;
+            }
+            if (ext_playing && !banner.empty()) {
+                const std::string key = (ext.get("trackId") ? ext.get("trackId")->as_str() : "") + "|" + banner;
+                if (key != last_announced_ext_banner) {
+                    last_announced_ext_banner = key;
+                    should_banner = true;
+                }
+            } else if (!ext_playing) {
+                last_announced_ext_banner.clear();
+            }
+        }
+        if (ext_playing && !banner.empty()) {
+            leds.set_music_track_title(banner);
+            if (should_banner) {
+                bool skip_banner_for_track_vis = false;
+                {
+                    std::lock_guard<std::mutex> clk(cfg_mu);
+                    skip_banner_for_track_vis =
+                        cfg.led_screen.auto_music_visualizer &&
+                        cfg.led_screen.visualizer_style == "track_title" &&
+                        cfg.led_screen.mode != "off";
+                }
+                if (!skip_banner_for_track_vis) {
+                    leds.trigger_music_track_banner(banner);
+                }
+            }
+        }
+        if (should_push_udp && is_udp_port_bound(8086)) {
+            json::Value u = has_ext ? std::move(ext) : json::Value::make_obj();
+            u["cmd"] = json::Value::make_str("external_media_state");
+            if (!has_ext) {
+                u["playing"] = json::Value::make_bool(false);
+                u["paused"] = json::Value::make_bool(false);
+                u["sourceType"] = json::Value::make_str("idle");
+                u["sourceLabel"] = json::Value::make_str("");
+                u["externalPackage"] = json::Value::make_str("");
+            }
+            send_udp_json(8086, u.dump(-1));
+        }
+    };
+    auto poll_android_external_media = [&](bool& out_spotify_changed, bool& out_ext_changed) {
+        out_spotify_changed = false;
+        out_ext_changed = false;
+        const auto sessions = run_argv_with_timeout({"/system/bin/dumpsys", "media_session"}, 3, 512 * 1024);
+        if (g_stop.load() || sessions.exit_code != 0) return;
+        const auto labels = copy_app_labels_map();
+        ExternalMediaSession best;
+        if (select_best_external_media_session(sessions.output, best, "com.openstation.launcher", labels)) {
+            struct timespec bt {};
+            const int64_t boot_ms = (clock_gettime(CLOCK_BOOTTIME, &bt) == 0)
+                ? (static_cast<int64_t>(bt.tv_sec) * 1000LL + static_cast<int64_t>(bt.tv_nsec) / 1000000LL)
+                : 0;
+            const int64_t live_pos_ms = extrapolate_external_media_position_ms(best, boot_ms);
+            best.position_ms = live_pos_ms;
+            if (best.source_type == "spotify") {
+                out_spotify_changed = spotify_music.apply_tv_session(
+                    best.playing || best.buffering, best.paused, best.title, best.artist, best.album, live_pos_ms);
+                out_ext_changed = clear_external_media_state();
+            } else {
+                out_spotify_changed = spotify_music.clear_tv_session();
+                const int64_t now_ms = steady_ms_now();
+                std::lock_guard<std::mutex> lk(ext_media_mu);
+                const auto& prev = ext_media_state.snap;
+                const bool changed = !prev.active ||
+                                     prev.package != best.package ||
+                                     prev.playing != best.playing ||
+                                     prev.paused != best.paused ||
+                                     prev.buffering != best.buffering ||
+                                     prev.title != best.title ||
+                                     prev.artist != best.artist ||
+                                     prev.album != best.album ||
+                                     std::llabs(prev.position_ms - best.position_ms) > 2500;
+                ext_media_state.snap = best;
+                ext_media_state.pos_updated_ms = now_ms;
+                if (changed) {
+                    ext_media_state.updated_ms = now_ms;
+                    ++ext_media_state.seq;
+                    out_ext_changed = true;
+                }
+                ext_session_playing.store(best.playing || best.buffering);
+            }
+        } else {
+            out_spotify_changed = spotify_music.clear_tv_session();
+            out_ext_changed = clear_external_media_state();
+        }
+    };
+    auto dispatch_external_media_command = [&](const std::string& raw_action, const std::string& requested_pkg) -> json::Value {
+        std::string act = raw_action;
+        for (char& ch : act) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+        std::string target_pkg = requested_pkg;
+        if (target_pkg.empty()) {
+            std::lock_guard<std::mutex> lk(ext_media_mu);
+            target_pkg = ext_media_state.snap.package;
+        }
+        if (act == "open") {
+            if (target_pkg.empty()) return music::error("no_active_player", "Неизвестное приложение для открытия");
+            json::Value lcmd = json::Value::make_obj();
+            lcmd["cmd"] = json::Value::make_str("launch");
+            lcmd["package"] = json::Value::make_str(target_pkg);
+            const bool sent = is_udp_port_bound(8086) && send_udp_json(8086, lcmd.dump(-1));
+            if (!sent) return music::error("launch_failed", "Не удалось открыть плеер на ТВ");
+            json::Value ok_v = json::Value::make_obj();
+            ok_v["ok"] = json::Value::make_bool(true);
+            ok_v["opened"] = json::Value::make_bool(true);
+            ok_v["service"] = json::Value::make_str("external");
+            return ok_v;
+        }
+        const std::string key = map_external_media_dispatch_key(act);
+        if (key.empty()) {
+            return music::error("unsupported_action", "Этот плеер не поддерживает данную команду");
+        }
+        auto sessions = run_argv_with_timeout({"/system/bin/dumpsys", "media_session"}, 3, 512 * 1024);
+        if (sessions.exit_code != 0) {
+            return music::error("media_session_failed", "Не удалось проверить активный плеер");
+        }
+        if (extract_media_button_package(sessions.output) == "com.openstation.launcher") {
+            // Release our launcher's MediaSession so Android targets the active external player.
+            send_udp_json(8086, "{\"cmd\":\"music_action\",\"action\":\"PAUSE_ALL\"}");
+            std::this_thread::sleep_for(std::chrono::milliseconds(140));
+            sessions = run_argv_with_timeout({"/system/bin/dumpsys", "media_session"}, 3, 512 * 1024);
+        }
+        if (!can_dispatch_media_key_to_external(sessions.output, target_pkg, "com.openstation.launcher")) {
+            return music::error("no_active_player", "Сторонний плеер сейчас не управляет воспроизведением");
+        }
+        const auto dispatch = run_argv_with_timeout({"/system/bin/media", "dispatch", key}, 3);
+        if (dispatch.exit_code != 0) {
+            return music::error("media_dispatch_failed", "Android не принял команду для плеера");
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(220));
+        bool sp_chg = false, ext_chg = false;
+        poll_android_external_media(sp_chg, ext_chg);
+        if (sp_chg) sync_spotify_led_and_launcher(true);
+        sync_external_media_led_and_launcher(true);
+        json::Value ok_v = json::Value::make_obj();
+        ok_v["ok"] = json::Value::make_bool(true);
+        ok_v["confirmed"] = json::Value::make_bool(true);
+        ok_v["silent"] = json::Value::make_bool(true);
+        ok_v["stopSession"] = json::Value::make_bool(true);
+        ok_v["service"] = json::Value::make_str("external");
+        return ok_v;
+    };
     {
         std::lock_guard<std::mutex> lk(alarm_mu);
         start_alarm_music_cb = [&](const openstation::AlarmMusicPlan& plan) -> bool {
@@ -3997,17 +4508,39 @@ int main(int argc, char** argv) {
                 ma["action"] = json::Value::make_str("play_query");
                 ma["query"] = json::Value::make_str(plan.query);
             }
-            json::Value mres = music_router.execute(ma, nullptr);
+            json::Value mres = music_router.execute(ma, &g_stop);
             return openstation::music::success(mres);
         };
         pause_alarm_music_cb = [&]() {
             json::Value pa = json::Value::make_obj();
             pa["action"] = json::Value::make_str("pause");
-            (void)music_router.execute(pa, nullptr);
+            (void)music_router.execute(pa, &g_stop);
         };
     }
     acb.short_music_command = [&](const std::string& action, bool dialogue_context, const std::atomic<bool>* abort) {
         auto result=music_router.short_command(action,dialogue_context,abort);
+        if (!music::field(result, "handled").as_bool()) {
+            bool ext_match = false;
+            std::string ext_pkg;
+            {
+                std::lock_guard<std::mutex> lk(ext_media_mu);
+                if (action == "play") {
+                    ext_match = ext_media_state.snap.paused && !dialogue_context;
+                } else if (action == "next" || action == "prev" || action == "pause" || action == "stop") {
+                    ext_match = ext_media_state.snap.playing || ext_media_state.snap.buffering;
+                }
+                ext_pkg = ext_media_state.snap.package;
+            }
+            if (ext_match) {
+                result = dispatch_external_media_command(action, ext_pkg);
+                result["handled"] = json::Value::make_bool(true);
+                if (!music::success(result)) {
+                    result["shortReply"] = json::Value::make_str("Не удалось управлять текущим плеером.");
+                }
+            }
+        } else if (music::str(result, "service") == "spotify") {
+            sync_spotify_led_and_launcher(true);
+        }
         LOGI("MusicRouter","Short command action=%s handled=%d service=%s ok=%d",
              action.c_str(),music::field(result,"handled").as_bool(),music::str(result,"service").c_str(),music::success(result));
         return result;
@@ -4015,9 +4548,27 @@ int main(int argc, char** argv) {
     acb.quick_command = [&](const QuickAction& action) {
         const auto command = action.command;
         if (command == QuickCommand::None) return;
+        // Stop ringing alarm/timer before chime so clear_playback_queue doesn't swallow the confirmation
+        // and dedicated alarm volume is restored first.
+        if (command == QuickCommand::AlarmStop) {
+            RingingAlarm stopped;
+            if (stop_ringing_alarm(stopped, {action.alarm_target, {}})) {
+                leds.trigger_flash(0, 212, 255, 350);
+                audio.play_quick_command_chime();
+            }
+            return;
+        }
         // Acknowledge recognition before routing/network work, not completion.
         LOGI("Assistant", "Quick command recognized: command=%d; playing acknowledgement",
              static_cast<int>(command));
+        if (command == QuickCommand::Stop) {
+            RingingAlarm stopped;
+            if (stop_ringing_alarm(stopped)) {
+                leds.trigger_flash(0, 212, 255, 350);
+                audio.play_quick_command_chime();
+                return;
+            }
+        }
         audio.play_quick_command_chime();
         auto feedback = [&](bool ok) {
             LOGI("Assistant", "Quick command feedback: command=%d result=%s",
@@ -4058,7 +4609,12 @@ int main(int argc, char** argv) {
             return;
         }
         if (command == QuickCommand::Louder || command == QuickCommand::Quieter) {
-            step_android_volume_pct(command == QuickCommand::Louder ? 10 : -10, true);
+            int step = 10;
+            {
+                std::lock_guard<std::mutex> lk(cfg_mu);
+                step = std::clamp(cfg.assistant.voice_volume_step, 1, 30);
+            }
+            step_android_volume_pct(command == QuickCommand::Louder ? step : -step, true);
             feedback(true);
             return;
         }
@@ -4098,12 +4654,37 @@ int main(int argc, char** argv) {
             args["action"]=json::Value::make_str(command==QuickCommand::Seek?"seek":media_key);
             if(command==QuickCommand::Seek){args["mode"]=json::Value::make_str("relative");args["seconds"]=json::Value::make_int(action.seconds);}
             auto result=music_router.execute(args,&g_stop);
-            if(music::success(result)){feedback(true);return;}
-            // No active music: preserve existing Android/video media keys. Never
-            // fall through after service failure, ambiguity or unsupported command.
+            if(music::success(result)){
+                if (music::str(result, "service") == "spotify") {
+                    sync_spotify_led_and_launcher(true);
+                }
+                feedback(true);
+                return;
+            }
+            // No active music: check tracked external Android media session before raw media keys.
             if(music::str(result,"code")!="no_active_player"){
                 LOGW("MusicRouter","Quick command failed: %s",music::str(result,"code").c_str());
                 feedback(false);return;
+            }
+            if (media_key) {
+                bool ext_match = false;
+                std::string ext_pkg;
+                {
+                    std::lock_guard<std::mutex> lk(ext_media_mu);
+                    if (std::string(media_key) == "play") {
+                        ext_match = ext_media_state.snap.paused || ext_media_state.snap.active;
+                    } else {
+                        ext_match = ext_media_state.snap.playing || ext_media_state.snap.buffering;
+                    }
+                    ext_pkg = ext_media_state.snap.package;
+                }
+                if (ext_match) {
+                    auto ext_res = dispatch_external_media_command(media_key, ext_pkg);
+                    if (music::success(ext_res)) {
+                        feedback(true);
+                        return;
+                    }
+                }
             }
         }
         if (media_key) feedback(uinput.send_android_action(media_key));
@@ -4851,8 +5432,14 @@ int main(int argc, char** argv) {
                 }
                 if (d == "up" || d == "down") {
                     bool up = (d == "up");
-                    int max_steps = std::max(1, android_vol_max.load());
-                    int dpct = std::max(1, (100 * steps + max_steps / 2) / max_steps);
+                    int dpct = 10;
+                    if (args.get("steps")) {
+                        int max_steps = std::max(1, android_vol_max.load());
+                        dpct = std::max(1, (100 * steps + max_steps / 2) / max_steps);
+                    } else {
+                        std::lock_guard<std::mutex> lk(cfg_mu);
+                        dpct = std::clamp(cfg.assistant.voice_volume_step, 1, 30);
+                    }
                     int next_p = step_android_volume_pct(up ? dpct : -dpct, true);
                     res["ok"] = Value::make_bool(true);
                     res["volumePercent"] = Value::make_int(next_p);
@@ -5020,6 +5607,7 @@ int main(int argc, char** argv) {
                 c = cfg;
             }
             assistant.update_config(c.assistant);
+            push_style_sync_to_launcher(c);
             save_cfg();
             res["ok"] = Value::make_bool(true);
             res["voice"] = Value::make_str(active_voice(c.assistant));
@@ -5439,9 +6027,11 @@ int main(int argc, char** argv) {
                 // Stopping a signal never deletes a future schedule. Cancelling
                 // a schedule must not silence an unrelated ringing device.
                 const bool stopped_active = act == "stop" && stop_ringing_alarm(stopped_ring, request);
-                const int removed = act == "cancel" && kind == "timer" ? timers.cancel_timer(target) : 0;
+                const bool cancel_timer_ok = (act == "cancel") && (kind == "timer" || kind.empty());
+                const bool cancel_alarm_ok = (act == "cancel") && (kind == "alarm" || kind.empty());
+                const int removed = cancel_timer_ok ? timers.cancel_timer(target) : 0;
                 int removed_alarms = 0;
-                if (act == "cancel" && kind == "alarm") {
+                if (cancel_alarm_ok && (kind == "alarm" || removed == 0)) {
                     DaemonConfig c;
                     {
                         std::lock_guard<std::mutex> apply_lk(config_apply_mu);
@@ -6207,7 +6797,8 @@ int main(int argc, char** argv) {
     };
     auto media_in_use = [&]() {
         if (steady_ms_now() < mix_busy_until.load()) return true;
-        if (audio.is_playback_or_tail_active(800) || ext_music_playing.load()) return true;
+        if (audio.is_playback_or_tail_active(800) || ext_music_playing.load() ||
+            spotify_music.is_live_playing() || ext_session_playing.load()) return true;
         std::lock_guard<std::mutex> lk(music_mu);
         return music_state.playing && !music_state.paused;
     };
@@ -6249,6 +6840,43 @@ int main(int argc, char** argv) {
             c = cfg;
         }
         save_cfg();
+    };
+    dsp_host.on_studio_dsp_changed = [&](const DspSettings& eff, bool enabled) {
+        StudioDspConfig sc;
+        const bool active = enabled && eff.preset != "stock";
+        sc.clarity_vx_enabled = enabled && eff.clarity_vx_enabled;
+        sc.clarity_vx_strength = std::clamp(eff.clarity_vx_strength, 0, 100) / 100.0;
+        sc.clarity_vx_dereverb = std::clamp(eff.clarity_vx_dereverb, 0, 100) / 100.0;
+        sc.pro_c2_enabled = active && eff.pro_c2_enabled;
+        sc.pro_c2_style = openstation::dsp_f64::parse_proc2_style(eff.pro_c2_style);
+        sc.pro_c2_amount = std::clamp(eff.comp_amount_pct, 0, 100) / 100.0;
+        sc.pro_l2_enabled = active && eff.pro_l2_enabled;
+        sc.pro_l2_style = openstation::dsp_f64::parse_prol2_style(eff.pro_l2_style);
+        sc.pro_l2_ceiling_dbtp = std::clamp(eff.limiter_ceiling_db, -6.0, -0.05);
+        sc.pro_l2_oversampling = (eff.pro_l2_oversampling >= 8) ? 8 : 4;
+        sc.pro_l2_true_peak = eff.pro_l2_true_peak;
+        // Android session-0 DynamicsProcessing already applies preGainDb to all shared AAudio output
+        // including daemon streams; keep daemon-side pre_gain_db at 0.0 to prevent double +/-12 dB gain.
+        sc.pre_gain_db = 0.0;
+        audio.update_studio_dsp(sc);
+    };
+    dsp_host.get_studio_dsp_telemetry = [&]() {
+        const auto t = audio.get_studio_dsp_telemetry();
+        auto r2 = [](double v) { return std::round(v * 100.0) / 100.0; };
+        json::Value o = json::Value::make_obj();
+        o["clarityVxActive"] = json::Value::make_bool(t.clarity_vx_active);
+        o["claritySpp"] = json::Value::make_num(r2(t.clarity_spp));
+        o["clarityGainDb"] = json::Value::make_num(r2(t.clarity_gain_db));
+        o["claritySnrDb"] = json::Value::make_num(r2(t.clarity_snr_db));
+        o["clarityPitchHz"] = json::Value::make_num(std::round(t.clarity_pitch_hz));
+        o["proC2Active"] = json::Value::make_bool(t.pro_c2_active);
+        o["proC2GrDb"] = json::Value::make_num(r2(t.pro_c2_gr_db));
+        o["proL2Active"] = json::Value::make_bool(t.pro_l2_active);
+        o["proL2GrDb"] = json::Value::make_num(r2(t.pro_l2_gr_db));
+        o["proL2TruePeakDbtp"] = json::Value::make_num(r2(t.pro_l2_true_peak_dbtp));
+        o["proL2MomentaryLufs"] = json::Value::make_num(r2(t.pro_l2_momentary_lufs));
+        o["proL2ShortTermLufs"] = json::Value::make_num(r2(t.pro_l2_short_term_lufs));
+        return o;
     };
     dsp_plugin->set_host_callbacks(std::move(dsp_host));
 
@@ -6338,13 +6966,56 @@ int main(int argc, char** argv) {
             out["skipped"] = json::Value::make_bool(true);
             return out;
         }
+        // On periodic background health checks, verify the currently active Private DNS with
+        // a single lightweight probe first instead of hammering all DNS servers every 15 minutes.
+        if (reason == "periodic" && !force_switch) {
+            std::string cur_m, cur_h;
+            {
+                std::lock_guard<std::mutex> lk(dns_mu);
+                cur_m = private_dns_mode_cache;
+                cur_h = private_dns_host_cache;
+            }
+            if (cur_m == "hostname" && !cur_h.empty()) {
+                DnsProbeResult qres;
+                if (openstation::quick_check_dns_for_gemini(
+                        cur_h, c.assistant.gemini_api_key, c.assistant.gemini_model,
+                        "/data/local/openstation/cacert.pem", qres, &g_stop) &&
+                    verify_system_dns_resolves()) {
+                    if (!qres.working_ip.empty() && c.assistant.gemini_proxy_host == "smart-auto") {
+                        openstation::set_smart_auto_preferred_ip(qres.working_ip);
+                    }
+                    {
+                        std::lock_guard<std::mutex> lk(dns_mu);
+                        dns_auto_best_host = cur_h;
+                        dns_auto_working_ip = qres.working_ip;
+                        dns_auto_gemini_ok = qres.gemini_ok;
+                    }
+                    dns_auto_last_ms.store(steady_ms_now());
+                    out["ok"] = json::Value::make_bool(true);
+                    out["kept"] = json::Value::make_bool(true);
+                    out["selectedHost"] = json::Value::make_str(cur_h);
+                    out["tlsMs"] = json::Value::make_int(qres.tls_ms);
+                    out["workingIp"] = json::Value::make_str(qres.working_ip);
+                    out["geminiOk"] = json::Value::make_bool(qres.gemini_ok);
+                    out["mode"] = json::Value::make_str(cur_m);
+                    out["host"] = json::Value::make_str(cur_h);
+                    return out;
+                }
+            }
+        }
         bool direct_ok = false;
         auto results = openstation::probe_all_dns_for_gemini(
             c.assistant.gemini_api_key,
             c.assistant.gemini_model,
             "/data/local/openstation/cacert.pem",
             true,
-            &direct_ok);
+            &direct_ok,
+            &g_stop);
+        if (g_stop.load()) {
+            out["ok"] = json::Value::make_bool(false);
+            out["aborted"] = json::Value::make_bool(true);
+            return out;
+        }
         const bool require_gemini = !c.assistant.gemini_api_key.empty();
         size_t best_idx = openstation::pick_best_dns_index(results, require_gemini);
         if (best_idx == results.size() && require_gemini) {
@@ -6970,17 +7641,88 @@ fi
         return uinput.send_android_action(action);
     };
 
-    Logger::instance().set_sink([&](const std::string& line) {
-        if (http.ws_client_count() > 0) {
-            json::Value msg = json::Value::make_obj();
-            msg["type"] = json::Value::make_str("log");
-            msg["line"] = json::Value::make_str(line);
-            http.broadcast_ws_text(msg.dump(-1));
+    // Decouple WebSocket log streaming from Logger::set_sink so real-time audio/LED threads
+    // never block on a stalled Wi-Fi WebSocket client.
+    std::mutex log_ws_mu;
+    std::condition_variable log_ws_cv;
+    std::deque<std::string> log_ws_queue;
+    std::atomic<bool> log_ws_stop{false};
+    std::thread log_ws_thread([&]() {
+        while (true) {
+            std::string line;
+            {
+                std::unique_lock<std::mutex> lk(log_ws_mu);
+                log_ws_cv.wait(lk, [&]() { return log_ws_stop.load() || !log_ws_queue.empty(); });
+                if (log_ws_stop.load() && log_ws_queue.empty()) break;
+                line = std::move(log_ws_queue.front());
+                log_ws_queue.pop_front();
+            }
+            if (http.ws_client_count() > 0) {
+                json::Value msg = json::Value::make_obj();
+                msg["type"] = json::Value::make_str("log");
+                msg["line"] = json::Value::make_str(line);
+                http.broadcast_ws_text(msg.dump(-1));
+            }
         }
+    });
+    Logger::instance().set_sink([&](const std::string& line) {
+        if (http.ws_client_count() == 0 || log_ws_stop.load()) return;
+        {
+            std::lock_guard<std::mutex> lk(log_ws_mu);
+            if (log_ws_queue.size() >= 128) log_ws_queue.pop_front();
+            log_ws_queue.push_back(line);
+        }
+        log_ws_cv.notify_one();
     });
 
     ::unlink("/data/local/openstation/openstationd.ready");
     MediaReceiverManager media_receivers(g_stop);
+    std::thread spotify_poll_thread([&]() {
+        int ticks = 0;
+        int idle_ext_ticks = 0;
+        while (!g_stop.load()) {
+            std::this_thread::sleep_for(std::chrono::seconds(1));
+            if (g_stop.load()) break;
+            if (++ticks < 2) continue;
+            ticks = 0;
+            bool local_playing = false;
+            {
+                std::lock_guard<std::mutex> lk(music_mu);
+                local_playing = (music_state.playing && !music_state.paused) || music_state.buffering;
+            }
+            const bool ext_android_audio =
+                !local_playing && !assistant.is_active() && (steady_ms_now() < mix_busy_until.load());
+            if (spotify_music.poll_live_playback_if_due(&g_stop, media_receivers.is_spotify_running(), false)) {
+                sync_spotify_led_and_launcher();
+            }
+            bool has_tracked_ext = false;
+            {
+                std::lock_guard<std::mutex> lk(ext_media_mu);
+                has_tracked_ext = ext_media_state.snap.active || ext_media_state.snap.playing ||
+                                  ext_media_state.snap.paused || ext_media_state.snap.buffering;
+            }
+            const bool need_fast_ext_poll =
+                !local_playing && (ext_android_audio || has_tracked_ext ||
+                                   spotify_music.is_tv_player() || spotify_music.is_live_tv_session());
+            bool do_ext_poll = need_fast_ext_poll;
+            if (!do_ext_poll && !local_playing && !spotify_music.is_live_playing()) {
+                if (++idle_ext_ticks >= 4) { // gentle 8s check while idle for newly started external/BT players
+                    idle_ext_ticks = 0;
+                    do_ext_poll = true;
+                }
+            } else {
+                idle_ext_ticks = 0;
+            }
+            if (do_ext_poll && !g_stop.load()) {
+                bool sp_chg = false, ext_chg = false;
+                poll_android_external_media(sp_chg, ext_chg);
+                if (sp_chg) sync_spotify_led_and_launcher();
+                if (ext_chg) sync_external_media_led_and_launcher();
+            } else if (local_playing && has_tracked_ext) {
+                if (clear_external_media_state()) sync_external_media_led_and_launcher();
+            }
+        }
+    });
     LocalHomeAssistant local_home_assistant(kFirmwareVersion);
     local_home_assistant.start();
     stability::RecoveryBudget capture_budget, launcher_budget;
@@ -7033,13 +7775,21 @@ fi
     };
     auto http_handler = [&](const HttpRequest& req) -> HttpResponse {
             if (req.method == "GET" && req.path == "/api/system/health") {
-                return HttpResponse::json(health_report().dump(-1));
+                auto res = HttpResponse::json(health_report().dump(-1));
+                if (get_query_param(req.query, "download") == "1") {
+                    res.attachment_name = "OpenStation-Max-report.json";
+                }
+                return res;
             }
             if (req.method == "GET" && req.path == "/api/settings/backup") {
                 DaemonConfig copy;
                 { std::lock_guard<std::mutex> lk(cfg_mu); copy = cfg; }
-                return HttpResponse::json(stability::backup(copy, kFirmwareVersion,
+                auto res = HttpResponse::json(stability::backup(copy, kFirmwareVersion,
                     OtaManager::compute_bytes_sha256).dump(-1));
+                if (get_query_param(req.query, "download") == "1") {
+                    res.attachment_name = "OpenStation-Max-settings.json";
+                }
+                return res;
             }
             if (req.method == "POST" && req.path == "/api/settings/restore") {
                 if (ota.is_busy() || file_exists_plain("/data/local/openstation/ota_apply.sh"))
@@ -7182,6 +7932,7 @@ fi
                             if (!music_router.is_locked()) {
                                 spotify_music.set_provider("soundcloud");
                                 music_router.select("soundcloud");
+                                push_music_provider_to_launcher();
                             }
                             spotify_music.pause_if_playing();
                         }
@@ -7219,13 +7970,62 @@ fi
                         }
                     }
                 } else {
-                    result = music_router.execute(input, &g_stop);
+                    const std::string ctrl_svc = music::str(input, "service");
+                    const std::string ctrl_act = music::str(input, "action");
+                    bool route_to_external = (ctrl_svc == "external");
+                    if (!route_to_external && ctrl_svc.empty() && music::transport(ctrl_act)) {
+                        bool local_or_sp_active = spotify_music.is_live_playing();
+                        {
+                            std::lock_guard<std::mutex> lk(music_mu);
+                            if (music_state.playing || music_state.buffering) local_or_sp_active = true;
+                        }
+                        if (!local_or_sp_active) {
+                            std::lock_guard<std::mutex> lk(ext_media_mu);
+                            route_to_external = ext_media_state.snap.playing || ext_media_state.snap.paused ||
+                                                ext_media_state.snap.buffering;
+                        }
+                    }
+                    if (route_to_external) {
+                        result = dispatch_external_media_command(ctrl_act, music::str(input, "package"));
+                    } else {
+                        result = music_router.execute(input, &g_stop);
+                        if (ctrl_svc == "spotify" || music::str(result, "service") == "spotify") {
+                            sync_spotify_led_and_launcher(true);
+                        }
+                    }
                 }
                 if (req.path == "/api/music/provider" && music::success(result)) {
                     if (has_provider_id) spotify_music.set_provider(music::str(result, "provider"));
                     assistant.invalidate_warm_gemini(true);
+                    push_music_provider_to_launcher();
                 }
                 return HttpResponse::json(result.dump(),music::success(result)?200:400);
+            }
+            if (req.method == "POST" && req.path == "/api/music/external/command") {
+                if (!req.origin.empty() && req.origin != "http://" + req.host && req.origin != "https://" + req.host)
+                    return HttpResponse::json("{\"error\":\"origin mismatch\"}", 403);
+                if (req.body.size() > 4096) return HttpResponse::json("{\"error\":\"payload too large\"}", 413);
+                json::Value input;
+                if (!json::Parser::parse(req.body, input) || !input.is_obj())
+                    return HttpResponse::json("{\"error\":\"invalid json\"}", 400);
+                auto res = dispatch_external_media_command(music::str(input, "action"), music::str(input, "package"));
+                return HttpResponse::json(res.dump(-1), music::success(res) ? 200 : 400);
+            }
+            if (req.method == "POST" && req.path == "/api/music/spotify/event") {
+                if (!req.origin.empty() && req.origin != "http://" + req.host && req.origin != "https://" + req.host)
+                    return HttpResponse::json("{\"error\":\"origin mismatch\"}", 403);
+                if (req.body.size() > 16384) return HttpResponse::json("{\"error\":\"payload too large\"}", 413);
+                bool started_playback = false;
+                std::string track_banner;
+                const bool ok_ev = spotify_music.handle_receiver_event(req.body, started_playback, track_banner);
+                if (ok_ev) {
+                    if (started_playback) {
+                        send_udp_json(8086, "{\"cmd\":\"music_action\",\"action\":\"PAUSE_ALL\"}");
+                        if (clear_external_media_state()) sync_external_media_led_and_launcher();
+                    }
+                    sync_spotify_led_and_launcher(true);
+                }
+                return HttpResponse::json(ok_ev ? "{\"ok\":true}" : "{\"ok\":false}", ok_ev ? 200 : 400);
             }
             if (req.path.rfind("/api/music/spotify/", 0) == 0) {
                 auto response = spotify_music.handle(req);
@@ -7241,6 +8041,11 @@ fi
                             send_udp_json(8086, "{\"cmd\":\"music_action\",\"action\":\"PAUSE_ALL\"}");
                     }
                 }
+                if (response.status == 200 &&
+                    (req.path == "/api/music/spotify/status" || req.path == "/api/music/spotify/command" ||
+                     req.path == "/api/music/spotify/logout")) {
+                    sync_spotify_led_and_launcher();
+                }
                 return response;
             }
             if (req.path == "/api/ha/local") return local_home_assistant.handle(req);
@@ -7248,9 +8053,13 @@ fi
                 return HttpResponse::json(media_receivers.get_all_status().dump(-1));
             }
             if (req.path == "/api/music/receivers" && req.method == "POST") {
-                return media_receivers.handle_post(req, [&]() {
-                    send_udp_json(8086, "{\"cmd\":\"music_action\",\"action\":\"PAUSE_ALL\"}");
-                });
+                return media_receivers.handle_post(
+                    req,
+                    [&]() { send_udp_json(8086, "{\"cmd\":\"music_action\",\"action\":\"PAUSE_ALL\"}"); },
+                    [&]() {
+                        spotify_music.on_receiver_stopped();
+                        sync_spotify_led_and_launcher(true);
+                    });
             }
             if (req.method == "GET" && req.path == "/api/radio/state") {
                 json::Value out = internet_radio.to_state_json();
@@ -7841,14 +8650,20 @@ fi
             }
             if (req.method == "GET" && req.path == "/api/audio/room")
                 return HttpResponse::json(audio.room_status().dump(-1));
+            if (req.method == "POST" && req.path == "/api/audio/room/cancel") {
+                audio.cancel_room_measurement();
+                return HttpResponse::json(audio.room_status().dump(-1));
+            }
             if (req.method == "POST" && req.path == "/api/audio/room") {
                 json::Value request;
                 if (!json::Parser::parse(req.body, request) || !request.get("playTest") ||
                     !request.get("playTest")->as_bool(false))
                     return HttpResponse::json("{\"error\":\"Подтвердите воспроизведение тестового сигнала\"}", 400);
+                const bool precision = !(request.get("mode") && request.get("mode")->is_str() &&
+                                         request.get("mode")->as_str() == "quick");
                 AudioConfig ac;
                 { std::lock_guard<std::mutex> lk(cfg_mu); ac = cfg.audio; }
-                if (current_dsp_stages() != 2)
+                if (!precision && current_dsp_stages() != 2)
                     return HttpResponse::json("{\"error\":\"Для коррекции требуется лаунчер 1.6.79 с поддержкой PostEQ.\"}", 409);
                 if (ac.primary_mic_channel >= 7)
                     return HttpResponse::json("{\"error\":\"Для замера выберите микрофонный массив или канал 0–6.\"}", 409);
@@ -7862,12 +8677,21 @@ fi
                     return HttpResponse::json("{\"error\":\"Для замера вручную установите громкость от 10 до 35%. Более высокая громкость для теста не требуется.\"}", 409);
                 if (ota.is_busy() || media_in_use() || assistant.is_active() || wyoming.is_streaming() || dictation.capturing())
                     return HttpResponse::json("{\"error\":\"Остановите воспроизведение и дождитесь завершения активных задач.\"}", 409);
-                // The input can take a moment to open. Recheck the effective
-                // output and volume before playback and throughout both bursts.
-                if (!audio.start_room_measurement([&inputs, &volume_osd_pct, ac, test_pct]() {
+                // The input can take a moment to open. Recheck LIVE route, mute, HDMI and volume
+                // throughout both sweeps (never trust a stale AudioConfig snapshot!).
+                if (!audio.start_room_measurement([&inputs, &volume_osd_pct, &cfg_mu, &cfg,
+                                                   &hdmi_requested_state, &hdmi_policy_state, test_pct]() {
+                    std::string live_route;
+                    bool live_muted = false;
+                    {
+                        std::lock_guard<std::mutex> lk(cfg_mu);
+                        live_route = cfg.audio.effective_route();
+                        live_muted = cfg.audio.mic_muted;
+                    }
                     return volume_osd_pct.load() == test_pct && !inputs.headphone_plugged() &&
-                           ac.effective_route() == "speakers";
-                }))
+                           !live_muted && live_route == "speakers" &&
+                           hdmi_requested_state.load() != 1 && hdmi_policy_state.load() != 1;
+                }, precision))
                     return HttpResponse::json("{\"error\":\"Проверьте поступление звука с микрофона и повторите через 5 секунд.\"}", 409);
                 return HttpResponse::json(audio.room_status().dump(-1));
             }
@@ -8169,6 +8993,15 @@ fi
                         proxy = p->as_str();
                     }
                 }
+                auto has_ctl_chars = [](const std::string& s) {
+                    for (unsigned char ch : s) {
+                        if (ch < 0x20 || ch == 0x7f) return true;
+                    }
+                    return false;
+                };
+                if (has_ctl_chars(key) || has_ctl_chars(model) || has_ctl_chars(proxy)) {
+                    return HttpResponse::json("{\"ok\":false,\"error\":\"invalid control characters in parameters\"}", 400);
+                }
                 json::Value pr = probe_gemini_live_json(key, model, proxy);
                 pr["provider"] = json::Value::make_str("gemini");
                 pr["kind"] = json::Value::make_str("");
@@ -8304,12 +9137,22 @@ fi
                     std::lock_guard<std::mutex> lk(cfg_mu);
                     c = cfg;
                 }
-                auto results = openstation::probe_all_dns_for_gemini(
-                    c.assistant.gemini_api_key,
-                    c.assistant.gemini_model,
-                    "/data/local/openstation/cacert.pem",
-                    false,
-                    nullptr);
+                const bool force_refresh = (get_query_param(req.query, "refresh") == "1");
+                std::vector<DnsProbeResult> results;
+                if (force_refresh || !openstation::get_cached_dns_probe_results(results, nullptr, 120)) {
+                    // Single-flight coalescing so concurrent callers share one probe instead of launching N*14 TLS handshakes.
+                    static std::mutex dns_probe_mu;
+                    std::lock_guard<std::mutex> probe_lk(dns_probe_mu);
+                    if (force_refresh || !openstation::get_cached_dns_probe_results(results, nullptr, 120)) {
+                        results = openstation::probe_all_dns_for_gemini(
+                            c.assistant.gemini_api_key,
+                            c.assistant.gemini_model,
+                            "/data/local/openstation/cacert.pem",
+                            false,
+                            nullptr,
+                            &g_stop);
+                    }
+                }
                 const bool require_gemini = !c.assistant.gemini_api_key.empty();
                 size_t best_idx = openstation::pick_best_dns_index(results, require_gemini);
                 json::Value out = json::Value::make_obj();
@@ -8783,7 +9626,7 @@ fi
                                 LOGI("Audio", "Ignoring Android's restored %d%% at power-on (cap %d%%); keeping %d%%",
                                      android_pct, startup_max_pct.load(), pct);
                             } else {
-                                pct = std::min(android_pct,night_cap.load());
+                                pct = std::min(android_pct, effective_vol_cap());
                                 if (pct != android_pct) resync_android_pct = android_pct;
                                 if (show_osd) note_user_volume(pct);
                                 volume_osd_pct.store(pct);
@@ -9096,17 +9939,17 @@ fi
                     req.body.size() > sess.expected_size - offset) {
                     return HttpResponse::json("{\"ok\":false,\"error\":\"chunk offset out of bounds\"}", 400);
                 }
-                FILE* fp = ::fopen(sess.path.c_str(), "r+b");
+                FILE* fp = ::fopen(sess.path.c_str(), "r+be");
                 if (!fp) {
                     return HttpResponse::json("{\"ok\":false,\"error\":\"failed to open staging file\"}", 500);
                 }
-                if (::fseeko(fp, static_cast<off_t>(offset), SEEK_SET) != 0 ||
-                    ::fwrite(req.body.data(), 1, req.body.size(), fp) != req.body.size()) {
-                    ::fclose(fp);
+                bool chunk_ok = (::fseeko(fp, static_cast<off_t>(offset), SEEK_SET) == 0 &&
+                                 ::fwrite(req.body.data(), 1, req.body.size(), fp) == req.body.size() &&
+                                 ::fflush(fp) == 0);
+                if (::fclose(fp) != 0) chunk_ok = false;
+                if (!chunk_ok) {
                     return HttpResponse::json("{\"ok\":false,\"error\":\"disk write failed\"}", 500);
                 }
-                ::fflush(fp);
-                ::fclose(fp);
                 if (offset + req.body.size() > sess.received_bytes) {
                     sess.received_bytes = offset + req.body.size();
                 }
@@ -9165,6 +10008,12 @@ fi
                     apk_path = it->second.path;
                     expected_size = it->second.expected_size;
                     apk_upload_sessions.erase(it);
+                    // Reserve the active install slot BEFORE releasing apk_upload_mu so concurrent
+                    // finish requests cannot race onto apk_install_thread.
+                    ApkInstallJob job;
+                    job.state = "installing";
+                    job.updated_at = std::chrono::steady_clock::now();
+                    apk_install_jobs[uid] = std::move(job);
                     if (apk_install_thread.joinable()) {
                         prev_thread.swap(apk_install_thread);
                     }
@@ -9173,7 +10022,7 @@ fi
 
                 struct stat ust {};
                 uint8_t magic[4] = {};
-                FILE* fp = ::fopen(apk_path.c_str(), "rb");
+                FILE* fp = ::fopen(apk_path.c_str(), "rbe");
                 if (fp) {
                     ::fsync(::fileno(fp));
                 }
@@ -9184,40 +10033,46 @@ fi
                     ust.st_size < 256 || n < 4 ||
                     magic[0] != 'P' || magic[1] != 'K' || magic[2] != 3 || magic[3] != 4) {
                     ::unlink(apk_path.c_str());
+                    {
+                        std::lock_guard<std::mutex> lk(apk_upload_mu);
+                        apk_install_jobs.erase(uid);
+                    }
                     return HttpResponse::json("{\"ok\":false,\"error\":\"Invalid APK file (expected ZIP/APK archive)\"}", 400);
                 }
 
                 {
                     std::lock_guard<std::mutex> lk(apk_upload_mu);
-                    ApkInstallJob job;
-                    job.state = "installing";
-                    job.updated_at = std::chrono::steady_clock::now();
-                    apk_install_jobs[uid] = std::move(job);
-                    apk_install_thread = std::thread([&apps_mu, &apps_cache, &leds, &apk_upload_mu, &apk_install_jobs, uid, apk_path]() {
-                        ApkInstallOutcome res = install_apk_file(apk_path, "", 210);
-                        ::unlink(apk_path.c_str());
-                        if (res.ok) {
-                            {
-                                std::lock_guard<std::mutex> alk(apps_mu);
-                                apps_cache = json::Value::make_arr();
+                    try {
+                        apk_install_thread = std::thread([&apps_mu, &apps_cache, &leds, &apk_upload_mu, &apk_install_jobs, uid, apk_path]() {
+                            ApkInstallOutcome res = install_apk_file(apk_path, "", 210);
+                            ::unlink(apk_path.c_str());
+                            if (res.ok) {
+                                {
+                                    std::lock_guard<std::mutex> alk(apps_mu);
+                                    apps_cache = json::Value::make_arr();
+                                }
+                                json::Value rcmd = json::Value::make_obj();
+                                rcmd["cmd"] = json::Value::make_str("refresh_apps");
+                                send_udp_json(8086, rcmd.dump(-1));
+                                leds.trigger_flash(16, 210, 129, 900);
+                            } else {
+                                leds.trigger_flash(255, 85, 85, 700);
                             }
-                            json::Value rcmd = json::Value::make_obj();
-                            rcmd["cmd"] = json::Value::make_str("refresh_apps");
-                            send_udp_json(8086, rcmd.dump(-1));
-                            leds.trigger_flash(16, 210, 129, 900);
-                        } else {
-                            leds.trigger_flash(255, 85, 85, 700);
-                        }
-                        std::lock_guard<std::mutex> jlk(apk_upload_mu);
-                        auto jit = apk_install_jobs.find(uid);
-                        if (jit != apk_install_jobs.end()) {
-                            jit->second.ok = res.ok;
-                            jit->second.state = res.ok ? "done" : "error";
-                            jit->second.output = res.timed_out ? (res.output + "\n[timeout]") : res.output;
-                            jit->second.error = res.ok ? "" : (jit->second.output.empty() ? "install failed" : jit->second.output);
-                            jit->second.updated_at = std::chrono::steady_clock::now();
-                        }
-                    });
+                            std::lock_guard<std::mutex> jlk(apk_upload_mu);
+                            auto jit = apk_install_jobs.find(uid);
+                            if (jit != apk_install_jobs.end()) {
+                                jit->second.ok = res.ok;
+                                jit->second.state = res.ok ? "done" : "error";
+                                jit->second.output = res.timed_out ? (res.output + "\n[timeout]") : res.output;
+                                jit->second.error = res.ok ? "" : (jit->second.output.empty() ? "install failed" : jit->second.output);
+                                jit->second.updated_at = std::chrono::steady_clock::now();
+                            }
+                        });
+                    } catch (...) {
+                        ::unlink(apk_path.c_str());
+                        apk_install_jobs.erase(uid);
+                        return HttpResponse::json("{\"ok\":false,\"error\":\"failed to start install worker\"}", 500);
+                    }
                 }
                 json::Value out = json::Value::make_obj();
                 out["ok"] = json::Value::make_bool(true);
@@ -9251,15 +10106,14 @@ fi
                         return HttpResponse::json("{\"ok\":false,\"error\":\"Invalid APK file (expected ZIP/APK archive)\"}", 400);
                     }
                     mkdir("/data/local/openstation/app_upload_tmp", 0755);
-                    FILE* fp = fopen(apk_path.c_str(), "wb");
+                    FILE* fp = fopen(apk_path.c_str(), "wbe");
                     if (!fp) {
                         return HttpResponse::json("{\"ok\":false,\"error\":\"Failed to open temp APK path\"}", 500);
                     }
                     size_t written = fwrite(req.body.data(), 1, req.body.size(), fp);
-                    fflush(fp);
-                    fsync(fileno(fp));
-                    fclose(fp);
-                    if (written != req.body.size()) {
+                    bool write_ok = (written == req.body.size()) && (fflush(fp) == 0) && (fsync(fileno(fp)) == 0);
+                    if (fclose(fp) != 0) write_ok = false;
+                    if (!write_ok) {
                         unlink(apk_path.c_str());
                         return HttpResponse::json("{\"ok\":false,\"error\":\"Incomplete APK write\"}", 500);
                     }
@@ -9437,7 +10291,15 @@ fi
                 save_cfg();
                 {
                     std::lock_guard<std::mutex> lk(alarm_mu);
-                    snoozed_alarms.clear();
+                    // Preserve active snoozes for alarms that still exist and remain enabled.
+                    snoozed_alarms.erase(
+                        std::remove_if(snoozed_alarms.begin(), snoozed_alarms.end(), [&](const SnoozedAlarm& sa) {
+                            auto ait = std::find_if(c.alarms.begin(), c.alarms.end(), [&](const AlarmEntry& ae) {
+                                return ae.id == sa.alarm.id && ae.enabled;
+                            });
+                            return ait == c.alarms.end();
+                        }),
+                        snoozed_alarms.end());
                 }
                 json::Value out = json::Value::make_obj();
                 out["ok"] = json::Value::make_bool(true);
@@ -9470,6 +10332,7 @@ fi
                             s.alarm.music_query = stopped.music_query;
                             s.alarm.morning = stopped.morning;
                             s.fire_epoch = std::time(nullptr) + minutes * 60;
+                            s.fire_steady = std::chrono::steady_clock::now() + std::chrono::minutes(minutes);
                             {
                                 std::lock_guard<std::mutex> lk(alarm_mu);
                                 snoozed_alarms.push_back(s);
@@ -10023,7 +10886,7 @@ fi
                     if (json::Parser::parse(std::string(ubuf, static_cast<size_t>(n)), v)) {
                         const json::Value* cmd_v = v.get("cmd");
                         if (cmd_v && cmd_v->as_str()=="local_speech_done" && v.get("id"))
-                            assistant.local_speech_done(static_cast<uint64_t>(v.get("id")->as_int()));
+                            assistant.local_speech_done(static_cast<uint64_t>(v.get("id")->as_i64()));
                         if (cmd_v && cmd_v->as_str() == "mix_active") {
                             if (v.get("say") && v.get("say")->as_bool(false))
                                 speech_ready_until.store(steady_ms_now() + 3500);
@@ -10235,6 +11098,7 @@ fi
     }
 
     LOGI("Main", "Shutting down...");
+    g_stop.store(true);
     vm_stop.store(true);
     vm_cv.notify_all();
     if (vm_worker.joinable()) vm_worker.join();
@@ -10242,6 +11106,9 @@ fi
     ::unlink("/data/local/openstation/openstationd.ready");
     if (spec_udp_fd >= 0) ::close(spec_udp_fd);
     Logger::instance().set_sink(nullptr);
+    log_ws_stop.store(true);
+    log_ws_cv.notify_all();
+    if (log_ws_thread.joinable()) log_ws_thread.join();
     http.stop();
     {
         std::thread jt;
@@ -10255,25 +11122,16 @@ fi
         }
         if (jt.joinable()) jt.join();
     }
-    room_worker.join();
-    tv_power_worker.join();
-    home_worker.join();
-    home_poll.join();
-    wyoming.stop();
+    // Stop timers, input/network triggers, and helper threads BEFORE tearing down core services.
+    timers.stop();
     inputs.stop();
+    wyoming.stop();
+    dictation.stop();
     startup_ramp_cancel.store(true);
     {
         std::lock_guard<std::mutex> rlk(startup_ramp_mu);
         if (startup_ramp_thread.joinable()) startup_ramp_thread.join();
     }
-    dictation.stop();
-    audio.stop();
-    timers.stop();
-    assistant.stop();
-    chatgpt_oauth.stop();
-    ota.stop();
-    if (plugin_sched_thread.joinable()) plugin_sched_thread.join();
-    plugins.stop();
     {
         std::thread st_th, sp_th;
         {
@@ -10284,10 +11142,15 @@ fi
         if (st_th.joinable()) st_th.join();
         if (sp_th.joinable()) sp_th.join();
     }
-    hdmi_volume_worker.stop();
-    hdmi_route_worker.stop();
     if (boot_volume_sync_thread.joinable()) boot_volume_sync_thread.join();
     if (power_sync_thread.joinable()) power_sync_thread.join();
+    if (remote_voice_thread.joinable()) remote_voice_thread.join();
+    if (spotify_poll_thread.joinable()) spotify_poll_thread.join();
+    if (plugin_sched_thread.joinable()) plugin_sched_thread.join();
+    room_worker.join();
+    tv_power_worker.join();
+    home_worker.join();
+    home_poll.join();
     if (dns_init_thread.joinable()) dns_init_thread.join();
     if (dns_auto_thread.joinable()) dns_auto_thread.join();
     if (wireless_startup_thread.joinable()) wireless_startup_thread.join();
@@ -10296,12 +11159,19 @@ fi
     if (timezone_thread.joinable()) timezone_thread.join();
     media_receivers.join();
     if (remove_test_tts.joinable()) remove_test_tts.join();
-    if (remote_voice_thread.joinable()) remote_voice_thread.join();
+    // Now tear down core managers in strict dependency order (assistant/plugins before audio/leds/mixer).
+    ota.stop();
+    assistant.stop();
+    chatgpt_oauth.stop();
+    plugins.stop();
     mqtt.stop();
     zigbee.stop();
     house.flush(time(nullptr),true);
     adb_mgr.stop();
     mdns.stop();
+    hdmi_volume_worker.stop();
+    hdmi_route_worker.stop();
+    audio.stop();
     leds.stop();
     uinput.close();
     mixer.close();

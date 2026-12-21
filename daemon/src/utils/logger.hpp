@@ -32,7 +32,7 @@ public:
         log_path_ = log_path;
         // Cap / rotate log file > 1.5 MB so /data never fills up
         long existing_sz = 0;
-        FILE* chk = fopen(log_path_.c_str(), "rb");
+        FILE* chk = fopen(log_path_.c_str(), "rbe");
         if (chk) {
             fseek(chk, 0, SEEK_END);
             long sz = ftell(chk);
@@ -44,7 +44,7 @@ public:
                 existing_sz = sz;
             }
         }
-        fp_ = fopen(log_path_.c_str(), "a");
+        fp_ = fopen(log_path_.c_str(), "ae");
         if (fp_) setvbuf(fp_, nullptr, _IOLBF, 0);
         bytes_written_ = existing_sz;
     }
@@ -62,8 +62,11 @@ public:
         va_end(ap);
 
         auto now = std::chrono::system_clock::now();
-        auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
-                      now.time_since_epoch()) % 1000;
+        int64_t total_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                               now.time_since_epoch())
+                               .count();
+        int ms_part = static_cast<int>(total_ms % 1000);
+        if (ms_part < 0) ms_part += 1000;
         std::time_t tt = std::chrono::system_clock::to_time_t(now);
         std::tm tm_now{};
         localtime_r(&tt, &tm_now);
@@ -72,7 +75,7 @@ public:
         snprintf(line, sizeof(line),
                  "%02d:%02d:%02d.%03d [%s] %s: %s",
                  tm_now.tm_hour, tm_now.tm_min, tm_now.tm_sec,
-                 static_cast<int>(ms.count()), level, tag, msg);
+                 ms_part, level, tag, msg);
 
         std::function<void(const std::string&)> cb_copy;
         {
@@ -86,7 +89,7 @@ public:
                     fp_ = nullptr;
                     std::string old_path = log_path_ + ".old";
                     rename(log_path_.c_str(), old_path.c_str());
-                    fp_ = fopen(log_path_.c_str(), "a");
+                    fp_ = fopen(log_path_.c_str(), "ae");
                     if (fp_) setvbuf(fp_, nullptr, _IOLBF, 0);
                     bytes_written_ = 0;
                 }

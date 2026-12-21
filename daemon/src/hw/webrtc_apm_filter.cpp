@@ -27,10 +27,27 @@ void WebRtcApmFilter::configure(bool enable_aec3, bool enable_ns, int ns_level, 
         hpf_enabled_ == hpf) {
         return;
     }
+    const bool only_ns_level_changed = !dirty_ && impl_->apm &&
+        aec3_enabled_ == enable_aec3 &&
+        ns_enabled_ == enable_ns &&
+        hpf_enabled_ == hpf;
     aec3_enabled_ = enable_aec3;
     ns_enabled_ = enable_ns;
     ns_level_ = ns_level;
     hpf_enabled_ = hpf;
+    if (only_ns_level_changed) {
+        // Apply NS level dynamically via ApplyConfig without tearing down converged AEC3 state.
+        webrtc::AudioProcessing::Config cfg = impl_->apm->GetConfig();
+        using NsLevel = webrtc::AudioProcessing::Config::NoiseSuppression::Level;
+        switch (ns_level_) {
+            case 0:  cfg.noise_suppression.level = NsLevel::kLow; break;
+            case 2:  cfg.noise_suppression.level = NsLevel::kHigh; break;
+            case 3:  cfg.noise_suppression.level = NsLevel::kVeryHigh; break;
+            default: cfg.noise_suppression.level = NsLevel::kModerate; break;
+        }
+        impl_->apm->ApplyConfig(cfg);
+        return;
+    }
     dirty_ = true;
     rebuild_locked();
 }
@@ -167,17 +184,24 @@ void WebRtcApmFilter::process_one_10ms(float* mic_160, const float* ref_160, int
 }
 
 void WebRtcApmFilter::process(float* mic, const float* ref, size_t count, int stream_delay_ms) {
-    voice_detected_ = false;
-    if (!mic || !count || (!aec3_enabled_ && !ns_enabled_ && !hpf_enabled_)) return;
+    if (!mic || !count || (!aec3_enabled_ && !ns_enabled_ && !hpf_enabled_)) {
+        voice_detected_ = false;
+        return;
+    }
     if (dirty_ || !impl_->apm) rebuild_locked();
-    if (dirty_ || !impl_->apm) return;
+    if (dirty_ || !impl_->apm) {
+        voice_detected_ = false;
+        return;
+    }
 
     if (!buffered_ && count % kFrameSamples == 0) {
+        voice_detected_ = false;
         for (size_t off = 0; off < count; off += kFrameSamples)
             process_one_10ms(mic + off, ref ? ref + off : nullptr, stream_delay_ms);
         return;
     }
     buffered_ = true;
+    bool ran_frame = false;
     for (size_t pos = 0; pos < count;) {
         const size_t n = std::min(count - pos, kFrameSamples - pending_);
         std::copy_n(mic + pos, n, pending_mic_.data() + pending_);
@@ -187,6 +211,10 @@ void WebRtcApmFilter::process(float* mic, const float* ref, size_t count, int st
         pending_ += n;
         pos += n;
         if (pending_ == kFrameSamples) {
+            if (!ran_frame) {
+                voice_detected_ = false;
+                ran_frame = true;
+            }
             process_one_10ms(pending_mic_.data(), pending_ref_.data(), stream_delay_ms);
             output_.swap(pending_mic_);
             pending_ = 0;

@@ -82,7 +82,7 @@ Rgb scale_rgb(Rgb c, float k) {
 }
 
 bool read_trimmed_file(const std::string& path, std::string& out) {
-    FILE* fp = fopen(path.c_str(), "r");
+    FILE* fp = fopen(path.c_str(), "re");
     if (!fp) return false;
     char buf[128];
     out.clear();
@@ -273,7 +273,7 @@ void FramebufferHw::start(const LedRingConfig& ring_cfg, const LedScreenConfig& 
 
     // Signal /sbin/bootlogod for a seamless zero-flicker framebuffer handoff and wait for release
     {
-        int hfd = open("/dev/.openstation_boot_handoff", O_WRONLY | O_CREAT | O_TRUNC, 0644);
+        int hfd = open("/dev/.openstation_boot_handoff", O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
         if (hfd >= 0) ::close(hfd);
         const char* cnt_path = "/sys/devices/platform/soc/ffd00000.cbus/ffd15000.spi/spi_master/spi32766/spi32766.0/lp_common/open_fb_count";
         for (int wait_i = 0; wait_i < 32; ++wait_i) {
@@ -369,6 +369,7 @@ void FramebufferHw::update_config(const LedRingConfig& ring_cfg, const LedScreen
 
 void FramebufferHw::set_spectrum(const std::array<float, 24>& bands) {
     std::lock_guard<std::mutex> lk(mu_);
+    last_spectrum_tp_ = std::chrono::steady_clock::now();
     for (size_t i = 0; i < 24; ++i) {
         spectrum_[i] = spectrum_[i] * 0.45f + bands[i] * 0.55f;
     }
@@ -926,11 +927,13 @@ void FramebufferHw::render_ring(double t_sec, const LedRingConfig& cfg) {
     double startup_elapsed = 0.0;
     std::string led_ind_kind;
     bool led_ind_active = false;
+    bool led_scene_active = false;
     bool ny_active = false;
     {
         std::lock_guard<std::mutex> lk(mu_);
         led_ind_kind = led_indicator_kind_;
         led_ind_active = !led_ind_kind.empty();
+        led_scene_active = !led_scene_kind_.empty() && now < led_scene_until_;
         ny_active = new_year_active_ && now < new_year_until_;
         vstate = voice_state_;
         muted = mic_muted_;
@@ -968,7 +971,8 @@ void FramebufferHw::render_ring(double t_sec, const LedRingConfig& cfg) {
     for (float b : spec) peak_spec = std::max(peak_spec, std::clamp(b, 0.0f, 1.0f));
     const bool asleep = sleep_mode_.load();
     const bool ring_override =
-        startup_active || cal_active || osd_active || bt_active || flash_active || led_ind_active ||
+        startup_active || cal_active || osd_active || bt_active || flash_active ||
+        led_ind_active || led_scene_active ||
         (vstate != VoiceVisualState::Idle) || (ny_active && !asleep);
     const std::string eff_ring_mode = asleep ? std::string("off") : (ny_active ? std::string("rainbow") : cfg.mode);
     const int nlim_ring = std::clamp(night_light_limit.load(), 0, 100);
@@ -1403,7 +1407,9 @@ void FramebufferHw::render_screen(double t_sec, const LedScreenConfig& cfg) {
     const bool timer_active_scr =
         (timer_sec >= 0) && cfg.timer_countdown && (cfg.mode != "off") && (!asleep || cfg.sleep_show_clock);
     const bool scr_has_override =
-        (vstate != VoiceVisualState::Idle || scr_override_active || osd_active || startup_active || bt_active || task_active || weather_active || ota_active || (timer_active_scr && !asleep) || (ny_active && !asleep));
+        (vstate != VoiceVisualState::Idle || scr_override_active || osd_active || startup_active || bt_active ||
+         task_active || weather_active || ota_active || led_alert_active ||
+         (timer_active_scr && !asleep) || (ny_active && !asleep));
     if (asleep && !scr_has_override) {
         bl = sleep_clock ? effective_sleep_clock_backlight(bl, max_bl, cfg.auto_brightness) : 0;
     } else if ((scr_has_override || (music_vis_active && !asleep)) && bl < std::max(1, max_bl / 3)) {
@@ -1831,8 +1837,9 @@ void FramebufferHw::render_screen(double t_sec, const LedScreenConfig& cfg) {
                 size_t bi = std::min<size_t>(23, (x * 24) / std::max<uint32_t>(1, W));
                 float lvl = std::clamp(s_bands[bi] * 1.15f, 0.0f, 1.0f);
                 float half_f = lvl * (static_cast<float>(H) * 0.5f);
-                if (half_f >= vis_peak_y_[x]) vis_peak_y_[x] = half_f;
-                else vis_peak_y_[x] = std::max(0.0f, vis_peak_y_[x] - 4.2f * dt_f);
+                const size_t px_i = std::min<size_t>(x, vis_peak_y_.size() - 1);
+                if (half_f >= vis_peak_y_[px_i]) vis_peak_y_[px_i] = half_f;
+                else vis_peak_y_[px_i] = std::max(0.0f, vis_peak_y_[px_i] - 4.2f * dt_f);
 
                 float hue = 15.0f + (static_cast<float>(x) / std::max<uint32_t>(1, W)) * 255.0f;
                 Rgb col_bar = hsv_to_rgb(hue, 0.92f, std::clamp(0.24f + lvl * 0.76f, 0.0f, 1.0f));
@@ -1857,9 +1864,9 @@ void FramebufferHw::render_screen(double t_sec, const LedScreenConfig& cfg) {
                         scr_trail_buf_[idx].b = std::max(scr_trail_buf_[idx].b, static_cast<float>(dc.b));
                     }
                 }
-                if (vis_peak_y_[x] > 0.6f) {
-                    int pu = static_cast<int>(std::floor(cy - vis_peak_y_[x]));
-                    int pd = static_cast<int>(std::ceil(cy + vis_peak_y_[x]));
+                if (vis_peak_y_[px_i] > 0.6f) {
+                    int pu = static_cast<int>(std::floor(cy - vis_peak_y_[px_i]));
+                    int pd = static_cast<int>(std::ceil(cy + vis_peak_y_[px_i]));
                     if (pu >= 0 && pu < static_cast<int>(H)) {
                         size_t idx = static_cast<size_t>(pu) * W + x;
                         scr_trail_buf_[idx].r = std::max(scr_trail_buf_[idx].r, 240.0f);
@@ -3598,6 +3605,14 @@ void FramebufferHw::worker_loop() {
             std::lock_guard<std::mutex> lk(mu_);
             rcfg = ring_cfg_;
             scfg = screen_cfg_;
+            // Decay stale spectrum smoothly to zero when playback/visualizer stops sending frames.
+            if (last_spectrum_tp_.time_since_epoch().count() > 0 &&
+                (now - last_spectrum_tp_) > std::chrono::milliseconds(220)) {
+                for (float& b : spectrum_) {
+                    b *= 0.72f;
+                    if (b < 0.004f) b = 0.0f;
+                }
+            }
         }
 
         render_ring(t_sec, rcfg);
@@ -3615,12 +3630,13 @@ void FramebufferHw::worker_loop() {
                                     scfg.timer_countdown && scfg.mode != "off";
             bool alert_scene_active = (!led_scene_kind_.empty() && now < led_scene_until_) ||
                                       !led_indicator_kind_.empty();
+            bool ny_running = new_year_active_ && now < new_year_until_;
             bool transient_active = (voice_state_ != VoiceVisualState::Idle) || mic_muted_ ||
                                     (now < osd_until_) || (now < flash_until_) ||
                                     (now < cal_until_) || (now < scr_text_until_) ||
                                     startup_active_lk || bt_active_lk || task_active_lk ||
                                     trans_active || weather_active || music_active || ota_active_ ||
-                                    timer_scr_active || alert_scene_active || new_year_active_;
+                                    timer_scr_active || alert_scene_active || ny_running;
             bool ring_static = (rcfg.mode == "off" || rcfg.mode == "solid");
             bool scr_has = fb5_present_.load();
             // Every style with a breathing colon / moving element renders at full rate so the pulse is
@@ -3636,7 +3652,7 @@ void FramebufferHw::worker_loop() {
                                      bt_active_lk || task_active_lk || ota_active_ || continuous_anim ||
                                      clock_smooth || (voice_state_ != VoiceVisualState::Idle) ||
                                      (now < scr_text_until_) || (now < osd_until_) || bl_ramping || clock_flipping ||
-                                     timer_scr_active || alert_scene_active || new_year_active_;
+                                     timer_scr_active || alert_scene_active || ny_running;
             int sleep_ms = active_scr_motion ? 20 : 55;
             if (!transient_active && ring_static && scr_static && !bl_ramping && !clock_flipping) {
                 sleep_ms = (scr_has && scfg.mode == "clock") ? 100 : 500;

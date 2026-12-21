@@ -53,14 +53,21 @@ class TimersScreen(
         "calm" to "Спокойная волна"
     )
 
+    private data class TimerRow(
+        var data: JSONObject,
+        val tvRem: TextView,
+        val pb: ProgressBar
+    )
+
     private val uiHandler = Handler(Looper.getMainLooper())
     private var timers = JSONArray()
     private var fetchedAt = SystemClock.elapsedRealtime()
     private var alarms = JSONArray()
     private var ringingAlarm: JSONObject? = null
     private var listKey = "-"
-    private val timerRows = ArrayList<Triple<JSONObject, TextView, ProgressBar>>()
+    private val timerRows = ArrayList<TimerRow>()
     private val listCol = LinearLayout(context).apply { orientation = LinearLayout.VERTICAL }
+    private var activeDeleteDialog: AlertDialog? = null
 
     private var isAlarm = false
     private val kindBtns = ArrayList<TextView>()
@@ -163,6 +170,7 @@ class TimersScreen(
                 gravity = Gravity.CENTER
                 isFocusable = true
                 isClickable = true
+                setOnFocusChangeListener { _, _ -> renderKindButtons() }
                 setOnClickListener { setKind(i == 1) }
             }
             kindBtns.add(b)
@@ -250,6 +258,8 @@ class TimersScreen(
 
     override fun onDetachedFromWindow() {
         uiHandler.removeCallbacks(tickerRunnable)
+        try { activeDeleteDialog?.dismiss() } catch (_: Throwable) {}
+        activeDeleteDialog = null
         super.onDetachedFromWindow()
     }
 
@@ -279,16 +289,28 @@ class TimersScreen(
             listKey = key
             rebuildList()
         } else {
+            val byId = HashMap<Int, JSONObject>(timers.length())
+            for (i in 0 until timers.length()) {
+                val obj = timers.optJSONObject(i) ?: continue
+                byId[obj.optInt("id", -1)] = obj
+            }
+            for (idx in timerRows.indices) {
+                val row = timerRows[idx]
+                val id = row.data.optInt("id", -1)
+                val fresh = byId[id] ?: timers.optJSONObject(idx)
+                if (fresh != null) row.data = fresh
+            }
             tick()
         }
     }
 
     fun tick() {
-        for ((t, tv, pb) in timerRows) {
+        for (row in timerRows) {
+            val t = row.data
             val rem = timerRemainingSec(t, fetchedAt).coerceAtLeast(0)
             val total = t.optInt("totalSec", 1).coerceAtLeast(1)
-            tv.text = formatTimerDuration(rem)
-            pb.progress = (rem * 1000L / total).toInt().coerceIn(0, 1000)
+            row.tvRem.text = formatTimerDuration(rem)
+            row.pb.progress = (rem * 1000L / total).toInt().coerceIn(0, 1000)
         }
     }
 
@@ -378,7 +400,7 @@ class TimersScreen(
                 progress = 1000
             }
             box.addView(pb, LinearLayout.LayoutParams(-1, dp(5)).apply { topMargin = dp(8) })
-            timerRows.add(Triple(t, tvRem, pb))
+            timerRows.add(TimerRow(t, tvRem, pb))
             listCol.addView(box, itemLp())
         }
 
@@ -479,25 +501,61 @@ class TimersScreen(
         postAlarms(arr)
     }
 
-    private fun confirmDelete(idx: Int) {
-        val a = alarms.optJSONObject(idx) ?: return
-        AlertDialog.Builder(context, android.R.style.Theme_DeviceDefault_Dialog_Alert)
-            .setTitle("Удалить будильник ${a.optString("time")}?")
-            .setPositiveButton("Удалить") { _, _ -> postAlarms(copyAlarms(skip = idx)) }
-            .setNegativeButton("Отмена", null)
-            .show()
+    private fun alarmStableKey(a: JSONObject): String {
+        val id = a.optLong("id", -1L)
+        if (id >= 0L) return "id:$id"
+        return "${a.optString("time")}|${a.optJSONArray("days")}|${a.optString("label")}|${a.optString("sound")}"
     }
 
-    private fun setKind(alarm: Boolean) {
-        isAlarm = alarm
+    private fun confirmDelete(idx: Int) {
+        val a = alarms.optJSONObject(idx) ?: return
+        val targetKey = alarmStableKey(a)
+        val timeLabel = a.optString("time")
+        try { activeDeleteDialog?.dismiss() } catch (_: Throwable) {}
+        val dlg = AlertDialog.Builder(context, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+            .setTitle("Удалить будильник $timeLabel?")
+            .setPositiveButton("Удалить") { _, _ ->
+                var matchIdx = -1
+                for (i in 0 until alarms.length()) {
+                    val cur = alarms.optJSONObject(i) ?: continue
+                    if (alarmStableKey(cur) == targetKey) {
+                        matchIdx = i
+                        break
+                    }
+                }
+                if (matchIdx >= 0) {
+                    postAlarms(copyAlarms(skip = matchIdx))
+                }
+            }
+            .setNegativeButton("Отмена", null)
+            .create()
+        dlg.setOnDismissListener { if (activeDeleteDialog === dlg) activeDeleteDialog = null }
+        activeDeleteDialog = dlg
+        dlg.show()
+    }
+
+    private fun renderKindButtons() {
         kindBtns.forEachIndexed { i, b ->
-            val sel = (i == 1) == alarm
+            val sel = (i == 1) == isAlarm
+            val focused = b.isFocused
             b.background = GradientDrawable().apply {
-                setColor(Color.parseColor(if (sel) "#FFE8C686" else "#00000000"))
+                setColor(Color.parseColor(when {
+                    sel -> "#FFE8C686"
+                    focused -> "#3D1E2E48"
+                    else -> "#00000000"
+                }))
+                if (focused) {
+                    setStroke(dp(2), Color.parseColor(if (sel) "#FFFFFFFF" else "#FFE8C686"))
+                }
                 cornerRadius = dp(12).toFloat()
             }
             b.setTextColor(Color.parseColor(if (sel) "#0B0F17" else "#E2E8F0"))
         }
+    }
+
+    private fun setKind(alarm: Boolean) {
+        isAlarm = alarm
+        renderKindButtons()
         resetEditor()
         daysRow.visibility = if (alarm) View.VISIBLE else View.GONE
         soundRow.visibility = if (alarm) View.VISIBLE else View.GONE

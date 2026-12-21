@@ -348,11 +348,11 @@ bool LivePersonasPlugin::on_set_enabled(bool enabled, std::string& out_error) {
     {
         std::lock_guard<std::mutex> lk(mu_);
         enabled_ = enabled;
+        if (!enabled) face_override_.clear();
     }
     if (!enabled) {
         if (host_.clear_assistant_profile) host_.clear_assistant_profile();
         if (host_.face_style) host_.face_style("");
-        if (host_.led_indicator) host_.led_indicator("");
         LOGI("LivePersonas", "Disabled: assistant profile cleared, LED face released");
         return true;
     }
@@ -377,7 +377,10 @@ bool LivePersonasPlugin::on_settings_changed(std::map<std::string, json::Value>&
         keep_wake_ = setting_bool(io_settings, "keepWakeWordOnSwitch", keep_wake_);
         follow_up_ = std::clamp(setting_int(io_settings, "followUpSec", follow_up_), 4, 18);
         const std::string wanted = setting_str(io_settings, "activePersona", active_id_);
-        if (find_locked(wanted)) active_id_ = wanted;
+        if (find_locked(wanted)) {
+            if (wanted != active_id_) face_override_.clear();
+            active_id_ = wanted;
+        }
         io_settings["activePersona"] = Value::make_str(active_id_);
         io_settings["humanSpeech"] = Value::make_bool(human_speech_);
         io_settings["affectiveDialog"] = Value::make_bool(affective_);
@@ -428,6 +431,7 @@ json::Value LivePersonasPlugin::on_action(const std::string& action_id, const js
             }
             next = all[(idx + 1) % all.size()].id;
             active_id_ = next;
+            face_override_.clear();
         }
         return apply_active(settings, true, true);
     }
@@ -435,14 +439,15 @@ json::Value LivePersonasPlugin::on_action(const std::string& action_id, const js
         std::string voice = args.get("voice") ? args.get("voice")->as_str() : "";
         // Keep preview text short and valid UTF-8 for the active voice backend.
         std::string text = utf8_prefix(args.get("text") ? args.get("text")->as_str() : "", 400);
-        if (voice.empty()) {
+        if (voice.empty() || text.empty()) {
             std::lock_guard<std::mutex> lk(mu_);
             const auto* p = find_active_locked();
             if (p) {
-                voice = p->voice_name;
+                if (voice.empty()) voice = p->voice_name;
                 if (text.empty()) text = p->greeting;
             }
         }
+        if (text.empty()) text = "Привет! Вот так звучит этот голос.";
         const bool ok = host_.preview_voice && host_.preview_voice(personas::canonical_voice(voice, voice), text);
         out["ok"] = Value::make_bool(ok);
         if (!ok) out["error"] = Value::make_str("preview unavailable");
@@ -465,6 +470,7 @@ json::Value LivePersonasPlugin::on_action(const std::string& action_id, const js
             std::lock_guard<std::mutex> lk(mu_);
             custom_.clear();
             active_id_ = "alice_live";
+            face_override_.clear();
         }
         persist_custom();
         settings["activePersona"] = Value::make_str("alice_live");
@@ -502,6 +508,7 @@ json::Value LivePersonasPlugin::on_action(const std::string& action_id, const js
                 custom_.push_back(p);
             }
             active_id_ = p.id;
+            face_override_.clear();
         }
         persist_custom();
         settings["activePersona"] = Value::make_str(p.id);
@@ -524,7 +531,10 @@ json::Value LivePersonasPlugin::on_action(const std::string& action_id, const js
                     break;
                 }
             }
-            if (removed && active_id_ == id) active_id_ = "alice_live";
+            if (removed && active_id_ == id) {
+                active_id_ = "alice_live";
+                face_override_.clear();
+            }
         }
         if (!removed) {
             out["ok"] = Value::make_bool(false);
@@ -644,9 +654,10 @@ json::Value LivePersonasPlugin::get_runtime_json() const {
     if (active) {
         rt["activeName"] = Value::make_str(active->name);
         rt["activeVoice"] = Value::make_str(active->voice_name);
-        rt["activeFace"] = Value::make_str(active->face_style);
+        rt["activeFace"] = Value::make_str(face_override_.empty() ? active->face_style : face_override_);
         rt["activeColor"] = Value::make_str(active->ring_color);
     }
+    rt["faceOverride"] = Value::make_str(face_override_);
     rt["personas"] = persona_list_json(all_locked());
     rt["voices"] = personas::voices_json();
     rt["memoryCount"] = Value::make_int(static_cast<int64_t>(memory_.size()));

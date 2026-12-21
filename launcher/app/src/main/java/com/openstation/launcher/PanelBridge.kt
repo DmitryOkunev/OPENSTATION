@@ -26,8 +26,12 @@ internal class PanelBridge(private val ctx: Context) {
     @Volatile private var checking = false
     @Volatile private var task = JSONObject().put("stage","idle")
     private val busy = AtomicBoolean()
+    @Volatile private var installCancel: AtomicBoolean? = null
 
-    fun close() { worker.shutdownNow() }
+    fun close() {
+        installCancel?.set(true)
+        worker.shutdownNow()
+    }
 
     fun request(req: JSONObject, socket: DatagramSocket, address: InetAddress, port: Int) {
         if (!address.isLoopbackAddress) return
@@ -47,14 +51,20 @@ internal class PanelBridge(private val ctx: Context) {
                 }
                 runCatching { socket.send(DatagramPacket(result,result.size,address,port)) }
             }
-        } catch (_: java.util.concurrent.RejectedExecutionException) { }
+        } catch (_: java.util.concurrent.RejectedExecutionException) {
+            val err = JSONObject().put("error","Лаунчер занят, повторите запрос").toString().toByteArray()
+            runCatching { socket.send(DatagramPacket(err,err.size,address,port)) }
+        }
     }
 
     private fun layout(req: JSONObject?): JSONObject {
         val names = linkedMapOf(StationAppsPolicy.PKG_YANDEX_MUSIC to "Музыка", StationAppsPolicy.PKG_RADIO to "Радио")
         for (category in listOf(Intent.CATEGORY_LEANBACK_LAUNCHER,Intent.CATEGORY_LAUNCHER)) {
             pm.queryIntentActivities(Intent(Intent.ACTION_MAIN).addCategory(category),0)
-                .filterNot { StationAppsPolicy.shouldSkipDiscoveredPackage(it.activityInfo.packageName,ctx.packageName) }
+                .filterNot {
+                    val isSys = ((it.activityInfo.applicationInfo?.flags ?: 0) and android.content.pm.ApplicationInfo.FLAG_SYSTEM) != 0
+                    StationAppsPolicy.shouldSkipDiscoveredPackage(it.activityInfo.packageName, ctx.packageName, isSys)
+                }
                 .map { it.activityInfo.packageName to it.loadLabel(pm).toString().take(60) }
                 .sortedBy { it.second.lowercase() }
                 .forEach { (id,label) -> names.putIfAbsent(id,label) }
@@ -76,7 +86,11 @@ internal class PanelBridge(private val ctx: Context) {
             check(LiquidGlassKit.saveThemeId(ctx,theme))
             MainActivity.refreshPanelFromService(theme)
         }
-        val stored = JSONArray(apps.getString("app_order","[]") ?: "[]")
+        val stored = try {
+            JSONArray(apps.getString("app_order","[]") ?: "[]")
+        } catch (_: Throwable) {
+            JSONArray()
+        }
         val ids = ((0 until stored.length()).map { stored.optString(it) } + names.keys).distinct().filter { it in names }
         val hidden = apps.getStringSet("hidden_apps",emptySet()).orEmpty()
         return JSONObject().put("theme",LiquidGlassKit.loadSavedThemeId(ctx))
@@ -91,7 +105,7 @@ internal class PanelBridge(private val ctx: Context) {
             checking=true
             thread(name="PanelCatalog") {
                 try { catalog=MarketRepository.loadCatalog(ctx,MarketPrefs.getCatalogUrl(ctx),true) }
-                catch (_: Exception) { catalog=null }
+                catch (_: Exception) { /* preserve previous catalog on transient refresh error */ }
                 finally { checking=false }
             }
         }
@@ -122,24 +136,33 @@ internal class PanelBridge(private val ctx: Context) {
             app.packageName in MarketRepository.PROTECTED_PACKAGES)
         require(state=="update" || state=="install") { "Установка недоступна" }
         check(busy.compareAndSet(false,true)) { "Дождитесь текущей установки" }
+        val cancelFlag = AtomicBoolean(false)
+        installCancel = cancelFlag
         fun status(stage: String, pct: Int=0, msg: String="") = JSONObject()
             .put("name",app.name).put("stage",stage).put("percent",pct).put("message",msg)
         task=status("download")
         try {
-            MarketInstaller.installFromCatalog(ctx,app,MarketPrefs.isPreferDaemonRoot(ctx),AtomicBoolean(),
+            MarketInstaller.installFromCatalog(ctx,app,MarketPrefs.isPreferDaemonRoot(ctx),cancelFlag,
                 object: MarketInstaller.TaskListener {
                     override fun onStage(event: InstallStageEvent) { task=status(event.stage,event.progressPct) }
                     override fun onSuccess(message: String) {
                         task=status("done",100,message)
+                        if (installCancel === cancelFlag) installCancel = null
                         busy.set(false)
                         MainActivity.refreshAppsFromService()
                     }
                     override fun onError(message: String, needsUnknownSourcesPermission: Boolean) {
                         task=status("failed",0,message)
+                        if (installCancel === cancelFlag) installCancel = null
                         busy.set(false)
                     }
                 })
-        } catch (e: Exception) { task=status("failed",0,"Ошибка запуска");busy.set(false);throw e }
+        } catch (e: Exception) {
+            task=status("failed",0,"Ошибка запуска")
+            if (installCancel === cancelFlag) installCancel = null
+            busy.set(false)
+            throw e
+        }
         return task
     }
 }

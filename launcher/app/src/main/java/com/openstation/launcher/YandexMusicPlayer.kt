@@ -126,6 +126,7 @@ class YandexMusicPlayer(private val context: Context) {
     @Volatile private var released = false
     @Volatile
     private var yieldedToExternal = false
+    private var sessionDeactivatedByFocusLoss = false
     @Volatile
     var onActivationRequested: (() -> Unit)? = null
 
@@ -310,8 +311,14 @@ class YandexMusicPlayer(private val context: Context) {
                 else -> PlaybackState.STATE_STOPPED
             }
             val pos = try {
-                mediaPlayer?.currentPosition?.toLong()
-                    ?: if (isPaused && currentTrack?.id == savedPausedTrackId) savedPausedPosMs else 0L
+                val mp = mediaPlayer
+                if (mp != null && (isPlaying || isPaused) && !isBuffering) {
+                    mp.currentPosition.toLong()
+                } else if (isPaused && currentTrack?.id == savedPausedTrackId) {
+                    savedPausedPosMs
+                } else {
+                    0L
+                }
             } catch (_: Throwable) {
                 if (isPaused && currentTrack?.id == savedPausedTrackId) savedPausedPosMs else 0L
             }
@@ -330,7 +337,7 @@ class YandexMusicPlayer(private val context: Context) {
                 .setState(st, pos, if (st == PlaybackState.STATE_PLAYING) 1.0f else 0f)
                 .build()
             ms.setPlaybackState(pb)
-            ms.isActive = (st != PlaybackState.STATE_STOPPED)
+            ms.isActive = (!yieldedToExternal && !sessionDeactivatedByFocusLoss && st != PlaybackState.STATE_STOPPED)
 
             val tr = currentTrack
             if (tr != null) {
@@ -353,16 +360,24 @@ class YandexMusicPlayer(private val context: Context) {
                 synchronized(lock) {
                     focusDucked = false
                     pausedByTransientFocus = false
+                    sessionDeactivatedByFocusLoss = true
+                    abandonFocusLocked()
+                    try { mediaSession?.isActive = false } catch (_: Throwable) {}
+                    if (isBuffering) playTokenGen.incrementAndGet()
                 }
-                pause()
+                pauseInternal(keepFocus = false, deactivateSession = true)
             }
             AudioManager.AUDIOFOCUS_LOSS_TRANSIENT -> {
-                val shouldResume = synchronized(lock) { isPlaying && !isPaused }
-                if (shouldResume) {
-                    synchronized(lock) {
+                val shouldResume = synchronized(lock) {
+                    val active = (isPlaying || isBuffering) && !isPaused
+                    if (active) {
                         pausedByTransientFocus = true
                         transientLossAtMs = SystemClock.elapsedRealtime()
+                        if (isBuffering) playTokenGen.incrementAndGet()
                     }
+                    active
+                }
+                if (shouldResume) {
                     pauseInternal(keepFocus = true)
                 }
             }
@@ -375,7 +390,7 @@ class YandexMusicPlayer(private val context: Context) {
             AudioManager.AUDIOFOCUS_GAIN -> {
                 val resume = synchronized(lock) {
                     focusDucked = false
-                    val r = pausedByTransientFocus &&
+                    val r = !released && !yieldedToExternal && pausedByTransientFocus &&
                         SystemClock.elapsedRealtime() - transientLossAtMs <= TRANSIENT_RESUME_WINDOW_MS
                     pausedByTransientFocus = false
                     applyPlayerVolumeLocked()
@@ -394,17 +409,21 @@ class YandexMusicPlayer(private val context: Context) {
                 .build()
             val req = focusRequest ?: AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
                 .setAudioAttributes(attrs)
-                .setAcceptsDelayedFocusGain(true)
+                .setAcceptsDelayedFocusGain(false)
                 .setWillPauseWhenDucked(false)
                 .setOnAudioFocusChangeListener(focusListener)
                 .build().also { focusRequest = it }
-            audioManager.requestAudioFocus(req) == AudioManager.AUDIOFOCUS_REQUEST_GRANTED
+            val granted = audioManager.requestAudioFocus(req) == AudioManager.AUDIOFOCUS_REQUEST_GRANTED
+            if (granted) focusDucked = false
+            granted
         } catch (_: Throwable) {
+            focusDucked = false
             true
         }
     }
 
     private fun abandonFocusLocked() {
+        focusDucked = false
         try {
             focusRequest?.let { audioManager.abandonAudioFocusRequest(it) }
         } catch (_: Throwable) {}
@@ -480,7 +499,7 @@ class YandexMusicPlayer(private val context: Context) {
                 Log.w(TAG, "playMyWave error: ${t.message}")
                 synchronized(lock) {
                     isBuffering = false
-                    isPlaying = false
+                    isPlaying = try { mediaPlayer?.isPlaying == true } catch (_: Throwable) { false }
                     lastError = t.message ?: "Не удалось запустить Мою волну"
                 }
                 emitSnapshot(forceDaemon = true)
@@ -536,7 +555,7 @@ class YandexMusicPlayer(private val context: Context) {
                 Log.w(TAG, "playQuery($q) error: ${t.message}")
                 synchronized(lock) {
                     isBuffering = false
-                    isPlaying = false
+                    isPlaying = try { mediaPlayer?.isPlaying == true } catch (_: Throwable) { false }
                     lastError = t.message ?: "Ошибка поиска"
                 }
                 emitSnapshot(forceDaemon = true)
@@ -707,6 +726,7 @@ class YandexMusicPlayer(private val context: Context) {
 
     private fun activatePlayer() {
         yieldedToExternal = false
+        synchronized(lock) { sessionDeactivatedByFocusLoss = false }
         onActivationRequested?.invoke()
     }
 
@@ -715,18 +735,18 @@ class YandexMusicPlayer(private val context: Context) {
         cancelPauseRelease()
         playTokenGen.incrementAndGet()
         stopProgressTicker()
-        submitWorker {
-            synchronized(lock) {
-                releaseMediaPlayerLocked()
-                abandonFocusLocked()
-                isPlaying = false
-                isPaused = false
-                isBuffering = false
-                savedPausedPosMs = 0L
-                savedPausedTrackId = ""
-                mediaSession?.isActive = false
-                updateMediaSessionLocked()
-            }
+        synchronized(lock) {
+            releaseMediaPlayerLocked()
+            abandonFocusLocked()
+            isPlaying = false
+            isPaused = false
+            isBuffering = false
+            pausedByTransientFocus = false
+            focusDucked = false
+            savedPausedPosMs = 0L
+            savedPausedTrackId = ""
+            try { mediaSession?.isActive = false } catch (_: Throwable) {}
+            updateMediaSessionLocked()
         }
     }
 
@@ -741,18 +761,29 @@ class YandexMusicPlayer(private val context: Context) {
                 if (isBuffering) {
                     0
                 } else if (mp != null && isPaused) {
-                    requestFocusLocked()
-                    try {
-                        mp.start()
-                        isPlaying = true
-                        isPaused = false
-                        savedPausedPosMs = 0L
-                        savedPausedTrackId = ""
-                        applyPlayerVolumeLocked()
+                    if (!requestFocusLocked()) {
                         updateMediaSessionLocked()
-                        1
-                    } catch (_: Throwable) {
                         0
+                    } else {
+                        try {
+                            mp.start()
+                            isPlaying = true
+                            isPaused = false
+                            savedPausedPosMs = 0L
+                            savedPausedTrackId = ""
+                            applyPlayerVolumeLocked()
+                            updateMediaSessionLocked()
+                            1
+                        } catch (_: Throwable) {
+                            resumeIdx = currentIndex
+                            resumePosMs = if (currentTrack?.id == savedPausedTrackId && savedPausedPosMs > 0L) {
+                                savedPausedPosMs
+                            } else {
+                                0L
+                            }
+                            releaseMediaPlayerLocked()
+                            if (resumeIdx in queue.indices) 2 else 0
+                        }
                     }
                 } else if (currentTrack != null && currentIndex in queue.indices && mp == null) {
                     resumeIdx = currentIndex
@@ -779,15 +810,28 @@ class YandexMusicPlayer(private val context: Context) {
         }
     }
 
+    fun releaseMediaSessionFocus() {
+        yieldedToExternal = true
+        synchronized(lock) {
+            pausedByTransientFocus = false
+            focusDucked = false
+            abandonFocusLocked()
+        }
+        try {
+            mediaSession?.isActive = false
+        } catch (_: Throwable) {}
+    }
+
     fun pause() {
         // An explicit pause (voice, remote, panel) wins over a pending auto-resume.
         synchronized(lock) { pausedByTransientFocus = false }
-        pauseInternal(keepFocus = false)
+        pauseInternal(keepFocus = false, deactivateSession = false)
     }
 
-    private fun pauseInternal(keepFocus: Boolean = false) {
+    private fun pauseInternal(keepFocus: Boolean = false, deactivateSession: Boolean = false) {
         submitWorker {
             val changed = synchronized(lock) {
+                if (deactivateSession) sessionDeactivatedByFocusLoss = true
                 val mp = mediaPlayer
                 if (isBuffering && !isPlaying && currentTrack != null) {
                     // Pause must also cancel a pending URL lookup or prepareAsync().
@@ -809,11 +853,14 @@ class YandexMusicPlayer(private val context: Context) {
                     try {
                         mp.pause()
                     } catch (_: Throwable) {}
+                    if (!keepFocus) abandonFocusLocked()
                     isPlaying = false
                     isPaused = true
                     updateMediaSessionLocked()
                     true
                 } else {
+                    if (!keepFocus) abandonFocusLocked()
+                    if (deactivateSession) updateMediaSessionLocked()
                     false
                 }
             }
@@ -896,10 +943,17 @@ class YandexMusicPlayer(private val context: Context) {
     fun prev() {
         cancelPauseRelease()
         submitWorker {
+            if (released || yieldedToExternal) return@submitWorker
             val curPos = synchronized(lock) {
                 try {
-                    mediaPlayer?.currentPosition
-                        ?: if (isPaused && currentTrack?.id == savedPausedTrackId) savedPausedPosMs.toInt() else 0
+                    val mp = mediaPlayer
+                    if (mp != null && (isPlaying || isPaused) && !isBuffering) {
+                        mp.currentPosition
+                    } else if (isPaused && currentTrack?.id == savedPausedTrackId) {
+                        savedPausedPosMs.toInt()
+                    } else {
+                        0
+                    }
                 } catch (_: Throwable) { 0 }
             }
             if (curPos > 4500) {
@@ -991,6 +1045,10 @@ class YandexMusicPlayer(private val context: Context) {
                         val requested = if (relative) mp.currentPosition.toLong() + posMs else posMs
                         val tgt = if (dur > 0L) requested.coerceIn(0L, dur) else requested.coerceIn(0L, Int.MAX_VALUE.toLong())
                         mp.seekTo(tgt.toInt())
+                        if (isPaused) {
+                            savedPausedPosMs = tgt
+                            savedPausedTrackId = currentTrack?.id ?: ""
+                        }
                         updateMediaSessionLocked()
                         updated = true
                     } catch (_: Throwable) {}
@@ -1145,7 +1203,14 @@ class YandexMusicPlayer(private val context: Context) {
                 synchronized(lock) {
                     if (playTokenGen.get() != tok || released || yieldedToExternal) return@submitNet
                     currentCodecLabel = stream?.label ?: track.localPath.orEmpty().substringAfterLast('.').uppercase()
-                    requestFocusLocked()
+                    if (!requestFocusLocked()) {
+                        isBuffering = false
+                        isPlaying = false
+                        isPaused = true
+                        updateMediaSessionLocked()
+                        emitSnapshot(forceDaemon = true)
+                        return@submitNet
+                    }
 
                     val mp = MediaPlayer()
                     mediaPlayer = mp
@@ -1200,9 +1265,26 @@ class YandexMusicPlayer(private val context: Context) {
                         if (playTokenGen.get() != tok || released) return@setOnErrorListener true
                         submitWorker {
                             // A skip, stop or shuffle can run while the callback waits for the worker.
+                            var pausedHandled = false
                             val retryIndex = synchronized(lock) {
                                 if (playTokenGen.get() != tok || released || mediaPlayer !== mp) return@submitWorker
-                                currentIndex
+                                if (isPaused) {
+                                    if (savedPausedTrackId != currentTrack?.id || savedPausedPosMs <= 0L) {
+                                        savedPausedPosMs = try { mp.currentPosition.toLong().coerceAtLeast(0L) } catch (_: Throwable) { savedPausedPosMs }
+                                        savedPausedTrackId = currentTrack?.id ?: ""
+                                    }
+                                    releaseMediaPlayerLocked()
+                                    if (!pausedByTransientFocus) abandonFocusLocked()
+                                    updateMediaSessionLocked()
+                                    pausedHandled = true
+                                    -1
+                                } else {
+                                    currentIndex
+                                }
+                            }
+                            if (pausedHandled) {
+                                emitSnapshot(forceDaemon = true)
+                                return@submitWorker
                             }
                             if (!forceNormalQuality) {
                                 startTrackAtLocked(retryIndex, forceNormalQuality = true, resumeSeekMs = resumeSeekMs)
@@ -1215,7 +1297,7 @@ class YandexMusicPlayer(private val context: Context) {
                                     abandonFocusLocked()
                                     lastError = "Ошибка воспроизведения (${track.title})"
                                     updateMediaSessionLocked()
-                                    ++consecutivePlaybackErrors < queue.size
+                                    ++consecutivePlaybackErrors < minOf(queue.size, 5)
                                 }
                                 emitSnapshot(forceDaemon = true)
                                 if (tryNext) advanceQueue(tok, skipped = false)
@@ -1232,7 +1314,7 @@ class YandexMusicPlayer(private val context: Context) {
                 }
             } catch (t: Throwable) {
                 Log.w(TAG, "resolveStream(${track.id}) failed: ${t.message}")
-                synchronized(lock) {
+                val tryNext = synchronized(lock) {
                     if (playTokenGen.get() != tok || released) return@submitNet
                     releaseMediaPlayerLocked()
                     abandonFocusLocked()
@@ -1240,8 +1322,10 @@ class YandexMusicPlayer(private val context: Context) {
                     isPlaying = false
                     lastError = t.message ?: "Ошибка загрузки трека"
                     updateMediaSessionLocked()
+                    ++consecutivePlaybackErrors < minOf(queue.size, 5) && (currentIndex + 1 < queue.size || sourceType == "my_wave")
                 }
                 emitSnapshot(forceDaemon = true)
+                if (tryNext) advanceQueue(tok, skipped = false)
             }
         }
     }
@@ -1313,24 +1397,34 @@ class YandexMusicPlayer(private val context: Context) {
         if (outcome == MusicAuthFailure.STALE || (expectedGeneration != null && playTokenGen.get() != expectedGeneration)) return
         if (outcome == MusicAuthFailure.STREAM_ERROR) {
             Log.w(TAG, "Track or stream access failed; preserving account state")
-            synchronized(lock) {
+            val tryNext = synchronized(lock) {
                 isBuffering = false
+                var skip = false
                 if (expectedGeneration != null) {
+                    releaseMediaPlayerLocked()
+                    abandonFocusLocked()
                     isPlaying = false
                     isPaused = false
                     updateMediaSessionLocked()
+                    skip = ++consecutivePlaybackErrors < minOf(queue.size, 5) &&
+                        (currentIndex + 1 < queue.size || sourceType == "my_wave")
                 }
                 lastError = msg
+                skip
             }
             emitSnapshot(forceDaemon = true)
+            if (tryNext && expectedGeneration != null) advanceQueue(expectedGeneration, skipped = false)
             return
         }
         synchronized(lock) {
+            releaseMediaPlayerLocked()
+            abandonFocusLocked()
             isBuffering = false
             isPlaying = false
             isPaused = false
             currentAccount = currentAccount.copy(loggedIn = false)
             lastError = "AUTH_REQUIRED: $msg"
+            updateMediaSessionLocked()
         }
         pushTickerToDaemon("Войдите в Я.Музыку")
         emitSnapshot(forceDaemon = true)

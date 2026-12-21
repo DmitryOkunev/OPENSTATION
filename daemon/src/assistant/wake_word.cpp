@@ -138,7 +138,10 @@ WakeWordEngine::~WakeWordEngine() {
 
 bool WakeWordEngine::start(const WakeWordSettings& settings, WakeCallback cb, QuickCallback quick_cb, MusicCallback music_cb) {
     std::lock_guard<std::mutex> llk(lifecycle_mu_);
-    running_.store(false);
+    {
+        std::lock_guard<std::mutex> lk(q_mu_);
+        running_.store(false);
+    }
     q_cv_.notify_all();
     if (worker_.joinable()) {
         worker_.join();
@@ -173,7 +176,10 @@ bool WakeWordEngine::start(const WakeWordSettings& settings, WakeCallback cb, Qu
 
 void WakeWordEngine::stop() {
     std::lock_guard<std::mutex> llk(lifecycle_mu_);
-    running_.store(false);
+    {
+        std::lock_guard<std::mutex> lk(q_mu_);
+        running_.store(false);
+    }
     q_cv_.notify_all();
     if (worker_.joinable()) {
         worker_.join();
@@ -209,7 +215,11 @@ void WakeWordEngine::restart(const WakeWordSettings& settings) {
     std::lock_guard<std::mutex> llk(lifecycle_mu_);
     WakeCallback cb = cb_;
     QuickCallback quick_cb = quick_cb_;
-    running_.store(false);
+    MusicCallback music_cb = music_cb_;
+    {
+        std::lock_guard<std::mutex> lk(q_mu_);
+        running_.store(false);
+    }
     q_cv_.notify_all();
     if (worker_.joinable()) {
         worker_.join();
@@ -223,6 +233,16 @@ void WakeWordEngine::restart(const WakeWordSettings& settings) {
     }
     cb_ = std::move(cb);
     quick_cb_ = std::move(quick_cb);
+    music_cb_ = std::move(music_cb);
+    {
+        std::lock_guard<std::mutex> lk(q_mu_);
+        pcm_q_.clear();
+        playback_q_.clear();
+        queued_end_sample_ = 0;
+        music_active_ = false;
+        reset_req_ = true;
+        ++queue_generation_;
+    }
     running_.store(true);
     worker_ = std::thread(&WakeWordEngine::worker_loop, this);
 }
@@ -626,7 +646,7 @@ void WakeWordEngine::worker_loop() {
         for (int dev : kDevs) {
             char path[64];
             std::snprintf(path, sizeof(path), "/proc/asound/card%d/pcm%dp/sub0/status", cached_card, dev);
-            FILE* f = std::fopen(path, "r");
+            FILE* f = std::fopen(path, "re");
             if (!f) continue;
             char line[64] = {};
             const bool ok = (std::fgets(line, sizeof(line), f) != nullptr);
@@ -702,6 +722,7 @@ void WakeWordEngine::worker_loop() {
     using Clock = std::chrono::steady_clock;
     Clock::time_point pending_deadline{};
     int64_t last_playback_ms = 0, pending_audio_ms = 0;
+    size_t playback_submitted = 0;
     WakePlaybackKeywords playback_wakes;
     std::string pending_wake;
     uint64_t pending_end_sample = 0;
@@ -709,6 +730,7 @@ void WakeWordEngine::worker_loop() {
     auto reset_playback_state = [&] {
         if (playback_stream) g_sherpa.destroyOnlineStream(playback_stream);
         playback_stream = nullptr;
+        playback_submitted = 0;
         last_playback_ms = 0;
         playback_wakes.clear();
         pending_wake.clear();
@@ -874,14 +896,19 @@ void WakeWordEngine::worker_loop() {
         if (!ready_ || paused_) { step_recovery(); continue; }
 
         if (!playback_batch.empty() && kws) {
-            if (reference_gap && playback_stream) {
+            if ((reference_gap || playback_submitted >= 16000U * 30U) && playback_stream) {
                 g_sherpa.destroyOnlineStream(playback_stream);
                 playback_stream = nullptr;
+                playback_submitted = 0;
             }
-            if (!playback_stream) playback_stream = make_normal_stream();
+            if (!playback_stream) {
+                playback_stream = make_normal_stream();
+                playback_submitted = 0;
+            }
             if (playback_stream) {
                 g_sherpa.streamAccept(playback_stream, 16000, playback_batch.data(),
                                       static_cast<int32_t>(playback_batch.size()));
+                playback_submitted += playback_batch.size();
                 while (g_sherpa.isKwsReady(kws, playback_stream)) {
                     g_sherpa.decodeKws(kws, playback_stream);
                     const auto* result = g_sherpa.getKwsResult(kws, playback_stream);
@@ -891,7 +918,7 @@ void WakeWordEngine::worker_loop() {
                         g_sherpa.resetKwsStream(kws, playback_stream);
                         playback_wakes.record(keyword, reference_received_ms);
                         LOGI("WakeWord", "Detected wake word in speaker reference");
-                        break;
+                        continue;
                     }
                     if (result) g_sherpa.destroyKwsResult(result);
                 }
@@ -1099,10 +1126,10 @@ void WakeWordEngine::worker_loop() {
                     g_sherpa.streamAccept(kws_stream, 16000, win, static_cast<int32_t>(kVadWin));
                     submitted += kVadWin;
                     fed_current = true;
+                    push_lead_win(win);
                     if (continuous_audio) {
-                        // Maintain rolling 512 ms context and refresh long continuous music streams ~every 30s
-                        // at an energy dip so transducer decoder state stays bounded without blind spots.
-                        push_lead_win(win);
+                        // Refresh long continuous music streams ~every 30s at an energy dip
+                        // so transducer decoder state stays bounded without blind spots.
                         if (++music_cont_wins >= 937 &&
                             (mean_sq <= avg_music_sq * 0.85f || music_cont_wins >= 1250)) {
                             fresh_mic_stream(during_reply_.load());
@@ -1114,6 +1141,7 @@ void WakeWordEngine::worker_loop() {
                     g_sherpa.streamAccept(kws_stream, 16000, win, static_cast<int32_t>(kVadWin));
                     submitted += kVadWin;
                     fed_current = true;
+                    push_lead_win(win);
                     --hangover_wins;
                     // Decode the final context BEFORE clearing the stream. Some
                     // words only become available on this last encoder chunk.
@@ -1137,7 +1165,7 @@ void WakeWordEngine::worker_loop() {
                             const bool is_pause = (hit == "music_pause");
                             const bool is_louder = (hit == "music_louder");
                             const bool is_quieter = (hit == "music_quieter");
-                            const bool is_stop = (cur_cfg.quick_music_commands && music_active && hit == "стоп");
+                            const bool is_stop = (cur_cfg.quick_music_commands && music_active && is_voice_stop_keyword(hit));
                             if (is_next || is_pause || is_louder || is_quieter || is_stop) {
                                 const bool is_vol = is_louder || is_quieter;
                                 const int64_t cooldown_ms = is_vol ? 700 : 1500;

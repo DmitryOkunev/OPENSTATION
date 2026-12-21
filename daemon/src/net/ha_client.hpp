@@ -35,11 +35,11 @@ inline bool ha_is_supported_domain(const std::string& domain, bool include_assis
     return false;
 }
 
-inline bool ha_charset_ok(const std::string& s, bool allow_dot_digits) {
+inline bool ha_charset_ok(const std::string& s, bool allow_dot) {
     if (s.empty() || s.size() > 128) return false;
     for (char ch : s) {
-        bool ok = (ch >= 'a' && ch <= 'z') || ch == '_' ||
-                  (allow_dot_digits && ((ch >= '0' && ch <= '9') || ch == '.'));
+        bool ok = (ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') || ch == '_' ||
+                  (allow_dot && ch == '.');
         if (!ok) return false;
     }
     return true;

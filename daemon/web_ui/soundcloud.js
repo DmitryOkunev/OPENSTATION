@@ -10,11 +10,14 @@
   let currentTrack = null;
   let currentItems = [];
   let playlistReturnItems = null;
+  let playlistReturnCursor = "";
   let nextCursor = "";
   let inPlaylistView = false;
   let seekDrag = false;
   let pollTimer = null;
-  let visible = document.visibilityState !== "hidden";
+  let pageVisible = document.visibilityState !== "hidden";
+  let parentVisible = window.parent === window;
+  const isVisible = () => pageVisible && parentVisible;
   let refreshPending = false;
   let actionPending = false;
   let browseSeq = 0;
@@ -197,6 +200,7 @@
       if (thumb) {
         const im = document.createElement("img");
         let triedFull = (thumb === art);
+        im.referrerPolicy = "no-referrer";
         im.src = thumb;
         im.alt = "";
         im.loading = "lazy";
@@ -233,6 +237,7 @@
       btn.addEventListener("click", () => {
         if (item.kind === "playlist") {
           playlistReturnItems = currentItems.slice();
+          playlistReturnCursor = nextCursor;
           openPlaylist(item.id, item.title);
         } else {
           playFromIndex(idx);
@@ -407,11 +412,13 @@
   });
   byId("scSearchForm").addEventListener("submit", (e) => { e.preventDefault(); runSearch(); });
   byId("scPlBack").addEventListener("click", () => {
+    ++browseSeq;
     inPlaylistView = false;
     byId("scPlBackRow").hidden = true;
     if (playlistReturnItems) {
-      renderItems(playlistReturnItems, false, "");
+      renderItems(playlistReturnItems, false, playlistReturnCursor || "");
       playlistReturnItems = null;
+      playlistReturnCursor = "";
     } else {
       loadSection("playlists");
     }
@@ -551,13 +558,13 @@
   }
 
   document.addEventListener("visibilitychange", () => {
-    visible = document.visibilityState !== "hidden";
-    if (visible) refreshStatus();
+    pageVisible = document.visibilityState !== "hidden";
+    if (isVisible()) refreshStatus();
   });
 
   window.scVisible = (active) => {
-    visible = !!active;
-    if (visible) refreshStatus();
+    parentVisible = !!active;
+    if (isVisible()) refreshStatus();
   };
   window.scRefresh = async (reloadActive) => {
     await refreshStatus();
@@ -572,12 +579,14 @@
   window.addEventListener("message", (ev) => {
     if (ev.origin !== location.origin || !ev.data) return;
     if (ev.data.type === "openstation-sc-visibility") {
-      visible = !!ev.data.active;
-      if (visible) refreshStatus();
+      parentVisible = !!ev.data.active;
+      if (isVisible()) refreshStatus();
     }
   });
 
-  refreshStatus().then(() => loadSection("discover"));
-  setInterval(() => { if (visible) updateClockUi(); }, 500);
-  pollTimer = setInterval(() => { if (visible) refreshStatus(); }, 1800);
+  refreshStatus().then(() => {
+    if (browseSeq === 0 && section === "discover") loadSection("discover");
+  });
+  setInterval(() => { if (isVisible()) updateClockUi(); }, 500);
+  pollTimer = setInterval(() => { if (isVisible()) refreshStatus(); }, 1800);
 })();

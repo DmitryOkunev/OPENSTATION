@@ -1,0 +1,86 @@
+#include "net/spotify_music.hpp"
+#include "net/spotify_runtime_patch.hpp"
+#include "utils/base64.hpp"
+#include <atomic>
+#include <cassert>
+#include <cstdio>
+#include <string>
+
+int main() {
+    // 1. Verify updated librespot event script posts all playback transitions to /api/music/spotify/event
+    const std::string ev_sh = openstation::spotify_receiver_event_script();
+    assert(ev_sh.find("/api/music/spotify/event") != std::string::npos);
+    assert(ev_sh.find("playing|started|changed|track_changed|paused|stopped|session_disconnected|unavailable") != std::string::npos);
+    assert(ev_sh.find("PLAYER_EVENT") != std::string::npos);
+    assert(ev_sh.find("ARTISTS") != std::string::npos);
+    assert(ev_sh.find("COVERS") != std::string::npos);
+
+    // 2. Test base64 key=value receiver event parsing with Cyrillic, quotes, multiline artists & bare Spotify cover ID
+    std::atomic<bool> stop{false};
+    openstation::SpotifyMusic sp(stop);
+    assert(!sp.is_live_playing());
+
+    auto enc_line = [](const std::string& k, const std::string& v) {
+        return k + "=" + openstation::b64::encode_str(v) + "\n";
+    };
+    const std::string body_play =
+        enc_line("event", "playing") +
+        enc_line("track_id", "4cOdK2wGLETKBW3PvgPWqT") +
+        enc_line("name", "Кукла \"колдуна\"") +
+        enc_line("artists", "Король и Шут\nКняZz") +
+        enc_line("album", "Акустический альбом") +
+        enc_line("covers", "ab67616d0000b2731234567890abcdef12345678") +
+        enc_line("duration_ms", "203000") +
+        enc_line("position_ms", "15000");
+
+    bool started = false;
+    std::string banner;
+    assert(sp.handle_receiver_event(body_play, started, banner));
+    assert(started);
+    assert(sp.is_live_playing());
+    assert(banner == "Король и Шут, КняZz - Кукла \"колдуна\"");
+
+    openstation::json::Value snap;
+    int64_t upd = 0;
+    uint64_t seq1 = 0;
+    assert(sp.live_snapshot_json(snap, 0, upd, seq1));
+    assert(snap.get("playing")->as_bool() == true);
+    assert(snap.get("paused")->as_bool() == false);
+    assert(snap.get("sourceType")->as_str() == "spotify");
+    assert(snap.get("sourceLabel")->as_str() == "Spotify");
+    assert(snap.get("title")->as_str() == "Кукла \"колдуна\"");
+    assert(snap.get("artist")->as_str() == "Король и Шут, КняZz");
+    assert(snap.get("album")->as_str() == "Акустический альбом");
+    assert(snap.get("coverUrl")->as_str() == "https://i.scdn.co/image/ab67616d0000b2731234567890abcdef12345678");
+    assert(snap.get("durationMs")->as_i64() == 203000);
+    assert(snap.get("positionMs")->as_i64() == 15000);
+    assert(snap.get("permalinkUrl")->as_str() == "https://open.spotify.com/track/4cOdK2wGLETKBW3PvgPWqT");
+
+    // 3. Test paused preserves track metadata for UI while turning off live playing (visualizer stops)
+    const std::string body_pause = enc_line("event", "paused") + enc_line("position_ms", "42000");
+    assert(sp.handle_receiver_event(body_pause, started, banner));
+    assert(!started);
+    assert(!sp.is_live_playing());
+    uint64_t seq2 = 0;
+    assert(sp.live_snapshot_json(snap, 0, upd, seq2));
+    assert(seq2 > seq1);
+    assert(snap.get("playing")->as_bool() == false);
+    assert(snap.get("paused")->as_bool() == true);
+    assert(snap.get("title")->as_str() == "Кукла \"колдуна\"");
+    assert(snap.get("positionMs")->as_i64() == 42000);
+
+    // 4. Test JSON event fallback & stopped clears active state
+    const std::string body_json = R"({"event":"playing","trackId":"1111111111111111111111","title":"Song B","artist":"Band B","coverUrl":"https://i.scdn.co/image/abc","durationMs":180000})";
+    assert(sp.handle_receiver_event(body_json, started, banner));
+    assert(started);
+    assert(sp.is_live_playing());
+    assert(banner == "Band B - Song B");
+
+    sp.on_receiver_stopped();
+    assert(!sp.is_live_playing());
+    uint64_t seq3 = 0;
+    assert(!sp.live_snapshot_json(snap, 0, upd, seq3));
+
+    std::puts("spotify_live_state_test PASSED");
+    return 0;
+}

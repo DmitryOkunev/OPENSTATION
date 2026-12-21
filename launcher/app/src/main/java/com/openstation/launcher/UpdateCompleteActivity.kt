@@ -24,6 +24,8 @@ class UpdateCompleteActivity : Activity() {
     private var version = ""
     private var notes = ""
     private lateinit var voiceHint: TextView
+    private lateinit var doneBtn: TextView
+    private lateinit var speakBtn: TextView
     private lateinit var orb: AliceOrbView
     private var closing = false
     private val prefs by lazy { getSharedPreferences("openstation_update_intro", MODE_PRIVATE) }
@@ -75,23 +77,23 @@ class UpdateCompleteActivity : Activity() {
         voiceHint = label("", 13f, 0xffadc4e6.toInt())
         panel.addView(voiceHint)
         val buttons = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
-        val done = label("Продолжить", 17f, 0xff102044.toInt(), true).apply {
+        doneBtn = label("Продолжить", 17f, 0xff102044.toInt(), true).apply {
             gravity = Gravity.CENTER; isFocusable = true; isClickable = true
             background = background(0xffb9d7ff.toInt(), 16)
             setOnFocusChangeListener { v, focused -> v.alpha = if (focused) 1f else 0.75f }
             setOnClickListener { closeScreen() }
         }
-        buttons.addView(done, LinearLayout.LayoutParams(dp(170), dp(52)))
-        val speak = label("Озвучить", 16f, Color.WHITE, true).apply {
+        buttons.addView(doneBtn, LinearLayout.LayoutParams(dp(170), dp(52)))
+        speakBtn = label("Озвучить", 16f, Color.WHITE, true).apply {
             gravity = Gravity.CENTER; isFocusable = true; isClickable = true
             background = background(0x66314366, 16, 0x6683b4e8)
             setOnFocusChangeListener { v, focused -> v.alpha = if (focused) 1f else 0.7f }
             setOnClickListener { announce() }
         }
-        buttons.addView(speak, LinearLayout.LayoutParams(dp(155), dp(52)).apply { leftMargin = dp(12) })
+        buttons.addView(speakBtn, LinearLayout.LayoutParams(dp(155), dp(52)).apply { leftMargin = dp(12) })
         panel.addView(buttons, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(12) })
         setContentView(root)
-        done.requestFocus()
+        doneBtn.requestFocus()
         panel.alpha = 0f; panel.translationY = dp(18).toFloat()
         panel.animate().alpha(1f).translationY(0f).setDuration(480).setInterpolator(DecelerateInterpolator()).start()
         hero.alpha = 0f; hero.scaleX = 0.92f; hero.scaleY = 0.92f
@@ -125,6 +127,18 @@ class UpdateCompleteActivity : Activity() {
     private fun closeScreen() {
         if (closing) return
         closing = true
+        if (::doneBtn.isInitialized) {
+            doneBtn.isEnabled = false
+            doneBtn.alpha = 0.6f
+            doneBtn.text = "Загрузка…"
+        }
+        if (::speakBtn.isInitialized) {
+            speakBtn.isEnabled = false
+            speakBtn.alpha = 0.5f
+        }
+        if (::voiceHint.isInitialized) {
+            voiceHint.text = "Переходим на главный экран…"
+        }
         thread(isDaemon = true) {
             post("/api/setup/dismiss_ota_wizard", "{}")
             val dismissed = launcherPrefs.getInt(SetupWizardActivity.KEY_WIZARD_DISMISSED_VER, 0)

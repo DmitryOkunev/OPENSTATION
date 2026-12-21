@@ -63,7 +63,8 @@
 #ruleDialog .row-between {flex:none}
 .rule-body {overflow:auto;overscroll-behavior:contain;padding:2px 4px 18px;display:block}
 #ruleForm label:not(.house-toggle) {display:block;color:#cad6e5;font-size:.9rem;margin:6px 0 12px}
-#ruleForm select,#ruleForm input:not([type=checkbox]) {display:block;min-width:0;width:100%;margin:7px 0;min-height:44px;font-size:1rem}
+#ruleForm input:not([type=checkbox]) {display:block;min-width:0;width:100%;margin:7px 0;min-height:44px;font-size:1rem}
+#ruleForm select {display:inline-flex;align-items:center;min-width:0;width:100%;margin:7px 0;min-height:44px;font-size:1rem}
 #ruleForm input[type=time] {color-scheme:dark;background:#0a1424;color:white;border:1px solid #31425e;border-radius:12px;padding:10px}
 #ruleForm .house-buttons>*:not(button) {flex:1}
 #ruleSave {flex:none;margin-top:12px}

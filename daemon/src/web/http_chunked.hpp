@@ -123,7 +123,7 @@ ChunkedStatus read_chunked_body(ReadFn&& read_fn,
             else if (ch >= 'A' && ch <= 'F') digit = static_cast<unsigned>(10 + (ch - 'A'));
             else return ChunkedStatus::BadRequest;
 
-            if (chunk_size > (max_body - digit) / 16) {
+            if (digit > max_body || chunk_size > (max_body - digit) / 16) {
                 return ChunkedStatus::TooLarge;
             }
             chunk_size = chunk_size * 16 + digit;

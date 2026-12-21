@@ -16,6 +16,10 @@ int main() {
     assert(wake_keyword_action(true, true, true, true, false) == WakeKeywordAction::Ignore);
     assert(wake_keyword_action(true, false, true, false, true) == WakeKeywordAction::Stop);
     assert(wake_keyword_action(true, true, false, false, true) == WakeKeywordAction::Ignore);
+    // Quick name-free stop works immediately while an alarm or timer is ringing, even when idle or barge-in is off.
+    assert(wake_keyword_action(true, true, false, true, false, true) == WakeKeywordAction::Stop);
+    assert(wake_keyword_action(true, true, true, true, false, true) == WakeKeywordAction::Stop);
+    assert(wake_keyword_action(true, true, true, true, false, false) == WakeKeywordAction::Ignore);
 
     // A provider can be idle while its buffered answer still plays. Keep the
     // microphone flowing, interrupt on the name, and stop on the stop command.

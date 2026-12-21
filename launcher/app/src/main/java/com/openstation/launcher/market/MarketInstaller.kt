@@ -17,12 +17,20 @@ import java.net.HttpURLConnection
 import java.net.URL
 import java.security.MessageDigest
 import java.util.Locale
+import java.util.UUID
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.locks.ReentrantLock
 import kotlin.concurrent.thread
 
 object MarketInstaller {
     private const val DAEMON_BASE = "http://127.0.0.1:8080"
+    private const val MAX_APK_DOWNLOAD_BYTES = 512L * 1024L * 1024L
+    private const val INSTALL_LOCK_WAIT_MS = 240_000L
+    private const val PACKAGE_INSTALLER_TIMEOUT_MS = 120_000L
     private val mainHandler = Handler(Looper.getMainLooper())
+    private val installLock = ReentrantLock(true)
 
     interface TaskListener {
         fun onStage(event: InstallStageEvent)
@@ -57,6 +65,7 @@ object MarketInstaller {
     ) {
         val appCtx = context.applicationContext
         thread(name = "MarketDlInstall") {
+            var tempPart: File? = null
             var tempApk: File? = null
             try {
                 if (app.minSdk > Build.VERSION.SDK_INT) {
@@ -77,11 +86,11 @@ object MarketInstaller {
                     return@thread
                 }
 
-                val safeName = app.packageName.replace(Regex("[^a-zA-Z0-9._-]"), "_") + "_" + app.versionCode + ".apk"
+                val uniqueTag = "${System.currentTimeMillis()}_${UUID.randomUUID().toString().take(8)}"
+                val safeName = app.packageName.replace(Regex("[^a-zA-Z0-9._-]"), "_") + "_" + app.versionCode + "_" + uniqueTag + ".apk"
                 val partFile = File(apkDir, "$safeName.part")
                 val finalFile = File(apkDir, safeName)
-                partFile.delete()
-                finalFile.delete()
+                tempPart = partFile
                 tempApk = finalFile
 
                 postStage(listener, InstallStageEvent("download", 0, 0L, app.sizeBytes, 0L))
@@ -91,7 +100,6 @@ object MarketInstaller {
                 }
 
                 if (cancelled.get()) {
-                    partFile.delete()
                     postError(listener, "Загрузка отменена")
                     return@thread
                 }
@@ -128,19 +136,22 @@ object MarketInstaller {
                     }
                 }
 
+                if (cancelled.get()) {
+                    postError(listener, "Загрузка отменена")
+                    return@thread
+                }
                 postStage(listener, InstallStageEvent("install", 100, finalFile.length(), finalFile.length(), 0L))
-                performInstallSync(appCtx, finalFile, inspection.packageName, preferDaemonRoot, listener)
+                performInstallSerialized(appCtx, finalFile, inspection.packageName, preferDaemonRoot, cancelled, listener)
             } catch (e: Throwable) {
                 val msg = e.message?.trim().orEmpty().ifEmpty { "Ошибка загрузки или установки" }
                 postError(listener, msg)
             } finally {
-                // Clean temp downloaded file only after daemon/PackageInstaller finished reading
+                try {
+                    if (tempPart != null && tempPart.exists()) tempPart.delete()
+                } catch (_: Throwable) {
+                }
                 try {
                     if (tempApk != null && tempApk.exists()) {
-                        // Wait briefly if fallback PackageInstaller queued session before deleting
-                        if (!preferDaemonRoot) {
-                            Thread.sleep(500)
-                        }
                         tempApk.delete()
                     }
                 } catch (_: Throwable) {
@@ -153,7 +164,8 @@ object MarketInstaller {
         context: Context,
         apkFile: File,
         preferDaemonRoot: Boolean,
-        listener: TaskListener
+        listener: TaskListener,
+        cancelled: AtomicBoolean = AtomicBoolean(false)
     ) {
         val appCtx = context.applicationContext
         thread(name = "MarketLocalInstall") {
@@ -179,8 +191,12 @@ object MarketInstaller {
                         return@thread
                     }
                 }
+                if (cancelled.get()) {
+                    postError(listener, "Установка отменена")
+                    return@thread
+                }
                 postStage(listener, InstallStageEvent("install", 100, apkFile.length(), apkFile.length(), 0L))
-                performInstallSync(appCtx, apkFile, inspection.packageName, preferDaemonRoot, listener)
+                performInstallSerialized(appCtx, apkFile, inspection.packageName, preferDaemonRoot, cancelled, listener)
             } catch (e: Throwable) {
                 postError(listener, e.message ?: "Ошибка установки APK")
             }
@@ -234,6 +250,44 @@ object MarketInstaller {
                     onDone(false, "Не удалось удалить приложение: ${e.message}", false)
                 }
             }
+        }
+    }
+
+    private fun performInstallSerialized(
+        appCtx: Context,
+        apkFile: File,
+        expectedPackage: String,
+        preferDaemonRoot: Boolean,
+        cancelled: AtomicBoolean,
+        listener: TaskListener
+    ) {
+        val deadline = System.currentTimeMillis() + INSTALL_LOCK_WAIT_MS
+        var locked = false
+        while (!locked) {
+            if (cancelled.get()) {
+                postError(listener, "Установка отменена")
+                return
+            }
+            val rem = deadline - System.currentTimeMillis()
+            if (rem <= 0L) {
+                postError(listener, "Превышено время ожидания очереди установки. Попробуйте позже.")
+                return
+            }
+            locked = try {
+                installLock.tryLock(minOf(rem, 250L), TimeUnit.MILLISECONDS)
+            } catch (_: InterruptedException) {
+                postError(listener, "Установка прервана")
+                return
+            }
+        }
+        try {
+            if (cancelled.get()) {
+                postError(listener, "Установка отменена")
+                return
+            }
+            performInstallSync(appCtx, apkFile, expectedPackage, preferDaemonRoot, listener)
+        } finally {
+            installLock.unlock()
         }
     }
 
@@ -377,35 +431,42 @@ object MarketInstaller {
 
     private fun runPackageInstallerSession(context: Context, apkFile: File, expectedPackage: String, listener: TaskListener) {
         val finished = AtomicBoolean(false)
-        MarketInstallReceiver.activeCallback = object : MarketInstallReceiver.Callback {
-            override fun onPackageInstallerResult(success: Boolean, message: String) {
-                if (finished.compareAndSet(false, true)) {
-                    MarketInstallReceiver.activeCallback = null
-                    if (success && expectedPackage.isNotEmpty()) {
-                        // Never block the main thread with Thread.sleep() during package verification.
-                        thread(name = "MarketVerifyInstall", isDaemon = true) {
-                            if (!verifyPackageInstalledForUser(context, expectedPackage)) {
-                                postError(listener, "Установщик завершился, но пакет $expectedPackage не появился у пользователя user 0")
-                            } else {
-                                postSuccess(listener, message)
-                            }
-                        }
-                    } else if (success) {
-                        postSuccess(listener, message)
-                    } else {
-                        postError(listener, message)
-                    }
-                }
-            }
-        }
-
+        val latch = CountDownLatch(1)
         val pi = context.packageManager.packageInstaller
         var session: PackageInstaller.Session? = null
+        var sessionId = -1
         try {
             val params = PackageInstaller.SessionParams(PackageInstaller.SessionParams.MODE_FULL_INSTALL).apply {
                 setSize(apkFile.length())
             }
-            val sessionId = pi.createSession(params)
+            sessionId = pi.createSession(params)
+            val sid = sessionId
+            MarketInstallReceiver.registerCallback(sid, PACKAGE_INSTALLER_TIMEOUT_MS, object : MarketInstallReceiver.Callback {
+                override fun onPackageInstallerResult(success: Boolean, message: String) {
+                    if (!finished.compareAndSet(false, true)) return
+                    if (success && expectedPackage.isNotEmpty()) {
+                        // Never block the main thread with Thread.sleep() during package verification.
+                        thread(name = "MarketVerifyInstall", isDaemon = true) {
+                            try {
+                                if (!verifyPackageInstalledForUser(context, expectedPackage)) {
+                                    postError(listener, "Установщик завершился, но пакет $expectedPackage не появился у пользователя user 0")
+                                } else {
+                                    postSuccess(listener, message)
+                                }
+                            } finally {
+                                latch.countDown()
+                            }
+                        }
+                    } else if (success) {
+                        postSuccess(listener, message)
+                        latch.countDown()
+                    } else {
+                        postError(listener, message)
+                        latch.countDown()
+                    }
+                }
+            })
+
             session = pi.openSession(sessionId)
             FileInputStream(apkFile).use { input ->
                 session.openWrite("base.apk", 0L, apkFile.length()).use { out ->
@@ -431,15 +492,26 @@ object MarketInstaller {
                 session?.abandon()
             } catch (_: Throwable) {
             }
+            if (sessionId >= 0) MarketInstallReceiver.unregisterCallback(sessionId)
             if (finished.compareAndSet(false, true)) {
-                MarketInstallReceiver.activeCallback = null
                 postError(listener, e.message ?: "Ошибка PackageInstaller")
             }
+            latch.countDown()
         } finally {
             try {
                 session?.close()
             } catch (_: Throwable) {
             }
+        }
+        try {
+            if (!latch.await(PACKAGE_INSTALLER_TIMEOUT_MS + 10_000L, TimeUnit.MILLISECONDS)) {
+                if (sessionId >= 0) MarketInstallReceiver.unregisterCallback(sessionId)
+                if (finished.compareAndSet(false, true)) {
+                    postError(listener, "Превышено время ожидания системного установщика")
+                }
+            }
+        } catch (_: InterruptedException) {
+            if (sessionId >= 0) MarketInstallReceiver.unregisterCallback(sessionId)
         }
     }
 
@@ -463,6 +535,10 @@ object MarketInstaller {
                 throw IllegalStateException("Ошибка загрузки HTTP $code")
             }
             val headerLen = conn.contentLengthLong
+            val maxAllowed = if (expectedSize > 0L) minOf(expectedSize, MAX_APK_DOWNLOAD_BYTES) else MAX_APK_DOWNLOAD_BYTES
+            if (headerLen > maxAllowed) {
+                throw IllegalStateException("Размер файла (${MarketRepository.formatBytes(headerLen)}) превышает допустимый лимит")
+            }
             val total = if (headerLen > 0L) headerLen else expectedSize
             val buf = ByteArray(65_536)
             var downloaded = 0L
@@ -474,8 +550,11 @@ object MarketInstaller {
                     while (!cancelled.get()) {
                         val n = input.read(buf)
                         if (n <= 0) break
-                        out.write(buf, 0, n)
                         downloaded += n.toLong()
+                        if (downloaded > maxAllowed) {
+                            throw IllegalStateException("Загруженный файл превысил допустимый размер (${MarketRepository.formatBytes(maxAllowed)})")
+                        }
+                        out.write(buf, 0, n)
                         val now = System.currentTimeMillis()
                         if (now - lastNotify >= 120L) {
                             lastNotify = now
@@ -516,7 +595,7 @@ object MarketInstaller {
     private fun cleanupStaleFiles(dir: File) {
         val cutoff = System.currentTimeMillis() - 3_600_000L
         dir.listFiles()?.forEach { f ->
-            if (f.name.endsWith(".part") || f.lastModified() < cutoff) {
+            if (f.lastModified() < cutoff) {
                 try {
                     f.delete()
                 } catch (_: Throwable) {

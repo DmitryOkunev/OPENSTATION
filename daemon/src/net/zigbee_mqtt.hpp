@@ -400,17 +400,48 @@ inline Topics make_topics(const MqttConfig& cfg, const std::vector<ZigbeeDevice>
             }
             cfg_j["avty_t"] = Value::make_str(base_topic + "/availability");
             result["homeassistant/" + comp + "/openstation_zb_" + ieee_hex + "/config"] = cfg_j.dump(-1);
+
+            const std::string dev_id = "openstation_zb_" + ieee_hex;
+            const bool primary_is_temp = (comp == "sensor" && dev.has_temp) || (comp == "climate");
+            const bool primary_is_hum = (comp == "sensor" && !dev.has_temp && dev.has_humidity);
+            const bool primary_is_contact = (!is_mqtt_button(dev) && comp != "climate" && comp != "light" &&
+                                             comp != "switch" && !(comp == "sensor" && (dev.has_temp || dev.has_humidity)) &&
+                                             dev.has_contact);
+            const bool primary_is_motion = (!is_mqtt_button(dev) && comp != "climate" && comp != "light" &&
+                                            comp != "switch" && !(comp == "sensor" && (dev.has_temp || dev.has_humidity)) &&
+                                            !dev.has_contact && dev.has_occupancy);
+
+            auto add_aux_entity = [&](const char* aux_comp, const char* suffix, const char* label,
+                                      const char* dev_cla, const char* unit, const char* val_tpl) {
+                Value ej = Value::make_obj();
+                ej["name"] = Value::make_str(dev.name.empty() ? std::string(label) : (dev.name + " " + label));
+                if (cfg_j.get("device")) ej["device"] = cfg_j["device"];
+                ej["uniq_id"] = Value::make_str(dev_id + suffix);
+                ej["stat_t"] = Value::make_str(state_topic);
+                if (dev_cla && *dev_cla) ej["dev_cla"] = Value::make_str(dev_cla);
+                if (unit && *unit) ej["unit_of_meas"] = Value::make_str(unit);
+                ej["val_tpl"] = Value::make_str(val_tpl);
+                ej["avty_t"] = Value::make_str(base_topic + "/availability");
+                result[std::string("homeassistant/") + aux_comp + "/" + dev_id + suffix + "/config"] = ej.dump(-1);
+            };
+
+            if (dev.has_temp && !primary_is_temp) {
+                add_aux_entity("sensor", "_temp", "Temperature", "temperature", "°C", "{{ value_json.temperature }}");
+            }
+            if (dev.has_humidity && !primary_is_hum) {
+                add_aux_entity("sensor", "_hum", "Humidity", "humidity", "%", "{{ value_json.humidity }}");
+            }
+            if (dev.has_power) {
+                add_aux_entity("sensor", "_power", "Power", "power", "W", "{{ value_json.power }}");
+            }
+            if (dev.has_contact && !primary_is_contact) {
+                add_aux_entity("binary_sensor", "_contact", "Contact", "door", nullptr, "{{ 'OFF' if value_json.contact else 'ON' }}");
+            }
+            if (dev.has_occupancy && !primary_is_motion) {
+                add_aux_entity("binary_sensor", "_motion", "Motion", "motion", nullptr, "{{ 'ON' if value_json.occupancy else 'OFF' }}");
+            }
             if (dev.has_battery) {
-                Value bj = Value::make_obj();
-                bj["name"] = Value::make_str(dev.name + " Battery");
-                if (cfg_j.get("device")) bj["device"] = cfg_j["device"];
-                bj["uniq_id"] = Value::make_str("openstation_zb_" + ieee_hex + "_bat");
-                bj["stat_t"] = Value::make_str(state_topic);
-                bj["dev_cla"] = Value::make_str("battery");
-                bj["unit_of_meas"] = Value::make_str("%");
-                bj["val_tpl"] = Value::make_str("{{ value_json.battery }}");
-                bj["avty_t"] = Value::make_str(base_topic + "/availability");
-                result["homeassistant/sensor/openstation_zb_" + ieee_hex + "_bat/config"] = bj.dump(-1);
+                add_aux_entity("sensor", "_bat", "Battery", "battery", "%", "{{ value_json.battery }}");
             }
         }
     }

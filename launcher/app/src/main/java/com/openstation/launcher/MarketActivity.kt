@@ -28,7 +28,6 @@ import android.widget.FrameLayout
 import android.widget.GridLayout
 import android.widget.HorizontalScrollView
 import android.widget.ImageView
-import com.openstation.launcher.market.MarketInstallReceiver
 import android.widget.LinearLayout
 import android.widget.ProgressBar
 import android.widget.ScrollView
@@ -47,8 +46,10 @@ import com.openstation.launcher.market.MarketUiKit
 import com.openstation.launcher.market.MarketUiKit.PillStyle
 import java.io.File
 import java.util.Locale
+import java.util.WeakHashMap
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import kotlin.concurrent.thread
 
 class MarketActivity : Activity() {
@@ -80,6 +81,7 @@ class MarketActivity : Activity() {
     private lateinit var modalScrim: FrameLayout
     private var lastModalAnchor: View? = null
     private var activeTaskCancel: AtomicBoolean? = null
+    private var modalTaskCancel: AtomicBoolean? = null
     private var activeTaskRunning = false
     private var activeTaskStage = ""
     private var pendingTabRefresh = false
@@ -88,6 +90,7 @@ class MarketActivity : Activity() {
 
     // State
     private var currentTab = MarketTab.CATALOG
+    private var lastRenderedTab: MarketTab? = null
     private var selectedCategory = "Все"
     private var showSystemInstalled = false
     private var daemonRootAlive = false
@@ -95,6 +98,24 @@ class MarketActivity : Activity() {
     private var catalog: MarketCatalog? = null
     private var installedApps: List<InstalledAppEntry> = emptyList()
     private var currentBrowseDir: File = resolveDefaultApkDir()
+    private val installedRefreshSeq = AtomicInteger(0)
+    private val catalogLoadSeq = AtomicInteger(0)
+    private val viewFocusKeys = WeakHashMap<View, String>()
+    private val currentTabFocusMap = HashMap<String, View>()
+
+    private fun registerFocusKey(view: View, key: String) {
+        viewFocusKeys[view] = key
+        currentTabFocusMap[key] = view
+    }
+
+    private fun isDescendantOf(child: View?, ancestor: View): Boolean {
+        var cur = child
+        while (cur != null) {
+            if (cur === ancestor) return true
+            cur = cur.parent as? View
+        }
+        return false
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -111,7 +132,7 @@ class MarketActivity : Activity() {
         LiquidGlassKit.ensureInitialized(this)
         StationAudioService.ensureStarted(this)
         refreshInstalledListAsync()
-        if (currentTab == MarketTab.LOCAL_APK) {
+        if (currentTab == MarketTab.LOCAL_APK || currentTab == MarketTab.SETTINGS) {
             renderActiveTabIfNoModal()
         }
         val pending = pendingReinstallApp
@@ -142,17 +163,18 @@ class MarketActivity : Activity() {
         activeTaskCancel?.set(true)
         activeTaskRunning = false
         activeTaskCancel = null
+        modalTaskCancel = null
         activeTaskStage = ""
         pendingReinstallApp = null
         pendingReinstallAnchor = null
         mainHandler.removeCallbacksAndMessages(null)
-        MarketInstallReceiver.activeCallback = null
         inspectExecutor.shutdownNow()
         super.onDestroy()
     }
 
     override fun onKeyDown(keyCode: Int, event: KeyEvent?): Boolean {
         if (keyCode == KeyEvent.KEYCODE_BACK || keyCode == KeyEvent.KEYCODE_ESCAPE) {
+            if ((event?.repeatCount ?: 0) > 0) return true
             if (handleBackPressed()) return true
         }
         return super.onKeyDown(keyCode, event)
@@ -167,19 +189,28 @@ class MarketActivity : Activity() {
 
     override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
-        if (requestCode == REQ_STORAGE_PERM && currentTab == MarketTab.LOCAL_APK) {
-            renderActiveTab()
+        if (requestCode == REQ_STORAGE_PERM && (currentTab == MarketTab.LOCAL_APK || currentTab == MarketTab.SETTINGS)) {
+            renderActiveTabIfNoModal()
         }
     }
 
     private fun cancelOrCloseActiveTask() {
         val cancelFlag = activeTaskCancel
-        val alreadyCancelled = cancelFlag?.getAndSet(true) == true
-        if (!activeTaskRunning || activeTaskStage == "install" || alreadyCancelled) {
-            activeTaskRunning = false
-            activeTaskCancel = null
-            activeTaskStage = ""
-            MarketInstallReceiver.activeCallback = null
+        if (!activeTaskRunning || cancelFlag == null) {
+            modalTaskCancel = null
+            closeModal()
+            return
+        }
+        if (activeTaskStage == "install") {
+            // Do not clear activeTaskRunning while pm/PackageInstaller is still installing in background.
+            modalTaskCancel = null
+            closeModal()
+            Toast.makeText(this, "Установка продолжается в фоне...", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val alreadyCancelled = cancelFlag.getAndSet(true)
+        if (alreadyCancelled) {
+            modalTaskCancel = null
             closeModal()
         }
     }
@@ -448,8 +479,10 @@ class MarketActivity : Activity() {
         return bar
     }
 
-    private fun buildBottomHintBar(): FrameLayout {
-        val footer = FrameLayout(this).apply {
+    private fun buildBottomHintBar(): LinearLayout {
+        val footer = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
             setPadding(dp(26), dp(6), dp(26), dp(12))
             layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
         }
@@ -467,20 +500,21 @@ class MarketActivity : Activity() {
             )
             setTextColor(Color.parseColor("#94A3B8"))
             textSize = 11f
-            layoutParams = FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT,
-                Gravity.START or Gravity.CENTER_VERTICAL
-            )
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                marginEnd = dp(12)
+            }
         }
         tvCatalogSourceHint = TextView(this).apply {
             text = "OpenStation Launcher · Маркет v1.4"
             setTextColor(Color.parseColor("#64748B"))
             textSize = 11f
-            layoutParams = FrameLayout.LayoutParams(
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+            layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT,
-                Gravity.END or Gravity.CENTER_VERTICAL
+                ViewGroup.LayoutParams.WRAP_CONTENT
             )
         }
         footer.addView(hintText)
@@ -493,15 +527,20 @@ class MarketActivity : Activity() {
     // -----------------------------------------------------------------------------------------
     private fun probeDaemonAndLoadCatalog(forceNetwork: Boolean) {
         val customUrl = MarketPrefs.getCatalogUrl(this)
+        val loadSeq = catalogLoadSeq.incrementAndGet()
+        val instSeq = installedRefreshSeq.incrementAndGet()
+        val includeSys = showSystemInstalled
         thread(name = "MarketBootstrap") {
             val alive = MarketInstaller.checkDaemonOnline()
             val cat = MarketRepository.loadCatalog(applicationContext, customUrl, forceNetwork)
-            val apps = MarketRepository.queryInstalledApps(applicationContext, showSystemInstalled)
+            val apps = MarketRepository.queryInstalledApps(applicationContext, includeSys)
             mainHandler.post {
-                if (isFinishing || isDestroyed) return@post
+                if (isFinishing || isDestroyed || loadSeq != catalogLoadSeq.get()) return@post
                 daemonRootAlive = alive
                 catalog = cat
-                installedApps = apps
+                if (instSeq == installedRefreshSeq.get()) {
+                    installedApps = apps
+                }
                 updateHeaderBadges()
                 renderActiveTabIfNoModal()
                 if (!catalogLoadedOnce) {
@@ -513,11 +552,13 @@ class MarketActivity : Activity() {
     }
 
     private fun refreshInstalledListAsync() {
+        val seq = installedRefreshSeq.incrementAndGet()
+        val includeSys = showSystemInstalled
         thread(name = "MarketInstalledScan") {
-            val apps = MarketRepository.queryInstalledApps(applicationContext, showSystemInstalled)
+            val apps = MarketRepository.queryInstalledApps(applicationContext, includeSys)
             val alive = MarketInstaller.checkDaemonOnline()
             mainHandler.post {
-                if (isFinishing || isDestroyed) return@post
+                if (isFinishing || isDestroyed || seq != installedRefreshSeq.get()) return@post
                 installedApps = apps
                 daemonRootAlive = alive
                 updateHeaderBadges()
@@ -585,7 +626,15 @@ class MarketActivity : Activity() {
     }
 
     private fun renderActiveTab() {
+        val sameTab = (lastRenderedTab == currentTab)
+        val prevScrollY = if (sameTab) ((tabStage.getChildAt(0) as? ScrollView)?.scrollY ?: 0) else 0
+        val focusedBefore = currentFocus
+        val focusWasInStage = sameTab && isDescendantOf(focusedBefore, tabStage)
+        val savedFocusKey = if (focusWasInStage && focusedBefore != null) viewFocusKeys[focusedBefore] else null
+
+        currentTabFocusMap.clear()
         tabStage.removeAllViews()
+        lastRenderedTab = currentTab
         val view = when (currentTab) {
             MarketTab.CATALOG -> buildCatalogTab()
             MarketTab.UPDATES -> buildUpdatesTab()
@@ -594,6 +643,28 @@ class MarketActivity : Activity() {
             MarketTab.SETTINGS -> buildSettingsTab()
         }
         tabStage.addView(view)
+
+        if (sameTab && prevScrollY > 0 && view is ScrollView) {
+            view.post {
+                if (!isFinishing && !isDestroyed && view.isAttachedToWindow) {
+                    view.scrollTo(0, prevScrollY)
+                }
+            }
+        }
+        if (focusWasInStage && (!::modalScrim.isInitialized || modalScrim.visibility != View.VISIBLE)) {
+            val target = savedFocusKey?.let { currentTabFocusMap[it] }
+            if (target != null && target.isFocusable) {
+                target.post {
+                    if (!isFinishing && !isDestroyed && target.isAttachedToWindow &&
+                        (!::modalScrim.isInitialized || modalScrim.visibility != View.VISIBLE)
+                    ) {
+                        target.requestFocus()
+                    }
+                }
+            } else {
+                tabButtons[currentTab]?.requestFocus()
+            }
+        }
     }
 
     private fun focusPrimaryCatalogCardIfIdle() {
@@ -680,6 +751,7 @@ class MarketActivity : Activity() {
                     renderActiveTab()
                 }
             }
+            registerFocusKey(pill, "cat_pill:$categoryName")
             catPills.addView(pill)
         }
         catScroll.addView(catPills)
@@ -706,6 +778,7 @@ class MarketActivity : Activity() {
             textSize = 11f
             setPadding(dp(12), dp(5), dp(12), dp(5))
         }
+        registerFocusKey(sourcePill, "cat_source")
         rightActionRow.addView(sourcePill)
         filterRow.addView(catScroll)
         filterRow.addView(rightActionRow)
@@ -725,16 +798,19 @@ class MarketActivity : Activity() {
             return scroll
         }
 
+        val gap = dp(7)
+        val availW = (resources.displayMetrics.widthPixels - dp(52)).coerceAtLeast(dp(420))
+        val cols = (availW / (dp(240) + gap * 2)).coerceIn(2, 3)
+        val colW = ((availW / cols) - gap * 2).coerceAtLeast(dp(180))
+
         val grid = GridLayout(this).apply {
-            columnCount = 3
+            columnCount = cols
             layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
         }
-        val gap = dp(7)
-        val availW = resources.displayMetrics.widthPixels - dp(52)
-        val colW = maxOf(dp(220), (availW / 3) - gap * 2)
 
         for (app in visibleApps) {
             val card = buildCatalogAppCard(app, colW, gap)
+            registerFocusKey(card, "cat_app:${app.packageName}")
             grid.addView(card)
         }
         col.addView(grid)
@@ -902,12 +978,13 @@ class MarketActivity : Activity() {
         btnUpdateAll = MarketUiKit.createPill(this, "Обновить всё (${updates.size})", PillStyle.GOLD) {
             startBatchUpdate(updates, btnUpdateAll)
         }
+        registerFocusKey(btnUpdateAll, "upd_all")
         updateAllBar.addView(btnUpdateAll)
         col.addView(updateAllBar)
 
         for (app in updates) {
             val curName = MarketRepository.getInstalledVersionName(packageManager, app.packageName)
-            val row = makeGlassListRow(
+            val refs = makeGlassListRowWithRefs(
                 icon = safePackageIcon(app.packageName) ?: MarketImageLoader.createMonogramDrawable(app.name, app.accentColorOrDefault(), resources.displayMetrics.density),
                 title = app.name,
                 subtitle = "${app.packageName} · v$curName → v${app.versionName} (${MarketRepository.formatBytes(app.sizeBytes)})",
@@ -920,7 +997,9 @@ class MarketActivity : Activity() {
                 secondaryLabel = "Подробнее",
                 onSecondary = { openAppDetailModal(app, it) }
             )
-            col.addView(row)
+            refs.priBtn?.let { registerFocusKey(it, "upd_pri:${app.packageName}") }
+            refs.secBtn?.let { registerFocusKey(it, "upd_sec:${app.packageName}") }
+            col.addView(refs.root)
         }
         scroll.addView(col)
         return scroll
@@ -952,10 +1031,12 @@ class MarketActivity : Activity() {
             showSystemInstalled = false
             refreshInstalledListAsync()
         }
+        registerFocusKey(btnUser, "inst_user")
         val btnAll = makeFilterTogglePill("Все (+системные)", showSystemInstalled) {
             showSystemInstalled = true
             refreshInstalledListAsync()
         }
+        registerFocusKey(btnAll, "inst_all")
         toggleBar.addView(btnUser)
         toggleBar.addView(btnAll)
         toggleBar.addView(TextView(this).apply {
@@ -993,7 +1074,7 @@ class MarketActivity : Activity() {
 
             val canLaunch = entry.launchIntent != null && entry.packageName != packageName
             val canDelete = !entry.isProtected
-            val row = makeGlassListRow(
+            val refs = makeGlassListRowWithRefs(
                 icon = entry.icon ?: MarketImageLoader.createMonogramDrawable(entry.label, Color.parseColor("#38BDF8"), resources.displayMetrics.density),
                 title = entry.label,
                 subtitle = "${entry.packageName} · $verLabel",
@@ -1016,7 +1097,9 @@ class MarketActivity : Activity() {
                 secondaryStyle = PillStyle.DANGER,
                 onSecondary = { anchor -> confirmUninstallModal(entry, anchor) }
             )
-            col.addView(row)
+            refs.priBtn?.let { registerFocusKey(it, "inst_pri:${entry.packageName}") }
+            refs.secBtn?.let { registerFocusKey(it, "inst_sec:${entry.packageName}") }
+            col.addView(refs.root)
         }
         scroll.addView(col)
         return scroll
@@ -1088,6 +1171,7 @@ class MarketActivity : Activity() {
                 marginEnd = dp(8)
             }
         }
+        registerFocusKey(btnUp, "apk_up")
         val btnDl = MarketUiKit.createPill(this, "Загрузки", PillStyle.GLASS) {
             currentBrowseDir = if (dlDir.isDirectory) dlDir else sdRoot
             renderActiveTab()
@@ -1096,6 +1180,7 @@ class MarketActivity : Activity() {
                 marginEnd = dp(8)
             }
         }
+        registerFocusKey(btnDl, "apk_dl")
         val btnSd = MarketUiKit.createPill(this, "Память", PillStyle.GLASS) {
             currentBrowseDir = sdRoot
             renderActiveTab()
@@ -1104,6 +1189,7 @@ class MarketActivity : Activity() {
                 marginEnd = dp(12)
             }
         }
+        registerFocusKey(btnSd, "apk_sd")
         val tvPath = TextView(this).apply {
             text = currentBrowseDir.absolutePath
             setTextColor(Color.parseColor("#E8C686"))
@@ -1148,7 +1234,7 @@ class MarketActivity : Activity() {
         for (dir in dirs) {
             val subCount = dir.listFiles()?.count { it.isFile && it.name.lowercase(Locale.US).endsWith(".apk") } ?: 0
             val subInfo = if (subCount > 0) "Папка · $subCount APK" else "Папка"
-            val row = makeGlassListRow(
+            val dirRefs = makeGlassListRowWithRefs(
                 icon = getDrawable(R.drawable.ic_sp_folder)
                     ?: MarketImageLoader.createMonogramDrawable(dir.name, Color.parseColor("#E8C686"), resources.displayMetrics.density),
                 title = dir.name,
@@ -1165,7 +1251,8 @@ class MarketActivity : Activity() {
                 secondaryLabel = null,
                 onSecondary = {}
             )
-            col.addView(row)
+            dirRefs.priBtn?.let { registerFocusKey(it, "apk_dir:${dir.absolutePath}") }
+            col.addView(dirRefs.root)
         }
 
         for (apk in apks) {
@@ -1182,6 +1269,7 @@ class MarketActivity : Activity() {
                 secondaryLabel = null,
                 onSecondary = {}
             )
+            rowHolder.priBtn?.let { registerFocusKey(it, "apk_file:${apk.absolutePath}") }
             col.addView(rowHolder.root)
 
             if (!inspectExecutor.isShutdown) {
@@ -1365,18 +1453,20 @@ class MarketActivity : Activity() {
         rightCard.addView(sysBox)
 
         val unknownLabel = if (canUnknown) "Установка из неизвестных источников разрешена" else "Разрешить установку из неизвестных источников"
-        rightCard.addView(MarketUiKit.createPill(this, unknownLabel, PillStyle.GLASS) {
+        val btnUnknown = MarketUiKit.createPill(this, unknownLabel, PillStyle.GLASS) {
             openUnknownSourcesSettings()
         }.apply {
             if (canUnknown) SpriteIcons.setStart(this, R.drawable.ic_sp_check, 14, 6)
             layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
                 bottomMargin = dp(8)
             }
-        })
+        }
+        registerFocusKey(btnUnknown, "set_unknown")
+        rightCard.addView(btnUnknown)
 
         val storageLabel = if (hasStorage) "Доступ к файлам (/sdcard/Download) выдан" else "Выдать доступ к памяти (APK с диска)"
-        rightCard.addView(MarketUiKit.createPill(this, storageLabel, PillStyle.GLASS) {
-            if (!hasStorage) {
+        val btnStorage = MarketUiKit.createPill(this, storageLabel, PillStyle.GLASS) {
+            if (!hasStorageReadPermission()) {
                 requestPermissions(arrayOf(Manifest.permission.READ_EXTERNAL_STORAGE), REQ_STORAGE_PERM)
             } else {
                 switchTab(MarketTab.LOCAL_APK)
@@ -1386,7 +1476,9 @@ class MarketActivity : Activity() {
             layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
                 bottomMargin = dp(12)
             }
-        })
+        }
+        registerFocusKey(btnStorage, "set_storage")
+        rightCard.addView(btnStorage)
 
         rightCard.addView(TextView(this).apply {
             text = "OpenStation Market v1.4 — встроенный модуль лаунчера.\nКаждый APK перед установкой проходит проверку SHA-256, minSdk и совпадения цифровой подписи."
@@ -1576,34 +1668,52 @@ class MarketActivity : Activity() {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.END or Gravity.CENTER_VERTICAL
         }
+        val modalActionButtons = ArrayList<TextView>()
         val btnClose = MarketUiKit.createPill(this, "Закрыть", PillStyle.GLASS) { closeModal() }.apply {
             layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
                 marginEnd = dp(10)
             }
         }
+        modalActionButtons.add(btnClose)
         btnRow.addView(btnClose)
 
         if (isInstalled && !isProtected) {
-            btnRow.addView(MarketUiKit.createPill(this, "Удалить", PillStyle.DANGER) {
+            lateinit var btnDelete: TextView
+            btnDelete = MarketUiKit.createPill(this, "Удалить", PillStyle.DANGER) {
+                if (!btnDelete.isEnabled) return@createPill
+                btnDelete.text = "Удаление..."
+                modalActionButtons.forEach {
+                    it.isEnabled = false
+                    it.alpha = 0.5f
+                }
                 MarketInstaller.uninstallPackage(this, app.packageName, MarketPrefs.isPreferDaemonRoot(this)) { ok, msg ->
+                    if (isFinishing || isDestroyed) return@uninstallPackage
                     Toast.makeText(this, msg, Toast.LENGTH_LONG).show()
                     if (ok) {
                         closeModal()
                         refreshInstalledListAsync()
+                    } else {
+                        btnDelete.text = "Удалить"
+                        modalActionButtons.forEach {
+                            it.isEnabled = true
+                            it.alpha = 1f
+                        }
                     }
                 }
             }.apply {
                 layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
                     marginEnd = dp(10)
                 }
-            })
+            }
+            modalActionButtons.add(btnDelete)
+            btnRow.addView(btnDelete)
         }
 
         if (isInstalled && app.packageName != packageName) {
             val li = packageManager.getLeanbackLaunchIntentForPackage(app.packageName)
                 ?: packageManager.getLaunchIntentForPackage(app.packageName)
             if (li != null) {
-                btnRow.addView(MarketUiKit.createPill(this, "Открыть", PillStyle.CYAN) {
+                val btnOpen = MarketUiKit.createPill(this, "Открыть", PillStyle.CYAN) {
                     closeModal()
                     try {
                         startActivity(li.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
@@ -1614,7 +1724,9 @@ class MarketActivity : Activity() {
                     layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
                         marginEnd = dp(10)
                     }
-                })
+                }
+                modalActionButtons.add(btnOpen)
+                btnRow.addView(btnOpen)
             }
         }
 
@@ -1626,6 +1738,7 @@ class MarketActivity : Activity() {
         val primaryBtn = MarketUiKit.createPill(this, primaryText, PillStyle.GOLD) {
             startCatalogInstall(app, anchor)
         }
+        modalActionButtons.add(primaryBtn)
         btnRow.addView(primaryBtn)
         root.addView(btnRow)
 
@@ -1634,15 +1747,37 @@ class MarketActivity : Activity() {
     }
 
     private fun inspectAndConfirmLocalApk(apkFile: File, anchor: View) {
-        val info = MarketRepository.inspectLocalApk(this, apkFile)
-        if (info == null) {
-            Toast.makeText(this, "Некорректный или повреждённый APK-файл", Toast.LENGTH_LONG).show()
-            return
+        if (inspectExecutor.isShutdown) return
+        Toast.makeText(this, "Проверяю APK ${apkFile.name}...", Toast.LENGTH_SHORT).show()
+        inspectExecutor.execute {
+            val info = MarketRepository.inspectLocalApk(applicationContext, apkFile)
+            val curCode = if (info != null) MarketRepository.getInstalledVersionCode(packageManager, info.packageName) else -1L
+            val curName = if (info != null) MarketRepository.getInstalledVersionName(packageManager, info.packageName) else ""
+            val installedSigs = if (info != null && curCode >= 0L) {
+                MarketRepository.getInstalledSignatureDigests(packageManager, info.packageName)
+            } else {
+                emptySet()
+            }
+            val sigMismatch = info != null && curCode >= 0L && !MarketRepository.doSignaturesOverlap(installedSigs, info.signatures)
+            mainHandler.post {
+                if (isFinishing || isDestroyed) return@post
+                if (info == null) {
+                    Toast.makeText(this, "Некорректный или повреждённый APK-файл", Toast.LENGTH_LONG).show()
+                    return@post
+                }
+                showLocalApkConfirmModal(apkFile, info, curCode, curName, sigMismatch, anchor)
+            }
         }
-        val curCode = MarketRepository.getInstalledVersionCode(packageManager, info.packageName)
-        val curName = MarketRepository.getInstalledVersionName(packageManager, info.packageName)
-        val installedSigs = if (curCode >= 0L) MarketRepository.getInstalledSignatureDigests(packageManager, info.packageName) else emptySet()
-        val sigMismatch = curCode >= 0L && !MarketRepository.doSignaturesOverlap(installedSigs, info.signatures)
+    }
+
+    private fun showLocalApkConfirmModal(
+        apkFile: File,
+        info: com.openstation.launcher.market.ApkInspection,
+        curCode: Long,
+        curName: String,
+        sigMismatch: Boolean,
+        anchor: View
+    ) {
 
         val root = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         val head = LinearLayout(this).apply {
@@ -1740,6 +1875,7 @@ class MarketActivity : Activity() {
         val btnDel = MarketUiKit.createPill(this, "Удалить", PillStyle.DANGER) {
             closeModal()
             MarketInstaller.uninstallPackage(this, entry.packageName, MarketPrefs.isPreferDaemonRoot(this)) { ok, msg ->
+                if (isFinishing || isDestroyed) return@uninstallPackage
                 Toast.makeText(this, msg, Toast.LENGTH_LONG).show()
                 if (ok) refreshInstalledListAsync()
             }
@@ -1752,9 +1888,13 @@ class MarketActivity : Activity() {
     }
 
     private fun startCatalogInstall(app: MarketApp, rowAnchor: View?) {
-        if (activeTaskRunning) return
+        if (activeTaskRunning) {
+            Toast.makeText(this, "Дождитесь завершения текущей установки", Toast.LENGTH_SHORT).show()
+            return
+        }
         val cancelFlag = AtomicBoolean(false)
         activeTaskCancel = cancelFlag
+        modalTaskCancel = cancelFlag
         activeTaskRunning = true
         activeTaskStage = "download"
 
@@ -1771,6 +1911,7 @@ class MarketActivity : Activity() {
                 override fun onStage(event: InstallStageEvent) {
                     if (isFinishing || isDestroyed || activeTaskCancel !== cancelFlag) return
                     activeTaskStage = event.stage
+                    if (modalTaskCancel !== cancelFlag || modalScrim.visibility != View.VISIBLE) return
                     when (event.stage) {
                         "download" -> {
                             tvStage.text = "Шаг 1/3 · Загрузка APK..."
@@ -1797,9 +1938,18 @@ class MarketActivity : Activity() {
                 }
 
                 override fun onSuccess(message: String) {
-                    if (isFinishing || isDestroyed || activeTaskCancel !== cancelFlag) return
-                    activeTaskRunning = false
-                    activeTaskStage = ""
+                    if (activeTaskCancel === cancelFlag) {
+                        activeTaskRunning = false
+                        activeTaskStage = ""
+                        activeTaskCancel = null
+                    }
+                    if (isFinishing || isDestroyed) return
+                    refreshInstalledListAsync()
+                    if (modalTaskCancel !== cancelFlag || modalScrim.visibility != View.VISIBLE) {
+                        Toast.makeText(this@MarketActivity, "${app.name}: $message", Toast.LENGTH_LONG).show()
+                        return
+                    }
+                    modalTaskCancel = null
                     pb.isIndeterminate = false
                     pb.progress = 100
                     tvTitle.text = "${app.name} — Готово"
@@ -1807,13 +1957,20 @@ class MarketActivity : Activity() {
                     tvStage.setTextColor(Color.parseColor("#34D399"))
                     tvStats.text = "Версия v${app.versionName} установлена"
                     btnAction.text = "Закрыть"
-                    refreshInstalledListAsync()
                 }
 
                 override fun onError(message: String, needsUnknownSourcesPermission: Boolean) {
-                    if (isFinishing || isDestroyed || activeTaskCancel !== cancelFlag) return
-                    activeTaskRunning = false
-                    activeTaskStage = ""
+                    if (activeTaskCancel === cancelFlag) {
+                        activeTaskRunning = false
+                        activeTaskStage = ""
+                        activeTaskCancel = null
+                    }
+                    if (isFinishing || isDestroyed) return
+                    if (modalTaskCancel !== cancelFlag || modalScrim.visibility != View.VISIBLE) {
+                        Toast.makeText(this@MarketActivity, "${app.name}: $message", Toast.LENGTH_LONG).show()
+                        return
+                    }
+                    modalTaskCancel = null
                     pb.isIndeterminate = false
                     tvTitle.text = "${app.name} — Ошибка"
                     SpriteIcons.setBadge(tvStage, R.drawable.ic_sp_cross, message, 15, 6)
@@ -1867,9 +2024,14 @@ class MarketActivity : Activity() {
     }
 
     private fun startBatchUpdate(apps: List<MarketApp>, anchor: View?) {
-        if (apps.isEmpty() || activeTaskRunning) return
+        if (apps.isEmpty()) return
+        if (activeTaskRunning) {
+            Toast.makeText(this, "Дождитесь завершения текущей установки", Toast.LENGTH_SHORT).show()
+            return
+        }
         val cancelFlag = AtomicBoolean(false)
         activeTaskCancel = cancelFlag
+        modalTaskCancel = cancelFlag
         activeTaskRunning = true
         activeTaskStage = "download"
         val v = buildProgressModalViews("Обновление приложений", cancelFlag)
@@ -1879,39 +2041,72 @@ class MarketActivity : Activity() {
         val updated = mutableListOf<String>()
         val needReinstall = mutableListOf<String>()
         val failed = mutableListOf<String>()
+        var permissionBlocked = false
 
         fun finish() {
-            if (isFinishing || isDestroyed || activeTaskCancel !== cancelFlag) return
-            activeTaskRunning = false
-            activeTaskStage = ""
+            if (activeTaskCancel === cancelFlag) {
+                activeTaskRunning = false
+                activeTaskStage = ""
+                activeTaskCancel = null
+            }
+            if (isFinishing || isDestroyed) return
+            refreshInstalledListAsync()
+            if (modalTaskCancel !== cancelFlag || modalScrim.visibility != View.VISIBLE) {
+                Toast.makeText(this@MarketActivity, "Обновлено: ${updated.size} из ${apps.size}", Toast.LENGTH_LONG).show()
+                return
+            }
+            modalTaskCancel = null
             v.pb.isIndeterminate = false
             v.pb.progress = 100
-            v.tvTitle.text = if (cancelFlag.get()) "Обновление остановлено" else "Обновление завершено"
-            val ok = failed.isEmpty() && needReinstall.isEmpty()
+            v.tvTitle.text = when {
+                permissionBlocked -> "Требуется разрешение"
+                cancelFlag.get() -> "Обновление остановлено"
+                else -> "Обновление завершено"
+            }
+            val ok = failed.isEmpty() && needReinstall.isEmpty() && !permissionBlocked
             v.tvStage.setTextColor(Color.parseColor(if (ok) "#34D399" else "#E8C686"))
             v.tvStage.text = "Обновлено: ${updated.size} из ${apps.size}"
             val lines = mutableListOf<String>()
+            if (permissionBlocked) {
+                lines += "Разрешите установку из неизвестных источников или включите openstationd, затем повторите обновление."
+            }
             if (needReinstall.isNotEmpty()) {
                 lines += "Нужна переустановка (другая подпись): ${needReinstall.joinToString()} — " +
                     "обновите их по одному на вкладке «Обновления»."
             }
             if (failed.isNotEmpty()) lines += "Ошибки: ${failed.joinToString("; ")}"
             v.tvStats.text = lines.joinToString("\n")
-            v.btnAction.text = "Закрыть"
-            refreshInstalledListAsync()
+            if (permissionBlocked) {
+                v.btnAction.text = "Открыть настройки"
+                v.btnAction.setOnClickListener {
+                    closeModal()
+                    openUnknownSourcesSettings()
+                }
+            } else {
+                v.btnAction.text = "Закрыть"
+            }
         }
 
         fun next(i: Int) {
-            if (isFinishing || isDestroyed || activeTaskCancel !== cancelFlag) return
+            if (isFinishing || isDestroyed || activeTaskCancel !== cancelFlag) {
+                if (activeTaskCancel === cancelFlag) {
+                    activeTaskRunning = false
+                    activeTaskStage = ""
+                    activeTaskCancel = null
+                }
+                return
+            }
             if (i >= apps.size || cancelFlag.get()) {
                 finish()
                 return
             }
             val app = apps[i]
             activeTaskStage = "download"
-            v.tvTitle.text = "Обновление ${i + 1} из ${apps.size}: ${app.name}"
-            v.pb.isIndeterminate = true
-            v.tvStats.text = "v${MarketRepository.getInstalledVersionName(packageManager, app.packageName)} → v${app.versionName}"
+            if (modalTaskCancel === cancelFlag && modalScrim.visibility == View.VISIBLE) {
+                v.tvTitle.text = "Обновление ${i + 1} из ${apps.size}: ${app.name}"
+                v.pb.isIndeterminate = true
+                v.tvStats.text = "v${MarketRepository.getInstalledVersionName(packageManager, app.packageName)} → v${app.versionName}"
+            }
             MarketInstaller.installFromCatalog(
                 context = this,
                 app = app,
@@ -1921,6 +2116,7 @@ class MarketActivity : Activity() {
                     override fun onStage(event: InstallStageEvent) {
                         if (isFinishing || isDestroyed || activeTaskCancel !== cancelFlag) return
                         activeTaskStage = event.stage
+                        if (modalTaskCancel !== cancelFlag || modalScrim.visibility != View.VISIBLE) return
                         when (event.stage) {
                             "download" -> {
                                 v.tvStage.text = "Загрузка APK..."
@@ -1939,13 +2135,19 @@ class MarketActivity : Activity() {
                     }
 
                     override fun onSuccess(message: String) {
-                        if (isFinishing || isDestroyed || activeTaskCancel !== cancelFlag) return
+                        if (activeTaskCancel !== cancelFlag) return
                         updated += app.name
                         next(i + 1)
                     }
 
                     override fun onError(message: String, needsUnknownSourcesPermission: Boolean) {
-                        if (isFinishing || isDestroyed || activeTaskCancel !== cancelFlag) return
+                        if (activeTaskCancel !== cancelFlag) return
+                        if (needsUnknownSourcesPermission) {
+                            permissionBlocked = true
+                            failed += "${app.name}: $message"
+                            finish()
+                            return
+                        }
                         if (MarketInstaller.isSignatureConflict(message)) {
                             needReinstall += app.name
                         } else {
@@ -1961,22 +2163,19 @@ class MarketActivity : Activity() {
     }
 
     private fun startLocalApkInstall(apkFile: File, label: String, anchor: View?) {
-        if (activeTaskRunning) return
+        if (activeTaskRunning) {
+            Toast.makeText(this, "Дождитесь завершения текущей установки", Toast.LENGTH_SHORT).show()
+            return
+        }
         val cancelFlag = AtomicBoolean(false)
         activeTaskCancel = cancelFlag
+        modalTaskCancel = cancelFlag
         activeTaskRunning = true
         activeTaskStage = "install"
 
         val (uiRoot, tvTitle, tvStage, pb, tvStats, btnAction) = buildProgressModalViews(label, cancelFlag)
         btnAction.text = "Закрыть"
-        btnAction.setOnClickListener {
-            cancelFlag.set(true)
-            activeTaskRunning = false
-            activeTaskCancel = null
-            activeTaskStage = ""
-            MarketInstallReceiver.activeCallback = null
-            closeModal()
-        }
+        btnAction.setOnClickListener { cancelOrCloseActiveTask() }
         showModal(uiRoot, anchor, 540)
         btnAction.requestFocus()
 
@@ -1984,10 +2183,12 @@ class MarketActivity : Activity() {
             context = this,
             apkFile = apkFile,
             preferDaemonRoot = MarketPrefs.isPreferDaemonRoot(this),
+            cancelled = cancelFlag,
             listener = object : MarketInstaller.TaskListener {
                 override fun onStage(event: InstallStageEvent) {
                     if (isFinishing || isDestroyed || activeTaskCancel !== cancelFlag) return
                     activeTaskStage = event.stage
+                    if (modalTaskCancel !== cancelFlag || modalScrim.visibility != View.VISIBLE) return
                     tvStage.text = if (daemonRootAlive && MarketPrefs.isPreferDaemonRoot(this@MarketActivity)) {
                         "Установка APK на станцию (root)..."
                     } else {
@@ -1998,22 +2199,38 @@ class MarketActivity : Activity() {
                 }
 
                 override fun onSuccess(message: String) {
-                    if (isFinishing || isDestroyed || activeTaskCancel !== cancelFlag) return
-                    activeTaskRunning = false
-                    activeTaskStage = ""
+                    if (activeTaskCancel === cancelFlag) {
+                        activeTaskRunning = false
+                        activeTaskStage = ""
+                        activeTaskCancel = null
+                    }
+                    if (isFinishing || isDestroyed) return
+                    refreshInstalledListAsync()
+                    if (modalTaskCancel !== cancelFlag || modalScrim.visibility != View.VISIBLE) {
+                        Toast.makeText(this@MarketActivity, "$label: $message", Toast.LENGTH_LONG).show()
+                        return
+                    }
+                    modalTaskCancel = null
                     pb.isIndeterminate = false
                     pb.progress = 100
                     tvTitle.text = "$label — Готово"
                     SpriteIcons.setBadge(tvStage, R.drawable.ic_sp_check, message, 15, 6)
                     tvStage.setTextColor(Color.parseColor("#34D399"))
                     btnAction.text = "Закрыть"
-                    refreshInstalledListAsync()
                 }
 
                 override fun onError(message: String, needsUnknownSourcesPermission: Boolean) {
-                    if (isFinishing || isDestroyed || activeTaskCancel !== cancelFlag) return
-                    activeTaskRunning = false
-                    activeTaskStage = ""
+                    if (activeTaskCancel === cancelFlag) {
+                        activeTaskRunning = false
+                        activeTaskStage = ""
+                        activeTaskCancel = null
+                    }
+                    if (isFinishing || isDestroyed) return
+                    if (modalTaskCancel !== cancelFlag || modalScrim.visibility != View.VISIBLE) {
+                        Toast.makeText(this@MarketActivity, "$label: $message", Toast.LENGTH_LONG).show()
+                        return
+                    }
+                    modalTaskCancel = null
                     pb.isIndeterminate = false
                     tvTitle.text = "$label — Ошибка"
                     SpriteIcons.setBadge(tvStage, R.drawable.ic_sp_cross, message, 15, 6)
@@ -2065,11 +2282,24 @@ class MarketActivity : Activity() {
             text = ""
             setTextColor(Color.parseColor("#94A3B8"))
             textSize = 11.5f
-            setPadding(0, 0, 0, dp(16))
+            setPadding(0, 0, 0, dp(4))
+        }
+        val maxStatsH = dp(160)
+        val statsScroll = object : ScrollView(this) {
+            override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+                val cappedH = MeasureSpec.makeMeasureSpec(maxStatsH, MeasureSpec.AT_MOST)
+                super.onMeasure(widthMeasureSpec, cappedH)
+            }
+        }.apply {
+            isVerticalScrollBarEnabled = true
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                bottomMargin = dp(12)
+            }
+            addView(tvStats, ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
         }
         val btnAction = MarketUiKit.createPill(this, "Отменить", PillStyle.GLASS) {
-            if (activeTaskRunning) {
-                tvStage.text = "Отмена..."
+            if (activeTaskRunning && modalTaskCancel === cancelFlag) {
+                if (activeTaskStage != "install") tvStage.text = "Отмена..."
                 cancelOrCloseActiveTask()
             } else {
                 closeModal()
@@ -2083,7 +2313,7 @@ class MarketActivity : Activity() {
         root.addView(tvTitle)
         root.addView(tvStage)
         root.addView(pb)
-        root.addView(tvStats)
+        root.addView(statsScroll)
         root.addView(btnRow)
         return ProgressModalViews(root, tvTitle, tvStage, pb, tvStats, btnAction)
     }
@@ -2095,7 +2325,9 @@ class MarketActivity : Activity() {
         val root: LinearLayout,
         val ivIcon: ImageView,
         val tvTitle: TextView,
-        val tvSub: TextView
+        val tvSub: TextView,
+        val priBtn: TextView?,
+        val secBtn: TextView?
     )
 
     private fun makeGlassListRow(
@@ -2190,21 +2422,25 @@ class MarketActivity : Activity() {
         row.addView(textCol)
         row.addView(badge)
 
+        var secBtnRef: TextView? = null
         if (secondaryLabel != null) {
             val secBtn = MarketUiKit.createPill(this, secondaryLabel, secondaryStyle) { }
             secBtn.setOnClickListener { onSecondary(secBtn) }
             secBtn.layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
                 if (primaryLabel != null) marginEnd = dp(8)
             }
+            secBtnRef = secBtn
             row.addView(secBtn)
         }
+        var priBtnRef: TextView? = null
         if (primaryLabel != null) {
             val priBtn = MarketUiKit.createPill(this, primaryLabel, primaryStyle) { }
             priBtn.setOnClickListener { onPrimary(priBtn) }
+            priBtnRef = priBtn
             row.addView(priBtn)
         }
 
-        return GlassRowRefs(row, iv, tvTitle, tvSub)
+        return GlassRowRefs(row, iv, tvTitle, tvSub, priBtnRef, secBtnRef)
     }
 
     private fun buildCenteredGlassCard(title: String, body: String, ctaLabel: String?, onCta: (() -> Unit)?): View {

@@ -1,4 +1,4 @@
-# Builds the Home Assistant installer (Go, android/arm64) as a separate release asset and pins
+﻿# Builds the Home Assistant installer (Go, android/arm64) as a separate release asset and pins
 # its SHA-256 into the daemon (daemon/src/net/ha_installer_pin.hpp).
 #
 # The installer is NOT linked into openstationd: the daemon downloads

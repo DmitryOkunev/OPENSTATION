@@ -10,6 +10,7 @@ import android.graphics.drawable.GradientDrawable
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.speech.RecognizerIntent
 import android.util.TypedValue
 import android.view.Gravity
@@ -59,6 +60,7 @@ class VoiceSearchActivity : Activity() {
 
     override fun onKeyDown(keyCode: Int, event: KeyEvent?): Boolean {
         if (keyCode == KeyEvent.KEYCODE_BACK || keyCode == KeyEvent.KEYCODE_ESCAPE) {
+            if ((event?.repeatCount ?: 0) > 0) return true
             cancelAndClose()
             return true
         }
@@ -66,6 +68,7 @@ class VoiceSearchActivity : Activity() {
     }
 
     override fun onDestroy() {
+        handler.removeCallbacksAndMessages(null)
         pollFuture?.cancel(false)
         val sid = sessionId
         if (!finishedResult && sid.isNotBlank()) {
@@ -244,6 +247,8 @@ class VoiceSearchActivity : Activity() {
             synchronized(pollLock) {
                 if (sessionId == sid && !finishedResult && !finishingEarly.get()) {
                     cancelPollLocked()
+                    var consecutiveNulls = 0
+                    var firstNullAtMs = 0L
                     pollFuture = io.scheduleWithFixedDelay({
                         if (sessionId != sid || finishedResult || finishingEarly.get()) {
                             synchronized(pollLock) {
@@ -251,9 +256,27 @@ class VoiceSearchActivity : Activity() {
                             }
                             return@scheduleWithFixedDelay
                         }
-                        val snap = DictationHttpClient.status(sid) ?: return@scheduleWithFixedDelay
+                        val snap = DictationHttpClient.status(sid)
+                        if (snap == null) {
+                            val now = SystemClock.elapsedRealtime()
+                            if (consecutiveNulls == 0) firstNullAtMs = now
+                            consecutiveNulls++
+                            if (consecutiveNulls >= 15 && now - firstNullAtMs >= 2500L) {
+                                cancelPoll()
+                                handler.post {
+                                    if (!isFinishing && !isDestroyed && sessionId == sid && !finishedResult) {
+                                        showErrorState("Потеряна связь со службой OpenStation")
+                                    }
+                                }
+                            }
+                            return@scheduleWithFixedDelay
+                        }
+                        consecutiveNulls = 0
+                        firstNullAtMs = 0L
                         if (sessionId != sid || finishedResult || finishingEarly.get()) return@scheduleWithFixedDelay
-                        handler.post { renderSnapshot(sid, snap) }
+                        handler.post {
+                            if (!isFinishing && !isDestroyed) renderSnapshot(sid, snap)
+                        }
                     }, 60L, 80L, TimeUnit.MILLISECONDS)
                 }
             }
@@ -294,9 +317,12 @@ class VoiceSearchActivity : Activity() {
                 cancelPoll()
                 showErrorState(snap.error.ifBlank { "Распознавание речи недоступно" })
             }
-            "cancelled", "idle" -> {
+            "cancelled", "idle", "unknown" -> {
                 cancelPoll()
-                showErrorState("Голосовой ввод отменён")
+                showErrorState(
+                    if (snap.state == "unknown") "Сессия диктовки прервана — попробуйте ещё раз"
+                    else "Голосовой ввод отменён"
+                )
             }
         }
     }

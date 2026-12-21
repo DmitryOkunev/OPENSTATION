@@ -60,7 +60,7 @@ struct RgbF {
 };
 
 bool read_trimmed(const std::string& p, std::string& out) {
-    int fd = open(p.c_str(), O_RDONLY);
+    int fd = open(p.c_str(), O_RDONLY | O_CLOEXEC);
     if (fd < 0) return false;
     char tmp[128];
     ssize_t n = read(fd, tmp, sizeof(tmp) - 1);
@@ -75,7 +75,7 @@ bool read_trimmed(const std::string& p, std::string& out) {
 }
 
 void write_sysfs(const char* path, const char* val) {
-    int fd = open(path, O_WRONLY);
+    int fd = open(path, O_WRONLY | O_CLOEXEC);
     if (fd < 0) return;
     size_t len = std::strlen(val);
     (void)write(fd, val, len);
@@ -85,7 +85,7 @@ void write_sysfs(const char* path, const char* val) {
 void write_bl(const std::string& bl_path, int value, int max_val) {
     if (bl_path.empty()) return;
     std::string p = bl_path + "/brightness";
-    int fd = open(p.c_str(), O_WRONLY);
+    int fd = open(p.c_str(), O_WRONLY | O_CLOEXEC);
     if (fd < 0) return;
     int clamped = std::clamp(value, 0, std::max(1, max_val));
     char tmp[24];
@@ -95,7 +95,7 @@ void write_bl(const std::string& bl_path, int value, int max_val) {
 }
 
 bool try_open_fb(const std::string& dev_path, bool expect_matrix, FbDev& out) {
-    int fd = open(dev_path.c_str(), O_RDWR);
+    int fd = open(dev_path.c_str(), O_RDWR | O_CLOEXEC);
     if (fd < 0) return false;
 
     fb_var_screeninfo vi{};
@@ -164,6 +164,13 @@ bool open_fb_by_name(const char* preferred_name, const char* fallback_dev, bool 
 
 void set_px(FbDev& d, uint32_t x, uint32_t y, uint8_t r, uint8_t g, uint8_t b) {
     if (x >= d.xres || y >= d.yres) return;
+    if (d.bpp == 8) {
+        size_t off = static_cast<size_t>(y) * d.line_length + static_cast<size_t>(x);
+        if (off < d.buf.size()) {
+            d.buf[off] = static_cast<uint8_t>((77u * r + 150u * g + 29u * b) >> 8);
+        }
+        return;
+    }
     if (d.bpp == 16) {
         size_t off = static_cast<size_t>(y) * d.line_length + static_cast<size_t>(x) * 2u;
         if (off + 2 > d.buf.size()) return;
@@ -176,20 +183,17 @@ void set_px(FbDev& d, uint32_t x, uint32_t y, uint8_t r, uint8_t g, uint8_t b) {
     size_t bytes_pp = d.bpp / 8;
     size_t off = static_cast<size_t>(y) * d.line_length + static_cast<size_t>(x) * bytes_pp;
     if (off + bytes_pp > d.buf.size()) return;
-    if (d.red_off == 16 && d.green_off == 8 && d.blue_off == 0) {
-        d.buf[off] = b;
-        d.buf[off + 1] = g;
-        d.buf[off + 2] = r;
-    } else if (d.red_off == 0 && d.green_off == 8 && d.blue_off == 16) {
-        d.buf[off] = r;
-        d.buf[off + 1] = g;
-        d.buf[off + 2] = b;
-    } else {
-        d.buf[off + std::min<size_t>(2, d.red_off / 8)] = r;
-        d.buf[off + std::min<size_t>(2, d.green_off / 8)] = g;
-        d.buf[off + std::min<size_t>(2, d.blue_off / 8)] = b;
+    uint32_t ri = d.red_off / 8, gi = d.green_off / 8, bi = d.blue_off / 8;
+    if (ri >= bytes_pp || gi >= bytes_pp || bi >= bytes_pp || ri == gi || gi == bi || ri == bi) {
+        ri = 0; gi = 1; bi = 2;
     }
-    if (bytes_pp == 4) d.buf[off + 3] = 255;
+    d.buf[off + ri] = r;
+    d.buf[off + gi] = g;
+    d.buf[off + bi] = b;
+    if (bytes_pp == 4) {
+        const uint32_t ai = 6u - ri - gi - bi;
+        d.buf[off + (ai < 4u ? ai : 3u)] = 255;
+    }
 }
 
 void flush_fb(FbDev& d) {
@@ -381,8 +385,11 @@ int main() {
             float intro = smoothstep(static_cast<float>(t / 0.65)) * exit_fade;
             double head = t * 14.5;
             for (uint32_t i = 0; i < n; ++i) {
-                double d1 = std::fmod(head - static_cast<double>(i) + 256.0, static_cast<double>(n));
-                double d2 = std::fmod(head + n * 0.5 - static_cast<double>(i) + 256.0, static_cast<double>(n));
+                const double nd = static_cast<double>(n);
+                double d1 = std::fmod(head - static_cast<double>(i) + nd * 100.0, nd);
+                if (d1 < 0.0) d1 += nd;
+                double d2 = std::fmod(head + nd * 0.5 - static_cast<double>(i) + nd * 100.0, nd);
+                if (d2 < 0.0) d2 += nd;
                 float a1 = static_cast<float>(std::exp(-d1 * 0.40));
                 float a2 = static_cast<float>(std::exp(-d2 * 0.46)) * 0.78f;
                 float ambient = 0.08f + 0.05f * std::sin(static_cast<float>(t * 2.6 + i * 0.45));

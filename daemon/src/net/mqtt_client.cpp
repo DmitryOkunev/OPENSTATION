@@ -61,6 +61,16 @@ void MqttClient::start(const MqttConfig& cfg, CommandCallback cmd_cb, SyncCallba
 }
 
 void MqttClient::stop() {
+    if (connected_.load()) {
+        std::string avail_topic;
+        {
+            std::lock_guard<std::mutex> lk(cfg_mu_);
+            if (!cfg_.base_topic.empty()) avail_topic = cfg_.base_topic + "/availability";
+        }
+        if (!avail_topic.empty()) publish_raw(avail_topic, "offline", true);
+        const uint8_t disc[2] = {0xE0, 0x00};
+        send_packet(disc, 2);
+    }
     running_.store(false);
     shutdown_socket();
     if (worker_.joinable()) worker_.join();
@@ -115,7 +125,11 @@ bool MqttClient::send_packet(const uint8_t* data, size_t len) {
     size_t sent = 0;
     while (sent < len) {
         ssize_t n = send(sock_fd_, data + sent, len - sent, MSG_NOSIGNAL);
-        if (n <= 0) return false;
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            return false;
+        }
+        if (n == 0) return false;
         sent += static_cast<size_t>(n);
     }
     return true;
@@ -123,7 +137,7 @@ bool MqttClient::send_packet(const uint8_t* data, size_t len) {
 
 bool MqttClient::connect_broker(const MqttConfig& c) {
     struct addrinfo hints {};
-    hints.ai_family = AF_INET;
+    hints.ai_family = AF_UNSPEC;
     hints.ai_socktype = SOCK_STREAM;
     struct addrinfo* res = nullptr;
     char port_s[16];
@@ -132,21 +146,30 @@ bool MqttClient::connect_broker(const MqttConfig& c) {
         return false;
     }
 
-    int fd = socket(res->ai_family, res->ai_socktype | SOCK_CLOEXEC, res->ai_protocol);
-    if (fd < 0) {
-        freeaddrinfo(res);
-        return false;
+    std::vector<struct addrinfo*> order;
+    for (struct addrinfo* p = res; p; p = p->ai_next) {
+        if (p->ai_family == AF_INET) order.push_back(p);
     }
-    struct timeval tv {3, 0};
-    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+    for (struct addrinfo* p = res; p; p = p->ai_next) {
+        if (p->ai_family != AF_INET) order.push_back(p);
+    }
 
-    if (connect(fd, res->ai_addr, res->ai_addrlen) < 0) {
-        ::close(fd);
-        freeaddrinfo(res);
-        return false;
+    int fd = -1;
+    struct timeval tv {3, 0};
+    for (struct addrinfo* p : order) {
+        if (!running_.load()) break;
+        int cand = socket(p->ai_family, p->ai_socktype | SOCK_CLOEXEC, p->ai_protocol);
+        if (cand < 0) continue;
+        setsockopt(cand, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+        setsockopt(cand, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+        if (connect(cand, p->ai_addr, p->ai_addrlen) == 0) {
+            fd = cand;
+            break;
+        }
+        ::close(cand);
     }
     freeaddrinfo(res);
+    if (fd < 0) return false;
 
     {
         std::lock_guard<std::mutex> lk(sock_mu_);
@@ -154,20 +177,24 @@ bool MqttClient::connect_broker(const MqttConfig& c) {
         sock_fd_ = fd;
     }
 
-    // Build MQTT CONNECT packet (v3.1.1)
+    // Build MQTT CONNECT packet (v3.1.1) with retained LWT availability="offline"
     std::vector<uint8_t> vh;
     append_mqtt_str(vh, "MQTT");
     vh.push_back(4); // Level 4 = 3.1.1
+    const bool has_will = !c.base_topic.empty();
+    const bool has_user = !c.username.empty();
+    const bool has_pass = has_user && !c.password.empty(); // MQTT 3.1.1 [3.1.2-22]
     uint8_t flags = 0x02; // Clean session
-    if (!c.username.empty()) flags |= 0x80;
-    if (!c.password.empty()) flags |= 0x40;
+    if (has_will) flags |= 0x24; // Will Flag (0x04) + Will Retain (0x20), Will QoS 0
+    if (has_user) flags |= 0x80;
+    if (has_pass) flags |= 0x40;
     vh.push_back(flags);
     vh.push_back(0);
     vh.push_back(30); // KeepAlive 30s
 
     std::vector<uint8_t> pl;
     std::string client_id = "openstation_max";
-    if (FILE* mf = fopen("/sys/class/net/wlan0/address", "r")) {
+    if (FILE* mf = fopen("/sys/class/net/wlan0/address", "re")) {
         char mbuf[32] {};
         if (fgets(mbuf, sizeof(mbuf), mf)) {
             std::string suffix;
@@ -183,8 +210,12 @@ bool MqttClient::connect_broker(const MqttConfig& c) {
         fclose(mf);
     }
     append_mqtt_str(pl, client_id);
-    if (!c.username.empty()) append_mqtt_str(pl, c.username);
-    if (!c.password.empty()) append_mqtt_str(pl, c.password);
+    if (has_will) {
+        append_mqtt_str(pl, c.base_topic + "/availability");
+        append_mqtt_str(pl, "offline");
+    }
+    if (has_user) append_mqtt_str(pl, c.username);
+    if (has_pass) append_mqtt_str(pl, c.password);
 
     std::vector<uint8_t> pkt;
     pkt.push_back(0x10);
@@ -241,7 +272,8 @@ bool MqttClient::publish_raw(const std::string& topic, const std::string& payloa
     encode_varint(pkt, body.size());
     pkt.insert(pkt.end(), body.begin(), body.end());
     if (!send_packet(pkt.data(), pkt.size())) {
-        disconnect_broker();
+        // Non-worker callers (publish()) must NEVER ::close(sock_fd_) while worker_loop() is in recv().
+        shutdown_socket();
         return false;
     }
     return true;
@@ -262,7 +294,7 @@ bool MqttClient::subscribe_raw(const std::string& topic) {
     encode_varint(pkt, body.size());
     pkt.insert(pkt.end(), body.begin(), body.end());
     if (!send_packet(pkt.data(), pkt.size())) {
-        disconnect_broker();
+        shutdown_socket();
         return false;
     }
     return true;
@@ -389,10 +421,24 @@ void MqttClient::flush_outbound_queue() {
         if (outbox_.empty()) return;
         batch.swap(outbox_);
     }
-    for (const auto& m : batch) {
-        if (!connected_.load() || !running_.load()) break;
-        if (!publish_raw(m.topic, m.payload, m.retain)) {
+    for (size_t i = 0; i < batch.size(); ++i) {
+        const auto& m = batch[i];
+        if (!connected_.load() || !running_.load() || !publish_raw(m.topic, m.payload, m.retain)) {
             disconnect_broker();
+            // Re-queue unsent tail (older than any newer updates enqueued concurrently) so state isn't lost on reconnect.
+            std::lock_guard<std::mutex> lk(outbox_mu_);
+            std::vector<OutboundMsg> merged;
+            merged.reserve(std::min<size_t>(64, (batch.size() - i) + outbox_.size()));
+            for (size_t j = i; j < batch.size(); ++j) {
+                bool superseded = false;
+                for (const auto& cur : outbox_) {
+                    if (cur.topic == batch[j].topic) { superseded = true; break; }
+                }
+                if (!superseded) merged.push_back(std::move(batch[j]));
+            }
+            for (auto& cur : outbox_) merged.push_back(std::move(cur));
+            if (merged.size() > 64) merged.erase(merged.begin(), merged.begin() + static_cast<ptrdiff_t>(merged.size() - 64));
+            outbox_ = std::move(merged);
             break;
         }
     }
@@ -461,6 +507,11 @@ void MqttClient::worker_loop() {
         }
 
         if (!c.enabled || c.host.empty()) {
+            if (connected_.load()) {
+                if (!c.base_topic.empty()) publish_raw(c.base_topic + "/availability", "offline", true);
+                const uint8_t disc[2] = {0xE0, 0x00};
+                send_packet(disc, 2);
+            }
             disconnect_broker();
             active_gen = 0;
             sleep_interruptible(2000);
@@ -545,12 +596,14 @@ void MqttClient::worker_loop() {
             };
             size_t rem_len = 0, mult = 1;
             uint8_t d = 0;
+            int varint_bytes = 0;
             bool ok = true;
             do {
+                if (++varint_bytes > 4) { ok = false; break; }
                 if (!read_exact_deadline(&d, 1)) { ok = false; break; }
-                rem_len += (d & 0x7F) * mult;
+                rem_len += static_cast<size_t>(d & 0x7F) * mult;
                 mult *= 128;
-            } while ((d & 0x80) != 0 && mult <= 2097152);
+            } while ((d & 0x80) != 0);
 
             if (!ok || rem_len > 262144) {
                 disconnect_broker();

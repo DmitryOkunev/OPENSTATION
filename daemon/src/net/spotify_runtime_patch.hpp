@@ -85,12 +85,35 @@ inline bool patch_librespot_resolv_path_bytes(std::string& bytes, bool* out_modi
 inline const char* spotify_receiver_event_script() {
     return R"SH(#!/system/bin/sh
 case "${PLAYER_EVENT:-}" in
-    playing|started)
+    playing|started|changed|track_changed|paused|stopped|session_disconnected|unavailable)
+        root=/data/local/openstation/receivers/spotify
+        ev_uptime_ms=0
+        if read up_raw _ < /proc/uptime 2>/dev/null; then
+            up_s="${up_raw%%.*}"
+            up_cs="${up_raw#*.}"
+            up_cs="${up_cs#0}"
+            ev_uptime_ms=$(( ${up_s:-0} * 1000 + ${up_cs:-0} * 10 )) 2>/dev/null || ev_uptime_ms=0
+        fi
         (
-            body='{"cmd":"music_action","action":"PAUSE_ALL"}'
-            printf 'POST /api/music/command HTTP/1.1\r\nHost: 127.0.0.1:8080\r\nContent-Type: application/json\r\nContent-Length: %s\r\nConnection: close\r\n\r\n%s' "${#body}" "$body" \
-                | /system/bin/toybox nc -w 1 127.0.0.1 8080 >/dev/null 2>&1 || true
-        ) >/dev/null 2>&1 &
+            flock -x 9 2>/dev/null || true
+            b64() {
+                printf '%s' "$1" | /system/bin/toybox base64 2>/dev/null | /system/bin/toybox tr -d '\r\n'
+            }
+            body="event=$(b64 "${PLAYER_EVENT:-}")
+track_id=$(b64 "${TRACK_ID:-}")
+name=$(b64 "${NAME:-}")
+artists=$(b64 "${ARTISTS:-}")
+album=$(b64 "${ALBUM:-}")
+covers=$(b64 "${COVERS:-}")
+duration_ms=$(b64 "${DURATION_MS:-}")
+position_ms=$(b64 "${POSITION_MS:-}")
+uptime_ms=$(b64 "${ev_uptime_ms:-0}")
+"
+            port="${OPENSTATION_PORT:-8080}"
+            len="$(printf '%s' "$body" | /system/bin/toybox wc -c | /system/bin/toybox tr -d ' \r\n')"
+            printf 'POST /api/music/spotify/event HTTP/1.1\r\nHost: 127.0.0.1:%s\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: %s\r\nConnection: close\r\n\r\n%s' "$port" "$len" "$body" \
+                | /system/bin/toybox nc -w 2 127.0.0.1 "$port" >/dev/null 2>&1 || true
+        ) 9>"$root/event.lock" >/dev/null 2>&1 &
         ;;
 esac
 exit 0
@@ -129,7 +152,8 @@ active_pid() {
     [ -f "$root/receiver.pid" ] || return 1
     read -r pid < "$root/receiver.pid"
     case "$pid" in ''|*[!0-9]*) return 1;; esac
-    [ "$(readlink "/proc/$pid/exe" 2>/dev/null)" = "$root/librespot" ]
+    exe="$(readlink "/proc/$pid/exe" 2>/dev/null || true)"
+    [ "$exe" = "$root/librespot" ] || [ "$exe" = "$root/librespot (deleted)" ]
 }
 
 {
@@ -173,6 +197,10 @@ case "${1:-}" in
                 sleep 0.1
                 tries=$((tries + 1))
             done
+            if active_pid; then
+                kill -KILL -"$pid" 2>/dev/null || kill -KILL "$pid" 2>/dev/null || true
+                sleep 0.2
+            fi
             if active_pid; then
                 echo 'Spotify Connect ещё останавливается' >&2
                 exit 75

@@ -362,11 +362,12 @@ inline void draw_cyber_demon(const FaceFrame& f, double t, Canvas& c, FaceOption
                 gg[x] = c.g[y * c.w + x];
                 bb[x] = c.b[y * c.w + x];
             }
+            const int max_x = std::min(c.w, 64) - 1;
             for (int x = 0; x < c.w && x < 64; ++x) {
-                const int sx = std::clamp(x - 2, 0, c.w - 1);
-                const int bx = std::clamp(x + 1, 0, c.w - 1);
+                const int sx = std::clamp(x - 2, 0, max_x);
+                const int bx = std::clamp(x + 1, 0, max_x);
                 c.r[y * c.w + x] = rr[sx];
-                c.g[y * c.w + x] = gg[std::clamp(x - 1, 0, c.w - 1)];
+                c.g[y * c.w + x] = gg[std::clamp(x - 1, 0, max_x)];
                 c.b[y * c.w + x] = bb[bx];
             }
         }
@@ -403,10 +404,12 @@ inline void draw_symbiote(const FaceFrame& f, double t, Canvas& c, FaceOptions o
         float xs[6] = {cx - s * 4.9f, cx - s * 1.0f, cx + s * 2.4f, cx + s * 3.5f, cx + s * 0.6f, cx - s * 3.6f};
         float ys[6] = {cy - 4.9f * k + lid * 2.0f, cy - 3.4f * k + lid * 2.6f, cy - 0.9f * k + lid * 1.6f,
                        cy + 1.3f * k, cy + 2.6f * k, cy + 0.2f * k};
-        c.fill(cx - 5.5f, cy - 5.5f, cx + 4.0f, cy + 3.2f, eye_core, [&](float x, float y) {
+        const float x_lo = (s > 0.0f) ? (cx - 5.5f) : (cx - 4.0f);
+        const float x_hi = (s > 0.0f) ? (cx + 4.0f) : (cx + 5.5f);
+        c.fill(x_lo, cy - 5.5f, x_hi, cy + 3.2f, eye_core, [&](float x, float y) {
             return sd_convex(x, y, xs, ys, 6);
         });
-        c.fill(cx - 5.5f, cy - 5.5f, cx + 4.0f, cy + 3.2f, eye_rim, [&](float x, float y) {
+        c.fill(x_lo, cy - 5.5f, x_hi, cy + 3.2f, eye_rim, [&](float x, float y) {
             const float d = sd_convex(x, y, xs, ys, 6);
             return std::fabs(d + 0.5f) - 0.42f;
         }, 0.75f);

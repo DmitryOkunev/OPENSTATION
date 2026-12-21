@@ -40,16 +40,56 @@ object StationAppsPolicy {
         return (index + delta).coerceIn(1, size - 1).takeIf { it != index }
     }
 
-    fun shouldSkipDiscoveredPackage(pkg: String?, launcherPackage: String): Boolean {
+    private val STOCK_YANDEX_SYSTEM_PREFIXES = listOf(
+        "ru.yandex.quasar",
+        "com.yandex.quasar",
+        "com.yandex.io.",
+        "com.yandex.launcher",
+        "com.yandex.tv.home",
+        "com.yandex.tv.settings",
+        "com.yandex.tv.input",
+        "com.yandex.tv.vendor",
+        "com.yandex.tv.setup",
+        "com.yandex.tv.live",
+        "com.yandex.tv.services",
+        "com.yandex.tv.media",
+        "com.yandex.tv.auth",
+        "com.yandex.tv.ota",
+        "com.yandex.server.",
+        "ru.yandex.bleremotecontrol"
+    )
+
+    private val ALLOWED_USER_YANDEX_PACKAGES = setOf(
+        "com.yandex.browser",
+        "com.yandex.browser.beta",
+        "com.yandex.browser.alpha",
+        "com.yandex.browser.lite",
+        "com.yandex.browser.tv",
+        "com.yandex.tv.browser",
+        "ru.yandex.music",
+        "ru.yandex.yandexmaps",
+        "ru.yandex.searchplugin",
+        "ru.yandex.disk",
+        "ru.yandex.mail",
+        "com.yandex.aliceapp",
+        "com.yandex.books"
+    )
+
+    fun shouldSkipDiscoveredPackage(pkg: String?, launcherPackage: String, isSystemApp: Boolean = false): Boolean {
         if (pkg.isNullOrBlank()) return true
         val trimmed = pkg.trim()
-        return trimmed == launcherPackage ||
+        if (trimmed == launcherPackage ||
             trimmed == "com.openstation.ime" ||
             trimmed == PKG_VIRTUAL_MARKET_API ||
             trimmed == PKG_VIRTUAL_MUSIC_API ||
-            trimmed == PKG_VIRTUAL_RADIO_API ||
-            trimmed.startsWith("com.yandex.") ||
-            trimmed.startsWith("ru.yandex.")
+            trimmed == PKG_VIRTUAL_RADIO_API
+        ) {
+            return true
+        }
+        if (ALLOWED_USER_YANDEX_PACKAGES.contains(trimmed)) return false
+        if (STOCK_YANDEX_SYSTEM_PREFIXES.any { trimmed == it || trimmed.startsWith(it) }) return true
+        if (isSystemApp && (trimmed.startsWith("com.yandex.") || trimmed.startsWith("ru.yandex."))) return true
+        return false
     }
 
     fun sanitizeHiddenPackages(raw: Set<String>): MutableSet<String> {

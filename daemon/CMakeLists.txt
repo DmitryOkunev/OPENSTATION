@@ -247,6 +247,7 @@ if(OPENSTATION_BUILD_TESTS)
         smart_dns_test
         soundcloud_music_test
         speaker_classifier_test
+        external_media_session_test
         spotify_runtime_patch_test
         spotify_track_match_test
         startup_volume_policy_test
@@ -258,6 +259,10 @@ if(OPENSTATION_BUILD_TESTS)
         wake_word_tokens_test
         zigbee_mqtt_test
         zigbee_probe_policy_test
+        clarity_vx_f64_test
+        pro_dynamics_f64_test
+        room_calibration_f64_test
+        wave1_4_regressions_test
     )
     foreach(t IN LISTS OPENSTATION_HEADER_ONLY_TESTS)
         openstation_add_test(${t} tests/${t}.cpp)
@@ -410,6 +415,14 @@ if(OPENSTATION_BUILD_TESTS)
             src/net/http_client.cpp
         )
         target_link_libraries(internet_radio_test PRIVATE mbedtls mbedx509 mbedcrypto Threads::Threads)
+
+        openstation_add_test(spotify_live_state_test
+            tests/spotify_live_state_test.cpp
+            src/net/spotify_music.cpp
+            src/net/http_client.cpp
+            src/system/station_helpers.cpp
+        )
+        target_link_libraries(spotify_live_state_test PRIVATE mbedtls mbedx509 mbedcrypto Threads::Threads)
 
         openstation_add_test(chatgpt_oauth_test
             tests/chatgpt_oauth_test.cpp

@@ -2,13 +2,13 @@
   "schemaVersion": 2,
   "id": "dsp",
   "name": "DSP Audio Studio",
-  "version": "2.0.0",
+  "version": "2.1.0",
   "author": "OpenStation",
   "category": "Аудио",
   "icon": "/sprites/dsp.svg",
   "uiMode": "dsp",
   "builtin": true,
-  "description": "Многоступенчатый аудиопроцессор: глобальный DynamicsProcessing (3-полосный компрессор, тонкомпенсация, пост-EQ, брикволл-лимитер) + аппаратный IIR-тракт SY6045S (сабсоник, 120 Гц режекция, фаза, воздух ВЧ).",
+  "description": "Многоступенчатый аудиопроцессор: pure f64 Studio Engine (Clarity Vx Pro f64, Pro-C 2 f64, Pro-L 2 True-Peak f64), глобальный DynamicsProcessing + аппаратный 64-битный IIR-тракт SY6045S с прецизионной 6-полосной калибровкой комнаты.",
   "assistantHint": "Когда пользователь просит настроить DSP, компрессор, ночной/клубный/студийный профиль, сабсоник-фильтр, бас или лимитер динамиков — вызывай plugin_dsp.",
   "settingsSchema": [
     {
@@ -35,7 +35,16 @@
     { "key": "roomMidDb", "label": "Коррекция до 320 Гц", "type": "number", "default": 0 },
     { "key": "hwDsp", "label": "Аппаратный SY6045S Biquad DSP", "type": "bool", "default": true },
     { "key": "hwEqSwitch", "label": "Аппаратный EQ усилителей", "type": "bool", "default": true },
-    { "key": "hwLimiter", "label": "Защитный лимитер DRC", "type": "bool", "default": true }
+    { "key": "hwLimiter", "label": "Защитный лимитер DRC", "type": "bool", "default": true },
+    { "key": "proC2Enabled", "label": "Pro-C 2 f64 компрессор", "type": "bool", "default": true },
+    { "key": "proC2Style", "label": "Стиль Pro-C 2", "type": "select", "default": "clean", "options": ["clean", "vocal", "mastering", "punch", "bus", "opto"] },
+    { "key": "proL2Enabled", "label": "Pro-L 2 f64 True-Peak лимитер", "type": "bool", "default": true },
+    { "key": "proL2Style", "label": "Стиль Pro-L 2", "type": "select", "default": "transparent", "options": ["transparent", "punchy", "dynamic", "modern"] },
+    { "key": "proL2TruePeak", "label": "True-Peak ISP защита", "type": "bool", "default": true },
+    { "key": "proL2Oversampling", "label": "Оверсемплинг True-Peak (4x/8x)", "type": "number", "default": 4 },
+    { "key": "clarityVxEnabled", "label": "Clarity Vx Pro f64 (микрофон)", "type": "bool", "default": true },
+    { "key": "clarityVxStrength", "label": "Clarity Vx изоляция голоса (%)", "type": "number", "default": 55 },
+    { "key": "clarityVxDereverb", "label": "Clarity Vx дереверберация (%)", "type": "number", "default": 30 }
   ],
   "tools": [
     {
@@ -55,6 +64,8 @@
   "actions": [
     { "id": "set_preset", "label": "Применить профиль DSP", "runner": { "type": "native" } },
     { "id": "reset_studio", "label": "Сбросить в Studio Hi-Fi", "runner": { "type": "native" } },
-    { "id": "verify_hw", "label": "Проверить регистры SY6045S", "runner": { "type": "native" } }
+    { "id": "verify_hw", "label": "Проверить регистры SY6045S", "runner": { "type": "native" } },
+    { "id": "apply_precision_room", "label": "Применить 6-полосную калибровку комнаты", "runner": { "type": "native" } },
+    { "id": "clear_precision_room", "label": "Сбросить калибровку комнаты", "runner": { "type": "native" } }
   ]
 }

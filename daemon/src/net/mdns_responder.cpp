@@ -115,7 +115,7 @@ bool MdnsResponder::start(const std::string& hostname, int web_port, int wyoming
         web_port_ = web_port;
         wyoming_port_ = wyoming_port;
         adb_port_ = (adb_port > 0 && adb_port <= 65535) ? adb_port : 0;
-        sock_fd_ = socket(AF_INET, SOCK_DGRAM, 0);
+        sock_fd_ = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
     }
     if (sock_fd_ < 0) {
         LOGW("mDNS", "socket() failed");
@@ -170,6 +170,15 @@ void MdnsResponder::stop() {
     {
         std::lock_guard<std::mutex> lk(mu_);
         if (sock_fd_ >= 0) {
+            if (!joined_ip_.empty()) {
+                struct in_addr old_ina {};
+                if (inet_pton(AF_INET, joined_ip_.c_str(), &old_ina) == 1) {
+                    struct ip_mreq mreq {};
+                    mreq.imr_multiaddr.s_addr = inet_addr(kMdnsAddr);
+                    mreq.imr_interface = old_ina;
+                    setsockopt(sock_fd_, IPPROTO_IP, IP_DROP_MEMBERSHIP, &mreq, sizeof(mreq));
+                }
+            }
             ::close(sock_fd_);
             sock_fd_ = -1;
         }
@@ -219,13 +228,25 @@ void MdnsResponder::announce_now() {
 void MdnsResponder::ensure_multicast_membership(const std::string& ip_str) {
     if (ip_str.empty()) return;
     int fd = -1;
+    std::string prev_ip;
     {
         std::lock_guard<std::mutex> lk(mu_);
         if (sock_fd_ < 0 || ip_str == joined_ip_) return;
         fd = sock_fd_;
+        prev_ip = joined_ip_;
     }
     struct in_addr ina {};
     if (inet_pton(AF_INET, ip_str.c_str(), &ina) != 1) return;
+
+    if (!prev_ip.empty()) {
+        struct in_addr old_ina {};
+        if (inet_pton(AF_INET, prev_ip.c_str(), &old_ina) == 1) {
+            struct ip_mreq old_mreq {};
+            old_mreq.imr_multiaddr.s_addr = inet_addr(kMdnsAddr);
+            old_mreq.imr_interface = old_ina;
+            setsockopt(fd, IPPROTO_IP, IP_DROP_MEMBERSHIP, &old_mreq, sizeof(old_mreq));
+        }
+    }
 
     struct ip_mreq mreq {};
     mreq.imr_multiaddr.s_addr = inet_addr(kMdnsAddr);
@@ -261,13 +282,18 @@ void MdnsResponder::send_adb_goodbye() {
     std::string adb_inst = host + "._adb._tcp.local";
 
     std::vector<uint8_t> pkt;
-    pkt.reserve(192);
+    pkt.reserve(256);
     append_u16(pkt, 0);
     append_u16(pkt, 0x8400);
     append_u16(pkt, 0);
-    append_u16(pkt, 2); // SRV goodbye + TXT goodbye
+    append_u16(pkt, 3); // PTR goodbye + SRV goodbye + TXT goodbye
     append_u16(pkt, 0);
     append_u16(pkt, 0);
+
+    std::vector<uint8_t> ptr_adb;
+    append_dns_name(ptr_adb, adb_inst);
+    append_rr_header(pkt, adb_svc, 12, 0x0001, 0, static_cast<uint16_t>(ptr_adb.size()));
+    pkt.insert(pkt.end(), ptr_adb.begin(), ptr_adb.end());
 
     std::vector<uint8_t> srv_adb;
     append_u16(srv_adb, 0);
@@ -288,7 +314,6 @@ void MdnsResponder::send_adb_goodbye() {
     dst.sin_addr.s_addr = inet_addr(kMdnsAddr);
     sendto(fd, pkt.data(), pkt.size(), 0,
            reinterpret_cast<struct sockaddr*>(&dst), sizeof(dst));
-    (void)adb_svc;
 }
 
 void MdnsResponder::send_announcement(uint32_t ttl_sec) {
@@ -322,15 +347,16 @@ void MdnsResponder::send_announcement(uint32_t ttl_sec) {
     std::string adb_svc = "_adb._tcp.local";
     std::string adb_inst = host + "._adb._tcp.local";
 
-    const uint16_t ancount = (adb_port > 0) ? 10 : 7;
+    std::string services_enum = "_services._dns-sd._udp.local";
+    const uint16_t ancount = (adb_port > 0) ? 13 : 9;
 
     // Build unsolicited DNS mDNS response (QR=1, AA=1)
     std::vector<uint8_t> pkt;
-    pkt.reserve(640);
+    pkt.reserve(800);
     append_u16(pkt, 0);      // ID = 0
     append_u16(pkt, 0x8400); // Flags: Response, Authoritative
     append_u16(pkt, 0);      // QDCOUNT
-    append_u16(pkt, ancount);// ANCOUNT: A + PTR/SRV/TXT for each service
+    append_u16(pkt, ancount);// ANCOUNT: A + _services PTRs + PTR/SRV/TXT for each service
     append_u16(pkt, 0);      // NSCOUNT
     append_u16(pkt, 0);      // ARCOUNT
 
@@ -338,6 +364,26 @@ void MdnsResponder::send_announcement(uint32_t ttl_sec) {
     append_rr_header(pkt, fqdn, 1, 0x8001, ttl_sec, 4);
     const uint8_t* ipb = reinterpret_cast<const uint8_t*>(&ina.s_addr);
     pkt.insert(pkt.end(), ipb, ipb + 4);
+
+    // DNS-SD service type enumeration PTRs (_services._dns-sd._udp.local)
+    {
+        std::vector<uint8_t> ptr_s;
+        append_dns_name(ptr_s, http_svc);
+        append_rr_header(pkt, services_enum, 12, 0x0001, ttl_sec, static_cast<uint16_t>(ptr_s.size()));
+        pkt.insert(pkt.end(), ptr_s.begin(), ptr_s.end());
+    }
+    {
+        std::vector<uint8_t> ptr_s;
+        append_dns_name(ptr_s, wyo_svc);
+        append_rr_header(pkt, services_enum, 12, 0x0001, ttl_sec, static_cast<uint16_t>(ptr_s.size()));
+        pkt.insert(pkt.end(), ptr_s.begin(), ptr_s.end());
+    }
+    if (adb_port > 0) {
+        std::vector<uint8_t> ptr_s;
+        append_dns_name(ptr_s, adb_svc);
+        append_rr_header(pkt, services_enum, 12, 0x0001, ttl_sec, static_cast<uint16_t>(ptr_s.size()));
+        pkt.insert(pkt.end(), ptr_s.begin(), ptr_s.end());
+    }
 
     // 2. PTR _http._tcp.local -> <host>._http._tcp.local
     std::vector<uint8_t> ptr_http;

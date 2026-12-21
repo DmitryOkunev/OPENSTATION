@@ -41,7 +41,7 @@
       "name": "switch_persona",
       "description": "Переключить живого персонажа по ID, имени или русскому алиасу.",
       "parameters": {
-        "persona": { "type": "STRING", "description": "ID, имя или алиас: алиса, джарвис, демон, макс, лиза, комик" },
+        "persona": { "type": "STRING", "description": "ID, имя или алиас: алиса, джарвис, демон, макс, лиза, комик, симбиот" },
         "apply_visuals": { "type": "BOOLEAN", "description": "Показать LED-лицо персонажа (по умолчанию true)" }
       },
       "required": ["persona"],
@@ -55,20 +55,21 @@
     },
     {
       "name": "set_face_style",
-      "description": "Сменить LED-лицо персонажа: classic, humanoid или cyber_demon.",
+      "description": "Сменить лицо персонажа на экране: classic, humanoid, cyber_demon, symbiote, cat, robot или kawaii.",
       "parameters": {
-        "style": { "type": "STRING", "description": "classic | humanoid | cyber_demon" }
+        "style": { "type": "STRING", "description": "classic | humanoid | cyber_demon | symbiote | cat | robot | kawaii" }
       },
       "runner": { "type": "native" }
     }
   ],
   "voiceCommands": [
-    { "phrases": ["алиса", "алису", "включи алису", "смени персонажа на алису", "позови алису"], "actionId": "select", "args": { "persona": "alice_live", "greet": true } },
-    { "phrases": ["джарвис", "джарвиса", "включи джарвиса", "смени персонажа на джарвиса", "позови джарвиса"], "actionId": "select", "args": { "persona": "jarvis", "greet": true } },
-    { "phrases": ["демон", "демона", "кибер демон", "включи демона", "позови демона"], "actionId": "select", "args": { "persona": "cyber_demon", "greet": true } },
-    { "phrases": ["макс", "макса", "включи макса", "позови макса"], "actionId": "select", "args": { "persona": "bro_max", "greet": true } },
-    { "phrases": ["лиза", "лизу", "включи лизу", "позови лизу"], "actionId": "select", "args": { "persona": "liza_soul", "greet": true } },
-    { "phrases": ["комик", "комика", "включи комика", "позови комика"], "actionId": "select", "args": { "persona": "standup", "greet": true } },
-    { "phrases": ["следующий", "следующий персонаж", "другой персонаж", "смени персонажа"], "actionId": "next_persona" }
+    { "phrases": ["смени персонажа на алису", "позови алису"], "actionId": "select", "args": { "persona": "alice_live", "greet": true } },
+    { "phrases": ["включи джарвиса", "смени персонажа на джарвиса", "позови джарвиса"], "actionId": "select", "args": { "persona": "jarvis", "greet": true } },
+    { "phrases": ["включи кибер демона", "смени персонажа на демона", "позови демона"], "actionId": "select", "args": { "persona": "cyber_demon", "greet": true } },
+    { "phrases": ["смени персонажа на макса", "позови макса"], "actionId": "select", "args": { "persona": "bro_max", "greet": true } },
+    { "phrases": ["смени персонажа на лизу", "позови лизу"], "actionId": "select", "args": { "persona": "liza_soul", "greet": true } },
+    { "phrases": ["включи комика", "смени персонажа на комика", "позови комика"], "actionId": "select", "args": { "persona": "standup", "greet": true } },
+    { "phrases": ["включи симбиота", "смени персонажа на симбиота", "позови симбиота"], "actionId": "select", "args": { "persona": "symbiote", "greet": true } },
+    { "phrases": ["следующий персонаж", "другой персонаж", "смени персонажа"], "actionId": "next_persona" }
   ]
 }

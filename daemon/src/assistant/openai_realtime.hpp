@@ -92,7 +92,8 @@ struct SessionParams {
 
 struct ItemLedger {
     std::string item_id;
-    int64_t received_ms = 0;    // sum of delta bytes / 48
+    int64_t received_bytes = 0; // exact sum of PCM bytes received (48 bytes = 1 ms @ 24 kHz mono s16)
+    int64_t received_ms = 0;    // received_bytes / 48
     int64_t queued_48k = 0;     // sum of 2 x 24 kHz frames the host will hand to play_pcm
 };
 
@@ -147,6 +148,9 @@ public:
     // Deltas of the cancelled response are dropped until done{cancelled} / response.created.
     void on_local_barge_in(uint64_t written_total_48k, uint64_t cur_start_48k, uint64_t prev_start_48k,
                            std::vector<std::string>& tx, bool has_prev = false);
+    // Direct per-response hardware-played frame variant (avoids cross-response offset drift).
+    void on_local_barge_in_played(uint64_t cur_played_48k, uint64_t prev_played_48k,
+                                  bool has_prev, std::vector<std::string>& tx);
     // Hygiene: input_audio_buffer.clear (noise appended while the model was speaking).
     void clear_input_buffer(std::vector<std::string>& tx);
     // Watchdog path: cancel without touching the ledger.

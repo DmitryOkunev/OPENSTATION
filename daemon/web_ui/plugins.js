@@ -7,6 +7,8 @@
   let dataState = null;
   let personaVoiceContext = { ready: false, provider: "", voices: [], profile: {}, voiceName: "" };
   let currentModalPluginId = "";
+  let modalDirty = false;
+  let lastPrecisionOverlay = null;
   let dspPushTimer = null;
   let dspBusy = false;
   let dspRevision = 0;
@@ -97,7 +99,7 @@
     return String(val);
   }
 
-  function renderDspCurveSvg(svg, curve) {
+  function renderDspCurveSvg(svg, curve, roomOverlay = null) {
     if (!svg) return;
     svg.replaceChildren();
     const ns = "http://www.w3.org/2000/svg";
@@ -106,6 +108,7 @@
     const plotH = H - padT - padB;
     const yMin = -18, yMax = 14;
     const yForDb = (db) => padT + ((yMax - Math.max(yMin, Math.min(yMax, db))) / (yMax - yMin)) * plotH;
+    const xForHz = (hz) => padL + (Math.log10(Math.max(20, Math.min(20000, hz)) / 20) / Math.log10(1000)) * plotW;
 
     // dB horizontal grid lines
     for (const db of [12, 6, 0, -6, -12]) {
@@ -134,8 +137,7 @@
       [30, "30"], [100, "100"], [300, "300"], [1000, "1k"], [3000, "3k"], [10000, "10k"], [20000, "20k"]
     ];
     for (const [hz, txt] of freqGuides) {
-      const t = Math.log10(hz / 20) / Math.log10(1000);
-      const x = padL + t * plotW;
+      const x = xForHz(hz);
       const vline = document.createElementNS(ns, "line");
       vline.setAttribute("x1", x.toFixed(1));
       vline.setAttribute("x2", x.toFixed(1));
@@ -154,41 +156,64 @@
       svg.appendChild(flbl);
     }
 
-    if (!curve || !Array.isArray(curve.totalDb) || curve.totalDb.length < 2) return;
+    if (curve && Array.isArray(curve.totalDb) && curve.totalDb.length >= 2) {
+      const traces = [
+        { key: "hwWooferDb", color: "#10d281", width: 1.5, dash: "4 3" },
+        { key: "hwTweeterDb", color: "#a855f7", width: 1.5, dash: "4 3" },
+        { key: "swDb", color: "#38bdf8", width: 2.0, dash: "" },
+        { key: "totalDb", color: "#e8c686", width: 2.8, dash: "" }
+      ];
 
-    const traces = [
-      { key: "hwWooferDb", color: "#10d281", width: 1.5, dash: "4 3" },
-      { key: "hwTweeterDb", color: "#a855f7", width: 1.5, dash: "4 3" },
-      { key: "swDb", color: "#38bdf8", width: 2.0, dash: "" },
-      { key: "totalDb", color: "#e8c686", width: 2.8, dash: "" }
-    ];
+      for (const tr of traces) {
+        const arr = curve[tr.key];
+        if (!Array.isArray(arr) || arr.length < 2) continue;
+        const pts = arr.map((g, i) => {
+          const x = padL + (i / (arr.length - 1)) * plotW;
+          const y = yForDb(g);
+          return `${x.toFixed(1)},${y.toFixed(1)}`;
+        }).join(" ");
 
-    for (const tr of traces) {
-      const arr = curve[tr.key];
-      if (!Array.isArray(arr) || arr.length < 2) continue;
-      const pts = arr.map((g, i) => {
-        const x = padL + (i / (arr.length - 1)) * plotW;
-        const y = yForDb(g);
-        return `${x.toFixed(1)},${y.toFixed(1)}`;
-      }).join(" ");
+        if (tr.key === "totalDb") {
+          const area = document.createElementNS(ns, "polygon");
+          const y0 = yForDb(0).toFixed(1);
+          area.setAttribute("points", `${padL},${y0} ${pts} ${padL + plotW},${y0}`);
+          area.setAttribute("fill", "rgba(232,198,134,0.12)");
+          svg.appendChild(area);
+        }
 
-      if (tr.key === "totalDb") {
-        const area = document.createElementNS(ns, "polygon");
-        const y0 = yForDb(0).toFixed(1);
-        area.setAttribute("points", `${padL},${y0} ${pts} ${padL + plotW},${y0}`);
-        area.setAttribute("fill", "rgba(232,198,134,0.12)");
-        svg.appendChild(area);
+        const poly = document.createElementNS(ns, "polyline");
+        poly.setAttribute("points", pts);
+        poly.setAttribute("fill", "none");
+        poly.setAttribute("stroke", tr.color);
+        poly.setAttribute("stroke-width", String(tr.width));
+        poly.setAttribute("stroke-linejoin", "round");
+        poly.setAttribute("stroke-linecap", "round");
+        if (tr.dash) poly.setAttribute("stroke-dasharray", tr.dash);
+        svg.appendChild(poly);
       }
+    }
 
-      const poly = document.createElementNS(ns, "polyline");
-      poly.setAttribute("points", pts);
-      poly.setAttribute("fill", "none");
-      poly.setAttribute("stroke", tr.color);
-      poly.setAttribute("stroke-width", String(tr.width));
-      poly.setAttribute("stroke-linejoin", "round");
-      poly.setAttribute("stroke-linecap", "round");
-      if (tr.dash) poly.setAttribute("stroke-dasharray", tr.dash);
-      svg.appendChild(poly);
+    // Optional f64 precision room calibration overlay (measured / target / corrected).
+    if (roomOverlay && Array.isArray(roomOverlay.freqsHz) && roomOverlay.freqsHz.length >= 2) {
+      const freqs = roomOverlay.freqsHz;
+      const overlays = [
+        { key: "targetDb", color: "rgba(226,232,240,0.45)", width: 1.2, dash: "2 3" },
+        { key: "measuredDb", color: "#fb7185", width: 1.8, dash: "5 3" },
+        { key: "correctedDb", color: "#34d399", width: 2.2, dash: "" }
+      ];
+      for (const ov of overlays) {
+        const arr = roomOverlay[ov.key];
+        if (!Array.isArray(arr) || arr.length !== freqs.length) continue;
+        const pts = arr.map((g, i) => `${xForHz(freqs[i]).toFixed(1)},${yForDb(g).toFixed(1)}`).join(" ");
+        const poly = document.createElementNS(ns, "polyline");
+        poly.setAttribute("points", pts);
+        poly.setAttribute("fill", "none");
+        poly.setAttribute("stroke", ov.color);
+        poly.setAttribute("stroke-width", String(ov.width));
+        poly.setAttribute("stroke-linejoin", "round");
+        if (ov.dash) poly.setAttribute("stroke-dasharray", ov.dash);
+        svg.appendChild(poly);
+      }
     }
   }
 
@@ -224,6 +249,7 @@
     root.querySelectorAll("[data-dsp-key]").forEach((el) => {
       const k = el.dataset.dspKey;
       if (el.type === "checkbox") s[k] = Boolean(el.checked);
+      else if (el.dataset.dspStr === "1") s[k] = String(el.value || "");
       else if (el.dataset.dspInt === "1") s[k] = Math.round(Number(el.value || 0));
       else s[k] = Number(el.value || 0);
     });
@@ -291,8 +317,12 @@
       : "Нет измерения уровня. Запустите музыку и проверьте поддержку RMS.";
     const room = card.querySelector(".js-room-current");
     const low = Number(s.roomLowDb || 0), mid = Number(s.roomMidDb || 0);
-    room.textContent = low || mid ? "Сохранено · " + roomLabel(low, mid) : "Коррекция выключена";
-    card.querySelector(".js-room-reset").hidden = !low && !mid;
+    const precBands = Array.isArray(s.roomBands) ? s.roomBands : [];
+    const precCount = Number(rt.precisionRoomBandsCount ?? precBands.length ?? 0);
+    room.textContent = precCount > 0
+      ? `Прецизионная калибровка активна · ${precCount} IIR-полос SY6045S` + (low || mid ? " · " + roomLabel(low, mid) : "")
+      : (low || mid ? "Сохранено · " + roomLabel(low, mid) : "Коррекция выключена");
+    card.querySelector(".js-room-reset").hidden = !low && !mid && precCount <= 0;
     card.querySelector(".js-dsp-hardware").hidden = !!rt.ti;
     card.querySelector('[data-dsp-act="verify_hw"]').hidden = !!rt.ti;
     const swBadge = card.querySelector(".js-dsp-sw-tag");
@@ -330,6 +360,18 @@
       drcBadge.className = "pl-tag " + (bothDrc ? "ok" : "err");
     }
 
+    const sd = rt.studioDsp || {};
+    const setMeter = (cls, val) => { const el = card.querySelector(cls); if (el) el.textContent = val; };
+    setMeter(".js-f64-c2", sd.proC2Active ? `${Number(sd.proC2GrDb || 0).toFixed(1)} дБ` : "байпас");
+    setMeter(".js-f64-l2", sd.proL2Active ? `${Number(sd.proL2GrDb || 0).toFixed(1)} дБ` : "байпас");
+    setMeter(".js-f64-tp", Number.isFinite(sd.proL2TruePeakDbtp) ? `${Number(sd.proL2TruePeakDbtp).toFixed(2)} dBTP` : "—");
+    setMeter(".js-f64-lufs", Number.isFinite(sd.proL2MomentaryLufs)
+      ? `${Number(sd.proL2MomentaryLufs).toFixed(1)} / ${Number(sd.proL2ShortTermLufs ?? sd.proL2MomentaryLufs).toFixed(1)}`
+      : "—");
+    setMeter(".js-f64-clarity", sd.clarityVxActive
+      ? `${Number(sd.claritySnrDb || 0).toFixed(1)} дБ · ${Math.round((Number(sd.claritySpp || 0)) * 100)}%`
+      : "выкл");
+
     const tele = card.querySelector(".js-dsp-telemetry");
     if (tele) {
       const ap = rt.androidPayload || {};
@@ -342,7 +384,7 @@
       tele.textContent = `${mbcInfo} · ${limInfo} · Статус НЧ EQ: ${rt.wooferEq ? "ВКЛ" : "ВЫКЛ"} / ВЧ EQ: ${rt.tweetersEq ? "ВКЛ" : "ВЫКЛ"}`;
     }
 
-    renderDspCurveSvg(card.querySelector(".dsp-svg"), rt.curve);
+    renderDspCurveSvg(card.querySelector(".dsp-svg"), rt.curve, lastPrecisionOverlay);
   }
 
   function buildDspStudioCard(pl) {
@@ -412,15 +454,69 @@
         </div>
 
         <div class="dsp-subcard room-panel">
-          <h3>Акустика комнаты · бета</h3>
+          <h3>Прецизионная калибровка комнаты · f64 Dual-Sweep</h3>
           <div class="js-room-current"></div>
-          <p class="hint">Поставьте музыку на паузу, выберите «Динамики» и установите громкость 10–35%. После подготовки микрофона станция за 4 секунды измерит затухание баса по двум сигналам. Аудио не сохраняется.</p>
+          <p class="hint">Поставьте музыку на паузу, выберите «Динамики» и установите громкость 10–35%. В точном режиме станция выполняет двойной логарифмический свип (Farina ESS f64), измеряет АЧХ, RT60, H2/H3 THD и синтезирует 6 прецизионных IIR-фильтров SY6045S (Q4.26). Аудио не сохраняется.</p>
+          <div class="form-row" style="margin:8px 0;">
+            <label style="font-size:0.82rem;">Режим калибровки</label>
+            <select class="js-room-mode">
+              <option value="precision" selected>Точный f64 Dual-Sweep (6 полос SY6045S + RT60 + THD)</option>
+              <option value="quick">Быстрый (2 полосы баса PostEQ)</option>
+            </select>
+          </div>
           <div class="btn-row">
-            <button type="button" class="btn btn-sm js-room-start">Измерить</button>
+            <button type="button" class="btn btn-sm btn-accent js-room-start">Измерить</button>
+            <button type="button" class="btn btn-sm js-room-cancel" hidden>Отмена</button>
             <button type="button" class="btn btn-sm js-room-reset" hidden>Снять коррекцию</button>
           </div>
           <p role="status" class="js-room-info"></p>
+          <div class="dsp-room-metrics js-room-metrics" hidden></div>
+          <div class="js-room-bands-wrap" hidden></div>
           <button type="button" class="btn btn-sm btn-accent js-room-apply" hidden>Применить коррекцию</button>
+        </div>
+
+        <div class="dsp-subcard" style="margin-top:12px;">
+          <h3>Pure f64 Studio Engine (Pro-C 2 · Pro-L 2 · Clarity Vx Pro)</h3>
+          <div class="dsp-cols" style="margin-top:8px;">
+            <div>
+              ${toggle("proC2Enabled", "Pro-C 2 f64 компрессор")}
+              <div class="form-row" style="margin-bottom:8px;">
+                <label style="font-size:0.82rem;">Характер Pro-C 2</label>
+                <select data-dsp-key="proC2Style" data-dsp-str="1">
+                  ${[["clean", "Clean"], ["vocal", "Vocal"], ["mastering", "Mastering"], ["punch", "Punch"], ["bus", "Bus"], ["opto", "Opto"]]
+                    .map(([v, l]) => `<option value="${v}" ${(s.proC2Style || "clean") === v ? "selected" : ""}>${l}</option>`).join("")}
+                </select>
+              </div>
+              ${toggle("proL2Enabled", "Pro-L 2 f64 True-Peak лимитер")}
+              <div class="form-row" style="margin-bottom:8px;">
+                <label style="font-size:0.82rem;">Стиль Pro-L 2</label>
+                <select data-dsp-key="proL2Style" data-dsp-str="1">
+                  ${[["transparent", "Transparent"], ["punchy", "Punchy"], ["dynamic", "Dynamic"], ["modern", "Modern"]]
+                    .map(([v, l]) => `<option value="${v}" ${(s.proL2Style || "transparent") === v ? "selected" : ""}>${l}</option>`).join("")}
+                </select>
+              </div>
+              ${toggle("proL2TruePeak", "True-Peak ISP защита (BS.1770-4)")}
+              <div class="form-row" style="margin-bottom:8px;">
+                <label style="font-size:0.82rem;">Оверсемплинг True-Peak</label>
+                <select data-dsp-key="proL2Oversampling" data-dsp-int="1">
+                  <option value="4" ${Number(s.proL2Oversampling ?? 4) === 4 ? "selected" : ""}>4× Kaiser-Sinc f64</option>
+                  <option value="8" ${Number(s.proL2Oversampling ?? 4) === 8 ? "selected" : ""}>8× Kaiser-Sinc f64</option>
+                </select>
+              </div>
+            </div>
+            <div>
+              ${toggle("clarityVxEnabled", "Clarity Vx Pro f64 (изоляция голоса микрофона)")}
+              ${slider("clarityVxStrength", "Изоляция голоса (OM-LSA + ERB)", 0, 100, 5, "%", true)}
+              ${slider("clarityVxDereverb", "Подавление реверберации (LRSV)", 0, 100, 5, "%", true)}
+              <div class="dsp-f64-meters">
+                <div class="dsp-meter-pill"><span>Pro-C 2 GR</span><strong class="js-f64-c2">—</strong></div>
+                <div class="dsp-meter-pill"><span>Pro-L 2 GR</span><strong class="js-f64-l2">—</strong></div>
+                <div class="dsp-meter-pill"><span>True-Peak</span><strong class="js-f64-tp">—</strong></div>
+                <div class="dsp-meter-pill"><span>LUFS (M / S)</span><strong class="js-f64-lufs">—</strong></div>
+                <div class="dsp-meter-pill"><span>Clarity SNR · SPP</span><strong class="js-f64-clarity">—</strong></div>
+              </div>
+            </div>
+          </div>
         </div>
         <div class="dsp-cols" style="margin-top:12px;">
           <div class="dsp-subcard">
@@ -464,48 +560,156 @@
     syncDspDomValues(card, pl);
 
     const measure = card.querySelector(".js-room-start");
+    const cancelRoom = card.querySelector(".js-room-cancel");
+    const roomModeEl = card.querySelector(".js-room-mode");
     const info = card.querySelector(".js-room-info");
+    const metricsEl = card.querySelector(".js-room-metrics");
+    const bandsWrap = card.querySelector(".js-room-bands-wrap");
     const applyRoom = card.querySelector(".js-room-apply");
     const resetRoom = card.querySelector(".js-room-reset");
     let proposal = null;
-    const writeRoom = settings => {
-      if (!settings) return;
+    let precisionResult = null;
+    let roomBusy = false;
+
+    const renderPrecisionDetails = (pr) => {
+      if (!pr) {
+        if (metricsEl) { metricsEl.hidden = true; metricsEl.replaceChildren(); }
+        if (bandsWrap) { bandsWrap.hidden = true; bandsWrap.replaceChildren(); }
+        return;
+      }
+      if (metricsEl) {
+        metricsEl.hidden = false;
+        const pills = [
+          `SNR: ${Number(pr.snrDb || 0).toFixed(1)} дБ`,
+          `RT60: ${Number(pr.meanRt60s || 0).toFixed(2)} с`,
+          `H2/H3 THD: ${Number(pr.thdH2Pct || 0).toFixed(2)}% / ${Number(pr.thdH3Pct || 0).toFixed(2)}%`,
+          `Когерентность: ${(Number(pr.coherence || 0) * 100).toFixed(1)}%`,
+          `RMSE: ${Number(pr.rmseBeforeDb || 0).toFixed(2)} → ${Number(pr.rmseAfterDb || 0).toFixed(2)} дБ`
+        ];
+        metricsEl.innerHTML = pills.map((p) => `<span class="pl-tag ok">${esc(p)}</span>`).join("");
+      }
+      if (bandsWrap && Array.isArray(pr.bands) && pr.bands.length) {
+        bandsWrap.hidden = false;
+        bandsWrap.innerHTML = `<table class="dsp-room-bands-tbl"><thead><tr><th>Шина</th><th>Рег</th><th>Частота</th><th>Гейн</th><th>Q</th></tr></thead><tbody>${
+          pr.bands.map((b) => `<tr><td>${esc(b.bus === "woofer" ? "НЧ Woofer" : "ВЧ Tweeters")}</td><td>0x${Number(b.reg || 0).toString(16).toUpperCase()}</td><td>${Math.round(Number(b.freqHz || 0))} Гц</td><td>${fmtVal(b.gainDb, "дБ")}</td><td>${Number(b.q || 0).toFixed(2)}</td></tr>`).join("")
+        }</tbody></table>`;
+      }
+    };
+
+    const writeRoom = (settings, precBands = null) => {
+      if (!settings || roomBusy) return;
+      roomBusy = true;
+      applyRoom.disabled = resetRoom.disabled = true;
       scheduleDspWrite(async isLatest => {
-        const res = await reqJson("/api/plugins/settings", "POST", {id: "dsp", settings});
-        if (!isLatest()) return;
-        if (!res.plugin) throw new Error("Станция не подтвердила настройку");
-        updateDspPluginInPlace(res.plugin);
-        syncDspDomValues(card, res.plugin);
-        proposal = null;
-        applyRoom.hidden = true;
-        info.textContent = !res.plugin.enabled || res.plugin.settings?.preset === "stock"
-          ? "Для коррекции включите DSP и выберите профиль со звуковой обработкой." : "";
+        try {
+          let res;
+          if (precBands && precBands.length) {
+            res = await reqJson("/api/plugins/action", "POST", {
+              id: "dsp",
+              actionId: "apply_precision_room",
+              args: { bands: precBands, roomLowDb: settings.roomLowDb, roomMidDb: settings.roomMidDb }
+            });
+          } else {
+            res = await reqJson("/api/plugins/settings", "POST", { id: "dsp", settings });
+          }
+          if (!isLatest()) return;
+          if (!res.plugin) throw new Error("Станция не подтвердила настройку");
+          updateDspPluginInPlace(res.plugin);
+          syncDspDomValues(card, res.plugin);
+          proposal = null;
+          precisionResult = null;
+          applyRoom.hidden = true;
+          info.textContent = !res.plugin.enabled || res.plugin.settings?.preset === "stock"
+            ? "Для коррекции включите DSP и выберите профиль со звуковой обработкой."
+            : (precBands && precBands.length ? `Применены ${precBands.length} прецизионных IIR-фильтров SY6045S.` : "");
+        } finally {
+          roomBusy = false;
+          applyRoom.disabled = resetRoom.disabled = false;
+        }
       });
     };
-    applyRoom.onclick = () => writeRoom(proposal);
-    resetRoom.onclick = () => writeRoom({roomLowDb: 0, roomMidDb: 0});
+    applyRoom.onclick = () => writeRoom(proposal, precisionResult?.bands || null);
+    resetRoom.onclick = () => {
+      if (roomBusy) return;
+      roomBusy = true;
+      resetRoom.disabled = applyRoom.disabled = true;
+      lastPrecisionOverlay = null;
+      renderPrecisionDetails(null);
+      scheduleDspWrite(async isLatest => {
+        try {
+          const res = await reqJson("/api/plugins/action", "POST", { id: "dsp", actionId: "clear_precision_room", args: {} });
+          if (!isLatest()) return;
+          if (res.plugin) {
+            updateDspPluginInPlace(res.plugin);
+            syncDspDomValues(card, res.plugin);
+          }
+          proposal = null;
+          precisionResult = null;
+          applyRoom.hidden = true;
+          info.textContent = "Коррекция комнаты сброшена.";
+        } finally {
+          roomBusy = false;
+          resetRoom.disabled = applyRoom.disabled = false;
+        }
+      });
+    };
+    cancelRoom.onclick = async () => {
+      cancelRoom.disabled = true;
+      try { await reqJson("/api/audio/room/cancel", "POST", {}); } catch {}
+    };
     measure.onclick = async () => {
-      if (!confirm("Проиграть два тестовых сигнала через динамики Макса и измерить отклик встроенным микрофоном?")) return;
+      const mode = roomModeEl?.value === "quick" ? "quick" : "precision";
+      const promptMsg = mode === "precision"
+        ? "Проиграть двойной логарифмический свип (Farina ESS f64) через динамики и рассчитать 6-полосную калибровку SY6045S?"
+        : "Проиграть два тестовых сигнала через динамики Макса и измерить отклик встроенным микрофоном?";
+      if (!confirm(promptMsg)) return;
       measure.disabled = resetRoom.disabled = true;
+      if (roomModeEl) roomModeEl.disabled = true;
+      cancelRoom.hidden = false;
+      cancelRoom.disabled = false;
       applyRoom.hidden = true;
       proposal = null;
+      precisionResult = null;
+      renderPrecisionDetails(null);
       info.textContent = "Начинаем замер…";
       try {
-        let result = await reqJson("/api/audio/room", "POST", {playTest:true});
-        for (let i=0; result.state === "measuring" && i<24; ++i) {
-          info.textContent = result.preparing ? "Готовим микрофон…" :
-            "Измеряем затухание · " + (Number(result.progress) || 0) + "%";
+        let result = await reqJson("/api/audio/room", "POST", { playTest: true, mode });
+        const maxPolls = mode === "precision" ? 60 : 24;
+        for (let i = 0; (result.state === "measuring" || result.state === "analyzing") && i < maxPolls; ++i) {
+          info.textContent = result.state === "analyzing"
+            ? "Деконволюция f64, RT60 и оптимизация 6 полос SY6045S…"
+            : (result.preparing ? "Готовим микрофон…" : "Измеряем отклик комнаты · " + (Number(result.progress) || 0) + "%");
           await new Promise(resolve => setTimeout(resolve, 400));
           result = await reqJson("/api/audio/room");
         }
         proposal = roomProposal(result);
-        const {roomLowDb, roomMidDb} = proposal;
-        info.textContent = roomLowDb || roomMidDb
-          ? "Предложение · " + roomLabel(roomLowDb, roomMidDb)
-          : "Длительного затухания нет. Дополнительная коррекция не нужна.";
-        applyRoom.hidden = !roomLowDb && !roomMidDb;
+        const { roomLowDb, roomMidDb } = proposal;
+        if (result.precision && Array.isArray(result.precision.bands)) {
+          precisionResult = result.precision;
+          lastPrecisionOverlay = result.precision;
+          renderPrecisionDetails(result.precision);
+          const curDsp = dataState?.plugins?.find((p) => p.id === "dsp") || pl;
+          renderDspCurveSvg(card.querySelector(".dsp-svg"), curDsp.runtime?.curve, lastPrecisionOverlay);
+          const hasBands = result.precision.bands.length > 0;
+          info.textContent = hasBands
+            ? `Готово · ${result.precision.bands.length} фильтров SY6045S (RMSE ${Number(result.precision.rmseBeforeDb || 0).toFixed(2)} → ${Number(result.precision.rmseAfterDb || 0).toFixed(2)} дБ)`
+            : "АЧХ уже близка к целевой кривой. Дополнительная коррекция не требуется.";
+          applyRoom.textContent = hasBands ? `Применить ${result.precision.bands.length}-полосную калибровку` : "Применить коррекцию";
+          applyRoom.hidden = !hasBands && !roomLowDb && !roomMidDb;
+        } else {
+          lastPrecisionOverlay = null;
+          info.textContent = roomLowDb || roomMidDb
+            ? "Предложение · " + roomLabel(roomLowDb, roomMidDb)
+            : "Длительного затухания нет. Дополнительная коррекция не нужна.";
+          applyRoom.textContent = "Применить коррекцию";
+          applyRoom.hidden = !roomLowDb && !roomMidDb;
+        }
       } catch (e) { info.textContent = e.message; }
-      finally { measure.disabled = resetRoom.disabled = false; }
+      finally {
+        measure.disabled = resetRoom.disabled = false;
+        if (roomModeEl) roomModeEl.disabled = false;
+        cancelRoom.hidden = true;
+      }
     };
 
     const pushDspSettings = (delay = 0) => {
@@ -566,26 +770,61 @@
       });
     });
 
+    const micOnlyRangeKeys = new Set(["clarityVxStrength", "clarityVxDereverb"]);
+    const pushPartialDspRange = (el, delay = 0) => {
+      const key = el.dataset.dspKey;
+      const val = Math.round(Number(el.value || 0));
+      scheduleDspWrite(async (isLatest) => {
+        const res = await reqJson("/api/plugins/settings", "POST", { id: "dsp", settings: { [key]: val } });
+        if (!isLatest()) return;
+        if (res.plugin) {
+          updateDspPluginInPlace(res.plugin);
+          syncDspDomValues(card, res.plugin);
+        }
+        if (!delay) toast("Параметры микрофона применены");
+      }, delay, true);
+    };
+
     card.querySelectorAll('input[type="range"][data-dsp-key]').forEach((el) => {
+      const isMicOnly = micOnlyRangeKeys.has(el.dataset.dspKey);
       el.addEventListener("input", () => {
         if (Number(el.dataset.touchScrollUntil || 0) > Date.now()) return;
         const out = card.querySelector(`[data-dsp-out="${el.dataset.dspKey}"]`);
         if (out) out.textContent = fmtVal(el.value, el.dataset.dspUnit || "");
-        card.querySelectorAll(".dsp-presets-bar .seg").forEach((b) => {
-          b.classList.toggle("active", b.dataset.dspPreset === "custom");
-        });
+        if (!isMicOnly) {
+          card.querySelectorAll(".dsp-presets-bar .seg").forEach((b) => {
+            b.classList.toggle("active", b.dataset.dspPreset === "custom");
+          });
+        }
         if (el.dataset.touchPending === "1") return;
-        pushDspSettings(320);
+        if (isMicOnly) pushPartialDspRange(el, 320);
+        else pushDspSettings(320);
       });
       el.addEventListener("change", () => {
         if (Number(el.dataset.touchScrollUntil || 0) > Date.now() || el.dataset.touchPending === "1") return;
-        pushDspSettings();
+        if (isMicOnly) pushPartialDspRange(el, 0);
+        else pushDspSettings();
+      });
+    });
+
+    card.querySelectorAll('select[data-dsp-key]').forEach((el) => {
+      el.addEventListener("change", () => {
+        const key = el.dataset.dspKey;
+        const val = el.dataset.dspInt === "1" ? Math.round(Number(el.value || 0)) : String(el.value || "");
+        scheduleDspWrite(async isLatest => {
+          const res = await reqJson("/api/plugins/settings", "POST", { id: "dsp", settings: { [key]: val } });
+          if (isLatest() && res.plugin) {
+            updateDspPluginInPlace(res.plugin);
+            syncDspDomValues(card, res.plugin);
+          }
+          toast("Параметр DSP обновлён");
+        });
       });
     });
 
     card.querySelectorAll('input[type="checkbox"][data-dsp-key]').forEach((el) => {
       el.addEventListener("change", () => {
-        if (["autoBass", "normalizeMix"].includes(el.dataset.dspKey)) {
+        if (["autoBass", "normalizeMix", "proC2Enabled", "proL2Enabled", "proL2TruePeak", "clarityVxEnabled"].includes(el.dataset.dspKey)) {
           const settings = { [el.dataset.dspKey]: el.checked };
           scheduleDspWrite(async isLatest => {
             const res = await reqJson("/api/plugins/settings", "POST", {id: "dsp", settings});
@@ -1244,7 +1483,7 @@
       });
     }
 
-    if (currentModalPluginId && $("pluginDetailModal")?.style.display === "flex") {
+    if (currentModalPluginId && $("pluginDetailModal")?.style.display === "flex" && !modalDirty) {
       const updated = plist.find((p) => p.id === currentModalPluginId);
       if (updated) bindDetailModal(updated);
     }
@@ -1286,19 +1525,41 @@
           inp = document.createElement("input");
           inp.type = "checkbox";
           inp.checked = Boolean(val);
+        } else if (f.type === "select" && Array.isArray(f.options)) {
+          inp = document.createElement("select");
+          f.options.forEach((optVal) => {
+            const o = document.createElement("option");
+            o.value = String(optVal);
+            o.textContent = String(optVal);
+            if (String(val) === String(optVal)) o.selected = true;
+            inp.appendChild(o);
+          });
         } else {
           inp = document.createElement("input");
           inp.type = f.type === "secret" ? "password" : (f.type === "number" ? "number" : "text");
           inp.value = f.type === "secret" ? "" : String(val);
+          if (f.type === "secret" && val) inp.placeholder = "сохранено (оставьте пустым)";
           if (f.type === "number") {
             if (typeof f.min === "number") inp.min = String(f.min);
             if (typeof f.max === "number") inp.max = String(f.max);
-            inp.step = typeof f.step === "number" ? String(f.step) : "1";
+            inp.step = typeof f.step === "number" ? String(f.step) : "any";
           }
         }
+        inp.addEventListener("input", () => { modalDirty = true; });
+        inp.addEventListener("change", () => { modalDirty = true; });
         inp.dataset.plSettingKey = f.key;
         inp.dataset.plSettingType = f.type || "string";
         row.appendChild(inp);
+        if (f.type === "secret" && val) {
+          const clrLbl = document.createElement("label");
+          clrLbl.style.cssText = "display:inline-flex;align-items:center;gap:6px;margin-top:4px;font-size:0.78rem;color:var(--muted);";
+          const clrCb = document.createElement("input");
+          clrCb.type = "checkbox";
+          clrCb.dataset.plSecretClear = f.key;
+          clrCb.addEventListener("change", () => { modalDirty = true; });
+          clrLbl.append(clrCb, document.createTextNode("Очистить сохранённый секрет"));
+          row.appendChild(clrLbl);
+        }
         settingsBox.appendChild(row);
       });
     }
@@ -1343,6 +1604,7 @@
 
   function openDetailModal(pl) {
     if (!pl) return;
+    modalDirty = false;
     $("plModalResult").style.display = "none";
     bindDetailModal(pl);
     $("pluginDetailModal").style.display = "flex";
@@ -1457,15 +1719,21 @@
   $("btnPlSaveSettings")?.addEventListener("click", async () => {
     if (!currentModalPluginId) return;
     const settings = {};
-    $("plModalSettingsBox").querySelectorAll("[data-pl-setting-key]").forEach((el) => {
+    const box = $("plModalSettingsBox");
+    box.querySelectorAll("[data-pl-setting-key]").forEach((el) => {
       const k = el.dataset.plSettingKey;
       const t = el.dataset.plSettingType;
       if (t === "bool") settings[k] = el.checked;
       else if (t === "number") settings[k] = Number(el.value || 0);
-      else settings[k] = el.value;
+      else if (t === "secret") {
+        const clr = box.querySelector(`[data-pl-secret-clear="${k}"]`);
+        if (clr && clr.checked) settings[k] = null;
+        else if (el.value !== "") settings[k] = el.value;
+      } else settings[k] = el.value;
     });
     try {
       await reqJson("/api/plugins/settings", "POST", { id: currentModalPluginId, settings });
+      modalDirty = false;
       toast("Настройки сохранены");
       await refresh();
     } catch (err) {
@@ -1700,6 +1968,7 @@
     return Boolean(a && tabEl.contains(a) && /^(INPUT|TEXTAREA|SELECT)$/.test(a.tagName));
   }
   setInterval(() => {
+    if (document.hidden) return;
     if (tabEl.classList.contains("active") && !userIsEditing()) refresh(true);
     else refreshAlertBannerOnly();
   }, 15000);

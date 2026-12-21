@@ -294,8 +294,8 @@ inline Eval evaluate_radar(const json::Value& state, const Settings& s) {
     return best;
 }
 
-inline bool has_recent_otboy(const json::Value& state, const std::string& place, int64_t now_s,
-                             int64_t window_sec = 30 * 60) {
+inline bool has_recent_otboy(const json::Value& state, const std::string& place, int64_t now_epoch_s,
+                             int64_t window_sec = 30 * 60, int64_t min_epoch_s = 0) {
     if (!state.is_obj() || place.empty()) return false;
     const auto* msgs = state.get("recent_messages");
     if (!msgs || !msgs->is_arr()) return false;
@@ -304,7 +304,11 @@ inline bool has_recent_otboy(const json::Value& state, const std::string& place,
         const auto* ts = m.get("ts");
         if (!text || !text->is_str()) continue;
         const int64_t t = ts ? ts->as_i64(0) : 0;
-        if (t > 0 && now_s > 0 && now_s - t > window_sec) continue;
+        if (t > 0 && now_epoch_s > 0) {
+            if (now_epoch_s - t > window_sec) continue;
+            if (t > now_epoch_s + 300) continue; // reject bogus far-future timestamps
+            if (min_epoch_s > 0 && t < min_epoch_s) continue; // ignore historical otboy from before current alarm
+        }
         const std::string low = lower_utf8(text->as_str());
         if (low.find("отбой") == std::string::npos) continue;
         if (place_matches(text->as_str(), place)) return true;

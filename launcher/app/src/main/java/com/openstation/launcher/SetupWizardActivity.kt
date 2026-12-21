@@ -54,6 +54,7 @@ class SetupWizardActivity : Activity() {
             "Доступ к OpenAI через VPN формально нарушает его условия — в августе 2026 массово блокировали аккаунты. Продолжайте на свой риск."
         private const val OPENAI_KEY_PLACEHOLDER = "sk-proj-..."
         private const val PROVIDER_PATCH_GRACE_MS = 4000L
+        private const val TZ_PATCH_GRACE_MS = 18_000L
 
         private data class TimezonePreset(
             val id: String,
@@ -199,7 +200,10 @@ class SetupWizardActivity : Activity() {
     private var curTimezone = ""
     private var curAutoTimezone = true
     private var curLocalHHMM = ""
-    private var tzDialog: Dialog? = null
+    private var tzPatchSeq = 0
+    private var tzPatchPendingUntilMs = 0L
+    private var activeDialog: Dialog? = null
+    private val pollInFlight = java.util.concurrent.atomic.AtomicBoolean(false)
     private var curOtaState = "idle"
     private var curOtaBusy = false
     private var curOtaLatest = ""
@@ -339,11 +343,7 @@ class SetupWizardActivity : Activity() {
         ledRingPreview.stopAnimations()
         spriteAnimators.forEach { it.cancel() }
         remoteAutoSearching = false
-        try {
-            tzDialog?.dismiss()
-        } catch (_: Throwable) {
-        }
-        tzDialog = null
+        dismissActiveDialog()
         try {
             StationAudioService.instance?.bleRemoteManager?.stopScan()
         } catch (_: Throwable) {
@@ -355,7 +355,8 @@ class SetupWizardActivity : Activity() {
         keyCode: Int,
         event: KeyEvent?,
     ): Boolean {
-        if (keyCode == KeyEvent.KEYCODE_BACK && event?.repeatCount == 0) {
+        if (keyCode == KeyEvent.KEYCODE_BACK) {
+            if ((event?.repeatCount ?: 0) > 0) return true
             if (currentStep > 1) {
                 prevStep = currentStep
                 currentStep--
@@ -366,6 +367,29 @@ class SetupWizardActivity : Activity() {
             return true
         }
         return super.onKeyDown(keyCode, event)
+    }
+
+    private fun dismissActiveDialog() {
+        try {
+            activeDialog?.dismiss()
+        } catch (_: Throwable) {
+        }
+        activeDialog = null
+    }
+
+    private fun showTrackedDialog(dlg: Dialog, onDismissExtra: (() -> Unit)? = null) {
+        if (isFinishing || isDestroyed) return
+        dismissActiveDialog()
+        activeDialog = dlg
+        dlg.setOnDismissListener {
+            if (activeDialog === dlg) activeDialog = null
+            onDismissExtra?.invoke()
+        }
+        try {
+            dlg.show()
+        } catch (_: Throwable) {
+            if (activeDialog === dlg) activeDialog = null
+        }
     }
 
     private fun dp(v: Int): Int = TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, v.toFloat(), resources.displayMetrics).toInt()
@@ -1872,6 +1896,7 @@ class SetupWizardActivity : Activity() {
         curVoiceOptions.firstOrNull { it.id == voiceId }?.gender.orEmpty()
 
     private fun renderVoicePills() {
+        val focusedVoiceId = voicePills.entries.firstOrNull { it.value.isFocused }?.key
         voicePills.clear()
         llStep4VoiceRow.removeAllViews()
         val pills = ArrayList<TextView>()
@@ -1892,6 +1917,9 @@ class SetupWizardActivity : Activity() {
             pills.add(p)
         }
         addWrappedPills(llStep4VoiceRow, pills)
+        if (focusedVoiceId != null && currentStep == 4 && !isFinishing && !isDestroyed) {
+            (voicePills[focusedVoiceId] ?: voicePills[curVoice] ?: pills.firstOrNull())?.requestFocus()
+        }
     }
 
     private fun renderProviderPills() {
@@ -1972,26 +2000,29 @@ class SetupWizardActivity : Activity() {
     }
 
     private fun openAssistantNameDialog() {
+        if (isFinishing || isDestroyed) return
         val et =
             EditText(this).apply {
                 hint = "Например: Алиса, Джарвис, Ника..."
                 setText(curAssistantName)
                 setSingleLine(true)
             }
-        AlertDialog
-            .Builder(this)
-            .setTitle("Своё имя ассистента")
-            .setMessage("Ассистент и офлайн-активация перестроятся автоматически.")
-            .setView(et)
-            .setPositiveButton("Сохранить") { _, _ ->
-                val v =
-                    et.text
-                        ?.toString()
-                        ?.trim()
-                        .orEmpty()
-                if (v.isNotEmpty()) applyAssistantNameChoice(v)
-            }.setNegativeButton("Отмена", null)
-            .show()
+        val dlg =
+            AlertDialog
+                .Builder(this)
+                .setTitle("Своё имя ассистента")
+                .setMessage("Ассистент и офлайн-активация перестроятся автоматически.")
+                .setView(et)
+                .setPositiveButton("Сохранить") { _, _ ->
+                    val v =
+                        et.text
+                            ?.toString()
+                            ?.trim()
+                            .orEmpty()
+                    if (v.isNotEmpty()) applyAssistantNameChoice(v)
+                }.setNegativeButton("Отмена", null)
+                .create()
+        showTrackedDialog(dlg)
     }
 
     private fun renderDynamicAssistantTexts() {
@@ -2018,6 +2049,7 @@ class SetupWizardActivity : Activity() {
     }
 
     private fun openApiKeyDialog() {
+        if (isFinishing || isDestroyed) return
         val provider = curProvider
         val isOpenAi = AssistantPersonalities.isOpenAi(provider)
         val info = curProviders.firstOrNull { it.id == provider }
@@ -2031,27 +2063,30 @@ class SetupWizardActivity : Activity() {
         val title = if (isOpenAi) "Ключ OpenAI API" else "Ключ Google Gemini Live API"
         val message = if (isOpenAi) (info?.warning?.ifBlank { OPENAI_ACCOUNT_RISK } ?: OPENAI_ACCOUNT_RISK)
         else "Удобно вставить через QR-код с экрана Wi-Fi."
-        AlertDialog
-            .Builder(this)
-            .setTitle(title)
-            .setMessage(message)
-            .setView(et)
-            .setPositiveButton("Сохранить и проверить") { _, _ ->
-                val k = et.text?.toString()?.trim() ?: ""
-                if (k.isNotEmpty()) {
-                    curHasKey = true
-                    pushConfigPatch(
-                        JSONObject().put(
-                            "assistant",
-                            JSONObject().put("enabled", true).put("mode", provider)
-                                .put(AssistantPersonalities.apiKeyField(provider), k),
-                        ),
-                        "Ключ сохранён, проверяем...",
-                    )
-                    handler.postDelayed({ testAssistantConnection(overrideKey = k) }, 300L)
-                }
-            }.setNegativeButton("Отмена", null)
-            .show()
+        val dlg =
+            AlertDialog
+                .Builder(this)
+                .setTitle(title)
+                .setMessage(message)
+                .setView(et)
+                .setPositiveButton("Сохранить и проверить") { _, _ ->
+                    val k = et.text?.toString()?.trim() ?: ""
+                    if (k.isNotEmpty()) {
+                        curHasKey = true
+                        tvAliceStatus.tag = null
+                        pushConfigPatch(
+                            JSONObject().put(
+                                "assistant",
+                                JSONObject().put("enabled", true).put("mode", provider)
+                                    .put(AssistantPersonalities.apiKeyField(provider), k),
+                            ),
+                            "Ключ сохранён, проверяем...",
+                        )
+                        handler.postDelayed({ testAssistantConnection(overrideKey = k) }, 300L)
+                    }
+                }.setNegativeButton("Отмена", null)
+                .create()
+        showTrackedDialog(dlg)
     }
 
     private fun testAssistantConnection(overrideKey: String? = null) {
@@ -2145,10 +2180,7 @@ class SetupWizardActivity : Activity() {
 
     private fun openTimezonePickerDialog() {
         if (isFinishing || isDestroyed) return
-        try {
-            tzDialog?.dismiss()
-        } catch (_: Throwable) {
-        }
+        dismissActiveDialog()
         val dlg = Dialog(this, android.R.style.Theme_Black_NoTitleBar_Fullscreen)
         dlg.window?.setBackgroundDrawable(GradientDrawable().apply { setColor(Color.parseColor("#CC070B14")) })
 
@@ -2259,14 +2291,11 @@ class SetupWizardActivity : Activity() {
         card.addView(closeBtn)
         outer.addView(card)
         dlg.setContentView(outer)
-        dlg.setOnDismissListener {
-            if (tzDialog === dlg) tzDialog = null
+        showTrackedDialog(dlg) {
             if (!isFinishing && !isDestroyed && currentStep == 2) {
                 btnWifiTimezone.requestFocus()
             }
         }
-        tzDialog = dlg
-        dlg.show()
         (initialFocus ?: listBox.getChildAt(0))?.let { target ->
             target.post {
                 target.requestFocus()
@@ -2280,6 +2309,10 @@ class SetupWizardActivity : Activity() {
         auto: Boolean,
         toastLabel: String,
     ) {
+        val prevAuto = curAutoTimezone
+        val prevTz = curTimezone
+        val seq = ++tzPatchSeq
+        tzPatchPendingUntilMs = SystemClock.uptimeMillis() + TZ_PATCH_GRACE_MS
         curAutoTimezone = auto
         if (!auto && tzId.isNotBlank()) curTimezone = tzId
         renderPolledStatus(postOtaPending = false)
@@ -2293,7 +2326,7 @@ class SetupWizardActivity : Activity() {
             var appliedTz = tzId
             var appliedHHMM = curLocalHHMM
             val ok =
-                httpPostJson("http://127.0.0.1:8080/api/system/time/sync", payload) { resp ->
+                httpPostJson("http://127.0.0.1:8080/api/system/time/sync", payload, readTimeoutMs = 15_000) { resp ->
                     val timeObj = resp.optJSONObject("time")
                     if (timeObj != null) {
                         val tz = timeObj.optString("tz", "").trim()
@@ -2304,7 +2337,8 @@ class SetupWizardActivity : Activity() {
                     resp.optBoolean("ok")
                 }
             handler.post {
-                if (isFinishing || isDestroyed) return@post
+                if (isFinishing || isDestroyed || seq != tzPatchSeq) return@post
+                tzPatchPendingUntilMs = 0L
                 if (ok) {
                     curAutoTimezone = auto
                     if (appliedTz.isNotBlank()) curTimezone = appliedTz
@@ -2312,6 +2346,9 @@ class SetupWizardActivity : Activity() {
                     val extra = if (auto && appliedTz.isNotBlank()) " · ${timezoneShortLabel(appliedTz)}" else ""
                     Toast.makeText(this, "Часовой пояс: $toastLabel$extra", Toast.LENGTH_SHORT).show()
                 } else {
+                    curAutoTimezone = prevAuto
+                    curTimezone = prevTz
+                    renderPolledStatus(postOtaPending = false)
                     Toast.makeText(this, "Не удалось изменить часовой пояс.", Toast.LENGTH_SHORT).show()
                 }
                 pollDaemonStatus()
@@ -2373,15 +2410,20 @@ class SetupWizardActivity : Activity() {
         }
 
     private fun pollDaemonStatus() {
-        val localIp = detectLocalIp()
-        curWifiSsid = detectWifiSsid()
-        if (!SetupAddress.isUsableIpv4(localIp)) {
-            curIp = ""
-            updateQrCodes("")
-        }
+        if (!pollInFlight.compareAndSet(false, true)) return
         thread(isDaemon = true) {
             var conn: HttpURLConnection? = null
             try {
+                val localIp = detectLocalIp()
+                val localSsid = detectWifiSsid()
+                if (!SetupAddress.isUsableIpv4(localIp)) {
+                    handler.post {
+                        if (isFinishing || isDestroyed || !wizardResumed) return@post
+                        curWifiSsid = localSsid
+                        curIp = ""
+                        updateQrCodes("")
+                    }
+                }
                 conn =
                     (URL("http://127.0.0.1:8080/api/status").openConnection() as HttpURLConnection).apply {
                         connectTimeout = 900
@@ -2399,7 +2441,7 @@ class SetupWizardActivity : Activity() {
                     val dnsHost = root.optString("privateDnsHost", "")
                     val timeObj = root.optJSONObject("time")
                     val polledTz = timeObj?.optString("tz", "")?.trim() ?: ""
-                    val polledAutoTz = timeObj?.optBoolean("autoTimeZone", curAutoTimezone) ?: curAutoTimezone
+                    val polledAutoTz = if (timeObj?.has("autoTimeZone") == true) timeObj.optBoolean("autoTimeZone", true) else null
                     val polledHHMM = timeObj?.optString("localHHMM", "")?.trim() ?: ""
                     val ota = root.optJSONObject("ota")
                     val cfg = root.optJSONObject("config")
@@ -2439,12 +2481,15 @@ class SetupWizardActivity : Activity() {
                         if (postOtaPending && postOtaVer.isNotEmpty() && postOtaVersion.isEmpty()) {
                             postOtaVersion = OtaUiGuard.normalizeVersion(postOtaVer)
                         }
+                        curWifiSsid = localSsid
                         curIp = localIp
                         curFwVersion = fw
                         curDnsMode = dnsMode
                         curDnsHost = dnsHost
-                        if (polledTz.isNotEmpty()) curTimezone = polledTz
-                        curAutoTimezone = polledAutoTz
+                        if (SystemClock.uptimeMillis() >= tzPatchPendingUntilMs) {
+                            if (polledTz.isNotEmpty()) curTimezone = polledTz
+                            if (polledAutoTz != null) curAutoTimezone = polledAutoTz
+                        }
                         if (polledHHMM.isNotEmpty()) curLocalHHMM = polledHHMM
                         curOtaState = ota?.optString("state", "idle") ?: "idle"
                         curOtaBusy = ota?.optBoolean("busy", false) ?: false
@@ -2498,11 +2543,15 @@ class SetupWizardActivity : Activity() {
                             val saved = astCfg?.optString(AssistantPersonalities.voiceKey(prov), "")?.trim().orEmpty()
                             if (saved.isNotEmpty()) curVoiceByProvider[prov] = saved
                         }
+                        val hadKey = curHasKey
                         val providerInfo = providers.firstOrNull { it.id == curProvider }
                         val keySetField = AssistantPersonalities.keySetField(curProvider)
                         curHasKey = astCfg?.optBoolean(keySetField, false) == true ||
                             !(astCfg?.optString(AssistantPersonalities.apiKeyField(curProvider), "") ?: "").isBlank() ||
                             (astCfg?.has(keySetField) != true && providerInfo?.keySet == true)
+                        if (!hadKey && curHasKey && tvAliceStatus.tag == "test_err") {
+                            tvAliceStatus.tag = null
+                        }
                         val savedVoice = astCfg?.optString(AssistantPersonalities.voiceKey(curProvider), "")?.trim().orEmpty()
                         curVoice = savedVoice.ifEmpty {
                             if (AssistantPersonalities.isOpenAi(curProvider)) {
@@ -2531,6 +2580,7 @@ class SetupWizardActivity : Activity() {
                 }
             } catch (_: Throwable) {
             } finally {
+                pollInFlight.set(false)
                 try {
                     conn?.disconnect()
                 } catch (_: Throwable) {
@@ -3099,6 +3149,7 @@ class SetupWizardActivity : Activity() {
     private fun httpPostJson(
         url: String,
         jsonBody: String,
+        readTimeoutMs: Int = 4000,
         confirmed: ((JSONObject) -> Boolean)? = null,
     ): Boolean {
         var conn: HttpURLConnection? = null
@@ -3108,7 +3159,7 @@ class SetupWizardActivity : Activity() {
                     requestMethod = "POST"
                     doOutput = true
                     connectTimeout = 2000
-                    readTimeout = 4000
+                    readTimeout = readTimeoutMs
                     instanceFollowRedirects = false
                     setRequestProperty("Content-Type", "application/json")
                 }
@@ -3126,6 +3177,7 @@ class SetupWizardActivity : Activity() {
 
     override fun onDestroy() {
         handler.removeCallbacksAndMessages(null)
+        dismissActiveDialog()
         try {
             progressAnim?.cancel()
         } catch (_: Throwable) {

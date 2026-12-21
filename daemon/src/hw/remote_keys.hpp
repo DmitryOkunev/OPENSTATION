@@ -116,7 +116,7 @@ public:
             pending_short_ = false;
             return RemoteGesture::Short;
         }
-        if (pending_short_ && (now - pending_short_tp_ <= std::chrono::milliseconds(double_ms))) {
+        if (pending_short_ && (start_ - pending_short_tp_ <= std::chrono::milliseconds(double_ms))) {
             pending_short_ = false;
             return RemoteGesture::Double;
         }

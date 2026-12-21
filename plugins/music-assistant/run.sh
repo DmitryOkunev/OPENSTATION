@@ -6,6 +6,6 @@ if [ -x /system/bin/app_process64 ]; then runtime=/system/bin/app_process64; fi
 # Keep the original one-shot implementation on other architectures.
 if [ "$(uname -m)" = aarch64 ] && [ -f ./worker-client ]; then
     [ -x ./worker-client ] || chmod 755 ./worker-client || exit 1
-    exec ./worker-client "$1" openstation.ma.ace5609133d95bbe "$runtime"
+    exec ./worker-client "$1" openstation.ma.516674471f473934 "$runtime"
 fi
 exec "$runtime" /system/bin MusicAssistantPlugin "$1" 2>/dev/null

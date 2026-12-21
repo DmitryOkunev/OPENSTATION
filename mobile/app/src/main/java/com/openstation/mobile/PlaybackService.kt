@@ -41,8 +41,10 @@ class PlaybackService : Service(), StationMediaClient.Listener {
     private lateinit var notifications: NotificationManager
     private lateinit var client: StationMediaClient
     private lateinit var handler: Handler
-    private val imageClient = OkHttpClient.Builder()
+    private val baseHttpClient = OkHttpClient.Builder()
         .connectTimeout(5, TimeUnit.SECONDS)
+        .build()
+    private val imageClient = baseHttpClient.newBuilder()
         .readTimeout(8, TimeUnit.SECONDS)
         .build()
 
@@ -55,6 +57,7 @@ class PlaybackService : Service(), StationMediaClient.Listener {
     private var lastStateAt = SystemClock.elapsedRealtime()
     private var coverUrl: String = ""
     private var cover: Bitmap? = null
+    private var coverCall: Call? = null
     private var lastMetadataKey = ""
     private var lastNotificationKey = ""
     private var hint: String? = null
@@ -92,14 +95,19 @@ class PlaybackService : Service(), StationMediaClient.Listener {
             }
         })
         session.isActive = false
-        client = StationMediaClient(this)
+        client = StationMediaClient(this, baseHttpClient)
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        val requestedUrl = intent?.getStringExtra(EXTRA_BASE_URL)
-            ?: StationStore(this).current()?.baseUrl.orEmpty()
+        val extraUrl = intent?.getStringExtra(EXTRA_BASE_URL).orEmpty().trim().trimEnd('/')
+        val requestedUrl = when {
+            extraUrl.isNotBlank() -> extraUrl
+            baseUrl.isBlank() -> StationStore(this).current()?.baseUrl.orEmpty().trim().trimEnd('/')
+            else -> ""
+        }
         if (requestedUrl.isNotBlank() && requestedUrl != baseUrl) {
             baseUrl = requestedUrl
+            lastNotificationKey = ""
             client.connect(baseUrl)
         }
         // The activity calls start() on resume: keep the bridge alive while the
@@ -108,7 +116,7 @@ class PlaybackService : Service(), StationMediaClient.Listener {
         handler.removeCallbacks(stopRunnable)
 
         when (intent?.action) {
-            ACTION_PLAY_PAUSE -> ensurePlaying()
+            ACTION_PLAY_PAUSE -> togglePlayPause()
             ACTION_PREV -> client.sendMusicAction("PREV")
             ACTION_NEXT -> client.sendMusicAction("NEXT")
             ACTION_LIKE -> client.toggleLike()
@@ -122,7 +130,12 @@ class PlaybackService : Service(), StationMediaClient.Listener {
     override fun onDestroy() {
         destroyed = true
         handler.removeCallbacksAndMessages(null)
-        client.disconnect()
+        coverCall?.cancel()
+        coverCall = null
+        client.shutdown()
+        baseHttpClient.dispatcher.cancelAll()
+        baseHttpClient.connectionPool.evictAll()
+        baseHttpClient.dispatcher.executorService.shutdown()
         session.isActive = false
         session.release()
         super.onDestroy()
@@ -166,7 +179,11 @@ class PlaybackService : Service(), StationMediaClient.Listener {
         assistant = StationAssistant(state, state != "idle" && state != "error")
         if (state == "error" && !text.isNullOrBlank()) {
             hint = text
-            handler.postDelayed({ hint = null; if (foregroundStarted) rebuildNotification() }, 4_000)
+            handler.postDelayed({
+                if (destroyed) return@postDelayed
+                hint = null
+                if (foregroundStarted) rebuildNotification()
+            }, 4_000)
         }
         if (foregroundStarted) rebuildNotification()
     }
@@ -180,6 +197,7 @@ class PlaybackService : Service(), StationMediaClient.Listener {
         }
         if (foregroundStarted) rebuildNotification()
         handler.postDelayed({
+            if (destroyed) return@postDelayed
             hint = null
             if (foregroundStarted) rebuildNotification()
         }, 4_000)
@@ -191,6 +209,13 @@ class PlaybackService : Service(), StationMediaClient.Listener {
         when {
             music.playing -> Unit
             music.paused -> client.sendMusicAction("PLAY_PAUSE")
+            else -> client.playMyWave()
+        }
+    }
+
+    private fun togglePlayPause() {
+        when {
+            music.playing || music.paused || music.buffering -> client.sendMusicAction("PLAY_PAUSE")
             else -> client.playMyWave()
         }
     }
@@ -209,7 +234,7 @@ class PlaybackService : Service(), StationMediaClient.Listener {
         if (!music.isActive) return
         session.isActive = true
         val metadataKey = "${music.trackId}|${music.title}|${music.artist}|" +
-            "${music.album}|${music.durationMs}|${cover != null}"
+            "${music.album}|${music.durationMs}|$coverUrl|${cover != null}"
         if (metadataKey != lastMetadataKey) {
             session.setMetadata(buildMetadata())
             lastMetadataKey = metadataKey
@@ -257,6 +282,7 @@ class PlaybackService : Service(), StationMediaClient.Listener {
 
     private fun startForegroundSafely() {
         if (foregroundStarted) return
+        val key = notificationKey()
         val notification = buildNotification()
         try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
@@ -269,6 +295,7 @@ class PlaybackService : Service(), StationMediaClient.Listener {
                 startForeground(NOTIFICATION_ID, notification)
             }
             foregroundStarted = true
+            lastNotificationKey = key
         } catch (e: Exception) {
             // Android 12+ can refuse a foreground start from the background.
             // The media card still works while the process is alive; the next
@@ -278,13 +305,31 @@ class PlaybackService : Service(), StationMediaClient.Listener {
             // Remember that a notification is visible so the next telemetry
             // tick does not retry startForeground in a loop.
             foregroundStarted = true
+            lastNotificationKey = key
         }
     }
 
+    private fun notificationKey(): String = listOf(
+        baseUrl,
+        music.trackId,
+        music.title,
+        music.artist,
+        music.album,
+        music.playing,
+        music.paused,
+        music.buffering,
+        music.liked,
+        assistant.state,
+        assistant.isBusy,
+        connected,
+        hint.orEmpty(),
+        coverUrl,
+        cover != null,
+    ).joinToString("|")
+
     private fun rebuildNotification() {
         if (!foregroundStarted) return
-        val key = "${music.trackId}|${music.playing}|${music.liked}|" +
-            "${assistant.isBusy}|$connected|${hint.orEmpty()}|${cover != null}"
+        val key = notificationKey()
         if (key == lastNotificationKey) return
         lastNotificationKey = key
         notifications.notify(NOTIFICATION_ID, buildNotification())
@@ -398,7 +443,11 @@ class PlaybackService : Service(), StationMediaClient.Listener {
     }
 
     private fun action(icon: Int, title: String, action: String, request: Int): Notification.Action {
-        val intent = Intent(this, PlaybackService::class.java).setAction(action)
+        val intent = Intent(this, PlaybackService::class.java)
+            .setAction(action)
+            .apply {
+                if (baseUrl.isNotBlank()) putExtra(EXTRA_BASE_URL, baseUrl)
+            }
         val pending = PendingIntent.getService(this, request, intent, pendingFlags())
         return Notification.Action.Builder(
             Icon.createWithResource(this, icon),
@@ -427,6 +476,8 @@ class PlaybackService : Service(), StationMediaClient.Listener {
     }
 
     private fun loadCover(url: String) {
+        coverCall?.cancel()
+        coverCall = null
         coverUrl = url
         cover = null
         lastMetadataKey = ""
@@ -444,17 +495,23 @@ class PlaybackService : Service(), StationMediaClient.Listener {
         } catch (_: Exception) {
             return
         }
-        imageClient.newCall(request).enqueue(object : Callback {
+        val call = imageClient.newCall(request)
+        coverCall = call
+        call.enqueue(object : Callback {
             override fun onFailure(call: Call, e: IOException) {
+                if (destroyed || call.isCanceled()) return
                 Log.d(TAG, "Cover failed: ${e.message}")
             }
 
             override fun onResponse(call: Call, response: Response) {
                 response.use {
-                    if (!it.isSuccessful) return
+                    if (destroyed || call.isCanceled() || !it.isSuccessful) return
                     val bytes = it.body?.bytes() ?: return
+                    if (destroyed || call.isCanceled()) return
                     val bitmap = decodeCover(bytes) ?: return
                     handler.post {
+                        if (destroyed) return@post
+                        if (coverCall === call) coverCall = null
                         if (coverUrl == url) {
                             cover = bitmap
                             lastMetadataKey = ""

@@ -338,8 +338,15 @@ inline Screen read_screen(const std::string& xml, const std::string& pkg) {
             continue;
         }
         if (xml.compare(pos,6,"<node ") != 0) { ++pos; continue; }
-        const auto end = xml.find('>', pos);
-        if (end == std::string::npos) return {};
+        size_t end = pos + 6;
+        bool in_quote = false;
+        while (end < xml.size()) {
+            const char ch = xml[end];
+            if (ch == '"') in_quote = !in_quote;
+            else if (ch == '>' && !in_quote) break;
+            ++end;
+        }
+        if (end >= xml.size()) return {};
         auto tag = xml.substr(pos, end-pos);
         pos = end+1;
         if (stack.size() > 96) return {};

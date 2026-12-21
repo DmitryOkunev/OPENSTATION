@@ -337,9 +337,12 @@ class ZigbeeScreen(context: Context, private val onClose: () -> Unit) : FrameLay
                 if (result?.optJSONArray("devices") != null) {
                     applyStatus(result, body?.takeIf { result.optBoolean("ok") })
                 } else {
-                    applyStatus(JSONObject("""{"devices":[]}"""))
                     network.text = "Нет связи со станцией"
-                    state.text = "Проверьте подключение и нажмите «Обновить»."
+                    if (devices.isEmpty()) {
+                        state.text = "Проверьте подключение и нажмите «Обновить»."
+                    } else {
+                        message.text = "Нет связи со станцией · повторяем опрос…"
+                    }
                 }
                 if (body != null && result?.optBoolean("ok") != true) {
                     message.text = "Не удалось подтвердить команду. Проверьте состояние устройства."
@@ -365,7 +368,8 @@ class ZigbeeScreen(context: Context, private val onClose: () -> Unit) : FrameLay
                 conn.outputStream.use { it.write(bytes) }
             }
             val stream = if (conn.responseCode in 200..299) conn.inputStream else conn.errorStream
-            return JSONObject(stream.bufferedReader().use { it.readText() })
+            val txt = stream?.bufferedReader()?.use { it.readText() }.orEmpty()
+            return if (txt.isNotBlank()) JSONObject(txt) else JSONObject()
         } finally {
             conn.disconnect()
         }

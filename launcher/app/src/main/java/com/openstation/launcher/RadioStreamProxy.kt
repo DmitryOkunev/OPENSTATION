@@ -150,7 +150,8 @@ class RadioStreamProxy(
         val id: String,
         val stationName: String,
         val upstreamUrl: String,
-        val generation: Long
+        val generation: Long,
+        val contentType: String = "audio/mpeg"
     )
 
     @Volatile
@@ -161,6 +162,7 @@ class RadioStreamProxy(
         private set
 
     private val genCounter = AtomicLong(0L)
+    private val registerLock = Any()
     private val targets = ConcurrentHashMap<String, StreamTarget>()
     private val acceptExec: ExecutorService = Executors.newSingleThreadExecutor()
     private val clientExec: ExecutorService = Executors.newCachedThreadPool()
@@ -174,11 +176,17 @@ class RadioStreamProxy(
         running = true
         acceptExec.submit {
             while (running && !ss.isClosed) {
-                try {
-                    val sock = ss.accept()
-                    clientExec.submit { handleClient(sock) }
+                val sock = try {
+                    ss.accept()
                 } catch (t: Throwable) {
                     if (running) Log.w(TAG, "Accept error: ${t.message}")
+                    if (!running || ss.isClosed) break
+                    continue
+                }
+                try {
+                    clientExec.submit { handleClient(sock) }
+                } catch (_: Throwable) {
+                    try { sock.close() } catch (_: Throwable) {}
                 }
             }
         }
@@ -207,11 +215,19 @@ class RadioStreamProxy(
      * Resolves redirects and .pls/.m3u playlists so Stagefright/MediaPlayer always receives either
      * a direct HLS .m3u8 URL or a clean loopback URL on 127.0.0.1 with ICY metadata stripped.
      */
-    fun prepareStream(rawUrl: String, stationName: String): PreparedTarget {
-        val gen = genCounter.incrementAndGet()
+    fun prepareStream(
+        rawUrl: String,
+        stationName: String,
+        isCancelled: () -> Boolean = { false }
+    ): PreparedTarget? {
         val resolved = resolveFinalStreamUrl(rawUrl)
+        if (isCancelled()) return null
         val id = UUID.randomUUID().toString().replace("-", "")
         if (resolved.isHls) {
+            synchronized(registerLock) {
+                if (isCancelled()) return null
+                genCounter.incrementAndGet()
+            }
             return PreparedTarget(
                 playableUrl = resolved.url,
                 token = id,
@@ -222,6 +238,10 @@ class RadioStreamProxy(
             )
         }
         if (isAacStream(resolved.url, resolved.contentType)) {
+            synchronized(registerLock) {
+                if (isCancelled()) return null
+                genCounter.incrementAndGet()
+            }
             return PreparedTarget(
                 playableUrl = resolved.url,
                 token = id,
@@ -232,8 +252,13 @@ class RadioStreamProxy(
             )
         }
         val localPort = start()
-        if (targets.size > 6) targets.clear()
-        targets[id] = StreamTarget(id, stationName, resolved.url, gen)
+        val cleanCt = resolved.contentType.substringBefore(';').trim().ifEmpty { "audio/mpeg" }
+        synchronized(registerLock) {
+            if (isCancelled()) return null
+            val gen = genCounter.incrementAndGet()
+            if (targets.size > 6) targets.clear()
+            targets[id] = StreamTarget(id, stationName, resolved.url, gen, cleanCt)
+        }
         return PreparedTarget(
             playableUrl = "http://127.0.0.1:$localPort/radio/$id",
             token = id,
@@ -330,7 +355,8 @@ class RadioStreamProxy(
                 return
             }
             if (method == "HEAD") {
-                out.write("HTTP/1.1 200 OK\r\nContent-Type: audio/mpeg\r\nConnection: close\r\n\r\n".toByteArray())
+                val headCt = target.contentType.ifBlank { "audio/mpeg" }
+                out.write("HTTP/1.1 200 OK\r\nContent-Type: $headCt\r\nConnection: close\r\n\r\n".toByteArray())
                 out.flush()
                 return
             }
@@ -347,11 +373,17 @@ class RadioStreamProxy(
                         streamUrl = URI(streamUrl).resolve(loc).toString()
                         continue
                     }
+                    break
                 }
                 upstreamConn = c
                 break
             }
-            val conn = upstreamConn ?: return
+            val conn = upstreamConn
+            if (conn == null) {
+                out.write("HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".toByteArray())
+                out.flush()
+                return
+            }
             val code = conn.responseCode
             if (code !in 200..299) {
                 out.write("HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".toByteArray())
@@ -419,7 +451,8 @@ class RadioStreamProxy(
                 if (s.endsWith("\r")) s = s.dropLast(1)
                 return s
             }
-            if (baos.size() < 16384) baos.write(b)
+            if (baos.size() >= 8192) throw java.io.IOException("HTTP header line too long")
+            baos.write(b)
         }
     }
 }

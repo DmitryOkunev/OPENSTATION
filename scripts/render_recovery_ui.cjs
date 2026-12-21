@@ -12,7 +12,7 @@ const { values } = parseArgs({
   args: process.argv.slice(2),
   options: {
     'font-dir': { type: 'string' },
-    speaker: { type: 'string', default: path.join(root, 'launcher/app/src/main/res/drawable-nodpi/sprite_station_hero.png') },
+    speaker: { type: 'string', default: path.join(root, 'launcher/app/src/main/res/drawable-nodpi/sprite_station_hero.webp') },
     'output-dir': { type: 'string', default: path.join(root, 'assets/recovery') },
     preview: { type: 'string' },
   },

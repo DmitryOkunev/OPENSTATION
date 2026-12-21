@@ -80,6 +80,9 @@ class WizardAuroraCanvasView(context: Context) : View(context) {
     private val blobPaintA = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
     private val blobPaintB = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
     private val blobPaintC = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
+    private var lastBlobColorA = Int.MIN_VALUE
+    private var lastBlobColorB = Int.MIN_VALUE
+    private var lastBlobColorC = Int.MIN_VALUE
     private val blobMatrix = Matrix()
     private val beamPaint = Paint(Paint.ANTI_ALIAS_FLAG)
     private val starPaint = Paint(Paint.ANTI_ALIAS_FLAG)
@@ -206,8 +209,18 @@ class WizardAuroraCanvasView(context: Context) : View(context) {
         }
     }
 
-    private fun drawGlowBlob(canvas: Canvas, paint: Paint, colorRgb: Int, alpha: Int, cx: Float, cy: Float, radius: Float) {
-        paint.colorFilter = PorterDuffColorFilter(colorRgb, PorterDuff.Mode.SRC_IN)
+    private fun updateBlobFilter(paint: Paint, colorRgb: Int, lastColor: Int): Int {
+        val qR = Color.red(colorRgb) and 0xFC
+        val qG = Color.green(colorRgb) and 0xFC
+        val qB = Color.blue(colorRgb) and 0xFC
+        val qRgb = Color.rgb(qR, qG, qB)
+        if (qRgb != lastColor) {
+            paint.colorFilter = PorterDuffColorFilter(qRgb, PorterDuff.Mode.SRC_IN)
+        }
+        return qRgb
+    }
+
+    private fun drawGlowBlob(canvas: Canvas, paint: Paint, alpha: Int, cx: Float, cy: Float, radius: Float) {
         paint.alpha = alpha
         val bmp = glowBitmap
         val sc = (radius * 2f) / bmp.width.toFloat()
@@ -225,20 +238,23 @@ class WizardAuroraCanvasView(context: Context) : View(context) {
         canvas.drawColor(Color.argb(214, Color.red(curBg), Color.green(curBg), Color.blue(curBg)))
 
         val t = animTimeSec
+        lastBlobColorA = updateBlobFilter(blobPaintA, curBlobA, lastBlobColorA)
+        lastBlobColorB = updateBlobFilter(blobPaintB, curBlobB, lastBlobColorB)
+        lastBlobColorC = updateBlobFilter(blobPaintC, curBlobC, lastBlobColorC)
         drawGlowBlob(
-            canvas, blobPaintA, curBlobA, 118,
+            canvas, blobPaintA, 118,
             w * (0.20f + 0.08f * sin(t * 0.37f)),
             h * (0.24f + 0.07f * cos(t * 0.29f)),
             w * 0.46f
         )
         drawGlowBlob(
-            canvas, blobPaintB, curBlobB, 102,
+            canvas, blobPaintB, 102,
             w * (0.78f + 0.09f * cos(t * 0.31f)),
             h * (0.72f + 0.08f * sin(t * 0.23f)),
             w * 0.50f
         )
         drawGlowBlob(
-            canvas, blobPaintC, curBlobC, 78,
+            canvas, blobPaintC, 78,
             w * (0.54f + 0.14f * sin(t * 0.19f + 1.4f)),
             h * (0.18f + 0.09f * cos(t * 0.27f + 0.7f)),
             w * 0.36f
@@ -294,6 +310,13 @@ class WizardStepRailView(
     private var animPos = 0f
     private var running = false
     private val capsulePaint = Paint(Paint.ANTI_ALIAS_FLAG)
+    private val capsuleShader = LinearGradient(
+        0f, 0f, 1f, 1f,
+        intArrayOf(Color.parseColor("#F5DFB0"), Color.parseColor("#D8AC5E")),
+        null,
+        Shader.TileMode.CLAMP
+    )
+    private val capsuleMatrix = Matrix()
     private val capsuleStrokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE }
     private val focusRingPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE }
     private val progressTrackPaint = Paint(Paint.ANTI_ALIAS_FLAG)
@@ -419,12 +442,10 @@ class WizardStepRailView(
             }
 
             if (right > left + 2f) {
-                capsulePaint.shader = LinearGradient(
-                    left, top, right, bot,
-                    intArrayOf(Color.parseColor("#F5DFB0"), Color.parseColor("#D8AC5E")),
-                    null,
-                    Shader.TileMode.CLAMP
-                )
+                capsuleMatrix.setScale(right - left, max(1f, bot - top))
+                capsuleMatrix.postTranslate(left, top)
+                capsuleShader.setLocalMatrix(capsuleMatrix)
+                capsulePaint.shader = capsuleShader
                 rectF.set(left, top, right, bot)
                 canvas.drawRoundRect(rectF, (bot - top) * 0.5f, (bot - top) * 0.5f, capsulePaint)
             }

@@ -620,10 +620,15 @@ bool InternetRadio::add_custom_station(const std::string& name,
     // Avoid duplicates by URL: if matching built-in preset exists, just mark favorite.
     for (const auto& p : kBuiltinPresets) {
         if (clean_url == p.url) {
+            const bool was_hidden = hidden_presets_.count(p.id) > 0;
+            const bool was_fav = favorite_presets_.count(p.id) > 0;
             hidden_presets_.erase(p.id);
             if (favorite) favorite_presets_.insert(p.id);
             out_id = p.id;
             if (!save_locked()) {
+                if (was_hidden) hidden_presets_.insert(p.id);
+                if (favorite && !was_fav) favorite_presets_.erase(p.id);
+                out_id.clear();
                 out_err = "Не удалось сохранить список станций";
                 return false;
             }
@@ -633,6 +638,7 @@ bool InternetRadio::add_custom_station(const std::string& name,
     }
     for (auto& existing : custom_stations_) {
         if (existing.url == clean_url) {
+            const RadioStation prev = existing;
             existing.name = clean_name;
             existing.genre = clean_genre;
             if (favorite) existing.favorite = true;
@@ -640,6 +646,8 @@ bool InternetRadio::add_custom_station(const std::string& name,
             if (bitrate > 0) existing.bitrate = bitrate;
             out_id = existing.id;
             if (!save_locked()) {
+                existing = prev;
+                out_id.clear();
                 out_err = "Не удалось сохранить список станций";
                 return false;
             }
@@ -652,6 +660,7 @@ bool InternetRadio::add_custom_station(const std::string& name,
         return false;
     }
 
+    const uint64_t prev_seq = next_custom_seq_;
     RadioStation st;
     st.id = make_custom_id_locked();
     ++next_custom_seq_;
@@ -666,6 +675,9 @@ bool InternetRadio::add_custom_station(const std::string& name,
     out_id = st.id;
     custom_stations_.push_back(std::move(st));
     if (!save_locked()) {
+        custom_stations_.pop_back();
+        next_custom_seq_ = prev_seq;
+        out_id.clear();
         out_err = "Не удалось сохранить файл станций";
         return false;
     }
@@ -681,10 +693,17 @@ bool InternetRadio::remove_station(const std::string& id, std::string& out_err) 
     std::lock_guard<std::mutex> lk(mu_);
     for (auto it = custom_stations_.begin(); it != custom_stations_.end(); ++it) {
         if (it->id == id) {
+            const size_t idx = static_cast<size_t>(it - custom_stations_.begin());
+            const RadioStation removed = *it;
+            const std::string prev_last_id = last_station_id_;
+            const std::optional<RadioStation> prev_last = last_station_;
             custom_stations_.erase(it);
             if (last_station_id_ == id) last_station_id_.clear();
             if (last_station_ && last_station_->id == id) last_station_.reset();
             if (!save_locked()) {
+                custom_stations_.insert(custom_stations_.begin() + static_cast<std::ptrdiff_t>(idx), removed);
+                last_station_id_ = prev_last_id;
+                last_station_ = prev_last;
                 out_err = "Не удалось сохранить изменения";
                 return false;
             }
@@ -694,11 +713,19 @@ bool InternetRadio::remove_station(const std::string& id, std::string& out_err) 
     }
     for (const auto& p : kBuiltinPresets) {
         if (id == p.id) {
+            const bool was_hidden = hidden_presets_.count(p.id) > 0;
+            const bool was_fav = favorite_presets_.count(p.id) > 0;
+            const std::string prev_last_id = last_station_id_;
+            const std::optional<RadioStation> prev_last = last_station_;
             hidden_presets_.insert(p.id);
             favorite_presets_.erase(p.id);
             if (last_station_id_ == id) last_station_id_.clear();
             if (last_station_ && last_station_->id == id) last_station_.reset();
             if (!save_locked()) {
+                if (!was_hidden) hidden_presets_.erase(p.id);
+                if (was_fav) favorite_presets_.insert(p.id);
+                last_station_id_ = prev_last_id;
+                last_station_ = prev_last;
                 out_err = "Не удалось сохранить изменения";
                 return false;
             }
@@ -718,8 +745,10 @@ bool InternetRadio::set_favorite(const std::string& id, bool fav, std::string& o
     std::lock_guard<std::mutex> lk(mu_);
     for (auto& st : custom_stations_) {
         if (st.id == id) {
+            const bool prev_fav = st.favorite;
             st.favorite = fav;
             if (!save_locked()) {
+                st.favorite = prev_fav;
                 out_err = "Не удалось сохранить избранное";
                 return false;
             }
@@ -729,6 +758,8 @@ bool InternetRadio::set_favorite(const std::string& id, bool fav, std::string& o
     }
     for (const auto& p : kBuiltinPresets) {
         if (id == p.id) {
+            const bool was_hidden = hidden_presets_.count(p.id) > 0;
+            const bool was_fav = favorite_presets_.count(p.id) > 0;
             if (fav) {
                 hidden_presets_.erase(p.id);
                 favorite_presets_.insert(p.id);
@@ -736,6 +767,9 @@ bool InternetRadio::set_favorite(const std::string& id, bool fav, std::string& o
                 favorite_presets_.erase(p.id);
             }
             if (!save_locked()) {
+                if (was_hidden) hidden_presets_.insert(p.id);
+                if (was_fav) favorite_presets_.insert(p.id);
+                else favorite_presets_.erase(p.id);
                 out_err = "Не удалось сохранить избранное";
                 return false;
             }
@@ -749,8 +783,10 @@ bool InternetRadio::set_favorite(const std::string& id, bool fav, std::string& o
 
 bool InternetRadio::reset_defaults(std::string& out_err) {
     std::lock_guard<std::mutex> lk(mu_);
+    const auto prev_hidden = hidden_presets_;
     hidden_presets_.clear();
     if (!save_locked()) {
+        hidden_presets_ = prev_hidden;
         out_err = "Не удалось восстановить встроенные станции";
         return false;
     }

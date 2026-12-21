@@ -6,6 +6,8 @@ import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Matrix
 import android.graphics.Paint
+import android.graphics.PorterDuff
+import android.graphics.PorterDuffColorFilter
 import android.graphics.RadialGradient
 import android.graphics.RectF
 import android.graphics.Shader
@@ -343,15 +345,29 @@ class AliceOrbView @JvmOverloads constructor(
     private val bitmapPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
     private val shellDstRect = RectF()
 
-    // Active-state subtle ambient glow behind sphere (unit RadialGradient + Matrix, cached)
-    private val auraPaint = Paint(Paint.ANTI_ALIAS_FLAG)
-    private val auraMatrix = Matrix()
-    private val auraStops = floatArrayOf(0f, 0.56f, 1f)
-    private var cachedAuraShader: RadialGradient? = null
-    private var cachedAuraQKey = 0
-    private val auraShaderCache = object : LinkedHashMap<Int, RadialGradient>(24, 0.75f, true) {
-        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<Int, RadialGradient>?): Boolean = size > 24
+    companion object {
+        private val sharedAuraGlow: Bitmap by lazy {
+            val sz = 128
+            val bmp = Bitmap.createBitmap(sz, sz, Bitmap.Config.ARGB_8888)
+            val c = Canvas(bmp)
+            val p = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                shader = RadialGradient(
+                    sz * 0.5f, sz * 0.5f, sz * 0.5f,
+                    intArrayOf(Color.WHITE, Color.argb(112, 255, 255, 255), Color.TRANSPARENT),
+                    floatArrayOf(0f, 0.56f, 1f),
+                    Shader.TileMode.CLAMP
+                )
+            }
+            c.drawCircle(sz * 0.5f, sz * 0.5f, sz * 0.5f, p)
+            bmp
+        }
     }
+
+    // Active-state subtle ambient glow behind sphere (cached glow bitmap + quantized color filter, zero per-frame Shader alloc)
+    private val auraPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
+    private val auraDstRect = RectF()
+    private var cachedAuraRgb = -1
+    private var cachedAuraFilter: PorterDuffColorFilter? = null
 
     // Preallocated Paint objects for halftone dot rendering
     private val dotPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
@@ -605,28 +621,15 @@ class AliceOrbView @JvmOverloads constructor(
             val qG = (Color.green(curAuraColor) + 4) and 0xF8
             val qB = (Color.blue(curAuraColor) + 4) and 0xF8
             if (qA > 4) {
-                val qKey = (qA shl 24) or (qR shl 16) or (qG shl 8) or qB
-                var shader = if (cachedAuraQKey == qKey) cachedAuraShader else null
-                if (shader == null) {
-                    shader = auraShaderCache[qKey]
-                    if (shader == null) {
-                        val cMid = Color.argb((qA * 0.44f).toInt(), qR, qG, qB)
-                        shader = RadialGradient(
-                            0f, 0f, 1f,
-                            intArrayOf(qKey, cMid, Color.TRANSPARENT),
-                            auraStops,
-                            Shader.TileMode.CLAMP
-                        )
-                        auraShaderCache[qKey] = shader
-                    }
-                    cachedAuraShader = shader
-                    cachedAuraQKey = qKey
-                    auraPaint.shader = shader
+                val rgb = (qR shl 16) or (qG shl 8) or qB
+                if (cachedAuraRgb != rgb) {
+                    cachedAuraRgb = rgb
+                    cachedAuraFilter = PorterDuffColorFilter(Color.rgb(qR, qG, qB), PorterDuff.Mode.SRC_IN)
+                    auraPaint.colorFilter = cachedAuraFilter
                 }
-                auraMatrix.setScale(auraR, auraR)
-                auraMatrix.postTranslate(cx, cy)
-                shader.setLocalMatrix(auraMatrix)
-                canvas.drawCircle(cx, cy, auraR, auraPaint)
+                auraPaint.alpha = qA
+                auraDstRect.set(cx - auraR, cy - auraR, cx + auraR, cy + auraR)
+                canvas.drawBitmap(sharedAuraGlow, null, auraDstRect, auraPaint)
             }
         }
 

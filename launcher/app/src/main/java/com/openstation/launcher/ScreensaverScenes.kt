@@ -11,6 +11,7 @@ object ScreensaverScenes {
     const val SCENE_DOLOMITES = "dolomites"
     const val SCENE_MIST_FOREST = "mist_forest"
     const val SCENE_PLANET_EARTH = "earth_orbit"
+    const val SCENE_FIREPLACE = "fireplace"
 
     data class SceneSpec(
         val id: String,
@@ -55,6 +56,13 @@ object ScreensaverScenes {
             subtitle = "Вид с орбиты · Живое 60fps видео",
             accentHex = "#38BDF8",
             secondaryHex = "#818CF8"
+        ),
+        SceneSpec(
+            id = SCENE_FIREPLACE,
+            title = "Камин 4K",
+            subtitle = "Живой огонь · 4K 60fps видео",
+            accentHex = "#FB923C",
+            secondaryHex = "#EF4444"
         )
     )
 

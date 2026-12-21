@@ -72,6 +72,8 @@
 .spotify-pane #scTvAuthRow { margin: 10px 0 12px; }
 .spotify-tv #scCatalog { margin-top: 10px; }
 @media (max-width: 650px) {
+  .spotify-pane:not(.spotify-tv) { padding-bottom: 18px; }
   .spotify-pane:not(.spotify-tv) .sp-layout { grid-template-columns: 1fr; }
+  .spotify-pane:not(.spotify-tv) .sp-player { position: static; }
   .spotify-pane:not(.spotify-tv) .sp-art { max-width: 190px; }
 }

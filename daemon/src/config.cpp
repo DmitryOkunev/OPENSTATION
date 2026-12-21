@@ -242,6 +242,8 @@ void DaemonConfig::sanitize_and_validate() {
     audio.mic_sensitivity = std::clamp(audio.mic_sensitivity, 10, 100);
     audio.startup_volume = std::clamp(audio.startup_volume, 0, 100);
     audio.startup_max_volume = std::clamp(audio.startup_max_volume, 1, 100);
+    audio.alarm_volume = std::clamp(audio.alarm_volume, 0, 100);
+    audio.timer_volume = std::clamp(audio.timer_volume, 0, 100);
     if (audio.capture_mode == "alsa" || audio.capture_mode == "alsa16") {
         audio.capture_mode = "alsa_16ch";
     } else if (audio.capture_mode == "pcm1" || audio.capture_mode == "d1c") {
@@ -448,8 +450,10 @@ void DaemonConfig::sanitize_and_validate() {
 
     {
         std::vector<AlarmEntry> clean;
-        int max_id = 0;
-        for (const auto& a : alarms) max_id = std::max(max_id, a.id);
+        int64_t max_id = 0;
+        for (const auto& a : alarms) {
+            if (a.id > 0 && a.id <= 1000000000) max_id = std::max<int64_t>(max_id, a.id);
+        }
         for (AlarmEntry a : alarms) {
             const std::string& t = a.time;
             size_t colon = t.find(':');
@@ -474,7 +478,10 @@ void DaemonConfig::sanitize_and_validate() {
             if (!is_one_of(a.sound, {"wave", "calm", "chime", "music"})) a.sound = "chime";
             if (!a.music_query.empty() && a.sound == "chime") a.sound = "music";
             bool dup = std::any_of(clean.begin(), clean.end(), [&](const AlarmEntry& c) { return c.id == a.id; });
-            if (a.id <= 0 || dup) a.id = ++max_id;
+            if (a.id <= 0 || a.id > 1000000000 || dup) {
+                if (max_id >= 1000000000) max_id = 0;
+                a.id = static_cast<int>(++max_id);
+            }
             clean.push_back(std::move(a));
             if (clean.size() >= 20) break;
         }
@@ -499,6 +506,7 @@ void DaemonConfig::sanitize_and_validate() {
 
     zigbee.channel = std::clamp(zigbee.channel, 11, 26);
     zigbee.tx_power_dbm = std::clamp(zigbee.tx_power_dbm, -20, 20);
+    assistant.voice_volume_step = std::clamp(assistant.voice_volume_step, 1, 30);
 }
 
 json::Value DaemonConfig::to_json() const {
@@ -569,6 +577,8 @@ json::Value DaemonConfig::to_json() const {
     au["micSensitivity"] = Value::make_int(audio.mic_sensitivity);
     au["startupVolume"] = Value::make_int(audio.startup_volume);
     au["startupMaxVolume"] = Value::make_int(audio.startup_max_volume);
+    au["alarmVolume"] = Value::make_int(audio.alarm_volume);
+    au["timerVolume"] = Value::make_int(audio.timer_volume);
     au["micMuted"] = Value::make_bool(audio.mic_muted);
     au["captureMode"] = Value::make_str(audio.capture_mode);
     au["primaryMicChannel"] = Value::make_int(audio.primary_mic_channel);
@@ -621,6 +631,7 @@ json::Value DaemonConfig::to_json() const {
     ast["geminiModel"] = Value::make_str(assistant.gemini_model);
     ast["quickCommands"] = Value::make_bool(assistant.quick_commands);
     ast["quickMusicCommands"] = Value::make_bool(assistant.quick_music_commands);
+    ast["voiceVolumeStep"] = Value::make_int(assistant.voice_volume_step);
     ast["geminiProxyHost"] = Value::make_str(assistant.gemini_proxy_host);
     ast["voiceName"] = Value::make_str(assistant.voice_name);
     ast["systemPrompt"] = Value::make_str(assistant.system_prompt);
@@ -821,6 +832,8 @@ void DaemonConfig::from_json(const json::Value& v) {
         }
         if (auto* x = au->get("startupVolume"); x && x->is_num()) audio.startup_volume = x->as_int();
         if (auto* x = au->get("startupMaxVolume"); x && x->is_num()) audio.startup_max_volume = x->as_int();
+        if (auto* x = au->get("alarmVolume"); x && x->is_num()) audio.alarm_volume = x->as_int();
+        if (auto* x = au->get("timerVolume"); x && x->is_num()) audio.timer_volume = x->as_int();
         if (auto* x = au->get("micMuted"); x && x->is_bool()) audio.mic_muted = x->as_bool();
         if (auto* x = au->get("captureMode"); x && x->is_str()) audio.capture_mode = x->as_str();
         if (auto* x = au->get("primaryMicChannel"); x && x->is_num()) {
@@ -875,6 +888,7 @@ void DaemonConfig::from_json(const json::Value& v) {
         if (auto* x = ast->get("mode"); x && x->is_str()) assistant.mode = x->as_str();
         if (auto* x = ast->get("quickCommands"); x && x->is_bool()) assistant.quick_commands = x->as_bool();
         if (auto* x = ast->get("quickMusicCommands"); x && x->is_bool()) assistant.quick_music_commands = x->as_bool();
+        if (auto* x = ast->get("voiceVolumeStep"); x && x->is_num()) assistant.voice_volume_step = x->as_int(10);
         if (auto* x = ast->get("name"); x && x->is_str()) assistant.name = x->as_str();
         if (auto* x = ast->get("wakePhrase"); x && x->is_str()) assistant.wake_phrase = x->as_str();
         // Empty = preserve stored secret because status JSON masks secrets.
@@ -990,9 +1004,16 @@ void DaemonConfig::from_json(const json::Value& v) {
                 if (auto* x = item.get("label"); x && x->is_str()) a.label = x->as_str();
                 if (auto* x = item.get("enabled"); x && x->is_bool()) a.enabled = x->as_bool();
                 if(auto* x=item.get("morning");x&&x->is_bool())a.morning=x->as_bool();
-                if (auto* x = item.get("sound"); x && x->is_str()) a.sound = x->as_str();
+                bool has_explicit_sound = false;
+                if (auto* x = item.get("sound"); x && x->is_str()) {
+                    a.sound = x->as_str();
+                    has_explicit_sound = true;
+                }
                 if (auto* x = item.get("musicQuery"); x && x->is_str()) a.music_query = x->as_str();
                 else if (auto* x2 = item.get("music_query"); x2 && x2->is_str()) a.music_query = x2->as_str();
+                if (has_explicit_sound && a.sound == "chime") {
+                    a.music_query.clear();
+                }
             }
             alarms.push_back(std::move(a));
         }
@@ -1017,7 +1038,7 @@ void DaemonConfig::from_json(const json::Value& v) {
 }
 
 bool DaemonConfig::load() {
-    FILE* fp = fopen(path.c_str(), "rb");
+    FILE* fp = fopen(path.c_str(), "rbe");
     if (!fp) {
         LOGI("Config", "No existing config at %s, using defaults", path.c_str());
         return false;
@@ -1072,9 +1093,18 @@ bool DaemonConfig::save() const {
         mkdir(dir.c_str(), 0755);
     }
     std::string tmp = path + ".tmp";
-    FILE* fp = fopen(tmp.c_str(), "wb");
-    if (!fp) {
+    // Create config with strict 0600 permissions so API keys and credentials are never world-readable.
+    int fd = ::open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+    if (fd < 0) {
         LOGE("Config", "Failed to open %s for writing: %s", tmp.c_str(), strerror(errno));
+        return false;
+    }
+    ::fchmod(fd, 0600);
+    FILE* fp = ::fdopen(fd, "wb");
+    if (!fp) {
+        ::close(fd);
+        ::unlink(tmp.c_str());
+        LOGE("Config", "Failed to fdopen %s: %s", tmp.c_str(), strerror(errno));
         return false;
     }
     auto persisted = to_json();

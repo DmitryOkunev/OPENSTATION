@@ -53,6 +53,7 @@ private:
 
     PluginHost host_;
     mutable std::mutex mu_;
+    std::mutex worker_mu_;
     alerts::Settings s_;
     bool enabled_ = false;
 
@@ -67,7 +68,8 @@ private:
     std::string active_source_;
     int clean_polls_ = 0;      // consecutive successful polls of active_source_ without the threat
     int64_t last_announce_s_ = 0;
-    int64_t last_geocode_s_ = 0;
+    int64_t alarm_activated_epoch_s_ = 0;
+    int64_t last_geocode_s_ = -1;
 
     std::string radar_status_ = "не опрошен";
     std::string weather_status_ = "не опрошен";

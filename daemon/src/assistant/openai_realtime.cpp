@@ -281,9 +281,18 @@ std::string normalize_words_joined(const std::string& text) {
     return out;
 }
 
+size_t utf8_codepoints(const std::string& s) {
+    size_t n = 0;
+    for (unsigned char c : s) {
+        if ((c & 0xC0) != 0x80) ++n;
+    }
+    return n;
+}
+
 // True when `transcript` is (a fragment of) the words the model itself just said: the
-// residual echo of the reply that the barge-in cut. Every word of >= 3 chars must be found
-// in the output transcripts (>= 70% of them, at least one), the transcript itself >= 6 chars.
+// residual echo of the reply that the barge-in cut. Every word of >= 3 codepoints must match
+// whole words in the output transcripts (>= 70% of them, at least one), and the transcript
+// itself must be >= 6 codepoints (prevents dropping short Russian barge-ins like "стоп"/"тише").
 bool is_echo_transcript(const std::string& transcript, const std::string& output_text,
                         const std::string& prev_output_text) {
     std::vector<std::string> words;
@@ -294,22 +303,29 @@ bool is_echo_transcript(const std::string& transcript, const std::string& output
             const unsigned char c = end ? ' ' : static_cast<unsigned char>(transcript[i]);
             const bool sep = end || !(is_alnum_ascii(c) || c >= 0x80);
             if (sep) {
-                if (!cur.empty()) words.push_back(normalize_word(cur));
+                if (!cur.empty()) {
+                    std::string nw = normalize_word(cur);
+                    if (!nw.empty()) words.push_back(std::move(nw));
+                }
                 cur.clear();
             } else {
                 cur.push_back(transcript[i]);
             }
         }
     }
-    std::string joined;
-    for (const auto& w : words) joined += w;
-    if (joined.size() < 6) return false;
-    const std::string hay = normalize_words_joined(output_text) + " " + normalize_words_joined(prev_output_text);
+    size_t total_cp = 0;
+    for (const auto& w : words) total_cp += utf8_codepoints(w);
+    if (total_cp < 6) return false;
+    const std::string hay = " " + normalize_words_joined(output_text) + normalize_words_joined(prev_output_text);
     int total = 0, matched = 0;
-    for (const auto& w : words) {
-        if (w.size() < 3) continue;
+    for (size_t idx = 0; idx < words.size(); ++idx) {
+        const auto& w = words[idx];
+        const size_t cp = utf8_codepoints(w);
+        if (cp < 3) continue;
         ++total;
-        if (hay.find(w) != std::string::npos) ++matched;
+        const bool exact_word = hay.find(" " + w + " ") != std::string::npos;
+        const bool cut_first_suffix = (idx == 0 && cp >= 4 && hay.find(w + " ") != std::string::npos);
+        if (exact_word || cut_first_suffix) ++matched;
     }
     return total > 0 && matched > 0 && matched * 10 >= total * 7;
 }
@@ -697,7 +713,7 @@ void Session::discard_gated_input(std::vector<std::string>& tx) {
         del["item_id"] = Value::make_str(gated_item_id_);
         append(std::move(del), tx);
         dropped_user_item_id_ = gated_item_id_;
-    } else if (!awaiting_input_commit_.empty() && params_.turn_mode == "manual") {
+    } else if (!awaiting_input_commit_.empty()) {
         discarded_commits_.push_back(awaiting_input_commit_);
     }
     awaiting_input_commit_.clear();
@@ -917,6 +933,7 @@ std::vector<live::LiveEvent> Session::finish_response(const json::Value& respons
                           (id == cancelled_id_ || (cancelled_id_.empty() && id == response_id_));
         if (ours && create_seq_ == cancel_seq_) {
             response_active_ = false;
+            awaiting_created_ = false;
             cancel_pending_ = false;
             pending_calls_.clear();
             done_with_calls_ms_ = 0;
@@ -930,6 +947,7 @@ std::vector<live::LiveEvent> Session::finish_response(const json::Value& respons
         } else if (!ours && !id.empty() && id == response_id_) {
             // Cancelled by the server itself (server_vad / policy): the current response is over.
             response_active_ = false;
+            awaiting_created_ = false;
             cancel_pending_ = false;
             pending_calls_.clear();
             done_with_calls_ms_ = 0;
@@ -954,6 +972,7 @@ std::vector<live::LiveEvent> Session::finish_response(const json::Value& respons
         done_with_calls_ms_ = 0;
     }
     response_active_ = false;
+    awaiting_created_ = false;
     ++diag_.responses;
 
     if (status != "completed" && !interrupted_completion) {
@@ -1061,19 +1080,25 @@ std::vector<live::LiveEvent> Session::on_server_frame(const std::string& raw, in
             return out;
         response_id_ = id;
         created_ms_ = now_ms;
+        bool already_cancelled = false;
         if (cancel_pending_) {
             if (!cancelled_id_.empty()) {
                 // Only one response writes to the conversation: a different one starting means
                 // the cancelled response is gone.
                 if (response_id_ != cancelled_id_) cancel_pending_ = false;
+                else already_cancelled = true;
             } else if (create_seq_ == cancel_seq_) {
                 // Cancel sent before response.created arrived: this is the response we cancelled.
                 cancelled_id_ = response_id_;
+                already_cancelled = true;
             } else {
                 cancel_pending_ = false;
             }
         }
         awaiting_created_ = false;
+        if (already_cancelled) {
+            return out;
+        }
         roll_ledger();
         prev_output_text_ = output_text_;  // the reply a barge-in may have cut short
         output_text_.clear();
@@ -1101,7 +1126,8 @@ std::vector<live::LiveEvent> Session::on_server_frame(const std::string& raw, in
             item.item_id = item_id;
             ledger_.push_back(std::move(item));
         }
-        ledger_.back().received_ms += static_cast<int64_t>(pcm.size() / 48);
+        ledger_.back().received_bytes += static_cast<int64_t>(pcm.size());
+        ledger_.back().received_ms = ledger_.back().received_bytes / 48;
         ledger_.back().queued_48k += 2 * frames;  // what the host hands to play_pcm at 48 kHz
         current_item_id_ = item_id;
         live::LiveEvent ev;
@@ -1253,6 +1279,7 @@ std::vector<live::LiveEvent> Session::on_server_frame(const std::string& raw, in
             if (create_seq_ == cancel_seq_ && !last_cancel_evt_.empty() &&
                 str_field(*e, "event_id") == last_cancel_evt_) {
                 response_active_ = false;
+                awaiting_created_ = false;
                 cancel_pending_ = false;
                 if (defer_create_) {
                     defer_create_ = false;
@@ -1273,6 +1300,7 @@ std::vector<live::LiveEvent> Session::on_server_frame(const std::string& raw, in
             // The server rejected our response.create (rate limit, server error): no
             // response.created/done will ever come, so the bookkeeping must not wait for one.
             response_active_ = false;
+            awaiting_created_ = false;
             defer_create_ = false;
             created_ms_ = 0;
             last_create_evt_.clear();
@@ -1341,6 +1369,7 @@ std::vector<live::LiveEvent> Session::take_due(int64_t now_ms, std::vector<std::
     if (cancel_pending_ && now_ms - cancel_ms_ >= kCancelWatchdogMs) {
         // No response.done{cancelled} arrived: resynchronise instead of waiting forever.
         response_active_ = false;
+        awaiting_created_ = false;
         cancel_pending_ = false;
         last_error_detail_ = "cancel watchdog: no response.done{cancelled} within 2000 ms; resynchronised";
         if (defer_create_) {
@@ -1513,6 +1542,27 @@ void Session::on_local_barge_in(uint64_t written_total_48k, uint64_t cur_start_4
     prev_ledger_.clear();
     if (cur_start_48k == 0 || written_total_48k >= cur_start_48k) {
         std::vector<std::string> frames = truncate_ledger(written_total_48k - cur_start_48k, ledger_);
+        tx.insert(tx.end(), std::make_move_iterator(frames.begin()), std::make_move_iterator(frames.end()));
+    }
+    ledger_.clear();
+    current_item_id_.clear();
+}
+
+void Session::on_local_barge_in_played(uint64_t cur_played_48k, uint64_t prev_played_48k,
+                                       bool has_prev, std::vector<std::string>& tx) {
+    discard_gated_input(tx);
+    if (cancel_pending_) return;
+    cancel_response(tx);
+    if (!response_active_ && ledger_.empty() && prev_ledger_.empty()) return;
+    ++diag_.barges;
+
+    if (has_prev && !prev_ledger_.empty()) {
+        std::vector<std::string> frames = truncate_ledger(prev_played_48k, prev_ledger_);
+        tx.insert(tx.end(), std::make_move_iterator(frames.begin()), std::make_move_iterator(frames.end()));
+    }
+    prev_ledger_.clear();
+    if (!ledger_.empty()) {
+        std::vector<std::string> frames = truncate_ledger(cur_played_48k, ledger_);
         tx.insert(tx.end(), std::make_move_iterator(frames.begin()), std::make_move_iterator(frames.end()));
     }
     ledger_.clear();

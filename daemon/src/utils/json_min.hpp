@@ -128,7 +128,7 @@ struct Value {
                     return std::to_string(static_cast<int64_t>(intpart));
                 }
                 char buf[64];
-                snprintf(buf, sizeof(buf), "%.6g", num_val);
+                snprintf(buf, sizeof(buf), "%.15g", num_val);
                 return buf;
             }
             case Type::String: return escape(str_val);

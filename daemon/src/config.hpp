@@ -98,6 +98,8 @@ struct AudioConfig {
     int mic_sensitivity = 85;          // 10..100% far-field mic & wake-word sensitivity
     int startup_volume = 2;            // 0..100% volume at daemon start, ramps to the target on first sound
     int startup_max_volume = 30;       // 1..100% loudest volume the station may come up at after power-on
+    int alarm_volume = 0;              // 0 = follow system volume, 1..100% dedicated alarm volume
+    int timer_volume = 0;              // 0 = follow system volume, 1..100% dedicated timer volume
     bool mic_muted = false;
     std::string capture_mode = "aaudio"; // aaudio (stock 1ch 16k libyandexvqe hardware DSP), alsa_16ch, or alsa_pcm1 (prefer D1c)
     int primary_mic_channel = -1;      // 0..15 or -1 = 7-mic array beamform average
@@ -147,7 +149,8 @@ struct AssistantConfig {
     bool deepseek_voice = false; // Explicit permission to send voice input to DeepSeek
     std::string listener = "Общий";
     bool quick_commands = false; // legacy offline ASR
-    bool quick_music_commands = true; // local stop/next during active music only
+    bool quick_music_commands = true; // local stop/next/pause/louder/quieter during active music only
+    int voice_volume_step = 10;       // percent step (1..30) for voice "тише" / "громче" commands
     std::string gemini_proxy_host = "smart-auto"; // Automatic SNI route fallback on geo-block (1007)
     std::string voice_name = "Aoede";
     std::string system_prompt =

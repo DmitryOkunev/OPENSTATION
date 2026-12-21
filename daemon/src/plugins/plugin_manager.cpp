@@ -260,7 +260,7 @@ bool send_wol_magic_packet(const std::string& mac_str, const std::string& bcast_
     for (int i = 0; i < 16; ++i) {
         std::memcpy(pkt + 6 + i * 6, mac.data(), 6);
     }
-    int fd = ::socket(AF_INET, SOCK_DGRAM, 0);
+    int fd = ::socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
     if (fd < 0) {
         out_err = std::string("socket() failed: ") + std::strerror(errno);
         return false;
@@ -456,9 +456,9 @@ json::Value run_shell_capture(const std::string& cmd,
     using json::Value;
     Value out = Value::make_obj();
     int pipefd[2]{-1, -1};
-    if (::pipe(pipefd) != 0) {
+    if (::pipe2(pipefd, O_CLOEXEC) != 0) {
         out["ok"] = Value::make_bool(false);
-        out["error"] = Value::make_str("pipe() failed");
+        out["error"] = Value::make_str("pipe2() failed");
         return out;
     }
 
@@ -509,7 +509,9 @@ json::Value run_shell_capture(const std::string& cmd,
         ::dup2(pipefd[1], STDOUT_FILENO);
         ::dup2(pipefd[1], STDERR_FILENO);
         if (pipefd[1] > STDERR_FILENO) ::close(pipefd[1]);
-        for (int fd = 3; fd < 1024; ++fd) {
+        long max_fd = ::sysconf(_SC_OPEN_MAX);
+        if (max_fd < 1024 || max_fd > 4096) max_fd = 1024;
+        for (int fd = 3; fd < static_cast<int>(max_fd); ++fd) {
             ::close(fd);
         }
         if (!plugin_dir.empty()) {
@@ -998,6 +1000,7 @@ bool PluginManager::validate_manifest(const json::Value& m, std::string& out_err
             }
         }
     }
+    std::set<std::string> bundled_files;
     if (const auto* files = m.get("files")) {
         if (!files->is_arr()) {
             out_error = "files must be an array";
@@ -1008,7 +1011,57 @@ bool PluginManager::validate_manifest(const json::Value& m, std::string& out_err
                 out_error = "Invalid bundled file path";
                 return false;
             }
+            bundled_files.insert(f.get("path")->as_str());
         }
+    }
+    const bool is_builtin_manifest = m.get("builtin") && m.get("builtin")->as_bool(false);
+    auto validate_runner_obj = [&](const json::Value& runner, const std::string& ctx) -> bool {
+        if (!runner.is_obj()) {
+            out_error = ctx + " is missing runner";
+            return false;
+        }
+        const std::string rtype = runner.get("type") ? lower_copy(runner.get("type")->as_str()) : "";
+        if (rtype != "native" && rtype != "http" && rtype != "station" &&
+            rtype != "shell" && rtype != "wol" && rtype != "mqtt") {
+            out_error = ctx + " has unsupported runner type: " + rtype;
+            return false;
+        }
+        if (rtype == "shell" && !is_builtin_manifest) {
+            // Bundled scripts must always be valid relative paths declared in manifest files (SHA-256 verified).
+            if (const auto* scr = runner.get("script"); scr && scr->is_str()) {
+                if (!is_valid_rel_path(scr->as_str()) || !bundled_files.count(scr->as_str())) {
+                    out_error = ctx + " shell script must be declared in manifest files";
+                    return false;
+                }
+                return true;
+            }
+            const std::string cmd = runner.get("command") ? trim_copy(runner.get("command")->as_str()) : "";
+            if (cmd.empty()) {
+                out_error = ctx + " shell runner requires script or command";
+                return false;
+            }
+        }
+        return true;
+    };
+    if (const auto* tools = m.get("tools")) {
+        for (const auto& t : tools->arr_val) {
+            if (!validate_runner_obj(*t.get("runner"), "Tool '" + t.get("name")->as_str() + "'")) return false;
+        }
+    }
+    if (const auto* acts = m.get("actions"); acts && acts->is_arr()) {
+        for (const auto& a : acts->arr_val) {
+            if (a.is_obj() && a.get("runner")) {
+                if (!validate_runner_obj(*a.get("runner"), "Action")) return false;
+            }
+        }
+    }
+    if (const auto* hooks = m.get("hooks"); hooks && hooks->is_obj()) {
+        for (const auto& kv : hooks->obj_val) {
+            if (!validate_runner_obj(kv.second, "Hook '" + kv.first + "'")) return false;
+        }
+    }
+    if (const auto* sched = m.get("schedule"); sched && sched->is_obj() && sched->get("runner")) {
+        if (!validate_runner_obj(*sched->get("runner"), "Schedule")) return false;
     }
     if(const auto* c=m.get("musicService")){
         const auto* version=c->get("version");const auto* status=c->get("statusTool");const auto* actions=c->get("actions");
@@ -1069,7 +1122,7 @@ bool PluginManager::install_from_url(const std::string& manifest_url, std::strin
     if (!plugin_http_url(manifest_url)) { out_error = "Invalid HTTP(S) manifest URL"; return false; }
     if (!manifest_sha256.empty() && !valid_sha256(manifest_sha256)) { out_error = "Invalid manifest SHA-256"; return false; }
     auto cancelled = [&] { return stopping_.load() || (abort_req && abort_req->load()); };
-    auto download = [&](const std::string& url, size_t cap, std::string& bytes) {
+    auto download = [&](const std::string& url, size_t cap, std::string& bytes, std::string* final_url_out = nullptr) {
         if (cancelled()) { out_error = "Plugin installation aborted"; return false; }
         HttpClientRequest request; request.url = url; request.timeout_ms = 15000;
         request.max_body_bytes = cap; request.abort_req = abort_req;
@@ -1081,10 +1134,12 @@ bool PluginManager::install_from_url(const std::string& manifest_url, std::strin
         if (url.rfind("https://", 0) == 0 && !response.final_url.empty() && response.final_url.rfind("https://", 0) != 0) {
             out_error = "HTTPS plugin download redirected to an insecure URL"; return false;
         }
+        if (final_url_out) *final_url_out = response.final_url.empty() ? url : response.final_url;
         bytes = response.body; return true;
     };
     std::string raw;
-    if (!download(manifest_url, kPluginManifestLimit, raw)) return false;
+    std::string resolved_manifest_url = manifest_url;
+    if (!download(manifest_url, kPluginManifestLimit, raw, &resolved_manifest_url)) return false;
     if (!manifest_sha256.empty() && sha256_hex_str(raw) != lower_copy(manifest_sha256)) {
         out_error = "Plugin manifest SHA-256 mismatch"; return false;
     }
@@ -1095,7 +1150,7 @@ bool PluginManager::install_from_url(const std::string& manifest_url, std::strin
     }
     std::map<std::string,std::string> expected;
     if (!package_declarations(manifest, expected, out_error)) return false;
-    const auto clean_url = manifest_url.substr(0, manifest_url.find('?'));
+    const auto clean_url = resolved_manifest_url.substr(0, resolved_manifest_url.find('?'));
     const auto base_url = clean_url.substr(0, clean_url.find_last_of('/') + 1);
     size_t total = 0;
     std::map<std::string,std::string> files;
@@ -1117,6 +1172,10 @@ bool PluginManager::install_from_manifest(const json::Value& manifest_obj,
                                           bool preserve_enabled,
                                           std::string& out_error) {
     out_error.clear();
+    if (const auto* bi = manifest_obj.get("builtin"); bi && bi->as_bool(false)) {
+        out_error = "Third-party plugin manifest cannot claim builtin=true";
+        return false;
+    }
     if (!validate_manifest(manifest_obj, out_error)) return false;
     const std::string id = manifest_obj.get("id")->as_str();
     if (is_legacy_removed_plugin_id(id)) { out_error = "Legacy plugin is discontinued in OpenStation v2"; return false; }
@@ -1244,6 +1303,15 @@ bool PluginManager::uninstall(const std::string& plugin_id, std::string& out_err
         save_state_locked();
         on_changed = cb_.on_plugins_changed;
     }
+    {
+        std::lock_guard<std::mutex> rlk(route_mu_);
+        http_routes_.erase(std::remove_if(http_routes_.begin(), http_routes_.end(),
+                                          [&](const HttpRoute& rt) { return rt.plugin_id == plugin_id; }),
+                           http_routes_.end());
+        event_subs_.erase(std::remove_if(event_subs_.begin(), event_subs_.end(),
+                                         [&](const EventSub& es) { return es.plugin_id == plugin_id; }),
+                          event_subs_.end());
+    }
     package_lock.unlock();
     if (on_changed) on_changed();
     return true;
@@ -1259,6 +1327,7 @@ bool PluginManager::set_enabled(const std::string& plugin_id, bool enabled, std:
     std::map<std::string, json::Value> settings;
     std::function<void()> on_changed;
 
+    bool prev_enabled = false;
     {
         std::lock_guard<std::mutex> lk(mu_);
         auto it = std::find_if(installed_.begin(), installed_.end(),
@@ -1267,6 +1336,7 @@ bool PluginManager::set_enabled(const std::string& plugin_id, bool enabled, std:
             out_error = "Plugin not installed";
             return false;
         }
+        prev_enabled = it->enabled;
         it->enabled = enabled;
         it->updated_at = static_cast<int64_t>(std::time(nullptr));
         it->last_error.clear();
@@ -1291,8 +1361,20 @@ bool PluginManager::set_enabled(const std::string& plugin_id, bool enabled, std:
         package_lock.unlock();
         std::string nerr;
         if (!native_ptr->on_set_enabled(enabled, nerr)) {
-            out_error = nerr;
-            record_run_status(plugin_id, false, nerr);
+            out_error = nerr.empty() ? "Native plugin rejected toggle" : nerr;
+            {
+                std::lock_guard<std::mutex> lk(mu_);
+                for (auto& rec : installed_) {
+                    if (rec.id == plugin_id) {
+                        rec.enabled = prev_enabled;
+                        rec.last_status = "error";
+                        rec.last_error = out_error;
+                        save_state_locked();
+                        break;
+                    }
+                }
+            }
+            return false;
         } else {
             record_run_status(plugin_id, true, "");
         }
@@ -1335,6 +1417,7 @@ bool PluginManager::update_settings(const std::string& plugin_id,
         return false;
     }
     std::shared_ptr<INativePlugin> native_ptr;
+    std::map<std::string, json::Value> prev_settings;
     std::map<std::string, json::Value> updated_settings;
     std::function<void()> on_changed;
     {
@@ -1345,6 +1428,7 @@ bool PluginManager::update_settings(const std::string& plugin_id,
             out_error = "Plugin not installed";
             return false;
         }
+        prev_settings = it->settings;
         for (const auto& kv : settings_obj.obj_val) {
             if (is_secret_setting(it->manifest, kv.first)) {
                 // "" and the "••••" mask keep the stored secret (the UI never sees it);
@@ -1373,7 +1457,18 @@ bool PluginManager::update_settings(const std::string& plugin_id,
         std::string nerr;
         if (!native_ptr->on_settings_changed(updated_settings, nerr)) {
             out_error = nerr.empty() ? "Native plugin rejected settings" : nerr;
-            record_run_status(plugin_id, false, out_error);
+            {
+                std::lock_guard<std::mutex> lk(mu_);
+                for (auto& rec : installed_) {
+                    if (rec.id == plugin_id) {
+                        rec.settings = std::move(prev_settings);
+                        rec.last_status = "error";
+                        rec.last_error = out_error;
+                        save_state_locked();
+                        break;
+                    }
+                }
+            }
             return false;
         }
         std::lock_guard<std::mutex> lk(mu_);
@@ -1415,12 +1510,23 @@ json::Value PluginManager::execute_runner(const std::string& plugin_id,
     Value res = Value::make_obj();
     const std::string rtype = runner.get("type") ? lower_copy(runner.get("type")->as_str()) : "";
 
+    bool is_builtin_plugin = false;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        for (const auto& rec : installed_) {
+            if (rec.id == plugin_id) {
+                is_builtin_plugin = rec.builtin;
+                break;
+            }
+        }
+    }
     if (rtype == "http") {
         HttpClientRequest req;
         req.method = runner.get("method") ? runner.get("method")->as_str("GET") : "GET";
         req.url = render_template(runner.get("url") ? runner.get("url")->as_str() : "", args, settings, 1);
         req.timeout_ms = std::clamp(runner.get("timeoutMs") ? runner.get("timeoutMs")->as_int(7000) : 7000, 1000, 15000);
-        req.verify_tls = !(runner.get("insecure") && runner.get("insecure")->as_bool(false));
+        // Never allow untrusted JSON plugins to disable TLS certificate verification.
+        req.verify_tls = is_builtin_plugin ? !(runner.get("insecure") && runner.get("insecure")->as_bool(false)) : true;
         req.max_body_bytes = 256 * 1024;
         req.abort_req = abort_req;
 
@@ -1445,7 +1551,27 @@ json::Value PluginManager::execute_runner(const std::string& plugin_id,
             res["error"] = Value::make_str("Invalid HTTP URL in plugin runner");
             return res;
         }
+        const bool allow_local = is_builtin_plugin || has_permission(plugin_id, plugin_perm::kNetLocal);
+        if (!allow_local && url_targets_local(req.url)) {
+            res["ok"] = Value::make_bool(false);
+            res["error"] = Value::make_str("Local network access requires net.local permission");
+            return res;
+        }
+        if (!allow_local) {
+            req.allow_redirect = [](const std::string& next_url, std::string& out_err) {
+                if (url_targets_local(next_url)) {
+                    out_err = "Redirect to local network blocked";
+                    return false;
+                }
+                return true;
+            };
+        }
         HttpClientResponse h = perform_http(req);
+        if (!allow_local && !h.final_url.empty() && url_targets_local(h.final_url)) {
+            res["ok"] = Value::make_bool(false);
+            res["error"] = Value::make_str("Redirect to local network blocked");
+            return res;
+        }
         res["ok"] = Value::make_bool(h.ok && h.status_code >= 200 && h.status_code < 400);
         res["statusCode"] = Value::make_int(h.status_code);
         std::string preview = h.body;
@@ -1555,9 +1681,26 @@ json::Value PluginManager::execute_runner(const std::string& plugin_id,
     }
 
     if (rtype == "shell") {
-        std::string cmd = runner.get("command") ? runner.get("command")->as_str() : "";
+        std::string cmd = runner.get("command") ? trim_copy(runner.get("command")->as_str()) : "";
         if (const auto* scr = runner.get("script"); scr && scr->is_str() && is_valid_rel_path(scr->as_str())) {
-            cmd = "\"" + shell_bin_path() + "\" \"" + installed_dir_ + "/" + plugin_id + "/" + scr->as_str() + "\"";
+            const std::string script_rel = scr->as_str();
+            if (!is_builtin_plugin) {
+                bool declared = false;
+                if (const auto* files = manifest.get("files"); files && files->is_arr()) {
+                    for (const auto& f : files->arr_val) {
+                        if (f.is_obj() && f.get("path") && f.get("path")->as_str() == script_rel) {
+                            declared = true;
+                            break;
+                        }
+                    }
+                }
+                if (!declared) {
+                    res["ok"] = Value::make_bool(false);
+                    res["error"] = Value::make_str("Shell script must be a SHA-256 verified bundled file");
+                    return res;
+                }
+            }
+            cmd = "\"" + shell_bin_path() + "\" \"" + installed_dir_ + "/" + plugin_id + "/" + script_rel + "\"";
         }
         if (cmd.empty()) {
             res["ok"] = Value::make_bool(false);
@@ -2303,7 +2446,23 @@ PluginHost PluginManager::make_host(const std::string& plugin_id) {
         req.max_body_bytes = std::clamp<size_t>(in.max_body_bytes, 4096, 1024 * 1024);
         req.verify_tls = true;
         req.abort_req = &stopping_;
-        return perform_http(req);
+        const bool allow_local_host = is_builtin || has_permission(plugin_id, plugin_perm::kNetLocal);
+        if (!allow_local_host) {
+            req.allow_redirect = [](const std::string& next_url, std::string& out_err) {
+                if (url_targets_local(next_url)) {
+                    out_err = "redirect to local network blocked";
+                    return false;
+                }
+                return true;
+            };
+        }
+        auto resp = perform_http(req);
+        if (!allow_local_host && !resp.final_url.empty() && url_targets_local(resp.final_url)) {
+            HttpClientResponse blocked;
+            blocked.error = "redirect to local network blocked";
+            return blocked;
+        }
+        return resp;
     };
     h.location = [this]() -> json::Value {
         std::function<json::Value()> fn;
@@ -2410,10 +2569,14 @@ bool PluginManager::handle_http(const HttpRequest& req, HttpResponse& out) {
         return true;
     }
 
-    // Same-origin policy mirrors /api/plugins/* POST endpoints.
-    if (!req.origin.empty() && req.origin != "http://" + req.host && req.origin != "https://" + req.host) {
-        out = HttpResponse::json("{\"ok\":false,\"error\":\"cross-origin request blocked\"}", 403);
-        return true;
+    // Same-origin policy mirrors /api/plugins/* POST endpoints (case-insensitive).
+    if (!req.origin.empty()) {
+        const std::string lo = lower_copy(req.origin);
+        const std::string lh = lower_copy(req.host);
+        if (lo != "http://" + lh && lo != "https://" + lh) {
+            out = HttpResponse::json("{\"ok\":false,\"error\":\"cross-origin request blocked\"}", 403);
+            return true;
+        }
     }
     if (req.body.size() > 64 * 1024) {
         out = HttpResponse::json("{\"ok\":false,\"error\":\"body too large (max 64 KiB)\"}", 413);
@@ -2504,16 +2667,25 @@ void PluginManager::tick_natives(int64_t now_ms) {
 }
 
 void PluginManager::dispatch_event(const std::string& event, const json::Value& payload) {
-    std::vector<EventHandler> handlers;
+    std::vector<std::pair<std::string, EventHandler>> subs;
     {
         std::lock_guard<std::mutex> lk(route_mu_);
         for (const auto& s : event_subs_) {
-            if (s.event == event) handlers.push_back(s.handler);
+            if (s.event == event) subs.emplace_back(s.plugin_id, s.handler);
         }
     }
-    for (const auto& fn : handlers) {
+    if (subs.empty()) return;
+    std::set<std::string> enabled_ids;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        for (const auto& rec : installed_) {
+            if (rec.enabled) enabled_ids.insert(rec.id);
+        }
+    }
+    for (const auto& kv : subs) {
+        if (!enabled_ids.count(kv.first)) continue;
         try {
-            fn(payload);
+            kv.second(payload);
         } catch (...) {
             LOGW("Plugins", "Event subscriber threw for %s", event.c_str());
         }

@@ -144,7 +144,7 @@ public:
   std::unique_lock<std::mutex> command(command_mu_,std::try_to_lock);if(!command.owns_lock())return error("music_busy","Другая музыкальная команда ещё выполняется");
   const auto started=Clock::now();
   auto services=registry_();std::string action=str(args,"action"),explicit_id=str(args,"service"),failure;
-  if(action=="status"){Value out=catalog(true);out["stopSession"]=Value::make_bool(true);return out;}
+  if(action=="status"){Value out=catalog(true,abort);out["stopSession"]=Value::make_bool(true);return out;}
   std::map<std::string,Value> states;
   if(explicit_id.empty()&&transport(action)){
    std::vector<std::future<Value>> jobs;for(const auto& s:services)jobs.push_back(std::async(std::launch::async,[&,s]{return state(s,abort,true);}));
@@ -155,9 +155,18 @@ public:
   if(target.empty()){auto v=error(failure,failure=="ambiguous_player"?"Играет несколько сервисов. Уточните, которым управлять":failure=="no_active_player"?"Нет активного проигрывателя":failure=="player_state_unknown"?"Не удалось определить текущий проигрыватель. Назовите сервис":"Выбранный музыкальный сервис недоступен");
    if(failure=="player_state_unknown"){v["unavailableServices"]=Value::make_arr();for(const auto& entry:states)if(!success(entry.second)){Value e=Value::make_obj();e["id"]=Value::make_str(entry.first);e["error"]=field(entry.second,"error");e["timedOut"]=field(entry.second,"timedOut");v["unavailableServices"].push(e);}}return v;}
   const auto it=std::find_if(services.begin(),services.end(),[&](const Service& s){return s.id==target;});const Service s=*it;
-  if(!s.actions.count(action))return error("unsupported_action","Сервис «"+s.name+"» не поддерживает эту команду");
   if(abort&&abort->load())return error("cancelled","Команда отменена");
   Value before=states.count(target)?states.at(target):state(s,abort,true),result;
+  // Translate play_pause -> pause/play (and idle play <-> play_my_wave) for plugin:* services
+  // that declare explicit play/pause actions instead of combined play_pause (e.g. Music Assistant).
+  if(action=="play_pause" && !s.actions.count("play_pause") && s.actions.count("play") && s.actions.count("pause")){
+   action=(str(before,"state")=="playing")?"pause":"play";
+  }else if(action=="play_my_wave" && !s.actions.count("play_my_wave") && s.actions.count("play")){
+   action="play";
+  }else if(action=="play" && !s.actions.count("play") && s.actions.count("play_my_wave")){
+   action="play_my_wave";
+  }
+  if(!s.actions.count(action))return error("unsupported_action","Сервис «"+s.name+"» не поддерживает эту команду");
   if(!required_state.empty() && (!success(before)||str(before,"state")!=required_state))
    return error("player_state_changed","Состояние проигрывателя изменилось. Повтори команду.");
   const auto routed=Clock::now();

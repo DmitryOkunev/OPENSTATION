@@ -42,7 +42,7 @@ std::string trim_copy(const std::string& s) {
 }
 
 std::string read_small_file(const char* path, size_t max_len = 256) {
-    FILE* f = fopen(path, "r");
+    FILE* f = fopen(path, "re");
     if (!f) return "";
     std::string out(max_len, '\0');
     size_t n = fread(&out[0], 1, max_len, f);
@@ -52,7 +52,7 @@ std::string read_small_file(const char* path, size_t max_len = 256) {
 }
 
 bool write_small_file(const char* path, const char* data) {
-    int fd = open(path, O_WRONLY | O_NONBLOCK);
+    int fd = open(path, O_WRONLY | O_NONBLOCK | O_CLOEXEC);
     if (fd < 0) return false;
     size_t len = strlen(data);
     ssize_t w = write(fd, data, len);
@@ -60,14 +60,23 @@ bool write_small_file(const char* path, const char* data) {
     return w == static_cast<ssize_t>(len);
 }
 
-CmdResult run_sh_timeout(const std::string& script, int timeout_sec, size_t max_bytes = 4096) {
+int max_close_fd() {
+    long lim = sysconf(_SC_OPEN_MAX);
+    if (lim < 256) return 256;
+    if (lim > 4096) return 4096;
+    return static_cast<int>(lim);
+}
+
+CmdResult run_sh_timeout(const std::string& script, int timeout_sec, size_t max_bytes = 4096,
+                         const std::atomic<bool>* stop_req = nullptr) {
     CmdResult res;
     int pipefd[2] = {-1, -1};
-    if (pipe(pipefd) != 0) {
+    if (pipe2(pipefd, O_CLOEXEC) != 0) {
         res.output = strerror(errno);
         return res;
     }
 
+    const int close_lim = max_close_fd();
     pid_t pid = fork();
     if (pid < 0) {
         res.output = strerror(errno);
@@ -87,7 +96,7 @@ CmdResult run_sh_timeout(const std::string& script, int timeout_sec, size_t max_
         dup2(pipefd[1], STDERR_FILENO);
         ::close(pipefd[0]);
         ::close(pipefd[1]);
-        for (int fd = 3; fd < 256; ++fd) ::close(fd);
+        for (int fd = 3; fd < close_lim; ++fd) ::close(fd);
         execl("/system/bin/sh", "sh", "-c", script.c_str(), nullptr);
         _exit(127);
     }
@@ -103,6 +112,10 @@ CmdResult run_sh_timeout(const std::string& script, int timeout_sec, size_t max_
     raw.reserve(1024);
 
     while (true) {
+        if (stop_req && stop_req->load()) {
+            res.timed_out = true;
+            break;
+        }
         auto left = std::chrono::duration_cast<std::chrono::milliseconds>(
                         deadline - std::chrono::steady_clock::now())
                         .count();
@@ -134,17 +147,29 @@ CmdResult run_sh_timeout(const std::string& script, int timeout_sec, size_t max_
 
     int st = 0;
     pid_t wp = -1;
-    do {
-        wp = waitpid(pid, &st, res.timed_out ? WNOHANG : 0);
-    } while (wp < 0 && errno == EINTR);
-    if (wp == 0) {
+    if (res.timed_out) {
         kill(-pid, SIGKILL);
         kill(pid, SIGKILL);
         while (waitpid(pid, &st, 0) < 0 && errno == EINTR) {}
-        res.timed_out = true;
-    } else if (wp > 0) {
-        if (WIFEXITED(st)) res.exit_code = WEXITSTATUS(st);
-        else if (WIFSIGNALED(st)) res.exit_code = 128 + WTERMSIG(st);
+    } else {
+        auto wait_dl = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+        while (true) {
+            wp = waitpid(pid, &st, WNOHANG);
+            if (wp != 0) break;
+            if ((stop_req && stop_req->load()) || std::chrono::steady_clock::now() >= wait_dl) {
+                kill(-pid, SIGKILL);
+                kill(pid, SIGKILL);
+                while (waitpid(pid, &st, 0) < 0 && errno == EINTR) {}
+                res.timed_out = true;
+                wp = -1;
+                break;
+            }
+            usleep(20000);
+        }
+        if (wp > 0) {
+            if (WIFEXITED(st)) res.exit_code = WEXITSTATUS(st);
+            else if (WIFSIGNALED(st)) res.exit_code = 128 + WTERMSIG(st);
+        }
     }
 
     res.output = trim_copy(raw);
@@ -166,13 +191,10 @@ std::string sanitize_mdns_host(const std::string& raw) {
 struct PauseGuardScope {
     bool owns_guard = false;
     PauseGuardScope() {
-        struct stat sb {};
-        if (stat(kPauseGuardPath, &sb) != 0) {
-            int fd = open(kPauseGuardPath, O_WRONLY | O_CREAT | O_TRUNC, 0644);
-            if (fd >= 0) {
-                ::close(fd);
-                owns_guard = true;
-            }
+        int fd = open(kPauseGuardPath, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0644);
+        if (fd >= 0) {
+            ::close(fd);
+            owns_guard = true;
         }
     }
     ~PauseGuardScope() {
@@ -201,6 +223,7 @@ bool AdbManager::set_sys_prop(const char* name, const char* value) {
     std::string want = value ? std::string(value) : "";
     if (cur == want) return true;
 
+    const int close_lim = max_close_fd();
     pid_t pid = fork();
     if (pid < 0) return false;
     if (pid == 0) {
@@ -211,7 +234,7 @@ bool AdbManager::set_sys_prop(const char* name, const char* value) {
             dup2(devnull, STDERR_FILENO);
             if (devnull > 2) ::close(devnull);
         }
-        for (int fd = 3; fd < 256; ++fd) ::close(fd);
+        for (int fd = 3; fd < close_lim; ++fd) ::close(fd);
         const char* argv[] = {"/system/bin/setprop", name, want.c_str(), nullptr};
         execv("/system/bin/setprop", const_cast<char* const*>(argv));
         _exit(127);
@@ -236,7 +259,7 @@ bool AdbManager::set_sys_prop(const char* name, const char* value) {
 
 bool AdbManager::is_tcp_port_listening_proc(const char* proc_path, int port) {
     if (port <= 0 || port > 65535) return false;
-    FILE* f = fopen(proc_path, "r");
+    FILE* f = fopen(proc_path, "re");
     if (!f) return false;
 
     char line[512];
@@ -359,7 +382,7 @@ void AdbManager::sync_disabled_marker(bool enabled) const {
     if (enabled) {
         unlink(kDisabledMarkerPath);
     } else {
-        int fd = open(kDisabledMarkerPath, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+        int fd = open(kDisabledMarkerPath, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
         if (fd >= 0) ::close(fd);
     }
 }
@@ -398,7 +421,7 @@ void AdbManager::check_and_fix_wifi_power_save(AdbLiveStatus& st, bool apply_fix
         st.wifi_power_save_state = "unsupported";
         return;
     }
-    CmdResult r = run_sh_timeout("/system/bin/iw dev wlan0 get power_save 2>&1", 2, 256);
+    CmdResult r = run_sh_timeout("/system/bin/iw dev wlan0 get power_save 2>&1", 2, 256, &stop_req_);
     if (r.exit_code != 0 || r.output.empty()) {
         // wlan0 might be initializing at early boot
         return;
@@ -409,8 +432,8 @@ void AdbManager::check_and_fix_wifi_power_save(AdbLiveStatus& st, bool apply_fix
     if (low.find(": on") != std::string::npos) {
         st.wifi_power_save_state = "on";
         if (apply_fix) {
-            CmdResult fx = run_sh_timeout("/system/bin/iw dev wlan0 set power_save off 2>&1", 2, 256);
-            CmdResult r2 = run_sh_timeout("/system/bin/iw dev wlan0 get power_save 2>&1", 2, 256);
+            CmdResult fx = run_sh_timeout("/system/bin/iw dev wlan0 set power_save off 2>&1", 2, 256, &stop_req_);
+            CmdResult r2 = run_sh_timeout("/system/bin/iw dev wlan0 get power_save 2>&1", 2, 256, &stop_req_);
             std::string low2 = r2.output;
             for (char& c : low2) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
             if (low2.find(": off") != std::string::npos) {
@@ -458,7 +481,7 @@ void AdbManager::ensure_android_settings(AdbLiveStatus& st, bool wifi_adb_enable
         "echo adb=$(settings get global adb_enabled 2>/dev/null | tr -d '\\r\\n')\n"
         "echo wsleep=$(settings get global wifi_sleep_policy 2>/dev/null | tr -d '\\r\\n')\n";
 
-    CmdResult r = run_sh_timeout(script, 6, 512);
+    CmdResult r = run_sh_timeout(script, 6, 512, &stop_req_);
     if (!r.output.empty()) {
         auto pos_a = r.output.find("adb=");
         if (pos_a != std::string::npos) {
@@ -512,9 +535,9 @@ bool AdbManager::perform_adbd_transition(bool want_enable, int target_port, cons
                 "setprop service.adb.tcp.port " + port_str + " 2>/dev/null || true\n"
                 "setprop persist.sys.usb.config adb 2>/dev/null || true\n"
                 "start adbd 2>/dev/null || true\n";
-            run_sh_timeout(cmd, 8, 512);
+            run_sh_timeout(cmd, 8, 512, &stop_req_);
 
-            for (int i = 0; i < 24; ++i) {
+            for (int i = 0; i < 24 && !stop_req_.load(); ++i) {
                 usleep(150000);
                 bool l6 = is_tcp_port_listening_proc("/proc/net/tcp6", target_port);
                 bool l4 = is_tcp_port_listening_proc("/proc/net/tcp", target_port);
@@ -526,7 +549,7 @@ bool AdbManager::perform_adbd_transition(bool want_enable, int target_port, cons
             }
         }
 
-        if (!ok) {
+        if (!ok && !stop_req_.load()) {
             LOGW("WiFiADB", "Running full ConfigFS + adbd recovery for TCP :%d (reason=%s, opt_a_tried=%d)",
                  target_port, reason.c_str(), try_opt_a ? 1 : 0);
             std::string cmd =
@@ -545,9 +568,9 @@ bool AdbManager::perform_adbd_transition(bool want_enable, int target_port, cons
                 "setprop persist.sys.usb.config adb 2>/dev/null || true\n"
                 "setprop sys.usb.config adb 2>/dev/null || true\n"
                 "start adbd 2>/dev/null || true\n";
-            run_sh_timeout(cmd, 12, 512);
+            run_sh_timeout(cmd, 12, 512, &stop_req_);
 
-            for (int i = 0; i < 30; ++i) {
+            for (int i = 0; i < 30 && !stop_req_.load(); ++i) {
                 usleep(150000);
                 bool l6 = is_tcp_port_listening_proc("/proc/net/tcp6", target_port);
                 bool l4 = is_tcp_port_listening_proc("/proc/net/tcp", target_port);
@@ -574,9 +597,9 @@ bool AdbManager::perform_adbd_transition(bool want_enable, int target_port, cons
             "done\n"
             "sleep 0.15\n"
             "start adbd 2>/dev/null || true\n";
-        run_sh_timeout(cmd, 8, 512);
+        run_sh_timeout(cmd, 8, 512, &stop_req_);
 
-        for (int i = 0; i < 20; ++i) {
+        for (int i = 0; i < 20 && !stop_req_.load(); ++i) {
             usleep(150000);
             bool l6 = is_tcp_port_listening_proc("/proc/net/tcp6", target_port);
             bool l4 = is_tcp_port_listening_proc("/proc/net/tcp", target_port);
@@ -626,6 +649,9 @@ bool AdbManager::perform_adbd_transition(bool want_enable, int target_port, cons
 
     {
         std::lock_guard<std::mutex> lk(mu_);
+        // Preserve any concurrent update_config() changes made during the slow transition.
+        fresh.enabled = cfg_.wifi_adb_enabled;
+        fresh.wifi_power_save_off = cfg_.wifi_power_save_off;
         st_ = fresh;
         last_repair_tp_ = std::chrono::steady_clock::now();
     }
@@ -723,7 +749,7 @@ bool AdbManager::repair_now(const std::string& reason, bool force_restart) {
     sync_disabled_marker(c.wifi_adb_enabled);
 
     if (!force_restart) {
-        std::lock_guard<std::mutex> op_lk(op_mu_);
+        std::unique_lock<std::mutex> op_lk(op_mu_);
         AdbLiveStatus cur;
         {
             std::lock_guard<std::mutex> lk(mu_);
@@ -739,19 +765,34 @@ bool AdbManager::repair_now(const std::string& reason, bool force_restart) {
             if (cur.boot_completed) ensure_android_settings(cur, true);
             {
                 std::lock_guard<std::mutex> lk(mu_);
+                cur.enabled = cfg_.wifi_adb_enabled;
+                cur.wifi_power_save_off = cfg_.wifi_power_save_off;
                 st_ = cur;
             }
             notify_listener_if_changed(c.wifi_adb_enabled, c.wifi_adb_port, cur.listening);
             return true;
         }
-        if (!c.wifi_adb_enabled && !cur.listening) {
-            check_and_fix_wifi_power_save(cur, c.wifi_power_save_off);
-            {
-                std::lock_guard<std::mutex> lk(mu_);
-                st_ = cur;
+        if (!c.wifi_adb_enabled) {
+            const int svc_p = atoi(cur.service_port.c_str());
+            const bool any_tcp = cur.listening ||
+                                 is_tcp_port_listening_proc("/proc/net/tcp6", 5555) ||
+                                 is_tcp_port_listening_proc("/proc/net/tcp", 5555) ||
+                                 (svc_p > 0 && (is_tcp_port_listening_proc("/proc/net/tcp6", svc_p) ||
+                                                is_tcp_port_listening_proc("/proc/net/tcp", svc_p)));
+            if (!any_tcp) {
+                check_and_fix_wifi_power_save(cur, c.wifi_power_save_off);
+                {
+                    std::lock_guard<std::mutex> lk(mu_);
+                    cur.enabled = cfg_.wifi_adb_enabled;
+                    cur.wifi_power_save_off = cfg_.wifi_power_save_off;
+                    st_ = cur;
+                }
+                notify_listener_if_changed(false, c.wifi_adb_port, false);
+                return true;
             }
-            notify_listener_if_changed(false, c.wifi_adb_port, false);
-            return true;
+            const int close_p = cur.listening ? c.wifi_adb_port : (svc_p > 0 ? svc_p : 5555);
+            op_lk.unlock();
+            return perform_adbd_transition(false, close_p, reason);
         }
     }
 
@@ -809,7 +850,9 @@ void AdbManager::worker_loop() {
 
         {
             std::lock_guard<std::mutex> lk(mu_);
-            // Preserve transition/repair metadata updated by concurrent perform_adbd_transition().
+            // Preserve concurrent update_config() and perform_adbd_transition() metadata.
+            cur.enabled = cfg_.wifi_adb_enabled;
+            cur.wifi_power_save_off = cfg_.wifi_power_save_off;
             cur.busy = st_.busy;
             cur.repair_count = st_.repair_count;
             cur.last_repair_reason = st_.last_repair_reason;

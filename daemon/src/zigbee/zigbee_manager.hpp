@@ -37,6 +37,8 @@ struct ZigbeeDevice {
     std::vector<uint16_t> in_clusters;
     std::vector<uint16_t> out_clusters;
     std::array<uint8_t, 16> link_key = zigbee::kDefaultTrustCenterLinkKey;
+    std::array<uint8_t, 16> pending_link_key = zigbee::kDefaultTrustCenterLinkKey;
+    bool has_pending_link_key = false;
     uint8_t nwk_seq = 1;
     uint32_t last_nwk_fc = 0;
 
@@ -203,6 +205,7 @@ public:
 private:
     struct PendingSpinel {
         uint8_t tid = 0;
+        bool wait_reset = false;
         bool done = false;
         std::vector<uint8_t> resp;
     };
@@ -224,6 +227,7 @@ private:
         uint8_t retries = 2;
         uint8_t max_csma_backoffs = 4;
         int delay_before_ms = 0;
+        int64_t not_before_ms = 0;
         bool urgent = false;
         std::vector<uint8_t> raw_spinel; // if non-empty, sends arbitrary Spinel cmd instead of STREAM_RAW
     };

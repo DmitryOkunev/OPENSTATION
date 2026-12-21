@@ -43,7 +43,7 @@
         <activity
             android:name=".MainActivity"
             android:clearTaskOnLaunch="true"
-            android:configChanges="keyboard|keyboardHidden|navigation|orientation|screenSize"
+            android:configChanges="keyboard|keyboardHidden|navigation|orientation|screenSize|smallestScreenSize|screenLayout|uiMode"
             android:excludeFromRecents="true"
             android:exported="true"
             android:launchMode="singleTask"
@@ -59,42 +59,52 @@
 
         <activity
             android:name=".YandexMusicActivity"
-            android:configChanges="keyboard|keyboardHidden|navigation|orientation|screenSize|uiMode"
+            android:configChanges="keyboard|keyboardHidden|navigation|orientation|screenSize|smallestScreenSize|screenLayout|uiMode"
             android:exported="false"
             android:launchMode="singleTask" />
 
         <activity
             android:name=".RadioActivity"
-            android:configChanges="keyboard|keyboardHidden|navigation|orientation|screenSize|uiMode"
+            android:configChanges="keyboard|keyboardHidden|navigation|orientation|screenSize|smallestScreenSize|screenLayout|uiMode"
             android:exported="false"
             android:launchMode="singleTask" />
 
         <activity
             android:name=".ZigbeeActivity"
-            android:configChanges="keyboard|keyboardHidden|navigation|orientation|screenSize|uiMode"
+            android:configChanges="keyboard|keyboardHidden|navigation|orientation|screenSize|smallestScreenSize|screenLayout|uiMode"
             android:exported="false"
             android:launchMode="singleTop" />
 
         <activity
             android:name=".SetupWizardActivity"
-            android:configChanges="keyboard|keyboardHidden|navigation|orientation|screenSize|uiMode"
+            android:configChanges="keyboard|keyboardHidden|navigation|orientation|screenSize|smallestScreenSize|screenLayout|uiMode"
             android:exported="false"
             android:launchMode="singleTask" />
 
-        <activity android:name=".OtaProgressActivity" android:exported="false" android:excludeFromRecents="true" android:launchMode="singleTask" />
-
-        <activity android:name=".UpdateCompleteActivity"
+        <activity
+            android:name=".OtaProgressActivity"
+            android:configChanges="keyboard|keyboardHidden|navigation|orientation|screenSize|smallestScreenSize|screenLayout|uiMode"
             android:exported="false"
             android:excludeFromRecents="true"
-            android:configChanges="keyboard|keyboardHidden|navigation|orientation|screenSize|uiMode" />
+            android:launchMode="singleTask" />
 
-        <activity android:name=".RemoteSetupActivity" android:exported="false"
-            android:excludeFromRecents="true" android:launchMode="singleTop" />
+        <activity
+            android:name=".UpdateCompleteActivity"
+            android:exported="false"
+            android:excludeFromRecents="true"
+            android:configChanges="keyboard|keyboardHidden|navigation|orientation|screenSize|smallestScreenSize|screenLayout|uiMode" />
+
+        <activity
+            android:name=".RemoteSetupActivity"
+            android:configChanges="keyboard|keyboardHidden|navigation|orientation|screenSize|smallestScreenSize|screenLayout|uiMode"
+            android:exported="false"
+            android:excludeFromRecents="true"
+            android:launchMode="singleTop" />
 
         <activity
             android:name=".MarketActivity"
             android:banner="@drawable/banner_market_tv"
-            android:configChanges="keyboard|keyboardHidden|navigation|orientation|screenSize|uiMode"
+            android:configChanges="keyboard|keyboardHidden|navigation|orientation|screenSize|smallestScreenSize|screenLayout|uiMode"
             android:exported="true"
             android:icon="@drawable/ic_market_app"
             android:label="Маркет приложений"
@@ -129,7 +139,7 @@
 
         <activity
             android:name=".VoiceSearchActivity"
-            android:configChanges="keyboard|keyboardHidden|navigation|orientation|screenSize|uiMode"
+            android:configChanges="keyboard|keyboardHidden|navigation|orientation|screenSize|smallestScreenSize|screenLayout|uiMode"
             android:excludeFromRecents="true"
             android:exported="true"
             android:theme="@android:style/Theme.Translucent.NoTitleBar.Fullscreen">
@@ -163,12 +173,11 @@
 
         <receiver
             android:name=".BootReceiver"
-            android:directBootAware="true"
+            android:directBootAware="false"
             android:enabled="true"
             android:exported="true">
             <intent-filter>
                 <action android:name="android.intent.action.BOOT_COMPLETED" />
-                <action android:name="android.intent.action.LOCKED_BOOT_COMPLETED" />
             </intent-filter>
         </receiver>
 

@@ -76,7 +76,7 @@ bool load(const string& path,V& out){
 }
 bool write_atomic(const string& path,const string& s) {
     const auto tmp=path+".tmp";
-    FILE* f=fopen(tmp.c_str(),"wb");
+    FILE* f=fopen(tmp.c_str(),"wbe");
     if(!f)return false;
     bool ok=fwrite(s.data(),1,s.size(),f)==s.size() && fflush(f)==0 && fsync(fileno(f))==0;
     if(fclose(f)!=0)ok=false;
@@ -155,7 +155,12 @@ std::vector<Measurement> from_ha(const V& entities,int64_t now){
             if(dc=="energy"&&unit=="Wh")x/=1000;
             else if(dc=="energy"&&unit!="kWh")continue;
             if(dc=="humidity"&&unit!="%")continue;
-            if(!numeric(dc))continue;
+            if(dc=="battery"&&unit!="%")continue;
+            if(dc=="illuminance"){
+                if(unit!="lx"&&unit!="lux")continue;
+                dc="light";
+            }
+            if(!numeric(dc)&&dc!="battery"&&dc!="light")continue;
         }else{
             if(!one(raw,{"on","off"}))continue;
             x=raw=="on";
@@ -213,7 +218,9 @@ bool Engine::enqueue_locked(const V& rule,int64_t now,bool manual){
     if(!field(rule,"enabled").as_bool())return false;
     const auto id=str(rule,"id");
     const auto prev=fired_.find(id);
-    if(prev!=fired_.end() && now>=prev->second && now-prev->second<(manual?2:60))return false;
+    const int64_t cooldown=manual?2:60;
+    if(prev!=fired_.end() && ((now>=prev->second && now-prev->second<cooldown) ||
+                               (now<prev->second && prev->second-now<cooldown)))return false;
     if(pending_.size()>=24){record_locked(str(rule,"name"),"Очередь занята",now);return false;}
     pending_.push_back({id,str(rule,"name"),field(rule,"actions"),now});
     fired_[id]=now;

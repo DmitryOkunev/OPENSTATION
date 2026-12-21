@@ -27,8 +27,12 @@ enum class WakeKeywordAction { Ignore, Start, Interrupt, Stop };
 // freezes during TTS cannot be evidence against a newly recognized user keyword.
 inline WakeKeywordAction wake_keyword_action(bool stop_word, bool wake_enabled,
                                              bool interrupt_enabled, bool idle,
-                                             bool reply_pending) {
-    if (stop_word) return (!idle || reply_pending) && interrupt_enabled ? WakeKeywordAction::Stop : WakeKeywordAction::Ignore;
+                                             bool reply_pending,
+                                             bool alarm_ringing = false) {
+    if (stop_word) {
+        if (alarm_ringing) return WakeKeywordAction::Stop;
+        return (!idle || reply_pending) && interrupt_enabled ? WakeKeywordAction::Stop : WakeKeywordAction::Ignore;
+    }
     if (!wake_enabled) return WakeKeywordAction::Ignore;
     if (reply_pending) return interrupt_enabled ? WakeKeywordAction::Interrupt : WakeKeywordAction::Ignore;
     return idle ? WakeKeywordAction::Start : WakeKeywordAction::Ignore;

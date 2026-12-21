@@ -220,7 +220,8 @@ private:
             if (settle) {
                 std::unique_lock<std::mutex> lock(mu_);
                 const bool interrupted = cv_.wait_for(
-                    lock, settle_delay_, [&] { return stopping_ || dirty_ || revision != revision_; });
+                    lock, settle_delay_,
+                    [&] { return stopping_ || dirty_ || reset_requested_ || revision != revision_; });
                 if (stopping_) return;
                 if (interrupted) continue;
                 lock.unlock();

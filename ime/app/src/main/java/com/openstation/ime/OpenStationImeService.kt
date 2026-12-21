@@ -24,7 +24,9 @@ import java.net.DatagramSocket
 import java.net.HttpURLConnection
 import java.net.InetAddress
 import java.net.InetSocketAddress
+import java.net.SocketTimeoutException
 import java.net.URL
+import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import kotlin.concurrent.thread
 
@@ -38,6 +40,7 @@ class OpenStationImeService : InputMethodService() {
 
     private val mainHandler = Handler(Looper.getMainLooper())
     private val daemonIo = Executors.newSingleThreadExecutor()
+    private val controlIo = Executors.newSingleThreadExecutor()
     private var rootLayout: LinearLayout? = null
     private var keysContainer: LinearLayout? = null
     private var langBadge: TextView? = null
@@ -61,8 +64,9 @@ class OpenStationImeService : InputMethodService() {
         updateDictationUi()
     }
 
+    private val lifecycleLock = Any()
     @Volatile private var running = false
-    private var udpSocket: DatagramSocket? = null
+    @Volatile private var udpSocket: DatagramSocket? = null
 
     private val gridButtons = ArrayList<List<Button>>()
     private var curRow = 0
@@ -93,17 +97,30 @@ class OpenStationImeService : InputMethodService() {
 
     override fun onCreate() {
         super.onCreate()
-        running = true
+        synchronized(lifecycleLock) {
+            running = true
+        }
         startUdpListener()
     }
 
     override fun onDestroy() {
-        running = false
+        val sockToClose: DatagramSocket?
+        synchronized(lifecycleLock) {
+            running = false
+            sockToClose = udpSocket
+            udpSocket = null
+        }
         if (dictState != DictState.IDLE) endDictationLocal(null)
-        postDaemon("/api/dictation/keyboard", JSONObject().put("shown", false))
+        postDaemon(
+            "/api/dictation/keyboard",
+            JSONObject().put("shown", false),
+            readTimeoutMs = 3000,
+            executor = controlIo
+        )
         mainHandler.removeCallbacksAndMessages(null)
-        try { udpSocket?.close() } catch (_: Exception) {}
+        try { sockToClose?.close() } catch (_: Exception) {}
         daemonIo.shutdown()
+        controlIo.shutdown()
         super.onDestroy()
     }
 
@@ -195,18 +212,30 @@ class OpenStationImeService : InputMethodService() {
 
     override fun onStartInputView(info: EditorInfo?, restarting: Boolean) {
         super.onStartInputView(info, restarting)
-        if (!restarting && dictState != DictState.IDLE) endDictationLocal(null)
+        if ((!restarting || isPasswordField(info ?: currentInputEditorInfo)) && dictState != DictState.IDLE) {
+            endDictationLocal(null)
+        }
         if (!restarting || gridButtons.isEmpty()) {
             shifted = false
             rebuildKeys(null)
         }
         updateDictationUi()
-        postDaemon("/api/dictation/keyboard", JSONObject().put("shown", true))
+        postDaemon(
+            "/api/dictation/keyboard",
+            JSONObject().put("shown", true),
+            readTimeoutMs = 3000,
+            executor = controlIo
+        )
     }
 
     override fun onFinishInputView(finishingInput: Boolean) {
         if (dictState != DictState.IDLE) endDictationLocal(null)
-        postDaemon("/api/dictation/keyboard", JSONObject().put("shown", false))
+        postDaemon(
+            "/api/dictation/keyboard",
+            JSONObject().put("shown", false),
+            readTimeoutMs = 3000,
+            executor = controlIo
+        )
         super.onFinishInputView(finishingInput)
     }
 
@@ -217,13 +246,29 @@ class OpenStationImeService : InputMethodService() {
                 try {
                     sock = DatagramSocket(null).apply {
                         reuseAddress = true
+                        soTimeout = 1000
                         bind(InetSocketAddress(InetAddress.getByName("127.0.0.1"), UDP_PORT))
                     }
-                    udpSocket = sock
+                    val keepRunning = synchronized(lifecycleLock) {
+                        if (!running) {
+                            false
+                        } else {
+                            udpSocket = sock
+                            true
+                        }
+                    }
+                    if (!keepRunning || !running) {
+                        break
+                    }
                     val buf = ByteArray(8192)
                     while (running) {
                         val pkt = DatagramPacket(buf, buf.size)
-                        sock.receive(pkt)
+                        try {
+                            sock.receive(pkt)
+                        } catch (_: SocketTimeoutException) {
+                            continue
+                        }
+                        if (!running) break
                         val raw = String(pkt.data, 0, pkt.length, Charsets.UTF_8)
                         val obj = try { JSONObject(raw) } catch (_: Exception) { continue }
                         when (obj.optString("cmd")) {
@@ -231,12 +276,12 @@ class OpenStationImeService : InputMethodService() {
                                 val txt = obj.optString("text", "")
                                 val seq = obj.optString("seq", "")
                                 if (txt.isNotEmpty() && markSeqNew(seq)) {
-                                    mainHandler.post { commitRemoteText(txt) }
+                                    mainHandler.post { if (running) commitRemoteText(txt) }
                                 }
                             }
-                            "dictation" -> mainHandler.post { onDictationEvent(obj) }
+                            "dictation" -> mainHandler.post { if (running) onDictationEvent(obj) }
                             "dictation_toggle" -> mainHandler.post {
-                                if (isInputViewShown) toggleDictation()
+                                if (running && isInputViewShown) toggleDictation()
                             }
                         }
                     }
@@ -245,8 +290,10 @@ class OpenStationImeService : InputMethodService() {
                         try { Thread.sleep(1000) } catch (_: InterruptedException) {}
                     }
                 } finally {
+                    synchronized(lifecycleLock) {
+                        if (udpSocket === sock) udpSocket = null
+                    }
                     try { sock?.close() } catch (_: Exception) {}
-                    if (udpSocket === sock) udpSocket = null
                 }
             }
         }
@@ -271,16 +318,22 @@ class OpenStationImeService : InputMethodService() {
     // Voice input
     // ---------------------------------------------------------------------------------------------
 
-    private fun postDaemon(path: String, body: JSONObject, onResult: ((JSONObject?) -> Unit)? = null) {
+    private fun postDaemon(
+        path: String,
+        body: JSONObject,
+        readTimeoutMs: Int = 6000,
+        executor: ExecutorService = daemonIo,
+        onResult: ((JSONObject?) -> Unit)? = null
+    ) {
         try {
-            daemonIo.execute {
+            executor.execute {
                 var conn: HttpURLConnection? = null
                 val res = try {
                     conn = (URL("http://127.0.0.1:8080$path").openConnection() as HttpURLConnection).apply {
                         requestMethod = "POST"
                         doOutput = true
                         connectTimeout = 1500
-                        readTimeout = 6000
+                        readTimeout = readTimeoutMs
                         setRequestProperty("Content-Type", "application/json")
                     }
                     conn.outputStream.use { it.write(body.toString().toByteArray(Charsets.UTF_8)) }
@@ -344,7 +397,17 @@ class OpenStationImeService : InputMethodService() {
         mainHandler.postDelayed(dictWatchdog, 25_000L)
         updateDictationUi()
         postDaemon("/api/dictation/start", JSONObject().put("session", session)) { res ->
-            if (dictSession != session || dictState == DictState.IDLE) return@postDaemon
+            if (dictSession != session || dictState == DictState.IDLE) {
+                if (res != null && res.optBoolean("ok", false)) {
+                    postDaemon(
+                        "/api/dictation/cancel",
+                        JSONObject().put("session", session),
+                        readTimeoutMs = 3000,
+                        executor = controlIo
+                    )
+                }
+                return@postDaemon
+            }
             if (res == null || !res.optBoolean("ok", false)) {
                 val err = res?.optString("error").orEmpty().ifBlank { "Служба OpenStation недоступна" }
                 endDictationLocal(err)
@@ -359,7 +422,7 @@ class OpenStationImeService : InputMethodService() {
         mainHandler.removeCallbacks(dictWatchdog)
         mainHandler.postDelayed(dictWatchdog, 15_000L)
         updateDictationUi()
-        postDaemon("/api/dictation/stop", JSONObject().put("session", session)) { res ->
+        postDaemon("/api/dictation/stop", JSONObject().put("session", session), readTimeoutMs = 12_000) { res ->
             if (dictSession != session || dictState == DictState.IDLE) return@postDaemon
             if (res != null && res.optBoolean("ok", false)) {
                 applyFinal(res.optString("text"), "user")
@@ -374,8 +437,12 @@ class OpenStationImeService : InputMethodService() {
         if (session.isEmpty() || session != dictSession || dictState == DictState.IDLE) return
         when (obj.optString("state")) {
             "loading" -> {
-                statusMessage = null
-                titleView?.text = "Загружаю распознавание речи (первый раз до 20 с)…"
+                if (dictState == DictState.STARTING) {
+                    statusMessage = null
+                    mainHandler.removeCallbacks(dictWatchdog)
+                    mainHandler.postDelayed(dictWatchdog, 45_000L)
+                    titleView?.text = "Загружаю распознавание речи (первый раз до 20 с)…"
+                }
             }
             "listening" -> {
                 if (dictState == DictState.STARTING) {
@@ -440,7 +507,14 @@ class OpenStationImeService : InputMethodService() {
         if (dictShown.isNotEmpty()) currentInputConnection?.finishComposingText()
         mainHandler.removeCallbacks(dictWatchdog)
         resetDictation()
-        if (session.isNotEmpty()) postDaemon("/api/dictation/cancel", JSONObject().put("session", session))
+        if (session.isNotEmpty()) {
+            postDaemon(
+                "/api/dictation/cancel",
+                JSONObject().put("session", session),
+                readTimeoutMs = 3000,
+                executor = controlIo
+            )
+        }
         if (error != null) flashStatus(error, isError = true) else updateDictationUi()
     }
 

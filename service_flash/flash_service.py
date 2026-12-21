@@ -27,6 +27,7 @@ import ssl
 import subprocess
 import struct
 import sys
+import tempfile
 import time
 import threading
 import urllib.error
@@ -138,7 +139,7 @@ def check_usb_device() -> dict:
                 timeout=6,
                 **hidden_subprocess_kwargs(),
             )
-            out = safe_decode(p.stdout).strip()
+            out = safe_decode(p.stdout).lstrip("\ufeff").strip()
             if out and out.startswith("{"):
                 data = json.loads(out)
                 status = str(data.get("Status") or "")
@@ -215,7 +216,7 @@ def find_local_rom_dir() -> tuple:
             mpath = os.path.join(d, "rom_manifest.json")
             if os.path.isfile(mpath):
                 try:
-                    with open(mpath, "r", encoding="utf-8") as mf:
+                    with open(mpath, "r", encoding="utf-8-sig") as mf:
                         ver = str(json.load(mf).get("version", ""))
                 except Exception:
                     pass
@@ -945,7 +946,7 @@ def boot_uboot_via_yasta(revision: str = "auto") -> bool:
 
 
 PINNED_ROM_VERSION = "1.6.73"
-PINNED_ROM_TAG = "v1.6.73"
+PINNED_ROM_TAG = "v1.6.73-rom"
 PINNED_ROM_NAME = "OpenStationMax-ROM-v1.6.73.zip"
 PINNED_ROM_SIZE = 706717550
 PINNED_ROM_SHA256 = "d7039f9ebf635672ee036fd95fe90a994eeddad81910b911b5a9aaa48e6c36a8"
@@ -1002,7 +1003,7 @@ def _resolve_latest_rom_release() -> dict:
     api_url = f"https://api.github.com/repos/{GITHUB_REPO}/releases?per_page=100"
     req = urllib.request.Request(api_url, headers=headers)
     with _open_rom_url(req, timeout=20) as resp:
-        releases = json.loads(resp.read().decode("utf-8"))
+        releases = json.loads(resp.read().decode("utf-8-sig"))
 
     if isinstance(releases, list):
         for rel in releases:
@@ -1026,7 +1027,7 @@ def _resolve_latest_rom_release() -> dict:
                 mreq = urllib.request.Request(manifest_asset["browser_download_url"], headers=headers)
                 with _open_rom_url(mreq, timeout=20) as mresp:
                     raw_manifest = mresp.read()
-                manifest = json.loads(raw_manifest.decode("utf-8"))
+                manifest = json.loads(raw_manifest.decode("utf-8-sig"))
                 files_map = _parse_rom_manifest_files(manifest)
                 arch = manifest.get("archive") or {}
                 arch_name = str(arch.get("fileName") or "")
@@ -1104,39 +1105,63 @@ def download_latest_rom(dest_cache: str, base_pct: int = 8, span_pct: int = 20, 
         pass
 
     part = os.path.join(dest_cache, name + ".part")
+    stage_dir = None
     digest = hashlib.sha256()
     request = urllib.request.Request(url, headers={"User-Agent": "OpenStationFlasher/1.6"})
     downloaded = 0
-    with _open_rom_url(request, timeout=60) as response, open(part, "wb") as output:
-        while True:
-            block = response.read(1024 * 1024)
-            if not block:
-                break
-            downloaded += len(block)
-            if downloaded > expected_size:
-                raise RuntimeError("Архив больше ожидаемого размера")
-            digest.update(block)
-            output.write(block)
-            emit_progress(base_pct + int(downloaded * span_pct / expected_size),
-                          f"Загрузка прошивки: {downloaded // (1024*1024)} из {expected_size // (1024*1024)} МБ")
-    if downloaded != expected_size or digest.hexdigest() != expected:
-        raise RuntimeError("Контрольная сумма архива прошивки не совпала")
-    os.makedirs(extract_dir, exist_ok=True)
-    with zipfile.ZipFile(part) as archive:
-        for filename, (exp_sz, _) in expected_files.items():
-            entry = archive.getinfo(filename)
-            if entry.file_size != exp_sz:
-                raise RuntimeError(f"Неверный размер {filename} в архиве")
-            with archive.open(entry) as source, open(os.path.join(extract_dir, filename), "wb") as output:
-                shutil.copyfileobj(source, output, 1024 * 1024)
-    if manifest_bytes is not None:
-        with open(cached_manifest_path, "wb") as mf:
-            mf.write(manifest_bytes)
-    elif os.path.isfile(cached_manifest_path):
-        os.remove(cached_manifest_path)
-    verify_rom(extract_dir)
-    os.remove(part)
-    return extract_dir
+    try:
+        with _open_rom_url(request, timeout=60) as response, open(part, "wb") as output:
+            while True:
+                block = response.read(1024 * 1024)
+                if not block:
+                    break
+                downloaded += len(block)
+                if downloaded > expected_size:
+                    raise RuntimeError("Архив больше ожидаемого размера")
+                digest.update(block)
+                output.write(block)
+                emit_progress(base_pct + int(downloaded * span_pct / max(1, expected_size)),
+                              f"Загрузка прошивки: {downloaded // (1024*1024)} из {expected_size // (1024*1024)} МБ")
+        if downloaded != expected_size or digest.hexdigest() != expected:
+            raise RuntimeError("Контрольная сумма архива прошивки не совпала")
+        stage_dir = tempfile.mkdtemp(prefix=f".rom_v{meta['version']}_stage_", dir=dest_cache)
+        with zipfile.ZipFile(part) as archive:
+            for filename, (exp_sz, _) in expected_files.items():
+                entry = archive.getinfo(filename)
+                if entry.file_size != exp_sz:
+                    raise RuntimeError(f"Неверный размер {filename} в архиве")
+                with archive.open(entry) as source, open(os.path.join(stage_dir, filename), "wb") as output:
+                    shutil.copyfileobj(source, output, 1024 * 1024)
+        stage_manifest_path = os.path.join(stage_dir, "rom_manifest.json")
+        if manifest_bytes is not None:
+            with open(stage_manifest_path, "wb") as mf:
+                mf.write(manifest_bytes)
+        verify_rom(stage_dir)
+        old_dir = None
+        if os.path.exists(extract_dir):
+            old_dir = os.path.join(dest_cache, f".rom_v{meta['version']}_old_{os.getpid()}_{int(time.time() * 1000)}")
+            os.rename(extract_dir, old_dir)
+        try:
+            os.rename(stage_dir, extract_dir)
+            stage_dir = None
+        except Exception:
+            if old_dir and os.path.exists(old_dir) and not os.path.exists(extract_dir):
+                try:
+                    os.rename(old_dir, extract_dir)
+                except OSError:
+                    pass
+            raise
+        if old_dir and os.path.exists(old_dir):
+            shutil.rmtree(old_dir, ignore_errors=True)
+        return extract_dir
+    finally:
+        if os.path.exists(part):
+            try:
+                os.remove(part)
+            except OSError:
+                pass
+        if stage_dir and os.path.exists(stage_dir):
+            shutil.rmtree(stage_dir, ignore_errors=True)
 
 
 def _download_via_update_exe(target, name, img_path, image_format="normal"):
@@ -1305,7 +1330,7 @@ def prepare_base_partitions(cache_dir):
 def verify_rom(rom_dir):
     manifest_path = os.path.join(rom_dir, "rom_manifest.json")
     if os.path.isfile(manifest_path):
-        with open(manifest_path, "r", encoding="utf-8") as mf:
+        with open(manifest_path, "r", encoding="utf-8-sig") as mf:
             manifest = json.load(mf)
         expected_map = _parse_rom_manifest_files(manifest)
     else:
@@ -1373,7 +1398,17 @@ def ensure_burn_mode() -> bool:
         return True
     info = check_usb_device()
     pref_svc = info.get("usb_service", "")
-    observed = probe_usb_identify(pref_svc)
+
+    def _identify_with_retry(attempts: int = 3) -> dict:
+        obs = probe_usb_identify(pref_svc)
+        for _ in range(attempts - 1):
+            if obs.get("mode") != "none":
+                break
+            time.sleep(1.0)
+            obs = probe_usb_identify(pref_svc)
+        return obs
+
+    observed = _identify_with_retry(attempts=3)
     pw_err = _bootrom_password_error(observed)
     if pw_err:
         emit(f"[AUTH REQUIRED] {pw_err}")
@@ -1385,7 +1420,7 @@ def ensure_burn_mode() -> bool:
     warn_conflicting_usb_tools()
 
     def _wait_for_burn_after_loader() -> bool:
-        for attempt in range(15):
+        for attempt in range(30):
             time.sleep(1)
             if probe_burn_mode(timeout=3):
                 return True
@@ -1401,9 +1436,17 @@ def ensure_burn_mode() -> bool:
         if not os.path.isfile(image_path):
             continue
         # Only try a loader while identify confirms BootROM, never on a live U-Boot.
-        observed = probe_usb_identify(pref_svc)
+        observed = _identify_with_retry(attempts=5)
+        pw_err = _bootrom_password_error(observed)
+        if pw_err:
+            emit(f"[AUTH REQUIRED] {pw_err}")
+            return False
         if not (observed.get("rom") == (3, 2) and observed.get("stage") == (0, 0)):
-            return probe_burn_mode(timeout=8)
+            if probe_burn_mode(timeout=8):
+                return True
+            if observed.get("mode") == "uboot" and _wait_for_burn_after_loader():
+                return True
+            return False
         emit("[USB] Подготовка станции к записи (%s)..." % image)
         cmd = [sys.executable]
         if not getattr(sys, "frozen", False):
@@ -1424,7 +1467,7 @@ def ensure_burn_mode() -> bool:
         if _wait_for_burn_after_loader():
             return True
         if failed_rc != 0:
-            state = probe_usb_identify(pref_svc)
+            state = _identify_with_retry(attempts=3)
             if state.get("rom") == (3, 2) and state.get("stage") == (0, 0):
                 emit("[USB] Сброс USB-порта после сбоя libusb перед следующей попыткой...")
                 reset_usb_device(pref_svc)
@@ -1442,9 +1485,17 @@ def ensure_burn_mode() -> bool:
             image_path = os.path.join(SCRIPT_DIR, image)
             if not os.path.isfile(image_path):
                 continue
-            observed = probe_usb_identify(pref_svc)
+            observed = _identify_with_retry(attempts=5)
+            pw_err = _bootrom_password_error(observed)
+            if pw_err:
+                emit(f"[AUTH REQUIRED] {pw_err}")
+                return False
             if not (observed.get("rom") == (3, 2) and observed.get("stage") == (0, 0)):
-                return probe_burn_mode(timeout=8)
+                if probe_burn_mode(timeout=8):
+                    return True
+                if observed.get("mode") == "uboot" and _wait_for_burn_after_loader():
+                    return True
+                return False
             emit("[USB] Резервный загрузчик update.exe bl2_boot (%s)..." % image)
             try:
                 p = subprocess.run(
@@ -1517,8 +1568,6 @@ def run_flash(args):
     flash_partition("vendor", os.path.join(rom_dir, "vendor.img"), 43, 55)
     flash_partition("system", os.path.join(rom_dir, "system.img"), 55, 92)
 
-    # Раздел misc больше не прошивается: заводской загрузочный профиль остаётся нетронутым.
-    emit("[MISC] Раздел misc не изменяется (прошивка не пишет misc).")
     emit_progress(95, "Подготовка к завершению...")
 
     emit_progress(95, "Обязательный завершающий этап after_ubt...")

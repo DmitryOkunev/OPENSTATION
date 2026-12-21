@@ -193,7 +193,9 @@ data class YmPlayerSnapshot(
     val queuePreview: List<YmTrack> = emptyList(),
     val account: YmAccount = YmAccount(),
     val lastError: String = "",
-    val seq: Long = 0L
+    val seq: Long = 0L,
+    val spotifyLinked: Boolean = false,
+    val externalPackage: String = ""
 ) {
     fun toJson(): JSONObject {
         val o = JSONObject()
@@ -218,6 +220,8 @@ data class YmPlayerSnapshot(
             .put("hasPlus", account.hasPlus)
             .put("error", lastError)
             .put("seq", seq)
+            .put("spotifyLinked", spotifyLinked)
+            .apply { if (externalPackage.isNotBlank()) put("externalPackage", externalPackage) }
         if (currentTrack != null) {
             o.put("trackId", currentTrack.id)
             o.put("title", currentTrack.title)
@@ -243,6 +247,34 @@ data class YmPlayerSnapshot(
     }
 
     companion object {
+        internal fun buildFlatTrack(
+            trackId: String,
+            title: String,
+            artist: String,
+            album: String,
+            coverUrl: String,
+            durationMs: Long,
+            liked: Boolean,
+            permalinkUrl: String = ""
+        ): YmTrack? {
+            val cleanTitle = title.trim()
+            val cleanId = trackId.trim()
+            if (cleanTitle.isEmpty() && cleanId.isEmpty()) return null
+            val id = cleanId.ifBlank { cleanTitle }
+            return YmTrack(
+                id = id,
+                realId = id,
+                title = cleanTitle,
+                artists = artist.trim(),
+                album = album.trim(),
+                albumId = "",
+                coverUri = coverUrl.trim(),
+                durationMs = durationMs.coerceAtLeast(0L),
+                liked = liked,
+                permalinkUrl = permalinkUrl.trim()
+            )
+        }
+
         fun fromJson(o: JSONObject): YmPlayerSnapshot {
             val qList = ArrayList<YmTrack>()
             val qArr = o.optJSONArray("queue")
@@ -258,6 +290,17 @@ data class YmPlayerSnapshot(
                 fullName = o.optString("userName", ""),
                 hasPlus = o.optBoolean("hasPlus", false)
             )
+            val nestedTrack = YmTrack.fromSnapshotJson(o.optJSONObject("currentTrack"))
+            val resolvedTrack = nestedTrack ?: buildFlatTrack(
+                trackId = o.optString("trackId", ""),
+                title = o.optString("title", ""),
+                artist = o.optString("artist", "").ifBlank { o.optString("artists", "") },
+                album = o.optString("album", ""),
+                coverUrl = o.optString("coverUrl", "").ifBlank { o.optString("coverUri", "") },
+                durationMs = o.optLong("durationMs", 0L),
+                liked = o.optBoolean("liked", false),
+                permalinkUrl = o.optString("permalinkUrl", "")
+            )
             return YmPlayerSnapshot(
                 playing = o.optBoolean("playing", false),
                 paused = o.optBoolean("paused", false),
@@ -268,7 +311,7 @@ data class YmPlayerSnapshot(
                 waveMood = o.optString("waveMood", "any"),
                 quality = o.optString("quality", "normal"),
                 codecLabel = o.optString("codecLabel", ""),
-                currentTrack = YmTrack.fromSnapshotJson(o.optJSONObject("currentTrack")),
+                currentTrack = resolvedTrack,
                 positionMs = o.optLong("positionMs", 0L),
                 durationMs = o.optLong("durationMs", 0L),
                 queueSize = o.optInt("queueSize", 0),
@@ -277,7 +320,9 @@ data class YmPlayerSnapshot(
                 queuePreview = qList,
                 account = acct,
                 lastError = o.optString("error", ""),
-                seq = o.optLong("seq", 0L)
+                seq = o.optLong("seq", 0L),
+                spotifyLinked = o.optBoolean("spotifyLinked", false),
+                externalPackage = o.optString("externalPackage", "")
             )
         }
     }

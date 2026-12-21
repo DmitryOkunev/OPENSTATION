@@ -145,21 +145,6 @@ void prepare_spotify_runtime(const MediaReceiverSpec& receiver, bool restart_if_
     write_tmp_resolv_conf_from_android_props();
 
     const std::string root = receiver.root;
-    const std::string bin_path = root + "/librespot";
-    bool binary_patched = false;
-    if (trusted_path(bin_path.c_str(), false)) {
-        std::string bin;
-        if (read_file_exact(bin_path, bin, 32ULL * 1024ULL * 1024ULL)) {
-            bool mod = false;
-            if (patch_librespot_resolv_path_bytes(bin, &mod) && mod) {
-                if (write_file_mode_atomic(bin_path, bin, 0700)) {
-                    binary_patched = true;
-                    LOGI("Receivers", "Patched librespot DNS resolv path to /tmp/resolv.conf");
-                }
-            }
-        }
-    }
-
     const std::string ev_path = root + "/event.sh";
     const std::string want_ev = spotify_receiver_event_script();
     std::string cur_ev;
@@ -175,11 +160,39 @@ void prepare_spotify_runtime(const MediaReceiverSpec& receiver, bool restart_if_
         ctl_updated = write_file_mode_atomic(ctl_path, want_ctl, 0700);
     }
 
+    const std::string bin_path = root + "/librespot";
+    bool binary_patched = false;
+    bool was_running = false;
+    if (trusted_path(bin_path.c_str(), false)) {
+        std::string bin;
+        if (read_file_exact(bin_path, bin, 32ULL * 1024ULL * 1024ULL)) {
+            bool mod = false;
+            if (patch_librespot_resolv_path_bytes(bin, &mod) && mod) {
+                // Stop running librespot BEFORE replacing binary so /proc/$pid/exe never turns into "(deleted)".
+                const auto st = receiver_command(receiver, "status");
+                was_running = (st.exit_code == 0 && trim_ws_copy(st.output) == "running");
+                if (was_running) {
+                    receiver_command(receiver, "stop");
+                }
+                if (write_file_mode_atomic(bin_path, bin, 0700)) {
+                    binary_patched = true;
+                    LOGI("Receivers", "Patched librespot DNS resolv path to /tmp/resolv.conf");
+                }
+            }
+        }
+    }
+
     if (restart_if_patched_running && (binary_patched || ctl_updated)) {
-        const auto st = receiver_command(receiver, "status");
-        if (st.exit_code == 0 && trim_ws_copy(st.output) == "running") {
-            LOGI("Receivers", "Restarting Spotify Connect after DNS/runtime fix");
-            receiver_command(receiver, "stop");
+        bool need_start = was_running;
+        if (!need_start) {
+            const auto st = receiver_command(receiver, "status");
+            if (st.exit_code == 0 && trim_ws_copy(st.output) == "running") {
+                LOGI("Receivers", "Restarting Spotify Connect after DNS/runtime fix");
+                receiver_command(receiver, "stop");
+                need_start = true;
+            }
+        }
+        if (need_start) {
             receiver_command(receiver, "start");
         }
     }
@@ -300,8 +313,11 @@ const char* MediaReceiverManager::install_receiver(const MediaReceiverSpec& rece
                 stage.clear();
             }
         }
-        if (!error && !trusted_receiver(receiver))
+        if (!error && !trusted_receiver(receiver)) {
+            std::error_code rm_ec;
+            if (!is_airplay(receiver)) std::filesystem::remove_all(receiver.root, rm_ec);
             error = "Не удалось проверить установленный приёмник";
+        }
         if (!error && !is_airplay(receiver)) {
             prepare_spotify_runtime(receiver, false);
             if (receiver_command(receiver, "start").exit_code != 0)
@@ -356,7 +372,27 @@ json::Value MediaReceiverManager::get_all_status() {
     return out;
 }
 
-HttpResponse MediaReceiverManager::handle_post(const HttpRequest& req, const std::function<void()>& on_spotify_started) {
+bool MediaReceiverManager::is_spotify_running() const {
+    const std::string root = "/data/local/openstation/receivers/spotify";
+    std::string pid_str;
+    if (!read_file_exact(root + "/receiver.pid", pid_str, 64)) return false;
+    pid_str = trim_ws_copy(pid_str);
+    if (pid_str.empty()) return false;
+    for (unsigned char c : pid_str) {
+        if (c < '0' || c > '9') return false;
+    }
+    char exe_buf[512]{};
+    const std::string proc_exe = "/proc/" + pid_str + "/exe";
+    const ssize_t n = ::readlink(proc_exe.c_str(), exe_buf, sizeof(exe_buf) - 1);
+    if (n <= 0) return false;
+    exe_buf[n] = '\0';
+    const std::string_view exe(exe_buf);
+    return exe == (root + "/librespot") || exe == (root + "/librespot (deleted)");
+}
+
+HttpResponse MediaReceiverManager::handle_post(const HttpRequest& req,
+                                               const std::function<void()>& on_spotify_started,
+                                               const std::function<void()>& on_spotify_stopped) {
     json::Value input;
     if (!json::Parser::parse(req.body, input) || !input.is_obj()) {
         return HttpResponse::json("{\"error\":\"invalid json\"}", 400);
@@ -381,7 +417,7 @@ HttpResponse MediaReceiverManager::handle_post(const HttpRequest& req, const std
 
     MediaReceiverSpec spec_copy {};
     {
-        std::lock_guard<std::mutex> lock(mu_);
+        std::unique_lock<std::mutex> lock(mu_);
         if (!installing_receiver_.empty() || !busy_receiver_.empty()) {
             return HttpResponse::json("{\"error\":\"Дождитесь завершения операции приёмника\"}", 409);
         }
@@ -391,20 +427,32 @@ HttpResponse MediaReceiverManager::handle_post(const HttpRequest& req, const std
             return HttpResponse::json(value.dump(-1), 409);
         }
         if (action == "install") {
-            if (trusted_receiver(*receiver))
-                return HttpResponse::json(receiver_status_locked(*receiver).dump(-1));
+            if (trusted_receiver(*receiver)) {
+                spec_copy = *receiver;
+                std::string err_copy;
+                if (auto it = errors_.find(spec_copy.id); it != errors_.end()) err_copy = it->second;
+                lock.unlock();
+                return HttpResponse::json(build_receiver_status(spec_copy, false, err_copy).dump(-1));
+            }
             if (job_.joinable()) job_.join();
             errors_.erase(receiver->id);
             installing_receiver_ = receiver->id;
             const MediaReceiverSpec spec = *receiver;
-            job_ = std::thread([this, spec] {
+            auto on_started_cb = on_spotify_started;
+            job_ = std::thread([this, spec, on_started_cb] {
                 const char* error = install_receiver(spec);
-                std::lock_guard<std::mutex> done(mu_);
-                if (error) errors_[spec.id] = error;
-                else if (!is_airplay(spec)) spotify_runtime_synced_ = true;
-                installing_receiver_.clear();
+                {
+                    std::lock_guard<std::mutex> done(mu_);
+                    if (error) errors_[spec.id] = error;
+                    else if (!is_airplay(spec)) spotify_runtime_synced_ = true;
+                    installing_receiver_.clear();
+                }
+                if (!error && !is_airplay(spec) && on_started_cb) {
+                    on_started_cb();
+                }
             });
-            return HttpResponse::json(receiver_status_locked(*receiver).dump(-1), 202);
+            lock.unlock();
+            return HttpResponse::json(build_receiver_status(spec, true, "").dump(-1), 202);
         }
         if (!trusted_receiver(*receiver)) {
             return HttpResponse::json("{\"error\":\"Сначала установите приёмник\"}", 404);
@@ -421,21 +469,24 @@ HttpResponse MediaReceiverManager::handle_post(const HttpRequest& req, const std
     }
     const auto result = receiver_command(spec_copy, action);
 
-    json::Value value;
-    bool changed = false;
+    std::string err_snap;
     {
         std::lock_guard<std::mutex> lock(mu_);
         busy_receiver_.clear();
         if (!is_airplay(spec_copy) && action == "start") spotify_runtime_synced_ = true;
-        value = receiver_status_locked(spec_copy);
-        const auto* state = value.get("state");
-        changed = state && state->as_str() == (action == "start" ? "running" : "stopped");
-        value["ok"] = json::Value::make_bool(changed);
-        if (!changed) value["error"] = json::Value::make_str(
-            result.timed_out ? "Приёмник не ответил вовремя" : "Не удалось переключить приёмник");
+        if (auto it = errors_.find(spec_copy.id); it != errors_.end()) err_snap = it->second;
     }
+    // Check status WITHOUT holding mu_ so concurrent GET /api/status never blocks on shell I/O.
+    json::Value value = build_receiver_status(spec_copy, false, err_snap);
+    const auto* state = value.get("state");
+    const bool changed = state && state->as_str() == (action == "start" ? "running" : "stopped");
+    value["ok"] = json::Value::make_bool(changed);
+    if (!changed) value["error"] = json::Value::make_str(
+        result.timed_out ? "Приёмник не ответил вовремя" : "Не удалось переключить приёмник");
     if (changed && action == "start" && !is_airplay(spec_copy) && on_spotify_started) {
         on_spotify_started();
+    } else if (changed && action == "stop" && !is_airplay(spec_copy) && on_spotify_stopped) {
+        on_spotify_stopped();
     }
     return HttpResponse::json(value.dump(-1), changed ? 200 : 500);
 }

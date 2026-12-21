@@ -20,6 +20,7 @@ import android.content.pm.PackageManager
 import android.hardware.input.InputManager
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.provider.Settings
 import android.util.Log
 import android.view.InputDevice
@@ -64,6 +65,7 @@ class BleRemoteManager(private val context: Context) {
     )
 
     private val handler = Handler(Looper.getMainLooper())
+    @Volatile private var released = false
     private val scanning = AtomicBoolean(false)
     @Volatile private var activeScanCallback: ScanCallback? = null
     private var activeScanStatusCb: ((state: String, detail: String) -> Unit)? = null
@@ -81,9 +83,60 @@ class BleRemoteManager(private val context: Context) {
     @Volatile private var hidConnectedAddress: String? = null
     @Volatile private var hidProxy: BluetoothProfile? = null
     private var hidProxyRequested = false
+    private val pendingHidProxyWaiters = ArrayList<(BluetoothProfile?) -> Unit>()
     private val connectedAddresses = ConcurrentHashMap.newKeySet<String>()
     private val activeGatts = LinkedHashSet<BluetoothGatt>()
+    private val gattProbeInFlight = AtomicBoolean(false)
+    private var lastBatteryProbeMs = 0L
     private var hidReceiverRegistered = false
+
+    private val hidServiceListener = object : BluetoothProfile.ServiceListener {
+        override fun onServiceConnected(profile: Int, proxy: BluetoothProfile) {
+            handler.post {
+                if (released) {
+                    try { getAdapter()?.closeProfileProxy(PROFILE_HID_HOST, proxy) } catch (_: Throwable) {}
+                    return@post
+                }
+                val prev = hidProxy
+                hidProxy = proxy
+                hidProxyRequested = false
+                if (prev != null && prev !== proxy) {
+                    try { getAdapter()?.closeProfileProxy(PROFILE_HID_HOST, prev) } catch (_: Throwable) {}
+                }
+                syncConnectedFromProxy(proxy)
+                drainProxyWaiters(proxy)
+            }
+        }
+
+        override fun onServiceDisconnected(profile: Int) {
+            handler.post {
+                hidProxy = null
+                hidProxyRequested = false
+                drainProxyWaiters(null)
+            }
+        }
+    }
+
+    private fun drainProxyWaiters(proxy: BluetoothProfile?) {
+        if (pendingHidProxyWaiters.isEmpty()) return
+        val copy = pendingHidProxyWaiters.toList()
+        pendingHidProxyWaiters.clear()
+        copy.forEach { waiter ->
+            try { waiter(proxy) } catch (_: Throwable) {}
+        }
+    }
+
+    private fun maybeProbeBattery(device: BluetoothDevice) {
+        if (released || scanning.get() || hidConnecting.get() || bondReceiver != null) return
+        if (!context.checkBluetoothPermission()) return
+        val now = SystemClock.elapsedRealtime()
+        if (lastBatteryPct >= 0 && now - lastBatteryProbeMs < 600_000L) return
+        lastBatteryProbeMs = now
+        handler.postDelayed({
+            if (released || scanning.get() || hidConnecting.get() || bondReceiver != null) return@postDelayed
+            connectAndProbeGatt(device, buzz = false) { _, _ -> }
+        }, 2500L)
+    }
 
     private fun closeGatt(gatt: BluetoothGatt?) {
         if (gatt == null) return
@@ -102,6 +155,7 @@ class BleRemoteManager(private val context: Context) {
 
     private val hidReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
+            if (released) return
             when (intent?.action) {
                 "android.bluetooth.input.profile.action.CONNECTION_STATE_CHANGED" -> {
                     val device = intent.getParcelableExtra<BluetoothDevice>(BluetoothDevice.EXTRA_DEVICE) ?: return
@@ -118,9 +172,10 @@ class BleRemoteManager(private val context: Context) {
                             persistRemoteIdentity(device.address, devName.ifBlank { "Yandex Remote" })
                             val cb = activeScanStatusCb
                             if (scanning.get() && cb != null) {
-                                stopScan()
+                                stopScanInternal(scheduleReconnect = true)
                                 cb("connected", "Пульт ${devName.ifBlank { "Yandex Remote" }} подключён!")
                             }
+                            maybeProbeBattery(device)
                         }
                         BluetoothProfile.STATE_DISCONNECTED -> {
                             val wasConnected = connectedAddresses.remove(device.address) || hidConnectedAddress == device.address
@@ -135,18 +190,26 @@ class BleRemoteManager(private val context: Context) {
                     }
                 }
                 BluetoothAdapter.ACTION_STATE_CHANGED -> {
-                    if (intent.getIntExtra(BluetoothAdapter.EXTRA_STATE, BluetoothAdapter.ERROR) == BluetoothAdapter.STATE_ON) {
+                    val btState = intent.getIntExtra(BluetoothAdapter.EXTRA_STATE, BluetoothAdapter.ERROR)
+                    if (btState == BluetoothAdapter.STATE_ON) {
                         reconnectAttempts = 0
                         ensureHidProxy(getAdapter())
                         scheduleReconnect(2_000L)
-                    } else {
+                    } else if (btState == BluetoothAdapter.STATE_OFF || btState == BluetoothAdapter.STATE_TURNING_OFF) {
                         connectedAddresses.clear()
                         hidConnectedAddress = null
+                        stopScanInternal(scheduleReconnect = false)
+                        unregisterBondReceiver()
+                        closeAllGatts()
+                        gattProbeInFlight.set(false)
+                        connectSeq.incrementAndGet()
+                        hidConnecting.set(false)
                         hidProxy?.let { old ->
                             try { getAdapter()?.closeProfileProxy(PROFILE_HID_HOST, old) } catch (_: Throwable) {}
                         }
                         hidProxy = null
                         hidProxyRequested = false
+                        drainProxyWaiters(null)
                     }
                 }
             }
@@ -155,7 +218,7 @@ class BleRemoteManager(private val context: Context) {
 
     private val reconnectTask = object : Runnable {
         override fun run() {
-            if (!reconnectActive) return
+            if (released || !reconnectActive) return
             val adapter = getAdapter()
             if (!context.checkBluetoothPermission(scan = true) || adapter == null || !adapter.isEnabled) {
                 scheduleReconnect(30_000L)
@@ -183,6 +246,7 @@ class BleRemoteManager(private val context: Context) {
 
             if (isDeviceConnectedNow(adapter, device)) {
                 reconnectAttempts = 0
+                maybeProbeBattery(device)
                 scheduleReconnect(RemoteIdentity.nextReconnectDelayMs(0, connected = true))
                 return
             }
@@ -230,29 +294,23 @@ class BleRemoteManager(private val context: Context) {
         prefs.edit().putString(KEY_REMOTE_MAC, address).putString(KEY_REMOTE_NAME, cleanName).apply()
     }
 
-    private fun ensureHidProxy(adapter: BluetoothAdapter?) {
-        if (adapter == null || !adapter.isEnabled || hidProxy != null || hidProxyRequested) return
+    private fun ensureHidProxy(adapter: BluetoothAdapter?): Boolean {
+        if (released || adapter == null || !adapter.isEnabled) return false
+        if (hidProxy != null) return true
+        if (hidProxyRequested) return true
         hidProxyRequested = true
-        try {
-            val ok = adapter.getProfileProxy(context, object : BluetoothProfile.ServiceListener {
-                override fun onServiceConnected(profile: Int, proxy: BluetoothProfile) {
-                    hidProxy = proxy
-                    syncConnectedFromProxy(proxy)
-                }
-
-                override fun onServiceDisconnected(profile: Int) {
-                    hidProxy = null
-                    hidProxyRequested = false
-                }
-            }, PROFILE_HID_HOST)
+        return try {
+            val ok = adapter.getProfileProxy(context, hidServiceListener, PROFILE_HID_HOST)
             if (!ok) hidProxyRequested = false
+            ok
         } catch (_: Throwable) {
             hidProxyRequested = false
+            false
         }
     }
 
     private fun syncConnectedFromProxy(proxy: BluetoothProfile?) {
-        if (proxy == null) return
+        if (proxy == null || released) return
         try {
             val devs = proxy.connectedDevices ?: return
             for (d in devs) {
@@ -262,6 +320,7 @@ class BleRemoteManager(private val context: Context) {
                     connectedAddresses.add(d.address)
                     hidConnectedAddress = d.address
                     persistRemoteIdentity(d.address, nm)
+                    maybeProbeBattery(d)
                 }
             }
         } catch (_: Throwable) {}
@@ -327,6 +386,7 @@ class BleRemoteManager(private val context: Context) {
 
     fun startReconnect() {
         handler.post {
+            if (released) return@post
             reconnectActive = true
             ensureHidProxy(getAdapter())
             if (!hidReceiverRegistered) {
@@ -351,7 +411,7 @@ class BleRemoteManager(private val context: Context) {
         handler.removeCallbacks(reconnectTask)
         connectSeq.incrementAndGet()
         hidConnecting.set(false)
-        stopScan()
+        stopScanInternal(scheduleReconnect = false)
         unregisterBondReceiver()
         if (hidReceiverRegistered) {
             try { context.unregisterReceiver(hidReceiver) } catch (_: Throwable) {}
@@ -361,6 +421,7 @@ class BleRemoteManager(private val context: Context) {
         hidProxy?.let { p -> try { adapter?.closeProfileProxy(PROFILE_HID_HOST, p) } catch (_: Throwable) {} }
         hidProxy = null
         hidProxyRequested = false
+        drainProxyWaiters(null)
         connectedAddresses.clear()
         hidConnectedAddress = null
     }
@@ -374,7 +435,7 @@ class BleRemoteManager(private val context: Context) {
     }
 
     private fun scheduleReconnect(delayMs: Long) {
-        if (!reconnectActive) return
+        if (released || !reconnectActive) return
         handler.removeCallbacks(reconnectTask)
         handler.postDelayed(reconnectTask, delayMs)
     }
@@ -473,11 +534,12 @@ class BleRemoteManager(private val context: Context) {
 
     fun forgetBondedRemotes(onDone: (removedCount: Int, detail: String) -> Unit) {
         handler.post {
+            if (released) return@post
             scanOpSeq.incrementAndGet()
             connectSeq.incrementAndGet()
             hidConnecting.set(false)
             handler.removeCallbacks(reconnectTask)
-            stopScan()
+            stopScanInternal(scheduleReconnect = false)
             unregisterBondReceiver()
 
             val adapter = getAdapter()
@@ -509,23 +571,27 @@ class BleRemoteManager(private val context: Context) {
         enableAttempts: Int
     ) {
         handler.post {
-            if (seq != scanOpSeq.get()) return@post
+            if (released || seq != scanOpSeq.get()) return@post
             if (!context.checkBluetoothPermission(scan = true)) {
+                if (reconnectActive) scheduleReconnect(25_000L)
                 onStatus("error", "Разрешите доступ к устройствам поблизости для поиска пульта")
                 return@post
             }
             try {
                 val adapter = getAdapter()
                 if (adapter == null) {
+                    if (reconnectActive) scheduleReconnect(25_000L)
                     onStatus("error", "Bluetooth-адаптер недоступен")
                     return@post
                 }
                 if (!adapter.isEnabled) {
                     if (enableAttempts >= 10) {
+                        if (reconnectActive) scheduleReconnect(25_000L)
                         onStatus("error", "Bluetooth не включился. Проверьте настройки и повторите поиск.")
                         return@post
                     }
                     if (enableAttempts == 0 && adapter.state != BluetoothAdapter.STATE_TURNING_ON && !adapter.enable()) {
+                        if (reconnectActive) scheduleReconnect(25_000L)
                         onStatus("error", "Не удалось включить Bluetooth для поиска пульта.")
                         return@post
                     }
@@ -567,6 +633,7 @@ class BleRemoteManager(private val context: Context) {
                 startLeScanInternal(adapter, durationMs, onStatus, ScanSettings.SCAN_MODE_LOW_LATENCY, cancelIdleConnect = true)
             } catch (t: Throwable) {
                 Log.w(TAG, "startAutoScanAndPair error", t)
+                if (reconnectActive) scheduleReconnect(25_000L)
                 onStatus("error", "Ошибка поиска BLE-пульта: ${extractErrorMessage(t)}")
             }
         }
@@ -594,13 +661,16 @@ class BleRemoteManager(private val context: Context) {
         scanMode: Int = ScanSettings.SCAN_MODE_LOW_LATENCY,
         cancelIdleConnect: Boolean = true
     ) {
-        stopScan(scheduleReconnect = false)
+        if (released) return
+        stopScanInternal(scheduleReconnect = false)
         if (!context.checkBluetoothPermission(scan = true)) {
+            if (reconnectActive) scheduleReconnect(25_000L)
             onStatus("error", "Нет доступа к поиску Bluetooth-устройств")
             return
         }
         val scanner = adapter.bluetoothLeScanner
         if (scanner == null) {
+            if (reconnectActive) scheduleReconnect(25_000L)
             onStatus("error", "BLE-сканер не готов")
             return
         }
@@ -611,7 +681,7 @@ class BleRemoteManager(private val context: Context) {
 
         val handledResult = AtomicBoolean(false)
         fun handleCandidate(result: ScanResult?) {
-            if (!context.checkBluetoothPermission()) return
+            if (released || !context.checkBluetoothPermission()) return
             val dev = result?.device ?: return
             val recordName = result.scanRecord?.deviceName
             val devName = safeDeviceName(dev)
@@ -625,7 +695,7 @@ class BleRemoteManager(private val context: Context) {
             if (!handledResult.compareAndSet(false, true)) return
             if (!scanning.compareAndSet(true, false)) return
 
-            stopScan(scheduleReconnect = false)
+            stopScanInternal(scheduleReconnect = false)
             val label = (recordName?.takeIf { it.isNotBlank() } ?: devName).ifBlank { "Yandex Remote" }
             Log.i(TAG, "Discovered BLE remote: $label [${dev.address}] bondState=${dev.bondState}")
             onStatus("found", "Найден пульт $label (${dev.address}), сопрягаю...")
@@ -635,7 +705,7 @@ class BleRemoteManager(private val context: Context) {
         val cb = object : ScanCallback() {
             override fun onScanResult(callbackType: Int, result: ScanResult?) {
                 handler.post {
-                    if (activeScanCallback === this) handleCandidate(result)
+                    if (!released && activeScanCallback === this) handleCandidate(result)
                 }
             }
 
@@ -643,7 +713,7 @@ class BleRemoteManager(private val context: Context) {
                 val snapshot = results?.toList() ?: return
                 handler.post {
                     for (item in snapshot) {
-                        if (activeScanCallback !== this) break
+                        if (released || activeScanCallback !== this) break
                         handleCandidate(item)
                     }
                 }
@@ -651,8 +721,8 @@ class BleRemoteManager(private val context: Context) {
 
             override fun onScanFailed(errorCode: Int) {
                 handler.post {
-                    if (activeScanCallback === this && scanning.compareAndSet(true, false)) {
-                        stopScan(scheduleReconnect = false)
+                    if (!released && activeScanCallback === this && scanning.compareAndSet(true, false)) {
+                        stopScanInternal(scheduleReconnect = false)
                         val reason = when (errorCode) {
                             SCAN_FAILED_ALREADY_STARTED -> "сканер уже запущен"
                             SCAN_FAILED_APPLICATION_REGISTRATION_FAILED -> "сбой регистрации GATT (нужен рестарт BT)"
@@ -685,6 +755,7 @@ class BleRemoteManager(private val context: Context) {
             activeScanStatusCb = null
             val prereq = checkScanPrerequisites()
             val hint = prereq ?: extractErrorMessage(t)
+            if (reconnectActive) scheduleReconnect(25_000L)
             onStatus("error", "Нет доступа к BLE-поиску: $hint")
             return
         }
@@ -693,11 +764,11 @@ class BleRemoteManager(private val context: Context) {
         if (cancelIdleConnect) {
             val poll = object : Runnable {
                 override fun run() {
-                    if (activeScanCallback !== cb || !scanning.get()) return
+                    if (released || activeScanCallback !== cb || !scanning.get()) return
                     val current = try { findTargetDevice() } catch (_: Throwable) { null }
                     if (current != null && isDeviceConnectedNow(adapter, current)) {
                         val cbRef = activeScanStatusCb
-                        stopScan()
+                        stopScanInternal(scheduleReconnect = true)
                         val nm = safeDeviceName(current).ifBlank { "Yandex Remote" }
                         cbRef?.invoke("connected", "Пульт $nm подключён!")
                         return
@@ -710,8 +781,8 @@ class BleRemoteManager(private val context: Context) {
         }
 
         val timeout = Runnable {
-            if (activeScanCallback === cb && scanning.compareAndSet(true, false)) {
-                stopScan(scheduleReconnect = false)
+            if (!released && activeScanCallback === cb && scanning.compareAndSet(true, false)) {
+                stopScanInternal(scheduleReconnect = false)
                 onStatus("not_found", "Пульт не найден. Удерживайте «Домой» и «−» 5 сек до мигания и повторите.")
                 if (reconnectActive) scheduleReconnect(15_000L)
             }
@@ -761,15 +832,30 @@ class BleRemoteManager(private val context: Context) {
         forceFreshRebond: Boolean,
         onStatus: (state: String, detail: String) -> Unit
     ) {
+        if (released) return
         val adapter = getAdapter()
         if (adapter == null) {
+            if (reconnectActive) scheduleReconnect(20_000L)
             onStatus("error", "Bluetooth-адаптер недоступен")
             return
         }
 
         if (!context.checkBluetoothPermission()) {
+            if (reconnectActive) scheduleReconnect(20_000L)
             onStatus("error", "Нет доступа к Bluetooth для сопряжения")
             return
+        }
+
+        fun scheduleFreshBondDelayed() {
+            unregisterBondReceiver()
+            lateinit var delayedBond: Runnable
+            delayedBond = Runnable {
+                if (released || bondTimeoutRunnable !== delayedBond) return@Runnable
+                bondTimeoutRunnable = null
+                startFreshBond(adapter, device, label, onStatus)
+            }
+            bondTimeoutRunnable = delayedBond
+            handler.postDelayed(delayedBond, 300L)
         }
 
         // If the remote was reset (Домой + −), it advertises again in pairing mode with cleared LTK keys.
@@ -788,19 +874,18 @@ class BleRemoteManager(private val context: Context) {
                 val triggered = AtomicBoolean(false)
                 val waitBr = object : BroadcastReceiver() {
                     override fun onReceive(ctx: Context?, intent: Intent?) {
-                        if (intent?.action != BluetoothDevice.ACTION_BOND_STATE_CHANGED) return
+                        if (released || intent?.action != BluetoothDevice.ACTION_BOND_STATE_CHANGED) return
                         val dev = intent.getParcelableExtra<BluetoothDevice>(BluetoothDevice.EXTRA_DEVICE) ?: return
                         if (dev.address != device.address) return
                         val st = intent.getIntExtra(BluetoothDevice.EXTRA_BOND_STATE, BluetoothDevice.ERROR)
                         if (st == BluetoothDevice.BOND_NONE && triggered.compareAndSet(false, true)) {
-                            unregisterBondReceiver()
-                            handler.postDelayed({ startFreshBond(adapter, device, label, onStatus) }, 300L)
+                            scheduleFreshBondDelayed()
                         }
                     }
                 }
                 bondReceiver = waitBr
                 val waitTimeout = Runnable {
-                    if (triggered.compareAndSet(false, true) && bondReceiver === waitBr) {
+                    if (!released && triggered.compareAndSet(false, true) && bondReceiver === waitBr) {
                         unregisterBondReceiver()
                         startFreshBond(adapter, device, label, onStatus)
                     }
@@ -816,7 +901,7 @@ class BleRemoteManager(private val context: Context) {
                     unregisterBondReceiver()
                 }
             }
-            handler.postDelayed({ startFreshBond(adapter, device, label, onStatus) }, 300L)
+            scheduleFreshBondDelayed()
             return
         }
 
@@ -829,14 +914,17 @@ class BleRemoteManager(private val context: Context) {
         label: String,
         onStatus: (state: String, detail: String) -> Unit
     ) {
+        if (released) return
         unregisterBondReceiver()
         if (!context.checkBluetoothPermission()) {
+            if (reconnectActive) scheduleReconnect(20_000L)
             onStatus("error", "Доступ к Bluetooth отключён, повторите сопряжение после выдачи разрешения")
             return
         }
         val done = AtomicBoolean(false)
         val br = object : BroadcastReceiver() {
             override fun onReceive(ctx: Context?, intent: Intent?) {
+                if (released) return
                 when (intent?.action) {
                     BluetoothDevice.ACTION_PAIRING_REQUEST -> {
                         val dev = intent.getParcelableExtra<BluetoothDevice>(BluetoothDevice.EXTRA_DEVICE) ?: return
@@ -859,6 +947,7 @@ class BleRemoteManager(private val context: Context) {
                             BluetoothDevice.BOND_NONE -> {
                                 if (!done.compareAndSet(false, true)) return
                                 unregisterBondReceiver()
+                                if (reconnectActive) scheduleReconnect(20_000L)
                                 onStatus("error", "Не удалось завершить сопряжение с $label. Удерживайте «Домой» и «−» снова.")
                             }
                         }
@@ -874,8 +963,9 @@ class BleRemoteManager(private val context: Context) {
             }
             context.registerReceiverCompat(br, filter, exported = true)
             val timeout = Runnable {
-                if (done.compareAndSet(false, true) && bondReceiver === br) {
+                if (!released && done.compareAndSet(false, true) && bondReceiver === br) {
                     unregisterBondReceiver()
+                    if (reconnectActive) scheduleReconnect(20_000L)
                     onStatus("error", "Пульт не завершил сопряжение. Удерживайте «Домой» и «−» 5 сек и повторите.")
                 }
             }
@@ -896,12 +986,14 @@ class BleRemoteManager(private val context: Context) {
             if (device.bondState != BluetoothDevice.BOND_BONDING && !invokeCreateBondLe(device)) {
                 if (done.compareAndSet(false, true)) {
                     unregisterBondReceiver()
+                    if (reconnectActive) scheduleReconnect(20_000L)
                     onStatus("error", "Не удалось начать сопряжение с $label")
                 }
             }
         } catch (t: Throwable) {
             if (done.compareAndSet(false, true)) {
                 unregisterBondReceiver()
+                if (reconnectActive) scheduleReconnect(20_000L)
                 onStatus("error", "Ошибка createBond: ${extractErrorMessage(t)}")
             }
         }
@@ -915,30 +1007,29 @@ class BleRemoteManager(private val context: Context) {
         device: BluetoothDevice,
         onStatus: (String, String) -> Unit
     ) {
+        if (released) return
         val seq = connectSeq.incrementAndGet()
         hidConnecting.set(true)
         val finished = AtomicBoolean(false)
-        var ownedProxy: BluetoothProfile? = null
         var timeoutRunnable: Runnable? = null
+        var proxyWaiter: ((BluetoothProfile?) -> Unit)? = null
 
         fun finish(state: String, detail: String) {
             if (!finished.compareAndSet(false, true)) return
             timeoutRunnable?.let { handler.removeCallbacks(it) }
-            val isLatest = (seq == connectSeq.get())
+            proxyWaiter?.let { pendingHidProxyWaiters.remove(it) }
+            proxyWaiter = null
+            val isLatest = (!released && seq == connectSeq.get())
             if (isLatest) {
                 hidConnecting.set(false)
                 if (state == "connected") {
                     connectedAddresses.add(device.address)
                     hidConnectedAddress = device.address
                     persistRemoteIdentity(device.address, safeDeviceName(device))
+                    maybeProbeBattery(device)
                 } else {
                     connectedAddresses.remove(device.address)
                     if (hidConnectedAddress == device.address) hidConnectedAddress = null
-                }
-            }
-            ownedProxy?.let { p ->
-                if (p !== hidProxy) {
-                    try { adapter.closeProfileProxy(PROFILE_HID_HOST, p) } catch (_: Throwable) {}
                 }
             }
             if (isLatest && reconnectActive && !scanning.get()) {
@@ -948,13 +1039,10 @@ class BleRemoteManager(private val context: Context) {
         }
 
         val timeout = Runnable {
-            if (seq != connectSeq.get()) {
+            if (released || seq != connectSeq.get()) {
                 finished.set(true)
-                ownedProxy?.let { p ->
-                    if (p !== hidProxy) {
-                        try { adapter.closeProfileProxy(PROFILE_HID_HOST, p) } catch (_: Throwable) {}
-                    }
-                }
+                proxyWaiter?.let { pendingHidProxyWaiters.remove(it) }
+                proxyWaiter = null
                 return@Runnable
             }
             finish("error", "Пульт сопряжён, но кнопки ещё не ответили. Нажмите ОК на пульте и проверьте связь.")
@@ -962,13 +1050,11 @@ class BleRemoteManager(private val context: Context) {
         timeoutRunnable = timeout
         handler.postDelayed(timeout, 20_000L)
 
-        fun runWithProxy(proxy: BluetoothProfile, tempProxy: Boolean) {
-            if (finished.get() || seq != connectSeq.get()) {
-                if (tempProxy) try { adapter.closeProfileProxy(PROFILE_HID_HOST, proxy) } catch (_: Throwable) {}
+        fun runWithProxy(proxy: BluetoothProfile) {
+            if (released || finished.get() || seq != connectSeq.get()) {
                 finish("error", "Подключение прервано новым поиском.")
                 return
             }
-            if (tempProxy) ownedProxy = proxy
             try {
                 try {
                     val setPriority = proxy.javaClass.getMethod("setPriority", BluetoothDevice::class.java, Int::class.javaPrimitiveType)
@@ -997,7 +1083,7 @@ class BleRemoteManager(private val context: Context) {
 
                 val poll = object : Runnable {
                     override fun run() {
-                        if (finished.get() || seq != connectSeq.get()) return
+                        if (released || finished.get() || seq != connectSeq.get()) return
                         try {
                             val st = proxy.getConnectionState(device)
                             if (st == BluetoothProfile.STATE_CONNECTED || isDeviceConnectedNow(adapter, device)) {
@@ -1018,33 +1104,22 @@ class BleRemoteManager(private val context: Context) {
 
         val existingProxy = hidProxy
         if (existingProxy != null) {
-            runWithProxy(existingProxy, tempProxy = false)
+            runWithProxy(existingProxy)
             return
         }
 
-        val listener = object : BluetoothProfile.ServiceListener {
-            override fun onServiceConnected(p: Int, proxy: BluetoothProfile) {
-                val prev = hidProxy
-                hidProxy = proxy
-                hidProxyRequested = false
-                if (prev != null && prev !== proxy) {
-                    try { adapter.closeProfileProxy(PROFILE_HID_HOST, prev) } catch (_: Throwable) {}
-                }
-                runWithProxy(proxy, tempProxy = false)
-            }
-
-            override fun onServiceDisconnected(p: Int) {
-                hidProxy = null
-                hidProxyRequested = false
+        val waiter: (BluetoothProfile?) -> Unit = { proxy ->
+            proxyWaiter = null
+            if (proxy == null) {
                 finish("error", "Служба Bluetooth HID отключилась.")
+            } else {
+                runWithProxy(proxy)
             }
         }
-        try {
-            if (!adapter.getProfileProxy(context, listener, PROFILE_HID_HOST)) {
-                finish("error", "Служба подключения HID-пульта недоступна.")
-            }
-        } catch (t: Throwable) {
-            finish("error", "Не удалось открыть службу HID: ${extractErrorMessage(t)}")
+        proxyWaiter = waiter
+        pendingHidProxyWaiters.add(waiter)
+        if (!ensureHidProxy(adapter)) {
+            finish("error", "Служба подключения HID-пульта недоступна.")
         }
     }
 
@@ -1054,7 +1129,15 @@ class BleRemoteManager(private val context: Context) {
     }
 
     fun triggerBuzzer(onResult: (ok: Boolean, message: String) -> Unit) {
+        if (released) {
+            onResult(false, "BLE-служба остановлена")
+            return
+        }
         thread(name = "BleRemoteBuzzer", isDaemon = true) {
+            if (released) {
+                onResult(false, "BLE-служба остановлена")
+                return@thread
+            }
             val dev = findTargetDevice()
             if (dev == null) {
                 onResult(false, "Пульт YNDX ещё не привязан. Сначала выполните поиск пульта.")
@@ -1069,60 +1152,81 @@ class BleRemoteManager(private val context: Context) {
         buzz: Boolean,
         onDone: (Boolean, String) -> Unit
     ) {
+        if (released) {
+            onDone(false, "BLE-служба остановлена")
+            return
+        }
+        if (!gattProbeInFlight.compareAndSet(false, true)) {
+            onDone(false, if (buzz) "Проверка пульта уже выполняется..." else "busy")
+            return
+        }
         val finished = AtomicBoolean(false)
         handler.post {
-            if (!context.checkBluetoothPermission()) {
-                onDone(false, "Нет доступа к Bluetooth")
+            if (released || !context.checkBluetoothPermission()) {
+                gattProbeInFlight.set(false)
+                onDone(false, if (released) "BLE-служба остановлена" else "Нет доступа к Bluetooth")
                 return@post
             }
             var gattRef: BluetoothGatt? = null
-            val guard = Runnable {
-                if (finished.compareAndSet(false, true)) {
-                    closeGatt(gattRef)
-                    onDone(false, if (buzz) "Пульт не вышел на связь по BLE (нажмите любую кнопку на пульте или проверьте батарейки)" else "Таймаут подключения GATT")
+            var guard: Runnable? = null
+
+            fun finishProbe(ok: Boolean, msg: String, gatt: BluetoothGatt?, closeDelayMs: Long = 0L) {
+                if (!finished.compareAndSet(false, true)) return
+                guard?.let { handler.removeCallbacks(it) }
+                val targetGatt = gatt ?: gattRef
+                if (closeDelayMs > 0L && !released && targetGatt != null) {
+                    handler.postDelayed({
+                        closeGatt(targetGatt)
+                        gattProbeInFlight.set(false)
+                    }, closeDelayMs)
+                } else {
+                    closeGatt(targetGatt)
+                    gattProbeInFlight.set(false)
                 }
+                onDone(ok, msg)
             }
-            handler.postDelayed(guard, 6500L)
+
+            guard = Runnable {
+                finishProbe(
+                    false,
+                    if (buzz) "Пульт не вышел на связь по BLE (нажмите любую кнопку на пульте или проверьте батарейки)" else "Таймаут подключения GATT",
+                    gattRef
+                )
+            }
+            handler.postDelayed(guard!!, 6500L)
 
             val gattCb = object : BluetoothGattCallback() {
                 override fun onConnectionStateChange(gatt: BluetoothGatt, status: Int, newState: Int) {
-                    if (finished.get()) return
+                    if (finished.get() || released) return
                     if (newState == BluetoothProfile.STATE_CONNECTED) {
                         Log.i(TAG, "GATT connected to ${device.address}, discovering services...")
-                        val started = try { gatt.discoverServices() } catch (_: SecurityException) { false }
-                        if (!started && finished.compareAndSet(false, true)) {
-                            handler.removeCallbacks(guard)
-                            closeGatt(gatt)
-                            onDone(false, "Не удалось запросить службы пульта")
+                        val started = try { gatt.discoverServices() } catch (_: Throwable) { false }
+                        if (!started) {
+                            finishProbe(false, "Не удалось запросить службы пульта", gatt)
                         }
-                    } else if (newState == BluetoothProfile.STATE_DISCONNECTED && !finished.get()) {
-                        if (finished.compareAndSet(false, true)) {
-                            handler.removeCallbacks(guard)
-                            closeGatt(gatt)
-                            onDone(false, "Соединение с пультом прервалось (status=$status)")
-                        }
+                    } else if (newState == BluetoothProfile.STATE_DISCONNECTED) {
+                        finishProbe(false, "Соединение с пультом прервалось (status=$status)", gatt)
                     }
                 }
 
                 override fun onServicesDiscovered(gatt: BluetoothGatt, status: Int) {
-                    if (finished.get()) return
+                    if (finished.get() || released) return
                     if (status != BluetoothGatt.GATT_SUCCESS || !context.checkBluetoothPermission()) {
-                        if (finished.compareAndSet(false, true)) {
-                            handler.removeCallbacks(guard)
-                            closeGatt(gatt)
-                            onDone(false, "Ошибка GATT discoverServices ($status)")
-                        }
+                        finishProbe(false, "Ошибка GATT discoverServices ($status)", gatt)
                         return
                     }
 
                     val batChar = gatt.getService(UUID_BATTERY_SERVICE)?.getCharacteristic(UUID_BATTERY_LEVEL)
                     if (!buzz) {
-                        val readStarted = batChar != null && gatt.readCharacteristic(batChar)
-                        if (finished.compareAndSet(false, true)) {
-                            handler.removeCallbacks(guard)
-                            handler.postDelayed({ closeGatt(gatt) }, if (readStarted) 1500L else 300L)
-                            onDone(true, "Пульт ${safeDeviceName(device).ifBlank { "Yandex Remote" }} подключён!")
+                        val readStarted = if (batChar != null) {
+                            try { gatt.readCharacteristic(batChar) } catch (_: Throwable) { false }
+                        } else {
+                            false
                         }
+                        if (!readStarted) {
+                            finishProbe(true, "Пульт ${safeDeviceName(device).ifBlank { "Yandex Remote" }} подключён!", gatt, closeDelayMs = 200L)
+                        }
+                        // Wait for onCharacteristicRead (or guard timeout) before closing GATT.
                         return
                     }
 
@@ -1150,20 +1254,25 @@ class BleRemoteManager(private val context: Context) {
                         } else {
                             BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT
                         }
-                        val ok = gatt.writeCharacteristic(alertChar)
-                        if (!ok || alertChar.writeType == BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE) {
-                            if (finished.compareAndSet(false, true)) {
-                                handler.removeCallbacks(guard)
-                                handler.postDelayed({ closeGatt(gatt) }, 1800L)
-                                onDone(ok, if (ok) "Сигнал зуммера отправлен на пульт!" else "Не удалось записать команду зуммера")
-                            }
+                        val ok = try {
+                            gatt.writeCharacteristic(alertChar)
+                        } catch (t: Throwable) {
+                            Log.w(TAG, "writeCharacteristic failed", t)
+                            false
                         }
+                        if (!ok) {
+                            finishProbe(false, "Не удалось записать команду зуммера", gatt)
+                        } else if (alertChar.writeType == BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE) {
+                            finishProbe(true, "Сигнал зуммера отправлен на пульт!", gatt, closeDelayMs = 1800L)
+                        }
+                        // For WRITE_TYPE_DEFAULT, wait for onCharacteristicWrite (or guard timeout).
                     } else {
-                        if (finished.compareAndSet(false, true)) {
-                            handler.removeCallbacks(guard)
-                            handler.postDelayed({ closeGatt(gatt) }, 900L)
-                            onDone(true, "Связь с пультом активна (без аппаратного зуммера 0x1802 на этой ревизии пульта)")
-                        }
+                        finishProbe(
+                            true,
+                            "Связь с пультом активна (без аппаратного зуммера 0x1802 на этой ревизии пульта)",
+                            gatt,
+                            closeDelayMs = 900L
+                        )
                     }
                 }
 
@@ -1177,8 +1286,8 @@ class BleRemoteManager(private val context: Context) {
                         val b = characteristic.value?.firstOrNull()?.toInt()?.and(0xFF) ?: -1
                         if (b in 0..100) lastBatteryPct = b
                     }
-                    if (!buzz && finished.get()) {
-                        handler.post { closeGatt(gatt) }
+                    if (!buzz) {
+                        finishProbe(true, "Пульт ${safeDeviceName(device).ifBlank { "Yandex Remote" }} подключён!", gatt, closeDelayMs = 150L)
                     }
                 }
 
@@ -1188,49 +1297,60 @@ class BleRemoteManager(private val context: Context) {
                     characteristic: BluetoothGattCharacteristic,
                     status: Int
                 ) {
-                    if (buzz && finished.compareAndSet(false, true)) {
-                        handler.removeCallbacks(guard)
+                    if (buzz) {
                         val ok = (status == BluetoothGatt.GATT_SUCCESS)
-                        handler.postDelayed({ closeGatt(gatt) }, 1500L)
-                        onDone(ok, if (ok) "Пульт пищит! (Сигнал отправлен)" else "Ошибка команды зуммера ($status)")
+                        finishProbe(
+                            ok,
+                            if (ok) "Пульт пищит! (Сигнал отправлен)" else "Ошибка команды зуммера ($status)",
+                            gatt,
+                            closeDelayMs = if (ok) 1500L else 0L
+                        )
                     }
                 }
             }
 
             gattRef = try {
                 device.connectGatt(context, false, gattCb, BluetoothDevice.TRANSPORT_LE)?.also { g ->
-                    if (finished.get()) {
+                    if (finished.get() || released) {
                         try { g.close() } catch (_: Throwable) {}
                     } else {
                         synchronized(activeGatts) { activeGatts.add(g) }
                     }
                 }
             } catch (t: Throwable) {
-                if (finished.compareAndSet(false, true)) {
-                    handler.removeCallbacks(guard)
-                    onDone(false, "connectGatt ошибка: ${extractErrorMessage(t)}")
-                }
+                finishProbe(false, "connectGatt ошибка: ${extractErrorMessage(t)}", null)
                 null
+            }
+            if (gattRef == null && !finished.get()) {
+                finishProbe(false, "Не удалось открыть GATT-соединение с пультом", null)
             }
         }
     }
 
     fun stopScan(scheduleReconnect: Boolean = true) {
+        scanOpSeq.incrementAndGet()
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            stopScanInternal(scheduleReconnect)
+        } else {
+            handler.post { stopScanInternal(scheduleReconnect) }
+        }
+    }
+
+    private fun stopScanInternal(scheduleReconnect: Boolean) {
         scanTimeoutRunnable?.let { handler.removeCallbacks(it) }
         scanTimeoutRunnable = null
         scanConnectPollRunnable?.let { handler.removeCallbacks(it) }
         scanConnectPollRunnable = null
         activeScanStatusCb = null
-        val cb = activeScanCallback ?: run {
-            scanning.set(false)
-            return
-        }
+        val cb = activeScanCallback
         activeScanCallback = null
         scanning.set(false)
-        try {
-            getAdapter()?.bluetoothLeScanner?.stopScan(cb)
-        } catch (_: SecurityException) {} catch (_: IllegalStateException) {}
-        if (scheduleReconnect && reconnectActive && !hidConnecting.get() && bondReceiver == null) {
+        if (cb != null) {
+            try {
+                getAdapter()?.bluetoothLeScanner?.stopScan(cb)
+            } catch (_: SecurityException) {} catch (_: IllegalStateException) {}
+        }
+        if (scheduleReconnect && !released && reconnectActive && !hidConnecting.get() && bondReceiver == null) {
             scheduleReconnect(15_000L)
         }
     }
@@ -1245,9 +1365,11 @@ class BleRemoteManager(private val context: Context) {
     }
 
     fun release() {
+        released = true
         scanOpSeq.incrementAndGet()
         connectSeq.incrementAndGet()
         hidConnecting.set(false)
+        gattProbeInFlight.set(false)
         handler.removeCallbacksAndMessages(null)
         val cleanup = {
             closeAllGatts()

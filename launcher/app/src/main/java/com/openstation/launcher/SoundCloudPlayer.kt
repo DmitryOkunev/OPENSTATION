@@ -29,6 +29,7 @@ class SoundCloudPlayer(private val context: Context) {
     companion object {
         private const val TAG = "SoundCloudPlayer"
         private const val DAEMON_BASE = "http://127.0.0.1:8080"
+        private const val TRANSIENT_RESUME_WINDOW_MS = 3 * 60_000L
     }
 
     private val audioManager = context.getSystemService(AudioManager::class.java)
@@ -51,6 +52,8 @@ class SoundCloudPlayer(private val context: Context) {
     private var isPaused = false
     private var isBuffering = false
     private var pausedByTransientFocus = false
+    private var transientLossAtMs = 0L
+    private var sessionDeactivatedByFocusLoss = false
     private var assistantDucked = false
     private var focusDucked = false
 
@@ -91,12 +94,28 @@ class SoundCloudPlayer(private val context: Context) {
     private val focusListener = AudioManager.OnAudioFocusChangeListener { change ->
         when (change) {
             AudioManager.AUDIOFOCUS_LOSS -> {
-                if (synchronized(lock) { isPlaying || isBuffering }) pause()
+                val shouldPause = synchronized(lock) {
+                    focusDucked = false
+                    pausedByTransientFocus = false
+                    sessionDeactivatedByFocusLoss = true
+                    abandonFocusLocked()
+                    try { mediaSession?.isActive = false } catch (_: Throwable) {}
+                    if (isBuffering) playGen.incrementAndGet()
+                    isPlaying || isBuffering
+                }
+                if (shouldPause) pauseInternal(clearTransientFocus = true, deactivateSession = true)
             }
             AudioManager.AUDIOFOCUS_LOSS_TRANSIENT -> {
-                val wasActive = synchronized(lock) { (isPlaying || isBuffering) && !isPaused }
+                val wasActive = synchronized(lock) {
+                    val active = (isPlaying || isBuffering) && !isPaused
+                    if (active) {
+                        pausedByTransientFocus = true
+                        transientLossAtMs = SystemClock.elapsedRealtime()
+                        if (isBuffering) playGen.incrementAndGet()
+                    }
+                    active
+                }
                 if (wasActive) {
-                    synchronized(lock) { pausedByTransientFocus = true }
                     pauseInternal(clearTransientFocus = false)
                 }
             }
@@ -109,7 +128,8 @@ class SoundCloudPlayer(private val context: Context) {
             AudioManager.AUDIOFOCUS_GAIN -> {
                 val resumeAfter = synchronized(lock) {
                     focusDucked = false
-                    val r = pausedByTransientFocus
+                    val r = !released && !yieldedToExternal && pausedByTransientFocus &&
+                        (SystemClock.elapsedRealtime() - transientLossAtMs <= TRANSIENT_RESUME_WINDOW_MS)
                     pausedByTransientFocus = false
                     applyVolumeLocked()
                     r
@@ -191,9 +211,9 @@ class SoundCloudPlayer(private val context: Context) {
         val fmp4 = fmp4Player
         val mp = mediaPlayer
         when {
-            fmp4 != null && (isPlaying || isPaused) && !isBuffering -> fmp4.positionMs
-            mp != null && (isPlaying || isPaused) && !isBuffering -> mp.currentPosition.toLong()
             isPaused && currentTrack?.id == savedPausedTrackId -> savedPausedPosMs
+            fmp4 != null && isPlaying && !isBuffering -> fmp4.positionMs
+            mp != null && isPlaying && !isBuffering -> mp.currentPosition.toLong()
             else -> 0L
         }
     } catch (_: Throwable) {
@@ -221,17 +241,21 @@ class SoundCloudPlayer(private val context: Context) {
                 .build()
             val req = focusRequest ?: AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
                 .setAudioAttributes(attrs)
-                .setAcceptsDelayedFocusGain(true)
+                .setAcceptsDelayedFocusGain(false)
                 .setWillPauseWhenDucked(false)
                 .setOnAudioFocusChangeListener(focusListener)
                 .build().also { focusRequest = it }
-            audioManager.requestAudioFocus(req) == AudioManager.AUDIOFOCUS_REQUEST_GRANTED
+            val granted = audioManager.requestAudioFocus(req) == AudioManager.AUDIOFOCUS_REQUEST_GRANTED
+            if (granted) focusDucked = false
+            granted
         } catch (_: Throwable) {
+            focusDucked = false
             true
         }
     }
 
     private fun abandonFocusLocked() {
+        focusDucked = false
         try {
             focusRequest?.let { audioManager.abandonAudioFocusRequest(it) }
         } catch (_: Throwable) {}
@@ -268,9 +292,11 @@ class SoundCloudPlayer(private val context: Context) {
         }
 
         yieldedToExternal = false
+        synchronized(lock) { sessionDeactivatedByFocusLoss = false }
         onActivationRequested?.invoke()
 
         submitWorker {
+            if (released || yieldedToExternal) return@submitWorker
             synchronized(lock) {
                 consecutiveErrors = 0
                 queue.clear()
@@ -335,17 +361,20 @@ class SoundCloudPlayer(private val context: Context) {
         preCodecLabel: String = "",
         window: SoundCloudStartup = SoundCloudStartup(SystemClock.elapsedRealtime())
     ) {
+        if (released || yieldedToExternal) return
         val gen = playGen.incrementAndGet()
         stopTicker()
         val track: SoundCloudStreamProxy.ScTrack
         val hasAlternative: Boolean
         synchronized(lock) {
+            if (released || yieldedToExternal) return
             if (index !in queue.indices) {
                 isBuffering = false
                 isPlaying = false
                 emitSnapshot(forceDaemon = true)
                 return
             }
+            sessionDeactivatedByFocusLoss = false
             currentIndex = index
             track = queue[index]
             startup = window
@@ -361,6 +390,7 @@ class SoundCloudPlayer(private val context: Context) {
             savedPausedTrackId = if (resumeSeekMs > 0) track.id else ""
             currentCodecLabel = preCodecLabel
             if (activePreparedTrackId != track.id || prePrepared == null) {
+                if (prePrepared == null) proxy.invalidateStreams()
                 activePrepared = prePrepared
                 activePreparedTrackId = if (prePrepared != null) track.id else ""
             }
@@ -440,8 +470,17 @@ class SoundCloudPlayer(private val context: Context) {
                 val durations = fmp4Playlist.segments.map { it.durationSec }
                 val token = prepared.token
                 synchronized(lock) {
-                    if (released || playGen.get() != gen || yieldedToExternal) return@submitNet
-                    requestFocusLocked()
+                    if (released || playGen.get() != gen || yieldedToExternal ||
+                        sessionDeactivatedByFocusLoss || pausedByTransientFocus
+                    ) return@submitNet
+                    if (!requestFocusLocked()) {
+                        isBuffering = false
+                        isPlaying = false
+                        isPaused = true
+                        updateMediaSessionLocked()
+                        emitSnapshot(forceDaemon = true)
+                        return@submitNet
+                    }
                     currentCodecLabel = "AAC"
                     lateinit var fmp4: SoundCloudFmp4Player
                     fmp4 = SoundCloudFmp4Player(
@@ -502,8 +541,17 @@ class SoundCloudPlayer(private val context: Context) {
             val finalCodecLabel = codecLbl
 
             synchronized(lock) {
-                if (released || playGen.get() != gen || yieldedToExternal) return@submitNet
-                requestFocusLocked()
+                if (released || playGen.get() != gen || yieldedToExternal ||
+                    sessionDeactivatedByFocusLoss || pausedByTransientFocus
+                ) return@submitNet
+                if (!requestFocusLocked()) {
+                    isBuffering = false
+                    isPlaying = false
+                    isPaused = true
+                    updateMediaSessionLocked()
+                    emitSnapshot(forceDaemon = true)
+                    return@submitNet
+                }
                 currentCodecLabel = finalCodecLabel
 
                 val mp = MediaPlayer()
@@ -650,7 +698,7 @@ class SoundCloudPlayer(private val context: Context) {
                 return@submitWorker
             }
             if (seedId.isBlank()) {
-                stop()
+                stopIfGen(gen)
                 return@submitWorker
             }
             val fetchGen = playGen.incrementAndGet()
@@ -670,7 +718,7 @@ class SoundCloudPlayer(private val context: Context) {
                 val related = fetchRelatedTracks(seedId)
                 if (playGen.get() != fetchGen || released || yieldedToExternal) return@submitNet
                 if (related.isEmpty()) {
-                    stop()
+                    stopIfGen(fetchGen)
                     return@submitNet
                 }
                 submitWorker inner@{
@@ -689,10 +737,39 @@ class SoundCloudPlayer(private val context: Context) {
                     if (startAt >= 0) {
                         startTrackAtLocked(startAt)
                     } else {
-                        stop()
+                        stopIfGen(fetchGen)
                     }
                 }
             }
+        }
+    }
+
+    private fun stopIfGen(expectedGen: Long) {
+        submitWorker {
+            val stopped = synchronized(lock) {
+                if (playGen.get() != expectedGen || released || yieldedToExternal) return@submitWorker
+                playGen.incrementAndGet()
+                releaseMediaPlayerLocked()
+                abandonFocusLocked()
+                proxy.invalidateStreams()
+                activePrepared = null
+                activePreparedTrackId = ""
+                isPlaying = false
+                isPaused = false
+                isBuffering = false
+                pausedByTransientFocus = false
+                currentTrack = null
+                currentIndex = -1
+                currentArtwork = null
+                currentArtworkTrackId = ""
+                currentCodecLabel = ""
+                savedPausedPosMs = 0L
+                savedPausedTrackId = ""
+                lastError = ""
+                updateMediaSessionLocked()
+                true
+            }
+            if (stopped && !yieldedToExternal) emitSnapshot(forceDaemon = true)
         }
     }
 
@@ -726,6 +803,11 @@ class SoundCloudPlayer(private val context: Context) {
 
     fun play() {
         submitWorker {
+            if (released) return@submitWorker
+            val alreadyActive = synchronized(lock) {
+                !yieldedToExternal && ((isPlaying && !isPaused) || isBuffering)
+            }
+            if (alreadyActive) return@submitWorker
             val hasPlayable = synchronized(lock) {
                 (mediaPlayer != null && isPaused && !isBuffering) ||
                     (currentTrack != null && currentIndex in queue.indices)
@@ -736,11 +818,16 @@ class SoundCloudPlayer(private val context: Context) {
             onActivationRequested?.invoke()
             var restarted = false
             synchronized(lock) {
+                if (released) return@submitWorker
                 yieldedToExternal = false
+                sessionDeactivatedByFocusLoss = false
                 consecutiveErrors = 0
                 val mp = mediaPlayer
                 if (mp != null && isPaused && !isBuffering) {
-                    requestFocusLocked()
+                    if (!requestFocusLocked()) {
+                        updateMediaSessionLocked()
+                        return@submitWorker
+                    }
                     applyVolumeLocked()
                     try {
                         mp.start()
@@ -774,13 +861,14 @@ class SoundCloudPlayer(private val context: Context) {
         }
     }
 
-    fun pause() = pauseInternal(clearTransientFocus = true)
+    fun pause() = pauseInternal(clearTransientFocus = true, deactivateSession = false)
 
-    private fun pauseInternal(clearTransientFocus: Boolean) {
+    private fun pauseInternal(clearTransientFocus: Boolean, deactivateSession: Boolean = false) {
         stopTicker()
         submitWorker {
             var changed = false
             synchronized(lock) {
+                if (deactivateSession) sessionDeactivatedByFocusLoss = true
                 val fmp4 = fmp4Player
                 val mp = mediaPlayer
                 if (fmp4 != null && isPlaying && !isPaused) {
@@ -800,6 +888,7 @@ class SoundCloudPlayer(private val context: Context) {
                         savedPausedTrackId = currentTrack?.id ?: ""
                         mp.pause()
                     } catch (_: Throwable) {}
+                    if (clearTransientFocus) abandonFocusLocked()
                     isPlaying = false
                     isPaused = true
                     isBuffering = false
@@ -817,6 +906,12 @@ class SoundCloudPlayer(private val context: Context) {
                     if (clearTransientFocus) pausedByTransientFocus = false
                     updateMediaSessionLocked()
                     changed = true
+                } else {
+                    if (clearTransientFocus) {
+                        abandonFocusLocked()
+                        pausedByTransientFocus = false
+                    }
+                    if (deactivateSession) updateMediaSessionLocked()
                 }
             }
             if (changed) emitSnapshot(forceDaemon = true)
@@ -885,6 +980,7 @@ class SoundCloudPlayer(private val context: Context) {
 
     fun prev() {
         submitWorker {
+            if (released || yieldedToExternal) return@submitWorker
             val pos = synchronized(lock) {
                 consecutiveErrors = 0
                 if (!isBuffering && (isPlaying || isPaused)) currentPositionMsLocked() else 0L
@@ -908,18 +1004,24 @@ class SoundCloudPlayer(private val context: Context) {
 
     private fun seek(posMs: Long, relative: Boolean) {
         submitWorker {
+            if (released || yieldedToExternal) return@submitWorker
             var updated = false
             var restartFmp4: Triple<Int, Long, SoundCloudStreamProxy.PreparedStream?>? = null
             synchronized(lock) {
                 val fmp4 = fmp4Player
                 val mp = mediaPlayer
-                if (fmp4 != null && !isBuffering) {
-                    val dur = maxOf(fmp4.durationMs, lastReportedDurMs, currentTrack?.durationMs ?: 0L)
-                    val req = if (relative) fmp4.positionMs + posMs else posMs
+                if (fmp4 != null || (isBuffering && currentTrack != null && currentCodecLabel == "AAC")) {
+                    val dur = maxOf(fmp4?.durationMs ?: 0L, lastReportedDurMs, currentTrack?.durationMs ?: 0L)
+                    val basePos = when {
+                        fmp4 != null && !isBuffering -> fmp4.positionMs
+                        currentTrack?.id == savedPausedTrackId -> savedPausedPosMs
+                        else -> 0L
+                    }
+                    val req = if (relative) basePos + posMs else posMs
                     val tgt = if (dur > 0L) req.coerceIn(0L, dur) else req.coerceAtLeast(0L)
                     savedPausedPosMs = tgt
                     savedPausedTrackId = currentTrack?.id ?: ""
-                    if (isPlaying && !isPaused && currentIndex in queue.indices) {
+                    if ((isPlaying || isBuffering) && !isPaused && currentIndex in queue.indices) {
                         val reuse = if (currentTrack?.id == activePreparedTrackId) activePrepared else null
                         restartFmp4 = Triple(currentIndex, tgt, reuse)
                     } else {
@@ -930,10 +1032,16 @@ class SoundCloudPlayer(private val context: Context) {
                     try {
                         val mpDur = try { mp.duration.toLong() } catch (_: Throwable) { 0L }
                         val dur = if (mpDur > 0L) mpDur else lastReportedDurMs.coerceAtLeast(currentTrack?.durationMs ?: 0L)
-                        val req = if (relative) mp.currentPosition.toLong() + posMs else posMs
+                        val basePos = if (isPaused && currentTrack?.id == savedPausedTrackId) {
+                            savedPausedPosMs
+                        } else {
+                            mp.currentPosition.toLong()
+                        }
+                        val req = if (relative) basePos + posMs else posMs
                         val tgt = if (dur > 0L) req.coerceIn(0L, dur) else req.coerceIn(0L, Int.MAX_VALUE.toLong())
                         mp.seekTo(tgt.toInt())
                         savedPausedPosMs = tgt
+                        savedPausedTrackId = currentTrack?.id ?: ""
                         updateMediaSessionLocked()
                         updated = true
                     } catch (_: Throwable) {}
@@ -1000,8 +1108,8 @@ class SoundCloudPlayer(private val context: Context) {
 
     fun handleAction(rawAction: String, obj: JSONObject = JSONObject()) {
         when (rawAction.trim().uppercase()) {
-            "PLAY", "PLAY_PAUSE", "TOGGLE" -> togglePlayPause()
-            "RESUME", "PLAY_ONLY" -> play()
+            "PLAY_PAUSE", "TOGGLE" -> togglePlayPause()
+            "PLAY", "RESUME", "PLAY_ONLY" -> play()
             "PAUSE" -> pause()
             "STOP" -> stop()
             "NEXT", "MOVE_FORWARD" -> next()
@@ -1105,7 +1213,7 @@ class SoundCloudPlayer(private val context: Context) {
                 .setState(stCode, pos.coerceAtLeast(0L), if (stCode == PlaybackState.STATE_PLAYING) 1.0f else 0f)
                 .build()
             ms.setPlaybackState(pb)
-            ms.isActive = (!yieldedToExternal && stCode != PlaybackState.STATE_STOPPED)
+            ms.isActive = (!yieldedToExternal && !sessionDeactivatedByFocusLoss && stCode != PlaybackState.STATE_STOPPED)
             val tr = currentTrack
             val artToUse = artwork ?: if (tr != null && currentArtworkTrackId == tr.id) currentArtwork else null
             if (tr != null && !yieldedToExternal) {

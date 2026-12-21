@@ -3,6 +3,7 @@
 #include "utils/logger.hpp"
 
 #include <algorithm>
+#include <arpa/inet.h>
 #include <atomic>
 #include <cctype>
 #include <chrono>
@@ -196,10 +197,19 @@ std::vector<SearchItem> search_ddg_html(const std::string& query, int max_n, con
         size_t sn_pos = r.body.find("class=\"result__snippet\"", a_end);
         if (sn_pos != std::string::npos && (next_a == std::string::npos || sn_pos < next_a)) {
             size_t s_gt = r.body.find('>', sn_pos);
-            size_t s_end = (s_gt == std::string::npos) ? std::string::npos : r.body.find("</a>", s_gt + 1);
-            if (s_end == std::string::npos && s_gt != std::string::npos) s_end = r.body.find("</div>", s_gt + 1);
-            if (s_gt != std::string::npos && s_end != std::string::npos) {
-                item.snippet = strip_tags_and_decode(r.body.substr(s_gt + 1, s_end - (s_gt + 1)));
+            if (s_gt != std::string::npos) {
+                const size_t limit_end = (next_a != std::string::npos) ? next_a : r.body.size();
+                size_t s_end = std::string::npos;
+                for (const char* close_tag : {"</a>", "</div>", "</span>"}) {
+                    size_t cand = r.body.find(close_tag, s_gt + 1);
+                    if (cand != std::string::npos && cand < limit_end &&
+                        (s_end == std::string::npos || cand < s_end)) {
+                        s_end = cand;
+                    }
+                }
+                if (s_end != std::string::npos) {
+                    item.snippet = strip_tags_and_decode(r.body.substr(s_gt + 1, s_end - (s_gt + 1)));
+                }
             }
         }
         pos = a_end + 4;
@@ -345,6 +355,100 @@ std::string classify_weather_condition(const std::string& sym_or_code, const std
     return "clear";
 }
 
+bool is_blocked_tool_url(const std::string& raw_url, bool allow_lan, std::string& reason) {
+    reason.clear();
+    std::string low = to_lower_ascii(trim_ws(raw_url));
+    size_t host_start = 0;
+    if (low.rfind("http://", 0) == 0) host_start = 7;
+    else if (low.rfind("https://", 0) == 0) host_start = 8;
+    else {
+        reason = "Only http:// and https:// URLs are allowed";
+        return true;
+    }
+    size_t auth_end = low.find_first_of("/?#", host_start);
+    std::string authority = (auth_end == std::string::npos)
+                                ? low.substr(host_start)
+                                : low.substr(host_start, auth_end - host_start);
+    auto at = authority.rfind('@');
+    if (at != std::string::npos) authority = authority.substr(at + 1);
+    std::string host;
+    if (!authority.empty() && authority.front() == '[') {
+        auto rb = authority.find(']');
+        if (rb == std::string::npos) {
+            reason = "Invalid IPv6 URL host";
+            return true;
+        }
+        host = authority.substr(1, rb - 1);
+    } else {
+        auto col = authority.find(':');
+        host = (col == std::string::npos) ? authority : authority.substr(0, col);
+    }
+    while (!host.empty() && host.back() == '.') host.pop_back();
+    if (host.empty()) {
+        reason = "URL host is empty";
+        return true;
+    }
+    if (host == "localhost" || host == "ip6-localhost" || host == "ip6-loopback" ||
+        (host.size() > 10 && host.compare(host.size() - 10, 10, ".localhost") == 0)) {
+        reason = "Loopback host is blocked";
+        return true;
+    }
+    in_addr v4{};
+    if (inet_pton(AF_INET, host.c_str(), &v4) == 1) {
+        const uint32_t ip = ntohl(v4.s_addr);
+        const uint8_t a = static_cast<uint8_t>((ip >> 24) & 0xFF);
+        const uint8_t b = static_cast<uint8_t>((ip >> 16) & 0xFF);
+        if (a == 127 || a == 0 || (a == 169 && b == 254)) {
+            reason = "Loopback/link-local address is blocked";
+            return true;
+        }
+        if (!allow_lan && (a == 10 || (a == 172 && b >= 16 && b <= 31) || (a == 192 && b == 168))) {
+            reason = "Private network address is blocked";
+            return true;
+        }
+        return false;
+    }
+    in6_addr v6{};
+    if (inet_pton(AF_INET6, host.c_str(), &v6) == 1) {
+        const uint8_t* bytes = v6.s6_addr;
+        bool is_unspec = true, is_loop = true;
+        for (int i = 0; i < 15; ++i) {
+            if (bytes[i] != 0) { is_unspec = false; is_loop = false; }
+        }
+        if (bytes[15] != 0) is_unspec = false;
+        if (bytes[15] != 1) is_loop = false;
+        if (is_unspec || is_loop || (bytes[0] == 0xfe && (bytes[1] & 0xc0) == 0x80)) {
+            reason = "Loopback/link-local IPv6 address is blocked";
+            return true;
+        }
+        // Check IPv4-mapped ::ffff:a.b.c.d
+        bool is_v4_mapped = true;
+        for (int i = 0; i < 10; ++i) if (bytes[i] != 0) is_v4_mapped = false;
+        if (bytes[10] != 0xff || bytes[11] != 0xff) is_v4_mapped = false;
+        if (is_v4_mapped) {
+            const uint8_t a = bytes[12], b = bytes[13];
+            if (a == 127 || a == 0 || (a == 169 && b == 254)) {
+                reason = "Loopback/link-local address is blocked";
+                return true;
+            }
+            if (!allow_lan && (a == 10 || (a == 172 && b >= 16 && b <= 31) || (a == 192 && b == 168))) {
+                reason = "Private network address is blocked";
+                return true;
+            }
+        }
+        if (!allow_lan && (bytes[0] & 0xfe) == 0xfc) {
+            reason = "Private IPv6 address is blocked";
+            return true;
+        }
+        return false;
+    }
+    if (!allow_lan && host.size() > 6 && host.compare(host.size() - 6, 6, ".local") == 0) {
+        reason = "Local mDNS host is blocked";
+        return true;
+    }
+    return false;
+}
+
 } // namespace
 
 std::string detect_timezone_by_ip(const std::atomic<bool>* abort_req) {
@@ -409,14 +513,24 @@ GeoLocationResult detect_location_by_ip(const std::atomic<bool>* abort_req) {
         if (r.ok && r.status_code == 200 && json::Parser::parse(r.body, doc)) {
             std::string st = doc.get("status") ? doc.get("status")->as_str() : "";
             if (st == "success") {
-                out.ok = true;
-                if (const auto* x = doc.get("city")) out.city = trim_ws(x->as_str());
-                if (const auto* x = doc.get("country")) out.country = trim_ws(x->as_str());
-                if (const auto* x = doc.get("regionName")) out.region = trim_ws(x->as_str());
-                if (const auto* x = doc.get("timezone")) out.timezone = trim_ws(x->as_str());
-                if (const auto* x = doc.get("lat")) out.lat = x->as_double();
-                if (const auto* x = doc.get("lon")) out.lon = x->as_double();
-                if (!out.city.empty() || (out.lat != 0.0 && out.lon != 0.0)) return out;
+                std::string city, country, region, tz;
+                double lat = 0.0, lon = 0.0;
+                if (const auto* x = doc.get("city")) city = trim_ws(x->as_str());
+                if (const auto* x = doc.get("country")) country = trim_ws(x->as_str());
+                if (const auto* x = doc.get("regionName")) region = trim_ws(x->as_str());
+                if (const auto* x = doc.get("timezone")) tz = trim_ws(x->as_str());
+                if (const auto* x = doc.get("lat")) lat = x->as_double();
+                if (const auto* x = doc.get("lon")) lon = x->as_double();
+                if (!city.empty() || (lat != 0.0 && lon != 0.0)) {
+                    out.ok = true;
+                    out.city = std::move(city);
+                    out.country = std::move(country);
+                    out.region = std::move(region);
+                    out.timezone = std::move(tz);
+                    out.lat = lat;
+                    out.lon = lon;
+                    return out;
+                }
             }
         }
     }
@@ -434,16 +548,26 @@ GeoLocationResult detect_location_by_ip(const std::atomic<bool>* abort_req) {
         json::Value doc;
         if (r.ok && r.status_code == 200 && json::Parser::parse(r.body, doc)) {
             if (doc.get("success") && doc.get("success")->as_bool(false)) {
-                out.ok = true;
-                if (const auto* x = doc.get("city")) out.city = trim_ws(x->as_str());
-                if (const auto* x = doc.get("country")) out.country = trim_ws(x->as_str());
-                if (const auto* x = doc.get("region")) out.region = trim_ws(x->as_str());
-                if (const auto* tz = doc.get("timezone"); tz && tz->is_obj()) {
-                    if (const auto* id = tz->get("id")) out.timezone = trim_ws(id->as_str());
+                std::string city, country, region, tz;
+                double lat = 0.0, lon = 0.0;
+                if (const auto* x = doc.get("city")) city = trim_ws(x->as_str());
+                if (const auto* x = doc.get("country")) country = trim_ws(x->as_str());
+                if (const auto* x = doc.get("region")) region = trim_ws(x->as_str());
+                if (const auto* tzo = doc.get("timezone"); tzo && tzo->is_obj()) {
+                    if (const auto* id = tzo->get("id")) tz = trim_ws(id->as_str());
                 }
-                if (const auto* x = doc.get("latitude")) out.lat = x->as_double();
-                if (const auto* x = doc.get("longitude")) out.lon = x->as_double();
-                if (!out.city.empty() || (out.lat != 0.0 && out.lon != 0.0)) return out;
+                if (const auto* x = doc.get("latitude")) lat = x->as_double();
+                if (const auto* x = doc.get("longitude")) lon = x->as_double();
+                if (!city.empty() || (lat != 0.0 && lon != 0.0)) {
+                    out.ok = true;
+                    out.city = std::move(city);
+                    out.country = std::move(country);
+                    out.region = std::move(region);
+                    out.timezone = std::move(tz);
+                    out.lat = lat;
+                    out.lon = lon;
+                    return out;
+                }
             }
         }
         out.error = r.error.empty() ? "IP geolocation unreachable" : r.error;
@@ -568,7 +692,8 @@ json::Value tool_get_weather(const std::string& city,
         HttpClientResponse r = http_perform(req);
         json::Value doc;
         const bool wttr_ok = r.ok && r.status_code == 200 && json::Parser::parse(r.body, doc);
-        if (!wttr_ok && !(abort_req && abort_req->load())) {
+        const bool wttr_client_err = r.ok && r.status_code >= 400 && r.status_code < 500;
+        if (!wttr_ok && !wttr_client_err && !(abort_req && abort_req->load())) {
             s_wttr_skip_until_ms.store(now_ms + 30LL * 60 * 1000);
             LOGW("Weather", "wttr.in failed (%s, status %d); using met.no for 30 min",
                  r.error.empty() ? "bad response" : r.error.c_str(), r.status_code);
@@ -814,12 +939,31 @@ json::Value tool_fetch_url(const std::string& url,
         res["error"] = Value::make_str("url is required");
         return res;
     }
+    std::string block_reason;
+    if (is_blocked_tool_url(u, false, block_reason)) {
+        res["ok"] = Value::make_bool(false);
+        res["error"] = Value::make_str(block_reason);
+        return res;
+    }
 
     HttpClientRequest req;
     req.url = u;
     req.timeout_ms = 8000;
     req.abort_req = abort_req;
+    req.allow_redirect = [](const std::string& next_url, std::string& out_err) {
+        std::string reason;
+        if (is_blocked_tool_url(next_url, false, reason)) {
+            out_err = "Redirect target blocked: " + reason;
+            return false;
+        }
+        return true;
+    };
     HttpClientResponse r = http_perform(req);
+    if (!r.final_url.empty() && is_blocked_tool_url(r.final_url, false, block_reason)) {
+        res["ok"] = Value::make_bool(false);
+        res["error"] = Value::make_str("Redirect target blocked: " + block_reason);
+        return res;
+    }
 
     res["ok"] = Value::make_bool(r.ok && r.status_code >= 200 && r.status_code < 400);
     res["status"] = Value::make_int(r.status_code);
@@ -861,6 +1005,12 @@ json::Value tool_http_request(const std::string& url,
         res["error"] = Value::make_str("url is required");
         return res;
     }
+    std::string block_reason;
+    if (is_blocked_tool_url(u, true, block_reason)) {
+        res["ok"] = Value::make_bool(false);
+        res["error"] = Value::make_str(block_reason);
+        return res;
+    }
 
     HttpClientRequest req;
     req.url = u;
@@ -869,6 +1019,14 @@ json::Value tool_http_request(const std::string& url,
     req.verify_tls = !insecure;
     req.timeout_ms = 8000;
     req.abort_req = abort_req;
+    req.allow_redirect = [](const std::string& next_url, std::string& out_err) {
+        std::string reason;
+        if (is_blocked_tool_url(next_url, true, reason)) {
+            out_err = "Redirect target blocked: " + reason;
+            return false;
+        }
+        return true;
+    };
 
     if (!trim_ws(headers_json).empty()) {
         Value hj;
@@ -881,6 +1039,11 @@ json::Value tool_http_request(const std::string& url,
     }
 
     HttpClientResponse r = http_perform(req);
+    if (!r.final_url.empty() && is_blocked_tool_url(r.final_url, true, block_reason)) {
+        res["ok"] = Value::make_bool(false);
+        res["error"] = Value::make_str("Redirect target blocked: " + block_reason);
+        return res;
+    }
     res["ok"] = Value::make_bool(r.ok && r.status_code >= 200 && r.status_code < 400);
     res["status"] = Value::make_int(r.status_code);
     if (!r.status_text.empty()) res["statusText"] = Value::make_str(r.status_text);

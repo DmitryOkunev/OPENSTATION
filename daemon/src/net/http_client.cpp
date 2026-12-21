@@ -193,7 +193,8 @@ std::string resolve_redirect_url(const ParsedUrl& base, const std::string& locat
     if (loc.rfind("http://", 0) == 0 || loc.rfind("https://", 0) == 0) {
         return loc;
     }
-    std::string origin = base.scheme + "://" + base.host;
+    const std::string host_fmt = (base.host.find(':') != std::string::npos) ? ("[" + base.host + "]") : base.host;
+    std::string origin = base.scheme + "://" + host_fmt;
     if (base.explicit_port) origin += ":" + std::to_string(base.port);
     if (loc.rfind("//", 0) == 0) {
         return base.scheme + ":" + loc;
@@ -376,6 +377,14 @@ HttpClientResponse perform_single(const HttpClientRequest& req) {
     mbedtls_x509_crt* ca_chain = nullptr;
     if (use_tls) {
         ensure_sntp_time(1500);
+        if (aborted(req.abort_req)) {
+            resp.error = "aborted";
+            return resp;
+        }
+        if (rem_ms() <= 0) {
+            resp.error = "HTTP request timeout";
+            return resp;
+        }
         ca_chain = get_shared_ca_chain();
         if (req.verify_tls && !ca_chain) {
             resp.error = "No CA roots available";
@@ -387,7 +396,7 @@ HttpClientResponse perform_single(const HttpClientRequest& req) {
     const std::string& tcp_host = !req.connect_host_override.empty()
                                       ? req.connect_host_override
                                       : (req.connect_host.empty() ? u.host : req.connect_host);
-    int fd = connect_tcp(tcp_host, u.port, std::max(1000, rem_ms()), req.abort_req, conn_err);
+    int fd = connect_tcp(tcp_host, u.port, std::max(500, rem_ms()), req.abort_req, conn_err);
     if (fd < 0) {
         resp.error = conn_err;
         return resp;
@@ -507,23 +516,18 @@ HttpClientResponse perform_single(const HttpClientRequest& req) {
     auto read_some = [&](uint8_t* dst, size_t cap, int& err_code) -> int {
         err_code = 0;
         short want_ev = POLLIN;
+        bool try_tls_first = use_tls; // Always attempt mbedtls_ssl_read first (TLS 1.3 NewSessionTicket / buffered records)
         while (!aborted(req.abort_req)) {
-            if (use_tls && (want_ev == POLLOUT || mbedtls_ssl_get_bytes_avail(&ssl) == 0)) {
-                int r = rem_ms();
-                if (r <= 0) return 0; // timeout
-                int pr = wait_fd(fd, want_ev, r, req.abort_req);
-                if (pr == 0) return 0;
-                if (pr < 0) { err_code = -1; return -1; }
-                want_ev = POLLIN;
-            } else if (!use_tls) {
-                int r = rem_ms();
-                if (r <= 0) return 0;
-                int pr = wait_fd(fd, POLLIN, r, req.abort_req);
-                if (pr == 0) return 0;
-                if (pr < 0) { err_code = -1; return -1; }
-            }
-
             if (use_tls) {
+                if (!try_tls_first && (want_ev == POLLOUT || mbedtls_ssl_get_bytes_avail(&ssl) == 0)) {
+                    int r = rem_ms();
+                    if (r <= 0) return 0; // timeout
+                    int pr = wait_fd(fd, want_ev, r, req.abort_req);
+                    if (pr == 0) return 0;
+                    if (pr < 0) { err_code = -1; return -1; }
+                    want_ev = POLLIN;
+                }
+                try_tls_first = false;
                 int rc = mbedtls_ssl_read(&ssl, dst, cap);
                 if (rc > 0) return rc;
                 if (rc == MBEDTLS_ERR_SSL_WANT_READ) { want_ev = POLLIN; continue; }
@@ -532,6 +536,11 @@ HttpClientResponse perform_single(const HttpClientRequest& req) {
                 err_code = rc;
                 return -1;
             } else {
+                int r = rem_ms();
+                if (r <= 0) return 0;
+                int pr = wait_fd(fd, POLLIN, r, req.abort_req);
+                if (pr == 0) return 0;
+                if (pr < 0) { err_code = -1; return -1; }
                 ssize_t n = ::recv(fd, dst, cap, 0);
                 if (n > 0) return static_cast<int>(n);
                 if (n == 0) return -2;
@@ -547,7 +556,7 @@ HttpClientResponse perform_single(const HttpClientRequest& req) {
     std::string method = req.method.empty() ? "GET" : req.method;
     for (char& c : method) c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
 
-    std::string host_hdr = u.host;
+    std::string host_hdr = (u.host.find(':') != std::string::npos) ? ("[" + u.host + "]") : u.host;
     if (u.explicit_port) host_hdr += ":" + std::to_string(u.port);
 
     auto has_crlf = [](const std::string& s) {
@@ -592,6 +601,8 @@ HttpClientResponse perform_single(const HttpClientRequest& req) {
     if (!req.body.empty()) {
         if (!has_ct) raw_req += "Content-Type: application/json\r\n";
         raw_req += "Content-Length: " + std::to_string(req.body.size()) + "\r\n";
+    } else if (method == "POST" || method == "PUT" || method == "PATCH") {
+        raw_req += "Content-Length: 0\r\n";
     }
     raw_req += "\r\n";
     if (!req.body.empty()) raw_req += req.body;
@@ -602,34 +613,45 @@ HttpClientResponse perform_single(const HttpClientRequest& req) {
         return resp;
     }
 
-    // Read response headers + initial body bytes
+    // Read response headers (looping past any 1xx interim responses like 100 Continue)
     std::string raw_rx;
     raw_rx.reserve(8192);
-    size_t hdr_end = std::string::npos;
     uint8_t buf[8192];
-    while (raw_rx.size() < 65536) {
-        int rerr = 0;
-        int n = read_some(buf, sizeof(buf), rerr);
-        if (n > 0) {
-            raw_rx.append(reinterpret_cast<const char*>(buf), static_cast<size_t>(n));
-            hdr_end = raw_rx.find("\r\n\r\n");
-            if (hdr_end != std::string::npos) break;
+    std::string header_block;
+    std::string body_raw;
+    for (int interim = 0; interim < 5; ++interim) {
+        size_t hdr_end = raw_rx.find("\r\n\r\n");
+        while (hdr_end == std::string::npos && raw_rx.size() < 65536) {
+            int rerr = 0;
+            int n = read_some(buf, sizeof(buf), rerr);
+            if (n > 0) {
+                raw_rx.append(reinterpret_cast<const char*>(buf), static_cast<size_t>(n));
+                hdr_end = raw_rx.find("\r\n\r\n");
+                if (hdr_end != std::string::npos) break;
+                continue;
+            }
+            if (n == -2) break;
+            resp.error = (n == 0) ? "HTTP response header timeout" : "HTTP response read error";
+            cleanup();
+            return resp;
+        }
+        if (hdr_end == std::string::npos) {
+            resp.error = "Malformed HTTP response headers";
+            cleanup();
+            return resp;
+        }
+        header_block = raw_rx.substr(0, hdr_end);
+        raw_rx.erase(0, hdr_end + 4);
+        size_t first_nl_chk = header_block.find("\r\n");
+        std::string st_line = (first_nl_chk == std::string::npos) ? header_block : header_block.substr(0, first_nl_chk);
+        size_t sp_chk = st_line.find(' ');
+        int sc = (sp_chk != std::string::npos) ? std::atoi(st_line.substr(sp_chk + 1).c_str()) : 0;
+        if (sc >= 100 && sc < 200 && sc != 101) {
             continue;
         }
-        if (n == -2) break;
-        resp.error = (n == 0) ? "HTTP response header timeout" : "HTTP response read error";
-        cleanup();
-        return resp;
+        body_raw = std::move(raw_rx);
+        break;
     }
-
-    if (hdr_end == std::string::npos) {
-        resp.error = "Malformed HTTP response headers";
-        cleanup();
-        return resp;
-    }
-
-    std::string header_block = raw_rx.substr(0, hdr_end);
-    std::string body_raw = raw_rx.substr(hdr_end + 4);
 
     // Parse status line
     size_t first_nl = header_block.find("\r\n");
@@ -666,8 +688,15 @@ HttpClientResponse perform_single(const HttpClientRequest& req) {
         if (to_lower_ascii(it->second).find("chunked") != std::string::npos) is_chunked = true;
     }
     int64_t content_len = -1;
-    if (auto it = resp.headers.find("content-length"); it != resp.headers.end()) {
-        content_len = std::atoll(it->second.c_str());
+    if (auto it = resp.headers.find("content-length"); it != resp.headers.end() && !is_chunked) {
+        std::string cl_s = trim_ws(it->second);
+        char* endp = nullptr;
+        errno = 0;
+        unsigned long long v = std::strtoull(cl_s.c_str(), &endp, 10);
+        if (!cl_s.empty() && cl_s.front() != '-' && endp && *endp == '\0' && errno == 0 &&
+            v <= static_cast<unsigned long long>(INT64_MAX)) {
+            content_len = static_cast<int64_t>(v);
+        }
     }
 
     const size_t cap = std::max<size_t>(4096, req.max_body_bytes);
@@ -701,9 +730,11 @@ HttpClientResponse perform_single(const HttpClientRequest& req) {
                 }
                 return;
             }
-            const size_t next_chunk = eol + 2 + static_cast<size_t>(csz) + 2;
-            if (next_chunk < eol + 2 || body_raw.size() < next_chunk) return;
-            chunk_scan_pos = next_chunk;
+            if (csz > static_cast<unsigned long long>(raw_cap) || csz > body_raw.size()) return;
+            const size_t data_start = eol + 2;
+            const size_t csz_sz = static_cast<size_t>(csz);
+            if (body_raw.size() - data_start < csz_sz + 2) return;
+            chunk_scan_pos = data_start + csz_sz + 2;
         }
     };
     if (!no_body) {
@@ -854,6 +885,15 @@ HttpClientResponse http_perform(const HttpClientRequest& req) {
                 ParsedUrl base = parse_url(cur.url);
                 std::string next_url = resolve_redirect_url(base, loc_it->second);
                 if (!next_url.empty()) {
+                    if (cur.allow_redirect) {
+                        std::string block_err;
+                        if (!cur.allow_redirect(next_url, block_err)) {
+                            HttpClientResponse blocked;
+                            blocked.final_url = next_url;
+                            blocked.error = block_err.empty() ? "Redirect blocked" : block_err;
+                            return blocked;
+                        }
+                    }
                     ParsedUrl target = parse_url(next_url);
                     const bool same_origin = target.valid && base.valid &&
                         to_lower_ascii(target.scheme) == to_lower_ascii(base.scheme) &&
@@ -880,6 +920,11 @@ HttpClientResponse http_perform(const HttpClientRequest& req) {
                         if (lm != "get" && lm != "head") {
                             cur.method = "GET";
                             cur.body.clear();
+                            for (auto it = cur.headers.begin(); it != cur.headers.end();) {
+                                std::string hn = to_lower_ascii(it->first);
+                                if (hn == "content-type" || hn == "content-length") it = cur.headers.erase(it);
+                                else ++it;
+                            }
                         }
                     }
                     continue;

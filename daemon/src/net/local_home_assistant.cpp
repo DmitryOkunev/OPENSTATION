@@ -116,9 +116,14 @@ constexpr char kSwitch[] = R"SH(
 set -eu
 cd /data/local/tmp/openstation-home-assistant
 test ! -L runtime && test ! -L ha-config || exit 1
+rm -f -- .committed
 # After uninstall there is config to snapshot, but no image to roll back to.
-# An empty previous directory keeps the same atomic rollback protocol.
-if [ -f saved-release.json ] && [ ! -e runtime ]; then mkdir runtime; fi
+# A marked placeholder directory keeps the same atomic rollback protocol without
+# leaving an empty runtime/ behind if rollback occurs.
+if [ -f saved-release.json ] && [ ! -e runtime ]; then
+    mkdir runtime
+    : > runtime/.placeholder
+fi
 if [ -d runtime ]; then
     test ! -e runtime.previous
     test ! -e ha-config.snapshot
@@ -130,24 +135,33 @@ mv -- runtime.next runtime
 constexpr char kRecover[] = R"SH(
 set -eu
 cd /data/local/tmp/openstation-home-assistant
-if [ -d runtime.previous ]; then
+if [ -e .committed ]; then
+    rm -rf -- runtime.previous runtime.retired ha-config.snapshot ha-config.discard runtime.next saved-release.json .committed
+elif [ -d runtime.previous ]; then
     if [ -d ha-config.snapshot ]; then
-        rm -rf -- ha-config
+        rm -rf -- ha-config.discard
+        if [ -e ha-config ]; then mv -- ha-config ha-config.discard; fi
         mv -- ha-config.snapshot ha-config
+        rm -rf -- ha-config.discard
     fi
     rm -rf -- runtime
-    mv -- runtime.previous runtime
+    if [ -e runtime.previous/.placeholder ]; then
+        rm -rf -- runtime.previous
+    else
+        mv -- runtime.previous runtime
+    fi
 fi
-rm -rf -- ha-config.snapshot runtime.next runtime.retired
+rm -rf -- ha-config.snapshot ha-config.discard runtime.next runtime.retired
 )SH";
 constexpr char kCommit[] = R"SH(
 set -eu
 cd /data/local/tmp/openstation-home-assistant
+: > .committed
 if [ -d runtime.previous ]; then
     mv -- runtime.previous runtime.retired
 fi
-rm -rf -- runtime.retired ha-config.snapshot
-rm -f -- saved-release.json
+rm -rf -- runtime.retired ha-config.snapshot ha-config.discard
+rm -f -- saved-release.json .committed
 )SH";
 constexpr char kPrepare[] = R"SH(
 set -eu
@@ -650,7 +664,10 @@ std::string LocalHomeAssistant::perform(const std::string& action) {
     if (action == "uninstall") {
         if (!can_uninstall()) return "uninstall_failed";
         const bool autostart = autostart_enabled();
-        if (!quiesce()) return "stop_failed";
+        if (!quiesce()) {
+        run_job_shell(kDiscard);
+        return "stop_failed";
+    }
         // operation_ excludes watchdog launches until the rename and cleanup finish.
         if (!set_autostart(false)) return "uninstall_failed";
         if (!run_job_shell(kUninstall)) {
@@ -665,7 +682,10 @@ std::string LocalHomeAssistant::perform(const std::string& action) {
     if (action == "uninstall_purge") {
         if (!can_purge_config()) return "uninstall_failed";
         const bool autostart = autostart_enabled();
-        if (!quiesce()) return "stop_failed";
+        if (!quiesce()) {
+        run_job_shell(kDiscard);
+        return "stop_failed";
+    }
         if (!set_autostart(false)) return "uninstall_failed";
         if (!run_job_shell(kUninstallPurge)) {
             if (autostart && package_ready()) set_autostart(true);
@@ -715,7 +735,10 @@ std::string LocalHomeAssistant::perform(const std::string& action) {
         std::lock_guard<std::mutex> lock(mutex_);
         operation_ = "switching";
     }
-    if (!quiesce()) return "stop_failed";
+    if (!quiesce()) {
+        run_job_shell(kDiscard);
+        return "stop_failed";
+    }
     // The first start of a new image migrates the config and builds caches; under PRoot on this
     // CPU it takes ~1.5 min, so allow plenty before calling it failed.
     const auto ready_limit = std::chrono::minutes(had_runtime ? 5 : 10);

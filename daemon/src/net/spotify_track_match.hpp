@@ -13,21 +13,64 @@ struct SpotifyTrackRequest {
     std::string title;
     std::string artist;
 
+    static std::string quote_filter(const std::string& raw) {
+        std::string clean;
+        clean.reserve(raw.size());
+        for (char c : raw) {
+            if (c == '"' || c == '\r' || c == '\n') continue;
+            clean.push_back(c);
+        }
+        if (clean.find(' ') != std::string::npos) return "\"" + clean + "\"";
+        return clean;
+    }
+
     std::string search_term() const {
         if (title.empty() && artist.empty()) return query;
         if (title.empty()) return "artist:" + artist;
         if (artist.empty()) return "track:" + title;
         return "track:" + title + " artist:" + artist;
     }
+
+    std::string quoted_search_term() const {
+        if (title.empty() && artist.empty()) return query;
+        if (title.empty()) return "artist:" + quote_filter(artist);
+        if (artist.empty()) return "track:" + quote_filter(title);
+        return "track:" + quote_filter(title) + " artist:" + quote_filter(artist);
+    }
 };
 
 inline std::string spotify_catalog_name(const std::string& value) {
+    const std::string lowered = ascii_and_ru_lower(value);
     std::string result;
-    for (unsigned char c : ascii_and_ru_lower(value)) {
+    result.reserve(lowered.size());
+    auto push_space = [&]() {
+        if (!result.empty() && result.back() != ' ') result.push_back(' ');
+    };
+    for (size_t i = 0; i < lowered.size(); ++i) {
+        const unsigned char c = static_cast<unsigned char>(lowered[i]);
+        // Normalize common UTF-8 punctuation (« » — – ‘ ’ “ ” …) to spaces.
+        if (c == 0xC2 && i + 1 < lowered.size()) {
+            const unsigned char c1 = static_cast<unsigned char>(lowered[i + 1]);
+            if (c1 == 0xAB || c1 == 0xBB || c1 == 0xA0) {
+                push_space();
+                ++i;
+                continue;
+            }
+        }
+        if (c == 0xE2 && i + 2 < lowered.size()) {
+            const unsigned char c1 = static_cast<unsigned char>(lowered[i + 1]);
+            const unsigned char c2 = static_cast<unsigned char>(lowered[i + 2]);
+            if (c1 == 0x80 && (c2 == 0x93 || c2 == 0x94 || c2 == 0x98 || c2 == 0x99 ||
+                               c2 == 0x9C || c2 == 0x9D || c2 == 0xA6)) {
+                push_space();
+                i += 2;
+                continue;
+            }
+        }
         if (c >= 0x80 || std::isalnum(c)) {
             result.push_back(static_cast<char>(c));
-        } else if (!result.empty() && result.back() != ' ') {
-            result.push_back(' ');
+        } else {
+            push_space();
         }
     }
     if (!result.empty() && result.back() == ' ') result.pop_back();

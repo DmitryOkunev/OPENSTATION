@@ -258,9 +258,13 @@ if [ -f /data/local/openstation/backup/disabled_apks.list ]; then
     done < /data/local/openstation/backup/disabled_apks.list
 fi
 
-for hv in hardvol_sy.xml hardvol_ti.xml device_volume_tables.xml; do
+for hv in audio_policy_volumes.xml hardvol_sy.xml hardvol_ti.xml device_volume_tables.xml; do
     if [ -f "/data/local/openstation/backup/$hv" ]; then
-        cp -f "/data/local/openstation/backup/$hv" "/vendor/etc/$hv"
+        cp -f "/data/local/openstation/backup/$hv" "/vendor/etc/${hv}.tmp"
+        chown 0:0 "/vendor/etc/${hv}.tmp" 2>/dev/null || true
+        chmod 644 "/vendor/etc/${hv}.tmp"
+        chcon u:object_r:vendor_configs_file:s0 "/vendor/etc/${hv}.tmp" 2>/dev/null || true
+        mv -f "/vendor/etc/${hv}.tmp" "/vendor/etc/$hv"
         chown 0:0 "/vendor/etc/$hv" 2>/dev/null || true
         chmod 644 "/vendor/etc/$hv"
         chcon u:object_r:vendor_configs_file:s0 "/vendor/etc/$hv" 2>/dev/null || true
@@ -268,7 +272,7 @@ for hv in hardvol_sy.xml hardvol_ti.xml device_volume_tables.xml; do
     fi
 done
 
-if [ -f /data/local/openstation/backup/bootanimation.zip.stock ]; then
+if [ -s /data/local/openstation/backup/bootanimation.zip.stock ]; then
     mkdir -p /system/media
     cp -f /data/local/openstation/backup/bootanimation.zip.stock /system/media/bootanimation.zip.tmp
     chown 0:0 /system/media/bootanimation.zip.tmp 2>/dev/null || true
@@ -279,6 +283,23 @@ if [ -f /data/local/openstation/backup/bootanimation.zip.stock ]; then
     chmod 644 /system/media/bootanimation.zip
     chcon u:object_r:system_file:s0 /system/media/bootanimation.zip 2>/dev/null || true
     restorecon /system/media/bootanimation.zip 2>/dev/null || true
+fi
+
+if [ -s /data/local/openstation/backup/bootlogod.stock ]; then
+    cp -f /data/local/openstation/backup/bootlogod.stock /sbin/bootlogod.tmp
+    chown 0:0 /sbin/bootlogod.tmp 2>/dev/null || true
+    chmod 755 /sbin/bootlogod.tmp
+    chcon u:object_r:rootfs:s0 /sbin/bootlogod.tmp 2>/dev/null || true
+    mv -f /sbin/bootlogod.tmp /sbin/bootlogod
+    chown 0:0 /sbin/bootlogod 2>/dev/null || true
+    chmod 755 /sbin/bootlogod
+    chcon u:object_r:rootfs:s0 /sbin/bootlogod 2>/dev/null || true
+    restorecon /sbin/bootlogod 2>/dev/null || true
+fi
+
+if [ -s /data/local/openstation/backup/logo.img.stock ] && [ -b /dev/block/logo ]; then
+    dd if=/data/local/openstation/backup/logo.img.stock of=/dev/block/logo bs=4096 conv=fsync 2>/dev/null || \
+        dd if=/data/local/openstation/backup/logo.img.stock of=/dev/block/logo bs=4096
 fi
 
 sync

@@ -357,6 +357,7 @@ bool AudioEngine::start(const AudioConfig& cfg, Pcm16kCallback pcm_cb, SpectrumC
     wav_ring_.assign(kWavRingMax, 0);
     reset_capture_dsp();
     agc_gain_ = 1.0f;
+    prev_applied_gain_ = 1.0f;
     agc_noise_floor_ = 55.0f;
     agc_hold_frames_ = 0;
     cap_warmup_frames_ = 24;
@@ -386,7 +387,7 @@ bool AudioEngine::start(const AudioConfig& cfg, Pcm16kCallback pcm_cb, SpectrumC
 }
 
 void AudioEngine::stop() {
-    room_.cancel();
+    cancel_room_measurement();
     {
         // Under play_mu_ so playback_loop cannot miss the wakeup between its predicate check and wait.
         std::lock_guard<std::mutex> lk(play_mu_);
@@ -395,6 +396,30 @@ void AudioEngine::stop() {
     play_cv_.notify_all();
     if (cap_thread_.joinable()) cap_thread_.join();
     if (play_thread_.joinable()) play_thread_.join();
+    {
+        std::lock_guard<std::mutex> wlk(prec_room_worker_mu_);
+        if (prec_room_worker_.joinable()) prec_room_worker_.join();
+    }
+}
+
+void AudioEngine::update_studio_dsp(const StudioDspConfig& cfg) {
+    std::lock_guard<std::mutex> lk(studio_dsp_mu_);
+    studio_dsp_cfg_ = cfg;
+}
+
+StudioDspTelemetry AudioEngine::get_studio_dsp_telemetry() const {
+    std::lock_guard<std::mutex> lk(studio_dsp_mu_);
+    return studio_dsp_tele_;
+}
+
+void AudioEngine::cancel_room_measurement() {
+    room_.cancel();
+    prec_room_gen_.fetch_add(1);
+    std::lock_guard<std::mutex> lk(prec_room_mu_);
+    prec_room_samples_.clear();
+    if (prec_room_state_ == "measuring" || prec_room_state_ == "analyzing") {
+        prec_room_state_ = "cancelled";
+    }
 }
 
 void AudioEngine::update_config(const AudioConfig& cfg) {
@@ -410,7 +435,7 @@ void AudioEngine::update_config(const AudioConfig& cfg) {
         cfg_ = cfg;
     }
     if (mic_muted_.exchange(cfg.mic_muted) != cfg.mic_muted) mute_changed(cfg.mic_muted);
-    if (reopen || measurement_changed) room_.cancel();
+    if (reopen || measurement_changed) cancel_room_measurement();
     if (reopen) {
         reopen_capture_.store(true);
     }
@@ -419,7 +444,7 @@ void AudioEngine::update_config(const AudioConfig& cfg) {
 void AudioEngine::mute_changed(bool muted) {
     reopen_capture_.store(true);
     if (!muted) return;
-    room_.cancel();
+    cancel_room_measurement();
     std::lock_guard<std::mutex> lk(wav_mu_);
     wav_head_ = wav_filled_ = 0;
 }
@@ -438,12 +463,12 @@ void AudioEngine::set_mic_muted(bool muted) {
 
 void AudioEngine::set_capture_enabled(bool enabled) {
     bool prev = capture_enabled_.exchange(enabled);
-    if (!enabled) room_.cancel();
+    if (!enabled) cancel_room_measurement();
     if (prev != enabled) reopen_capture_.store(true);
 }
 
 void AudioEngine::request_capture_reopen(bool reset_recovery_backoff) {
-    room_.cancel();
+    cancel_room_measurement();
     if (reset_recovery_backoff) {
         manual_recovery_requested_.store(true);
         hal_recovery_exhausted_.store(false);
@@ -482,6 +507,13 @@ void AudioEngine::reset_capture_dsp() {
     mic_decimator_.reset();
     loopback_decimator_.reset();
     webrtc_apm_.reset();
+    clarity_vx_.reset();
+    clarity_silent_samples_ = 512;
+    prev_use_clarity_ = false;
+    clarity_fade_rem_ = 0;
+    clarity_vad_fifo_.fill(false);
+    clarity_vad_pos_ = 0;
+    prev_best_c_ = -1;
     vqe_floor_guard_ = {};
     last_erle_db_.store(0.0f);
     aec_source_.store(0);
@@ -506,21 +538,23 @@ void AudioEngine::process_frame(const int16_t* interleaved, size_t frames, int c
         cfg_copy = cfg_;
     }
 
-    // 1. DC-block & per-channel RMS telemetry (reuse persistent clean_buf_ to prevent 64KB mmap churn)
+    // 1. Sample-rate-exact f64 DC-block (~22 Hz) & per-channel RMS telemetry
     double ch_sq[16] = {0};
     int tracked_ch = std::min(ch_count, 16);
     clean_buf_.resize(frames * static_cast<size_t>(std::max(1, tracked_ch)));
     float* clean = clean_buf_.data();
+    const double dc_r = std::exp(-2.0 * kPi * 22.0 / static_cast<double>(std::max(8000, sample_rate)));
     for (size_t f = 0; f < frames; ++f) {
         const int16_t* in_row = interleaved + f * static_cast<size_t>(ch_count);
         float* out_row = clean + f * static_cast<size_t>(tracked_ch);
         for (int c = 0; c < tracked_ch; ++c) {
-            float x = static_cast<float>(in_row[c]);
-            float y = x - dc_prev_x_[c] + 0.995f * dc_prev_y_[c];
+            const double x = static_cast<double>(in_row[c]);
+            double y = x - dc_prev_x_[c] + dc_r * dc_prev_y_[c];
+            if (std::abs(y) < 1e-24) y = 0.0;
             dc_prev_x_[c] = x;
             dc_prev_y_[c] = y;
-            out_row[c] = y;
-            ch_sq[c] += static_cast<double>(y) * y;
+            out_row[c] = static_cast<float>(y);
+            ch_sq[c] += y * y;
         }
     }
     {
@@ -577,6 +611,15 @@ void AudioEngine::process_frame(const int16_t* interleaved, size_t frames, int c
             }
         }
 
+        const int fade_prev_c = (!fixed_mix && tracked_ch >= 7 && cfg_copy.primary_mic_channel < 0 &&
+                                 prev_best_c_ >= 0 && prev_best_c_ < 7 && prev_best_c_ != best_c)
+                                    ? prev_best_c_
+                                    : -1;
+        const size_t fade_len = (fade_prev_c >= 0)
+                                    ? std::min<size_t>(frames, static_cast<size_t>(std::max(1, sample_rate / 125)))
+                                    : 0;
+        if (tracked_ch >= 7) prev_best_c_ = best_c;
+
         for (size_t f = 0; f < frames; ++f) {
             const float* samp = clean + f * static_cast<size_t>(tracked_ch);
             float mic_f = 0.0f;
@@ -589,10 +632,20 @@ void AudioEngine::process_frame(const int16_t* interleaved, size_t frames, int c
             } else {
                 // During active speaker playback with AEC3, use stationary omni sum across
                 // the 7 symmetric mics: 20 ms best_c hopping shifts phase/delay every frame and
-                // prevents the adaptive FIR from converging. When quiet, favor nearest mic + omni.
+                // prevents the adaptive FIR from converging. When quiet, crossfade smoothly over
+                // 8 ms when switching nearest mic to eliminate hopping clicks.
                 float omni_s = (samp[0] + samp[1] + samp[2] + samp[3] +
                                 samp[4] + samp[5] + samp[6]) * (1.0f / 7.0f);
-                mic_f = fixed_mix ? omni_s : (0.70f * samp[best_c] + 0.30f * omni_s);
+                if (fixed_mix) {
+                    mic_f = omni_s;
+                } else {
+                    float near_s = samp[best_c];
+                    if (fade_prev_c >= 0 && f < fade_len) {
+                        const float alpha = static_cast<float>(f + 1) / static_cast<float>(fade_len);
+                        near_s = samp[fade_prev_c] * (1.0f - alpha) + samp[best_c] * alpha;
+                    }
+                    mic_f = 0.70f * near_s + 0.30f * omni_s;
+                }
             }
             f48[f] = mic_f;
 
@@ -618,14 +671,62 @@ void AudioEngine::process_frame(const int16_t* interleaved, size_t frames, int c
     if (room_input || measuring) {
         render_reference_.discard();
         render_alignment_.reset();
-        if (cfg_copy.primary_mic_channel >= 7) room_.cancel();
-        if (!vqe_input && !cfg_copy.mic_muted && !mic_muted() && capture_enabled_.load())
-            room_.feed(f16_batch_buf_.data(), f16_batch_buf_.size(), steady_now_ms());
+        if (cfg_copy.primary_mic_channel >= 7) cancel_room_measurement();
+        const int64_t now_ms = steady_now_ms();
+        if (!vqe_input && !cfg_copy.mic_muted && !mic_muted() && capture_enabled_.load()) {
+            if (precision_room_mode_.load()) {
+                if (!room_.preparing(now_ms) && room_.active(now_ms)) {
+                    std::vector<float> finished_buf;
+                    int finished_rate = sample_rate;
+                    uint64_t launch_gen = 0;
+                    {
+                        std::lock_guard<std::mutex> lk(prec_room_mu_);
+                        if (prec_room_state_ == "measuring") {
+                            if (prec_room_samples_.empty()) prec_room_rate_ = sample_rate;
+                            // 5.65 s captures 4.90 s dual-sweep + up to 600 ms hardware round-trip latency
+                            const size_t target = static_cast<size_t>(std::llround(5.65 * static_cast<double>(prec_room_rate_)));
+                            if (sample_rate == prec_room_rate_) {
+                                prec_room_samples_.insert(prec_room_samples_.end(), f48_buf_.begin(), f48_buf_.end());
+                            }
+                            prec_room_progress_ = std::min(99, static_cast<int>((prec_room_samples_.size() * 100) / std::max<size_t>(1, target)));
+                            if (prec_room_samples_.size() >= target) {
+                                finished_buf = std::move(prec_room_samples_);
+                                finished_rate = prec_room_rate_;
+                                prec_room_state_ = "analyzing";
+                                prec_room_progress_ = 100;
+                                launch_gen = prec_room_gen_.load();
+                            }
+                        }
+                    }
+                    if (!finished_buf.empty()) {
+                        room_.complete_external("analyzing");
+                        // Previous worker was already joined on the HTTP thread in start_room_measurement();
+                        // join() here is a non-blocking safety guard preserving deterministic shutdown.
+                        std::lock_guard<std::mutex> wlk(prec_room_worker_mu_);
+                        if (prec_room_worker_.joinable()) prec_room_worker_.join();
+                        prec_room_worker_ = std::thread([this, buf = std::move(finished_buf), sr = finished_rate, gen = launch_gen]() {
+                            std::vector<double> rec(buf.size());
+                            constexpr double kInv = 1.0 / 32768.0;
+                            for (size_t i = 0; i < buf.size(); ++i) rec[i] = static_cast<double>(buf[i]) * kInv;
+                            auto res = dsp_f64::PrecisionRoomCalibratorF64::analyze_dual_recording(rec, static_cast<double>(sr));
+                            if (prec_room_gen_.load() != gen) return;
+                            std::lock_guard<std::mutex> lk(prec_room_mu_);
+                            if (prec_room_gen_.load() != gen) return;
+                            prec_room_res_ = std::move(res);
+                            prec_room_state_ = prec_room_res_.state;
+                        });
+                    }
+                }
+            } else {
+                room_.feed(f16_batch_buf_.data(), f16_batch_buf_.size(), now_ms);
+            }
+        }
         return;
     }
     const size_t n16 = f16_batch_buf_.size();
-    const bool sync_ref = use_aec && ref16_batch_buf_.size() == n16 &&
-        (aec_hangover_ > 0 || !is_playback_or_tail_active(350));
+    // Keep synchronous hardware loopback reference continuously engaged whenever available
+    // so AEC3 never resets twice at the start/end of every TTS turn.
+    const bool sync_ref = use_aec && ref16_batch_buf_.size() == n16;
     if (cfg_copy.aec_enable && !sync_ref && !cfg_copy.mic_muted) {
         ref16_batch_buf_.resize(n16);
         const uint64_t epoch = playback_epoch_.load();
@@ -651,14 +752,76 @@ void AudioEngine::process_frame(const int16_t* interleaved, size_t frames, int c
         const int source = !cfg_copy.aec_enable ? 0 : (sync_ref ? 2 : 1);
         const int previous_source = aec_source_.load();
         if (source && previous_source && source != previous_source) webrtc_apm_.reset();
+        StudioDspConfig sdsp;
+        {
+            std::lock_guard<std::mutex> lk(studio_dsp_mu_);
+            sdsp = studio_dsp_cfg_;
+        }
+        const bool use_clarity = cfg_copy.ns_enable && sdsp.clarity_vx_enabled && sdsp.clarity_vx_strength > 0.01;
         // APM applies a 100 Hz Butterworth HPF whenever NS is on, and AEC3
-        // does the same on render. Use that single matched pair, including
-        // when noise suppression is toggled, rather than cascading more HPFs.
-        const int ns = 3;
+        // does the same on render. When Clarity Vx Pro f64 is enabled, keep WebRTC NS2
+        // at kModerate (1) to avoid double-suppression over vendor VQE + Clarity Vx Pro.
+        const int ns = use_clarity ? 1 : 3;
         webrtc_apm_.configure(source != 0, cfg_copy.ns_enable, ns, true);
         webrtc_apm_.process(f16_batch_buf_.data(), source ? ref16_batch_buf_.data() : nullptr,
                             n16, sync_ref ? 6 : (render_alignment_.shift_ms() ?
                                 RenderAlignment::headroom_ms : 60));
+        double clarity_spp_now = 0.0;
+        if (use_clarity != prev_use_clarity_) {
+            clarity_vx_.reset();
+            clarity_vad_fifo_.fill(false);
+            clarity_vad_pos_ = 0;
+            clarity_silent_samples_ = 0;
+            clarity_fade_rem_ = use_clarity ? 160 : 0; // 10 ms click-free dry->wet fade-in
+            prev_use_clarity_ = use_clarity;
+        }
+        if (use_clarity) {
+            bool digital_silence = true;
+            for (size_t i = 0; i < n16; ++i) {
+                if (f16_batch_buf_[i] != 0.0f) { digital_silence = false; break; }
+            }
+            const size_t prev_sil = clarity_silent_samples_;
+            clarity_silent_samples_ = digital_silence ? std::min<size_t>(clarity_silent_samples_ + n16, 1024) : 0;
+            if (clarity_silent_samples_ < 512) {
+                if (clarity_fade_rem_ > 0) {
+                    // Preserve dry samples briefly for click-free 10 ms fade-in on bypass->active
+                    raw_batch_buf_.assign(f16_batch_buf_.begin(), f16_batch_buf_.end());
+                }
+                dsp_f64::ClarityVxConfig cvc;
+                cvc.enabled = true;
+                cvc.strength = std::clamp(sdsp.clarity_vx_strength, 0.0, 1.0);
+                cvc.dereverb = std::clamp(sdsp.clarity_vx_dereverb, 0.0, 1.0);
+                cvc.min_gain_db = -18.0;
+                cvc.pitch_protect = 0.72;
+                cvc.protect_wake_onset = true;
+                clarity_vx_.configure(cvc);
+                clarity_vx_.process_inplace(f16_batch_buf_.data(), n16);
+                if (clarity_fade_rem_ > 0) {
+                    for (size_t i = 0; i < n16 && clarity_fade_rem_ > 0; ++i) {
+                        const float wet = 1.0f - static_cast<float>(clarity_fade_rem_) / 160.0f;
+                        f16_batch_buf_[i] = raw_batch_buf_[i] * (1.0f - wet) + f16_batch_buf_[i] * wet;
+                        --clarity_fade_rem_;
+                    }
+                }
+            } else if (prev_sil < 512) {
+                clarity_vx_.reset();
+            }
+            const auto ct = clarity_vx_.telemetry();
+            clarity_spp_now = ct.last_spp_mean;
+            std::lock_guard<std::mutex> lk(studio_dsp_mu_);
+            studio_dsp_tele_.clarity_vx_active = true;
+            studio_dsp_tele_.clarity_spp = ct.last_spp_mean;
+            studio_dsp_tele_.clarity_gain_db = ct.last_gain_db;
+            studio_dsp_tele_.clarity_snr_db = ct.estimated_snr_db;
+            studio_dsp_tele_.clarity_pitch_hz = ct.last_pitch_hz;
+        } else {
+            std::lock_guard<std::mutex> lk(studio_dsp_mu_);
+            studio_dsp_tele_.clarity_vx_active = false;
+            studio_dsp_tele_.clarity_spp = 0.0;
+            studio_dsp_tele_.clarity_gain_db = 0.0;
+            studio_dsp_tele_.clarity_snr_db = 0.0;
+            studio_dsp_tele_.clarity_pitch_hz = 0.0;
+        }
         aec_source_.store(source);
         aec_active_.store(webrtc_apm_.reference_active());
         aec_aligned_.store(source == 1 && render_alignment_.settled() &&
@@ -712,8 +875,23 @@ void AudioEngine::process_frame(const int16_t* interleaved, size_t frames, int c
             // A persistent new noise source (e.g. a fan) can exceed the old
             // floor several times over. Learn it when VAD reports no speech,
             // but never learn playback, or a distant voice, as the room floor.
+            // When Clarity Vx Pro f64 is active (31.94 ms algorithmic latency), delay
+            // WebRTC VAD by ~20..32 ms and OR with Clarity SPP so trailing speech
+            // exiting Clarity Vx is never misclassified as room noise floor.
             const bool vad = cfg_copy.ns_enable && webrtc_apm_.healthy();
-            const bool voiced = vad && webrtc_apm_.voice_detected();
+            const bool raw_voiced = vad && webrtc_apm_.voice_detected();
+            bool voiced = raw_voiced;
+            if (use_clarity) {
+                clarity_vad_fifo_[clarity_vad_pos_] = raw_voiced;
+                const size_t lag1 = (clarity_vad_pos_ + 3) & 3;
+                const size_t lag2 = (clarity_vad_pos_ + 2) & 3;
+                const size_t lag3 = (clarity_vad_pos_ + 1) & 3;
+                const bool delayed_vad = (n16 <= 200)
+                    ? (clarity_vad_fifo_[lag2] || clarity_vad_fifo_[lag3])
+                    : (clarity_vad_fifo_[lag1] || clarity_vad_fifo_[lag2]);
+                clarity_vad_pos_ = (clarity_vad_pos_ + 1) & 3;
+                voiced = vad && (delayed_vad || clarity_spp_now >= 0.45);
+            }
             const float floor_sample = vqe_floor_guard_.observe(
                 raw_rms, agc_noise_floor_, sens_norm, n16, vqe_input && vad && !pb_tail && !voiced);
             if (raw_rms < agc_noise_floor_ ||
@@ -751,7 +929,6 @@ void AudioEngine::process_frame(const int16_t* interleaved, size_t frames, int c
                     idle_noise_cap / std::max(agc_noise_floor_, 18.0f)));
             }
 
-            float prev_gain = agc_gain_;
             if (is_vqe && pb_tail) {
                 // During playback + echo tail, let verified speech still boost cleanly (capped below
                 // full far-field max) while decaying gently on idle frames.
@@ -792,8 +969,9 @@ void AudioEngine::process_frame(const int16_t* interleaved, size_t frames, int c
                 ns_mul = std::clamp(0.84f + 0.16f * ratio, 0.84f, 1.0f);
             }
 
-            const float start_g = prev_gain * ns_mul;
+            const float start_g = prev_applied_gain_;
             const float end_g = agc_gain_ * ns_mul;
+            prev_applied_gain_ = end_g;
             const float dg = (n16 > 0) ? ((end_g - start_g) / static_cast<float>(n16)) : 0.0f;
             constexpr float kKnee = 28000.0f;
             constexpr float kHead = 4767.0f;
@@ -870,12 +1048,12 @@ void AudioEngine::process_frame(const int16_t* interleaved, size_t frames, int c
                 std::lock_guard<std::mutex> lk(stat_mu_);
                 ext_expired = (std::chrono::steady_clock::now() - ext_spec_tp_) > std::chrono::milliseconds(420);
             }
-            if (ext_expired && !mic_spec_zero_sent_) {
+            if (ext_expired && !mic_spec_zero_sent_.load()) {
                 std::array<float, 24> zero{};
                 spec_cb_(zero);
-                mic_spec_zero_sent_ = true;
+                mic_spec_zero_sent_.store(true);
             } else if (!ext_expired) {
-                mic_spec_zero_sent_ = false;
+                mic_spec_zero_sent_.store(false);
             }
         }
 
@@ -1241,10 +1419,11 @@ bool AudioEngine::run_alsa_capture_session(int retry_after_seconds, int* out_err
     out16k_head_ = 0;
     resamp_phase_ = 0.0;
     ref_resamp_phase_ = 0.0;
-    dc_prev_x_.fill(0.0f);
-    dc_prev_y_.fill(0.0f);
+    dc_prev_x_.fill(0.0);
+    dc_prev_y_.fill(0.0);
     pre_emph_x_ = 0.0f;
     agc_gain_ = 1.4f;
+    prev_applied_gain_ = 1.4f;
     agc_noise_floor_ = 55.0f;
     agc_hold_frames_ = 0;
     cap_warmup_frames_ = 18; // ~380 ms for PDM DC offset transient to settle
@@ -1483,11 +1662,12 @@ void AudioEngine::capture_loop() {
         // it attaches hardware-calibrated 7-mic YandexVQE (libyandexvqe.so) in audioserver and stays
         // active continuously, whereas VOICE_RECOGNITION skips YandexVQE and is silenced at ~33s.
         struct TryCfg { int ch; int rate; int32_t preset; const char* tag; };
+        const bool prec_room = room_input && precision_room_mode_.load();
         const TryCfg attempts[] = {
             {1, 16000, AAUDIO_INPUT_PRESET_GENERIC, "aaudio_1ch_16k_vqe"},
             {1, 48000, AAUDIO_INPUT_PRESET_GENERIC, "aaudio_1ch_48k_vqe"},
-            {1, 16000, AAUDIO_INPUT_PRESET_VOICE_RECOGNITION, "aaudio_1ch_16k_voicerec"},
-            {1, 48000, AAUDIO_INPUT_PRESET_VOICE_RECOGNITION, "aaudio_1ch_48k_voicerec"},
+            {1, prec_room ? 48000 : 16000, AAUDIO_INPUT_PRESET_VOICE_RECOGNITION, prec_room ? "aaudio_1ch_48k_voicerec" : "aaudio_1ch_16k_voicerec"},
+            {1, prec_room ? 16000 : 48000, AAUDIO_INPUT_PRESET_VOICE_RECOGNITION, prec_room ? "aaudio_1ch_16k_voicerec" : "aaudio_1ch_48k_voicerec"},
             {1, 16000, -1, "aaudio_1ch_16k"},
         };
 
@@ -1579,10 +1759,11 @@ void AudioEngine::capture_loop() {
         out16k_head_ = 0;
         resamp_phase_ = 0.0;
         ref_resamp_phase_ = 0.0;
-        dc_prev_x_.fill(0.0f);
-        dc_prev_y_.fill(0.0f);
+        dc_prev_x_.fill(0.0);
+        dc_prev_y_.fill(0.0);
         pre_emph_x_ = 0.0f;
         agc_gain_ = 1.4f;
+        prev_applied_gain_ = 1.4f;
         agc_noise_floor_ = 120.0f;
         agc_hold_frames_ = 0;
         cap_warmup_frames_ = 8; // ~160 ms skip HAL initial transient spike
@@ -1710,37 +1891,143 @@ void AudioEngine::play_pcm(const int16_t* samples, size_t frame_count, int sampl
     }
     if (first_sound) first_sound();
 
-    // Linear resample to 48000 Hz stereo for stable AAudio output
-    const double ratio = static_cast<double>(sample_rate) / 48000.0;
-    const size_t out_frames = static_cast<size_t>(std::ceil(frame_count / ratio));
     PlayChunk chunk;
     chunk.room_session = room_session;
     chunk.hold = hold;
     chunk.hold_id = hold_id; // tagged replies are counted even when hold is off
     chunk.clocked = clocked;
-    chunk.samples_48k_stereo.resize(out_frames * 2);
 
-    for (size_t i = 0; i < out_frames; ++i) {
-        double src_f = i * ratio;
-        size_t i0 = std::min<size_t>(frame_count - 1, static_cast<size_t>(src_f));
-        size_t i1 = std::min<size_t>(frame_count - 1, i0 + 1);
-        double frac = src_f - static_cast<double>(i0);
+    // Drop overflowing clocked chunks BEFORE acquiring dsp_play_mu_ so dropped ConnectRoom
+    // frames never burn CPU or corrupt stateful Pro-C 2 / Pro-L 2 / resampler history.
+    if (clocked) {
+        std::lock_guard<std::mutex> lk(play_mu_);
+        if (play_q_.size() >= 2) return;
+    }
 
-        auto get_s = [&](size_t f, int c) -> float {
-            int cc = std::min(c, channels - 1);
-            return static_cast<float>(samples[f * channels + cc]);
-        };
-        float l = static_cast<float>(get_s(i0, 0) * (1.0 - frac) + get_s(i1, 0) * frac);
-        float r = channels > 1
-                      ? static_cast<float>(get_s(i0, 1) * (1.0 - frac) + get_s(i1, 1) * frac)
-                      : l;
-        chunk.samples_48k_stereo[i * 2] = static_cast<int16_t>(std::clamp(std::lround(l), -32768L, 32767L));
-        chunk.samples_48k_stereo[i * 2 + 1] = static_cast<int16_t>(std::clamp(std::lround(r), -32768L, 32767L));
+    StudioDspConfig sdsp;
+    {
+        std::lock_guard<std::mutex> lk(studio_dsp_mu_);
+        sdsp = studio_dsp_cfg_;
+    }
+
+    bool playback_was_idle = false;
+    {
+        std::lock_guard<std::mutex> lk(play_mu_);
+        playback_was_idle = !playing_active_.load() && !playback_chunk_in_flight_ && play_q_.empty();
+    }
+
+    uint64_t cur_epoch = 0;
+    {
+        std::lock_guard<std::mutex> dlk(dsp_play_mu_);
+        cur_epoch = playback_epoch_.load();
+        if (cur_epoch != play_dsp_epoch_ || (room_session < 0 && playback_was_idle)) {
+            play_resampler_.reset();
+            play_resampler_oneshot_.reset();
+            pro_c2_.reset();
+            pro_l2_.reset();
+            play_dsp_epoch_ = cur_epoch;
+        }
+        // Separate streamed (hold_id != 0 / clocked) vs one-shot chime resampler state so
+        // interleaved 48 kHz system chimes never wipe 24 kHz TTS filter history mid-sentence.
+        const bool is_streamed = (hold_id != 0) || clocked;
+        auto& resampler = is_streamed ? play_resampler_ : play_resampler_oneshot_;
+        // Pure f64 32-tap Kaiser-sinc polyphase resampling (alias-free, click-free across chunks)
+        resampler.process_to_48k(samples, frame_count, sample_rate, channels,
+                                 play_dsp_l_, play_dsp_r_, room_session < 0 && is_streamed);
+        const size_t out_frames = play_dsp_l_.size();
+        chunk.samples_48k_stereo.resize(out_frames * 2);
+
+        const bool apply_dynamics = (room_session < 0) && (sdsp.pro_c2_enabled || sdsp.pro_l2_enabled);
+        const bool run_c2 = apply_dynamics && sdsp.pro_c2_enabled && sdsp.pro_c2_amount > 0.01;
+        const bool run_l2 = apply_dynamics && sdsp.pro_l2_enabled;
+        if (run_c2 != play_dsp_c2_was_on_) {
+            pro_c2_.reset();
+            play_dsp_c2_was_on_ = run_c2;
+        }
+        if (run_l2 != play_dsp_l2_was_on_) {
+            pro_l2_.reset();
+            play_dsp_l2_was_on_ = run_l2;
+        }
+        if (apply_dynamics && out_frames > 0) {
+            if (std::abs(sdsp.pre_gain_db) > 0.05) {
+                const double pg = std::pow(10.0, std::clamp(sdsp.pre_gain_db, -6.0, 6.0) / 20.0);
+                for (size_t i = 0; i < out_frames; ++i) {
+                    play_dsp_l_[i] *= pg;
+                    play_dsp_r_[i] *= pg;
+                }
+            }
+            if (run_c2) {
+                const double amt = std::clamp(sdsp.pro_c2_amount, 0.0, 1.0);
+                dsp_f64::ProC2Config c2;
+                c2.enabled = true;
+                c2.style = sdsp.pro_c2_style;
+                c2.threshold_db = -10.0 - amt * 16.0;
+                c2.ratio = 1.4 + amt * 4.6;
+                c2.knee_db = 6.0 + amt * 6.0;
+                c2.attack_ms = 14.0 - amt * 8.0;
+                c2.release_ms = 160.0 - amt * 50.0;
+                c2.auto_release = true;
+                c2.sc_hpf_hz = 85.0;
+                c2.lookahead_ms = 1.5;
+                c2.wet_mix = 1.0;
+                c2.auto_makeup = true;
+                c2.makeup_db = 0.0;
+                pro_c2_.configure(c2);
+                pro_c2_.process_stereo(play_dsp_l_.data(), play_dsp_r_.data(), out_frames);
+            }
+            if (run_l2) {
+                dsp_f64::ProL2Config l2;
+                l2.enabled = true;
+                l2.style = sdsp.pro_l2_style;
+                l2.ceiling_dbtp = std::clamp(sdsp.pro_l2_ceiling_dbtp, -6.0, -0.05);
+                l2.lookahead_ms = 2.0;
+                l2.release_ms = 90.0;
+                l2.stereo_link = 1.0;
+                l2.oversampling = (sdsp.pro_l2_oversampling >= 8) ? 8 : 4;
+                l2.true_peak = sdsp.pro_l2_true_peak;
+                pro_l2_.configure(l2);
+                pro_l2_.process_stereo(play_dsp_l_.data(), play_dsp_r_.data(), out_frames);
+            }
+            const auto l2t = pro_l2_.telemetry();
+            {
+                std::lock_guard<std::mutex> slk(studio_dsp_mu_);
+                studio_dsp_tele_.pro_c2_active = run_c2;
+                studio_dsp_tele_.pro_c2_gr_db = run_c2 ? pro_c2_.last_gain_reduction_db() : 0.0;
+                studio_dsp_tele_.pro_l2_active = run_l2;
+                studio_dsp_tele_.pro_l2_gr_db = run_l2 ? l2t.last_gr_db : 0.0;
+                studio_dsp_tele_.pro_l2_true_peak_dbtp = run_l2 ? l2t.max_true_peak_dbtp : -120.0;
+                studio_dsp_tele_.pro_l2_momentary_lufs = run_l2 ? l2t.momentary_lufs : -70.0;
+                studio_dsp_tele_.pro_l2_short_term_lufs = run_l2 ? l2t.short_term_lufs : -70.0;
+            }
+        } else if (room_session < 0) {
+            std::lock_guard<std::mutex> slk(studio_dsp_mu_);
+            studio_dsp_tele_.pro_c2_active = false;
+            studio_dsp_tele_.pro_c2_gr_db = 0.0;
+            studio_dsp_tele_.pro_l2_active = false;
+            studio_dsp_tele_.pro_l2_gr_db = 0.0;
+            studio_dsp_tele_.pro_l2_true_peak_dbtp = -120.0;
+            studio_dsp_tele_.pro_l2_momentary_lufs = -70.0;
+            studio_dsp_tele_.pro_l2_short_term_lufs = -70.0;
+        }
+        const bool use_dither = (room_session < 0) && (apply_dynamics || sample_rate != 48000);
+        for (size_t i = 0; i < out_frames; ++i) {
+            if (use_dither) {
+                chunk.samples_48k_stereo[i * 2] = tpdf_dither_.quantize(play_dsp_l_[i]);
+                chunk.samples_48k_stereo[i * 2 + 1] = tpdf_dither_.quantize(play_dsp_r_[i]);
+            } else {
+                chunk.samples_48k_stereo[i * 2] = static_cast<int16_t>(
+                    std::clamp<long long>(std::llround(play_dsp_l_[i] * 32768.0), -32768LL, 32767LL));
+                chunk.samples_48k_stereo[i * 2 + 1] = static_cast<int16_t>(
+                    std::clamp<long long>(std::llround(play_dsp_r_[i] * 32768.0), -32768LL, 32767LL));
+            }
+        }
     }
 
     {
         std::lock_guard<std::mutex> lk(play_mu_);
-        chunk.epoch = playback_epoch_.load();
+        // Never resurrect a chunk cancelled by clear_playback_queue() while DSP was executing.
+        if (playback_epoch_.load() != cur_epoch) return;
+        chunk.epoch = cur_epoch;
         if (clocked && play_q_.size() >= 2) return; // bounded delay, never displace an alert
         while (play_q_.size() >= kMaxPlayQueueChunks) {
             play_q_.pop();
@@ -1750,26 +2037,163 @@ void AudioEngine::play_pcm(const int16_t* samples, size_t frame_count, int sampl
     play_cv_.notify_one();
 }
 
-bool AudioEngine::start_room_measurement(std::function<bool()> output_allowed) {
+bool AudioEngine::start_room_measurement(std::function<bool()> output_allowed, bool precision) {
     const auto now = steady_now_ms();
     if (!running_.load() || mic_muted() || !capture_enabled_.load() ||
         active_channels_.load() <= 0 || now - last_capture_ms_.load() > 750 ||
         is_playback_or_tail_active(800)) return false;
-    return room_.begin(now, std::move(output_allowed));
+
+    // Pre-generate BOTH 48 kHz-capture (f2 = 18 kHz) and 16 kHz-capture fallback (f2 = 6.72 kHz)
+    // precision sweeps on the HTTP control thread (before capture reopens from 16 kHz VQE -> 48 kHz VoiceRec)
+    // so start_room_tone() selects the exact post-reopen capture rate with zero synthesis on cap_thread_.
+    std::vector<int16_t> prebuilt_48k_stereo;
+    std::vector<int16_t> prebuilt_16k_stereo;
+    if (precision) {
+        {
+            std::lock_guard<std::mutex> lk(prec_room_mu_);
+            if (room_.active(now) || prec_room_state_ == "analyzing") return false;
+        }
+        {
+            std::lock_guard<std::mutex> wlk(prec_room_worker_mu_);
+            if (prec_room_worker_.joinable()) prec_room_worker_.join();
+        }
+        auto mono_to_stereo = [](const std::vector<int16_t>& mono) {
+            std::vector<int16_t> st(mono.size() * 2);
+            for (size_t i = 0; i < mono.size(); ++i) {
+                st[i * 2] = mono[i];
+                st[i * 2 + 1] = mono[i];
+            }
+            return st;
+        };
+        prebuilt_48k_stereo = mono_to_stereo(
+            dsp_f64::PrecisionRoomCalibratorF64::generate_dual_playback_pcm(
+                48000.0, 0.25, dsp_f64::PrecisionRoomCalibratorF64::kF2));
+        prebuilt_16k_stereo = mono_to_stereo(
+            dsp_f64::PrecisionRoomCalibratorF64::generate_dual_playback_pcm(
+                48000.0, 0.25, 0.42 * 16000.0));
+    }
+
+    std::lock_guard<std::mutex> lk(prec_room_mu_);
+    if (room_.active(now) || prec_room_state_ == "analyzing") return false;
+    const bool prev_mode = precision_room_mode_.load();
+    precision_room_mode_.store(precision);
+    const bool ok = room_.begin(now, std::move(output_allowed), precision ? 9500 : 6500);
+    if (!ok) {
+        precision_room_mode_.store(prev_mode);
+        return false;
+    }
+    if (precision) {
+        prec_room_gen_.fetch_add(1);
+        prec_room_samples_.clear();
+        prec_room_samples_.reserve(48000 * 6);
+        prec_room_tone_48k_stereo_ = std::move(prebuilt_48k_stereo);
+        prec_room_tone_16k_stereo_ = std::move(prebuilt_16k_stereo);
+        prec_room_rate_ = 48000;
+        prec_room_progress_ = 0;
+        prec_room_state_ = "measuring";
+        prec_room_res_ = {};
+    }
+    return true;
 }
 
 void AudioEngine::start_room_tone() {
-    auto tone = RoomMeasurement::signal();
     if (!running_.load() || mic_muted() || !capture_enabled_.load() ||
-        reopen_capture_.load() || is_playback_or_tail_active(800)) return room_.cancel();
+        reopen_capture_.load() || is_playback_or_tail_active(800)) return cancel_room_measurement();
+    if (precision_room_mode_.load()) {
+        const int cap_sr = active_sample_rate_.load();
+        const bool use_16k = (cap_sr >= 8000 && cap_sr <= 24000);
+        std::vector<int16_t> tone_stereo;
+        {
+            std::lock_guard<std::mutex> lk(prec_room_mu_);
+            tone_stereo = use_16k ? std::move(prec_room_tone_16k_stereo_) : std::move(prec_room_tone_48k_stereo_);
+            prec_room_tone_48k_stereo_.clear();
+            prec_room_tone_16k_stereo_.clear();
+        }
+        const int64_t session = room_.start_capture(steady_now_ms());
+        if (session >= 0 && !tone_stereo.empty()) {
+            PlayChunk chunk;
+            chunk.samples_48k_stereo = std::move(tone_stereo);
+            chunk.room_session = session;
+            chunk.hold = false;
+            chunk.hold_id = 0;
+            chunk.clocked = false;
+            {
+                std::lock_guard<std::mutex> lk(play_mu_);
+                chunk.epoch = playback_epoch_.load();
+                while (play_q_.size() >= kMaxPlayQueueChunks) play_q_.pop();
+                play_q_.push(std::move(chunk));
+            }
+            play_cv_.notify_one();
+        }
+        return;
+    }
+    auto tone = RoomMeasurement::signal();
     const int64_t session = room_.start_capture(steady_now_ms());
     if (session >= 0) play_pcm(tone.data(), tone.size(), RoomMeasurement::rate, 1, false, 0, false, session);
 }
 
-json::Value AudioEngine::room_status() { return room_.status(steady_now_ms()); }
+json::Value AudioEngine::room_status() {
+    const int64_t now = steady_now_ms();
+    auto base = room_.status(now);
+    if (!precision_room_mode_.load()) return base;
+
+    using json::Value;
+    std::lock_guard<std::mutex> lk(prec_room_mu_);
+    const std::string base_state = base["state"].as_str("idle");
+    if (prec_room_state_ == "measuring" && base_state != "measuring" && base_state != "analyzing") {
+        prec_room_state_ = base_state;
+    }
+    Value out = Value::make_obj();
+    out["mode"] = Value::make_str("precision");
+    out["state"] = Value::make_str(prec_room_state_);
+    if (prec_room_state_ == "measuring" || prec_room_state_ == "analyzing") {
+        out["progress"] = Value::make_int(prec_room_progress_);
+        out["preparing"] = Value::make_bool(prec_room_state_ == "measuring" && base["preparing"].as_bool(false));
+    }
+    if (prec_room_state_ == "ready" && prec_room_res_.ok) {
+        out["roomLowDb"] = Value::make_num(prec_room_res_.room_low_db);
+        out["roomMidDb"] = Value::make_num(prec_room_res_.room_mid_db);
+        auto round2 = [](double v) { return std::round(v * 100.0) / 100.0; };
+        auto arr_num = [&](const std::vector<double>& v) {
+            Value a = Value::make_arr();
+            for (double x : v) a.push(Value::make_num(round2(x)));
+            return a;
+        };
+        Value pr = Value::make_obj();
+        pr["sampleRate"] = Value::make_num(prec_room_res_.sample_rate);
+        pr["snrDb"] = Value::make_num(round2(prec_room_res_.snr_db));
+        pr["thdH2Pct"] = Value::make_num(round2(prec_room_res_.thd_h2_pct));
+        pr["thdH3Pct"] = Value::make_num(round2(prec_room_res_.thd_h3_pct));
+        pr["rmseBeforeDb"] = Value::make_num(round2(prec_room_res_.rmse_before_db));
+        pr["rmseAfterDb"] = Value::make_num(round2(prec_room_res_.rmse_after_db));
+        pr["meanRt60s"] = Value::make_num(round2(prec_room_res_.mean_rt60_s));
+        pr["coherence"] = Value::make_num(std::round(prec_room_res_.dual_sweep_coherence * 1000.0) / 1000.0);
+        Value rt60 = Value::make_arr();
+        for (double r : prec_room_res_.rt60_octave_s) rt60.push(Value::make_num(round2(r)));
+        pr["rt60OctaveS"] = std::move(rt60);
+        Value bands = Value::make_arr();
+        for (const auto& b : prec_room_res_.bands) {
+            Value bo = Value::make_obj();
+            bo["bus"] = Value::make_str(b.bus);
+            bo["reg"] = Value::make_int(b.reg);
+            bo["freqHz"] = Value::make_num(b.freq_hz);
+            bo["gainDb"] = Value::make_num(b.gain_db);
+            bo["q"] = Value::make_num(b.q);
+            bo["q426Hex"] = Value::make_str(b.q4_26_hex);
+            bands.push(std::move(bo));
+        }
+        pr["bands"] = std::move(bands);
+        pr["freqsHz"] = arr_num(prec_room_res_.freqs_hz);
+        pr["measuredDb"] = arr_num(prec_room_res_.measured_db);
+        pr["targetDb"] = arr_num(prec_room_res_.target_db);
+        pr["correctedDb"] = arr_num(prec_room_res_.corrected_db);
+        out["precision"] = std::move(pr);
+    }
+    return out;
+}
 
 void AudioEngine::clear_playback_queue() {
-    room_.cancel();
+    cancel_room_measurement();
     {
         std::lock_guard<std::mutex> lk(play_mu_);
         playback_epoch_.fetch_add(1);
@@ -2027,11 +2451,17 @@ void AudioEngine::emit_playback_metrics_and_ref(const int16_t* stereo_48k, size_
     if (!stereo_48k || frames == 0) return;
     double sq = 0.0;
     mono16k.clear();
+    int spec_sum = 0;
+    int spec_cnt = 0;
     for (size_t k = 0; k < frames; ++k) {
         int32_t m = (static_cast<int32_t>(stereo_48k[k * 2]) + stereo_48k[k * 2 + 1]) / 2;
         sq += static_cast<double>(m) * m;
-        if (need_spec && (k % 3) == 0) {
-            mono16k.push_back(static_cast<int16_t>(m));
+        if (need_spec) {
+            spec_sum += m;
+            if (++spec_cnt == 3) {
+                mono16k.push_back(static_cast<int16_t>(spec_sum / 3));
+                spec_sum = spec_cnt = 0;
+            }
         }
     }
     float rms = static_cast<float>(std::sqrt(sq / static_cast<double>(std::max<size_t>(1, frames))));
@@ -2043,6 +2473,7 @@ void AudioEngine::emit_playback_metrics_and_ref(const int16_t* stereo_48k, size_
             ext_fresh = (std::chrono::steady_clock::now() - ext_spec_tp_) <= std::chrono::milliseconds(350);
         }
         if (!ext_fresh) {
+            mic_spec_zero_sent_.store(false);
             spec_cb_(compute_spectrum_16k(mono16k.data(), mono16k.size()));
         }
     }
@@ -2186,6 +2617,9 @@ bool AudioEngine::play_alsa_fallback(PlayChunk& chunk, bool& has_chunk, size_t& 
     std::vector<int16_t> playback_reference;
     playback_reference.reserve(342);
     std::vector<int16_t> pad_buf(static_cast<size_t>(period) * 2, 0);
+    std::vector<int16_t> carry_buf(static_cast<size_t>(period) * 2, 0);
+    size_t carry_frames = 0;
+    uint32_t carry_hold_id = 0;
     std::vector<int32_t> tx32_buf(pcm_fmt == SNDRV_PCM_FORMAT_S32_LE ? (static_cast<size_t>(period) * 2) : 0);
     int reference_sum = 0;
     int reference_samples = 0;
@@ -2225,6 +2659,29 @@ bool AudioEngine::play_alsa_fallback(PlayChunk& chunk, bool& has_chunk, size_t& 
         return written == period && running_.load() && playback_epoch_.load() == ep;
     };
 
+    // Carry partial periods across consecutive PlayChunks so streamed chunks never inject mid-stream zero-pad clicks.
+    auto flush_carry_alsa = [&](uint64_t ep) -> bool {
+        if (carry_frames == 0) return true;
+        bool need_spec = static_cast<bool>(spec_cb_);
+        if (need_spec) {
+            std::lock_guard<std::mutex> lk(spec_needed_mu_);
+            if (spec_needed_cb_) need_spec = spec_needed_cb_();
+        }
+        std::fill(carry_buf.begin() + carry_frames * 2, carry_buf.end(), 0);
+        size_t written = 0;
+        const bool complete = write_alsa_period(carry_buf.data(), ep, written);
+        const size_t real_written = std::min(carry_frames, written);
+        if (real_written > 0) {
+            emit_playback_metrics_and_ref(carry_buf.data(), real_written, need_spec,
+                                          reference_sum, reference_samples, mono16k, playback_reference);
+            last_playback_end_ms_.store(steady_now_ms());
+            if (carry_hold_id) note_hold_written(carry_hold_id, real_written);
+        }
+        carry_frames = 0;
+        carry_hold_id = 0;
+        return complete;
+    };
+
     auto write_chunk_alsa = [&](const std::vector<int16_t>& buf, size_t& off, uint64_t ep,
                                 uint32_t hold_id) -> bool {
         size_t total_frames = buf.size() / 2;
@@ -2236,22 +2693,52 @@ bool AudioEngine::play_alsa_fallback(PlayChunk& chunk, bool& has_chunk, size_t& 
         while (off < total_frames && running_.load() && playback_epoch_.load() == ep) {
             if (chunk.room_session >= 0 && !room_.may_play(chunk.room_session, steady_now_ms())) return false;
             size_t avail = total_frames - off;
-            size_t to_send = std::min<size_t>(period, avail);
-            const int16_t* ptr = buf.data() + off * 2;
-            if (to_send < period) {
-                std::fill(pad_buf.begin(), pad_buf.end(), 0);
-                std::memcpy(pad_buf.data(), ptr, to_send * 2 * sizeof(int16_t));
-                ptr = pad_buf.data();
+            if (carry_frames > 0 && hold_id != carry_hold_id) {
+                if (!flush_carry_alsa(ep)) return false;
             }
+            if (carry_frames > 0) {
+                const size_t take = std::min<size_t>(period - carry_frames, avail);
+                std::memcpy(carry_buf.data() + carry_frames * 2, buf.data() + off * 2, take * 2 * sizeof(int16_t));
+                const size_t prev_carry = carry_frames;
+                const uint32_t prev_hid = carry_hold_id;
+                carry_frames += take;
+                off += take;
+                if (carry_frames < period) {
+                    if (hold_id && prev_hid == 0) carry_hold_id = hold_id;
+                    break;
+                }
+                size_t written = 0;
+                const bool complete = write_alsa_period(carry_buf.data(), ep, written);
+                if (written > 0) {
+                    emit_playback_metrics_and_ref(carry_buf.data(), written, need_spec,
+                                                  reference_sum, reference_samples, mono16k, playback_reference);
+                    last_playback_end_ms_.store(steady_now_ms());
+                    const size_t w_prev = std::min(prev_carry, written);
+                    const size_t w_new = (written > prev_carry) ? (written - prev_carry) : 0;
+                    if (prev_hid && w_prev > 0) note_hold_written(prev_hid, w_prev);
+                    if (hold_id && w_new > 0) note_hold_written(hold_id, w_new);
+                }
+                carry_frames = 0;
+                carry_hold_id = 0;
+                if (!complete) return false;
+                continue;
+            }
+            if (avail < period) {
+                std::memcpy(carry_buf.data(), buf.data() + off * 2, avail * 2 * sizeof(int16_t));
+                carry_frames = avail;
+                carry_hold_id = hold_id;
+                off += avail;
+                break;
+            }
+            const int16_t* ptr = buf.data() + off * 2;
             size_t written = 0;
             const bool complete = write_alsa_period(ptr, ep, written);
-            const size_t real_written = std::min(to_send, written);
-            if (real_written > 0) {
-                emit_playback_metrics_and_ref(buf.data() + off * 2, real_written, need_spec,
+            if (written > 0) {
+                emit_playback_metrics_and_ref(ptr, written, need_spec,
                                               reference_sum, reference_samples, mono16k, playback_reference);
-                off += real_written;
+                off += written;
                 last_playback_end_ms_.store(steady_now_ms());
-                if (hold_id) note_hold_written(hold_id, real_written);
+                if (hold_id) note_hold_written(hold_id, written);
             }
             if (!complete) return false;
         }
@@ -2286,6 +2773,10 @@ bool AudioEngine::play_alsa_fallback(PlayChunk& chunk, bool& has_chunk, size_t& 
             }
         }
         if (!got_next) {
+            if (carry_frames > 0 && !flush_carry_alsa(active_epoch)) {
+                ok_stream = false;
+                break;
+            }
             chunk.clocked = false;
             if (keepalive.on_empty(steady_now_ms()) == PlaybackGapAction::CloseStream) break;
             if (keepalive.consume_tail_done_edge()) {
@@ -2316,6 +2807,7 @@ bool AudioEngine::play_alsa_fallback(PlayChunk& chunk, bool& has_chunk, size_t& 
     }
 
     if (running_.load() && playback_epoch_.load() == active_epoch) {
+        flush_carry_alsa(active_epoch);
         ioctl(fd, SNDRV_PCM_IOCTL_DRAIN);
     } else {
         ioctl(fd, SNDRV_PCM_IOCTL_DROP);
@@ -2342,6 +2834,7 @@ void AudioEngine::playback_loop() {
     while (running_.load()) {
         if (!has_chunk) {
             std::unique_lock<std::mutex> lk(play_mu_);
+            playback_chunk_in_flight_ = false;
             play_cv_.wait(lk, [&] { return !running_.load() || !play_q_.empty(); });
             if (!running_.load()) break;
             chunk = std::move(play_q_.front());
@@ -2350,6 +2843,7 @@ void AudioEngine::playback_loop() {
             chunk_reopens = 0;
             last_aaudio_play_err.clear();
             has_chunk = !chunk.samples_48k_stereo.empty();
+            playback_chunk_in_flight_ = has_chunk;
         }
         if (!has_chunk) continue;
 
@@ -2436,7 +2930,7 @@ void AudioEngine::playback_loop() {
         playback_reference.reserve(342);
         int reference_sum = 0;
         int reference_samples = 0;
-        constexpr size_t kStepFrames = 960; // 20 ms @ 48 kHz
+        constexpr size_t kStepFrames = 480; // 10 ms @ 48 kHz for tighter keepalive wakeup
         std::vector<int16_t> silence_20ms(kStepFrames * 2, 0);
         auto write_aaudio_silence = [&](size_t frames, uint64_t ep, bool& disconnected) -> bool {
             disconnected = false;

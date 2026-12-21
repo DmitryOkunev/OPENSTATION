@@ -65,9 +65,12 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import java.util.TimeZone
+import java.util.concurrent.Executors
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 import kotlin.concurrent.thread
 import kotlin.math.abs
 import kotlin.math.max
@@ -98,7 +101,7 @@ class MainActivity : Activity() {
             act.runOnUiThread {
                 if (act.isDestroyed || act.isFinishing) return@runOnUiThread
                 if (act.homeCustomOpen) act.closeHomeCustomizationMenu(immediate = true)
-                act.reorderingPkg = null
+                if (act.reorderingPkg != null) act.exitReorderMode(showToast = false)
                 if (theme != LiquidGlassKit.currentThemeId) act.applyWallpaperTheme(theme, persist = false)
                 act.applyWidgetsVisibility()
                 act.syncHomeWidgetsUi()
@@ -196,10 +199,9 @@ class MainActivity : Activity() {
     }
 
     private fun openScreensaver() {
-        if (!hdmiRenderAllowed) return
-        val now = java.util.Date()
-        screensaverOverlay.updateClockAndWeather(timeFmt.format(now), fullDateFmt.format(now), null)
-        screensaverOverlay.updateMusic(latestMusicSnap, (ivHomeCover.drawable as? android.graphics.drawable.BitmapDrawable)?.bitmap)
+        if (!hdmiRenderAllowed || isFinishing || isDestroyed) return
+        screensaverOverlay.updateClockAndWeather("", "", null)
+        screensaverOverlay.updateMusic(latestMusicSnap, homeCoverBitmap?.takeIf { !it.isRecycled })
         if (::heroOrbView.isInitialized) heroOrbView.setAnimationEnabled(false)
         screensaverOverlay.open()
         handler.removeCallbacks(saverIdleRunnable)
@@ -311,10 +313,22 @@ class MainActivity : Activity() {
     private lateinit var btnOtaUpdate: TextView
     @Volatile private var otaLatestJson: JSONObject? = null
     private var otaDialog: AlertDialog? = null
+    private val activeDialogs = LinkedHashSet<AlertDialog>()
     private var otaDialogStatusTv: TextView? = null
     private var otaDialogChangelogTv: TextView? = null
     private var otaDialogInstallBtn: android.widget.Button? = null
     private var lastOtaBtnKey = ""
+    private var saverPreviewRunnable: Runnable? = null
+    private var pendingLaunchRunnable: Runnable? = null
+    private var consumedQuickSwitchKeyCode: Int = KeyEvent.KEYCODE_UNKNOWN
+    private val pollInFlight = AtomicBoolean(false)
+    private val appLoadSeq = AtomicLong(0L)
+    private val pollExecutor = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "MainDaemonPoll").apply { isDaemon = true }
+    }
+    private val appLoadExecutor = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "MainAppsLoader").apply { isDaemon = true }
+    }
 
     // Hardware quick-control tiles (Screen 2)
     private lateinit var tileRing: HwTileViews
@@ -377,6 +391,7 @@ class MainActivity : Activity() {
     private var lastHomeCoverUrl = ""
     private var homeCoverBitmap: Bitmap? = null
     private var stationHeroBitmap: Bitmap? = null
+    private var stationDeviceIv: ImageView? = null
     private var homeCoverLoading = false
     private var homeCoverGeneration = 0
     private var homeCoverRetryAfterMs = 0L
@@ -385,6 +400,15 @@ class MainActivity : Activity() {
         Thread(work, "music-artwork").apply { isDaemon = true }
     }
     private var latestMusicSnap = YmPlayerSnapshot()
+    private var lastSpotifySnap: YmPlayerSnapshot? = null
+    private var lastExternalSnap: YmPlayerSnapshot? = null
+    private var lastSpotifySnapMs = 0L
+    private var lastExternalSnapMs = 0L
+    private var latestDaemonMusicSnap: YmPlayerSnapshot? = null
+    private var preferredMusicProvider: String = StationAudioService.preferredMusicProvider
+    private var spotifyLinkedState: Boolean = false
+    private var lastRenderedQuickProvider: String = ""
+    private lateinit var quickMixRow: LinearLayout
 
     // Live daemon state
     private var fwVer = BuildConfig.VERSION_NAME
@@ -402,7 +426,7 @@ class MainActivity : Activity() {
     private var volumePct = 50
     @Volatile private var daemonOnline = false
     @Volatile private var cachedAppsJson = ""
-    private var lastQrIp: String? = null
+    @Volatile private var lastQrIp: String? = null
     private var setupCompletedState: Boolean? = null
     private var wizardAutoOpenedThisRun = false
     private var launcherResumed = false
@@ -446,7 +470,61 @@ class MainActivity : Activity() {
             val raw = intent?.getStringExtra(YandexMusicPlayer.EXTRA_SNAPSHOT_JSON) ?: return
             try {
                 val snap = YmPlayerSnapshot.fromJson(JSONObject(raw))
-                renderMusicSnapshot(snap)
+                resolveAndRenderMusic(snap)
+            } catch (_: Throwable) {}
+        }
+    }
+
+    private val musicProviderReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            val prov = MusicHomeDisplayPolicy.normalizeProvider(
+                intent?.getStringExtra(StationAudioService.EXTRA_PROVIDER)
+            )
+            if (prov != preferredMusicProvider) {
+                preferredMusicProvider = prov
+                val localSnap = StationAudioService.instance?.activeMusicSnapshot() ?: latestMusicSnap
+                resolveAndRenderMusic(localSnap, forceViews = true)
+            }
+        }
+    }
+
+    private val externalMediaReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            val raw = intent?.getStringExtra(StationAudioService.EXTRA_EXTERNAL_SNAPSHOT_JSON) ?: return
+            try {
+                val obj = JSONObject(raw)
+                val cmd = obj.optString("cmd", "")
+                val snap = YmPlayerSnapshot.fromJson(obj)
+                if (obj.has("spotifyLinked")) {
+                    spotifyLinkedState = obj.optBoolean("spotifyLinked", spotifyLinkedState)
+                }
+                val isRemote = MusicHomeDisplayPolicy.isRemoteDaemonSource(snap.sourceType)
+                val active = isRemote && (snap.playing || snap.paused || snap.buffering)
+                val nowMs = SystemClock.elapsedRealtime()
+                if (cmd == "spotify_state") {
+                    if (active && MusicHomeDisplayPolicy.normalizeProvider(snap.sourceType) == "spotify") {
+                        lastSpotifySnap = snap
+                        lastSpotifySnapMs = nowMs
+                    } else {
+                        lastSpotifySnap = null
+                    }
+                } else {
+                    if (active && MusicHomeDisplayPolicy.normalizeProvider(snap.sourceType) != "spotify") {
+                        lastExternalSnap = snap
+                        lastExternalSnapMs = nowMs
+                    } else {
+                        lastExternalSnap = null
+                    }
+                }
+                latestDaemonMusicSnap = MusicHomeDisplayPolicy.selectDaemonSnapshot(
+                    lastSpotifySnap,
+                    lastExternalSnap,
+                    preferredMusicProvider,
+                    lastSpotifySnapMs,
+                    lastExternalSnapMs
+                )
+                val localSnap = StationAudioService.instance?.activeMusicSnapshot() ?: YmPlayerSnapshot()
+                resolveAndRenderMusic(localSnap, forceViews = true)
             } catch (_: Throwable) {}
         }
     }
@@ -541,6 +619,8 @@ class MainActivity : Activity() {
         registerReceiverCompat(pkgReceiver, pf, exported = true)
         try {
             registerReceiverCompat(musicStateReceiver, IntentFilter(YandexMusicPlayer.ACTION_MUSIC_STATE), exported = false)
+            registerReceiverCompat(musicProviderReceiver, IntentFilter(StationAudioService.ACTION_MUSIC_PROVIDER_CHANGED), exported = false)
+            registerReceiverCompat(externalMediaReceiver, IntentFilter(StationAudioService.ACTION_EXTERNAL_MEDIA_STATE), exported = false)
         } catch (_: Throwable) {}
         try {
             val tf = IntentFilter().apply {
@@ -557,6 +637,7 @@ class MainActivity : Activity() {
         setIntent(intent)
         if (intent == null || intent.getBooleanExtra("go_home", false) || intent.hasCategory(Intent.CATEGORY_HOME)) {
             intent?.removeExtra("go_home")
+            if (reorderingPkg != null) exitReorderMode(showToast = false)
             closeAllOverlays(immediate = true)
             if (::weatherOverlay.isInitialized && weatherOverlay.visibility == View.VISIBLE) {
                 weatherOverlay.dismiss()
@@ -616,6 +697,13 @@ class MainActivity : Activity() {
         launcherResumed = false
         hdmiRenderMonitor.stop()
         handler.removeCallbacks(saverIdleRunnable)
+        handler.removeCallbacks(otaDialogPollRunnable)
+        saverPreviewRunnable?.let { handler.removeCallbacks(it) }
+        saverPreviewRunnable = null
+        pendingLaunchRunnable?.let { handler.removeCallbacks(it) }
+        pendingLaunchRunnable = null
+        launchTimeoutRunnable?.let { handler.removeCallbacks(it) }
+        launchTimeoutRunnable = null
         AnimatedSpriteHelper.syncAll(windowActive = false)
         if (::heroOrbView.isInitialized) heroOrbView.setAnimationEnabled(false)
         if (::screensaverOverlay.isInitialized) screensaverOverlay.onHostPause()
@@ -631,19 +719,30 @@ class MainActivity : Activity() {
     override fun onDestroy() {
         hdmiRenderMonitor.stop()
         if (::screensaverOverlay.isInitialized) screensaverOverlay.release()
+        if (::eqWidgetController.isInitialized) eqWidgetController.release()
         if (activeInstance?.get() === this) activeInstance = null
         handler.removeCallbacksAndMessages(null)
         LiveOrbState.removeListener(orbStateListener)
         pageAnimator?.cancel()
         homeCoverGeneration++
         homeCoverExecutor.shutdownNow()
+        pollExecutor.shutdownNow()
+        appLoadExecutor.shutdownNow()
         homeCoverBitmap = null
+        stationDeviceIv?.setImageDrawable(null)
+        stationDeviceIv = null
         stationHeroBitmap?.recycle()
         stationHeroBitmap = null
         try { otaDialog?.dismiss() } catch (_: Throwable) {}
         otaDialog = null
+        for (d in activeDialogs.toList()) {
+            try { d.dismiss() } catch (_: Throwable) {}
+        }
+        activeDialogs.clear()
         try { unregisterReceiver(pkgReceiver) } catch (_: Throwable) {}
         try { unregisterReceiver(musicStateReceiver) } catch (_: Throwable) {}
+        try { unregisterReceiver(musicProviderReceiver) } catch (_: Throwable) {}
+        try { unregisterReceiver(externalMediaReceiver) } catch (_: Throwable) {}
         try { unregisterReceiver(clockReceiver) } catch (_: Throwable) {}
         super.onDestroy()
     }
@@ -673,7 +772,7 @@ class MainActivity : Activity() {
         if (event.keyCode == KeyEvent.KEYCODE_HOME) {
             if (event.action == KeyEvent.ACTION_DOWN) {
                 handler.removeCallbacks(okLongPressRunnable)
-                reorderingPkg = null
+                if (reorderingPkg != null) exitReorderMode(showToast = false)
                 closeAllOverlays(immediate = false)
                 if (::weatherOverlay.isInitialized && weatherOverlay.visibility == View.VISIBLE) {
                     weatherOverlay.dismiss()
@@ -688,10 +787,31 @@ class MainActivity : Activity() {
             return true
         }
 
-        // The weather card owns the remote, including while fading out. Do not navigate behind it.
+        // The weather card owns the remote, including while fading out. Pass volume/media keys through.
         if (weatherOverlay.visibility == View.VISIBLE) {
+            val passthrough = when (event.keyCode) {
+                KeyEvent.KEYCODE_VOLUME_UP,
+                KeyEvent.KEYCODE_VOLUME_DOWN,
+                KeyEvent.KEYCODE_VOLUME_MUTE,
+                KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE,
+                KeyEvent.KEYCODE_MEDIA_PLAY,
+                KeyEvent.KEYCODE_MEDIA_PAUSE,
+                KeyEvent.KEYCODE_MEDIA_NEXT,
+                KeyEvent.KEYCODE_MEDIA_PREVIOUS,
+                KeyEvent.KEYCODE_MEDIA_STOP -> true
+                else -> false
+            }
+            if (passthrough) return super.dispatchKeyEvent(event)
             handler.removeCallbacks(okLongPressRunnable)
             if (event.action == KeyEvent.ACTION_DOWN) weatherOverlay.dismiss()
+            return true
+        }
+
+        if (event.action == KeyEvent.ACTION_UP &&
+            consumedQuickSwitchKeyCode != KeyEvent.KEYCODE_UNKNOWN &&
+            event.keyCode == consumedQuickSwitchKeyCode
+        ) {
+            consumedQuickSwitchKeyCode = KeyEvent.KEYCODE_UNKNOWN
             return true
         }
 
@@ -787,18 +907,35 @@ class MainActivity : Activity() {
             if (currentPage == 0 && ::eqWidgetController.isInitialized && eqWidgetController.handleKeyEvent(event, currentFocus)) {
                 return true
             }
+            val quickPage = HomePageOrder.quickSwitchPage(
+                currentPage,
+                event.keyCode,
+                event.scanCode,
+                event.isShiftPressed
+            )
+            val isQuickEdgeKey = when (event.keyCode) {
+                KeyEvent.KEYCODE_TV_INPUT,
+                KeyEvent.KEYCODE_TV,
+                KeyEvent.KEYCODE_APP_SWITCH,
+                KeyEvent.KEYCODE_CHANNEL_UP,
+                KeyEvent.KEYCODE_CHANNEL_DOWN,
+                KeyEvent.KEYCODE_PAGE_UP,
+                KeyEvent.KEYCODE_PAGE_DOWN,
+                KeyEvent.KEYCODE_BUTTON_L1,
+                KeyEvent.KEYCODE_BUTTON_R1 -> true
+                else -> false
+            }
+            if (quickPage != null || isQuickEdgeKey) {
+                consumedQuickSwitchKeyCode = event.keyCode
+                if (quickPage != null && quickPage != currentPage) setPage(quickPage, animate = true)
+                return true
+            }
             when (event.keyCode) {
                 KeyEvent.KEYCODE_BACK -> {
                     if (currentPage != 0) {
                         setPage(0, animate = true)
                         return true
                     }
-                }
-                KeyEvent.KEYCODE_CHANNEL_UP, KeyEvent.KEYCODE_PAGE_DOWN -> {
-                    HomePageOrder.adjacent(currentPage, 1)?.let { setPage(it, animate = true); return true }
-                }
-                KeyEvent.KEYCODE_CHANNEL_DOWN, KeyEvent.KEYCODE_PAGE_UP -> {
-                    HomePageOrder.adjacent(currentPage, -1)?.let { setPage(it, animate = true); return true }
                 }
                 else -> {
                     val cur = currentFocus
@@ -1320,6 +1457,8 @@ class MainActivity : Activity() {
         screensaverOverlay = SpatialScreensaverOverlay(this) {
             screensaverOverlay.close()
             heroOrbView.setAnimationEnabled(hdmiRenderAllowed && heroOrbView.alpha > 0.01f)
+            focusPageControlDirect(currentPage)
+            scheduleScreensaver()
         }
         rootFrame.addView(screensaverOverlay.rootOverlay)
 
@@ -1387,7 +1526,10 @@ class MainActivity : Activity() {
             }
             setOnClickListener { triggerAlice() }
             setOnLongClickListener {
-                if (!okLongPressFired && !homeCustomOpen) showHomeCustomizationMenu()
+                handler.removeCallbacks(okLongPressRunnable)
+                val alreadyFired = okLongPressFired
+                okLongPressFired = true
+                if (!alreadyFired && !homeCustomOpen) showHomeCustomizationMenu()
                 true
             }
             layoutParams = FrameLayout.LayoutParams(
@@ -1874,7 +2016,22 @@ class MainActivity : Activity() {
             when (latestMusicSnap.sourceType) {
                 "radio" -> launchRadio()
                 "soundcloud" -> launchYandexMusic(provider = "soundcloud")
-                "spotify" -> launchYandexMusic(provider = "spotify")
+                "spotify" -> {
+                    val tvSpotify = latestMusicSnap.currentTrack?.id?.startsWith("spotify_tv:") == true
+                    if (tvSpotify && packageManager.appLaunchIntent("com.spotify.tv.android") != null) {
+                        launchPackageName("com.spotify.tv.android")
+                    } else {
+                        launchYandexMusic(provider = "spotify")
+                    }
+                }
+                "external" -> {
+                    val pkg = latestMusicSnap.externalPackage
+                    if (pkg.isNotBlank() && packageManager.appLaunchIntent(pkg) != null) {
+                        launchPackageName(pkg)
+                    } else {
+                        launchYandexMusic()
+                    }
+                }
                 else -> launchYandexMusic()
             }
         }.apply {
@@ -1886,39 +2043,92 @@ class MainActivity : Activity() {
         nowRow.addView(metaCol)
         col.addView(nowRow)
 
-        // ===== Quick start: one-press mixes =====
+        // ===== Quick start: one-press mixes adapted to active/preferred provider =====
         col.addView(makeSectionTitle("Быстрый старт", R.drawable.ic_wave).apply {
             setPadding(dp(2), dp(30), 0, dp(10))
         })
-        val quickRow = LinearLayout(this).apply {
+        quickMixRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             clipChildren = false
             clipToPadding = false
             layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(76))
         }
-        val player = { StationAudioService.instance?.musicPlayer }
-        val quick = listOf(
-            QuickMix("Моя волна", "Под вас", R.drawable.ic_wave, "#F59E0B", "#B45309") { playWave("any") },
-            QuickMix("Мне нравится", "Ваши лайки", R.drawable.ic_heart_filled, "#EC4899", "#9D174D") {
-                player()?.playLikedTracks() ?: launchYandexMusic()
-            },
-            QuickMix("Чарт", "Топ сейчас", R.drawable.ic_chart, "#22C55E", "#15803D") {
-                player()?.playChartTracks() ?: launchYandexMusic()
-            },
-            QuickMix("Радио", "Онлайн-станции", R.drawable.ic_sp_antenna, "#64748B", "#334155") { launchRadio() }
+        rebuildQuickMixRow(preferredMusicProvider)
+        col.addView(quickMixRow)
+
+        scroll.addView(stage)
+        return scroll
+    }
+
+    private fun rebuildQuickMixRow(rawProvider: String) {
+        if (!::quickMixRow.isInitialized) return
+        val provider = MusicHomeDisplayPolicy.normalizeProvider(
+            if (rawProvider == "external") preferredMusicProvider else rawProvider
         )
+        if (provider == lastRenderedQuickProvider && quickMixRow.childCount > 0) return
+        val focusedIdx = (0 until quickMixRow.childCount).indexOfFirst { quickMixRow.getChildAt(it).hasFocus() }
+        lastRenderedQuickProvider = provider
+        quickMixRow.removeAllViews()
+        val player = { StationAudioService.instance?.musicPlayer }
+        val quick = when (provider) {
+            "spotify" -> listOf(
+                QuickMix("Продолжить", "Spotify на станции", R.drawable.ic_play, "#1DB954", "#15803D") {
+                    StationAudioService.instance?.dispatchMusicAction("PLAY", service = "spotify")
+                },
+                QuickMix("Избранное", "Треки Spotify", R.drawable.ic_heart_filled, "#10B981", "#047857") {
+                    postAsync("http://127.0.0.1:8080/api/music/control", """{"action":"play_liked","service":"spotify","fromUi":true}""")
+                },
+                QuickMix("Каталог Spotify", "Полный плеер", R.drawable.ic_wave, "#22C55E", "#166534") {
+                    launchYandexMusic(provider = "spotify")
+                },
+                QuickMix("Радио", "Онлайн-станции", R.drawable.ic_sp_antenna, "#64748B", "#334155") { launchRadio() }
+            )
+            "soundcloud" -> listOf(
+                QuickMix("Волна SC", "Подборка SoundCloud", R.drawable.ic_wave, "#FF5500", "#C2410C") {
+                    postAsync("http://127.0.0.1:8080/api/music/soundcloud/command", """{"action":"play_wave"}""")
+                },
+                QuickMix("Лайки SC", "Ваши треки", R.drawable.ic_heart_filled, "#F97316", "#9A3412") {
+                    postAsync("http://127.0.0.1:8080/api/music/soundcloud/command", """{"action":"play_liked"}""")
+                },
+                QuickMix("SoundCloud", "Полный плеер", R.drawable.ic_chart, "#EA580C", "#7C2D12") {
+                    launchYandexMusic(provider = "soundcloud")
+                },
+                QuickMix("Радио", "Онлайн-станции", R.drawable.ic_sp_antenna, "#64748B", "#334155") { launchRadio() }
+            )
+            "radio" -> listOf(
+                QuickMix("Включить радио", "Прямой эфир", R.drawable.ic_sp_antenna, "#0EA5E9", "#0369A1") {
+                    postAsync("http://127.0.0.1:8080/api/radio/command", """{"action":"play"}""")
+                },
+                QuickMix("Поп", "Хиты и поп-музыка", R.drawable.ic_wave, "#3B82F6", "#1D4ED8") {
+                    postAsync("http://127.0.0.1:8080/api/radio/play", """{"genre":"Поп"}""")
+                },
+                QuickMix("Чилл", "Спокойный эфир", R.drawable.ic_chart, "#6366F1", "#4338CA") {
+                    postAsync("http://127.0.0.1:8080/api/radio/play", """{"genre":"Чилл"}""")
+                },
+                QuickMix("Все станции", "Каталог радио", R.drawable.ic_open_external, "#64748B", "#334155") { launchRadio() }
+            )
+            else -> listOf(
+                QuickMix("Моя волна", "Под вас", R.drawable.ic_wave, "#F59E0B", "#B45309") { playWave("any") },
+                QuickMix("Мне нравится", "Ваши лайки", R.drawable.ic_heart_filled, "#EC4899", "#9D174D") {
+                    player()?.playLikedTracks() ?: launchYandexMusic()
+                },
+                QuickMix("Чарт", "Топ сейчас", R.drawable.ic_chart, "#22C55E", "#15803D") {
+                    player()?.playChartTracks() ?: launchYandexMusic()
+                },
+                QuickMix("Радио", "Онлайн-станции", R.drawable.ic_sp_antenna, "#64748B", "#334155") { launchRadio() }
+            )
+        }
         quick.forEachIndexed { idx, q ->
             val tile = makeQuickMixTile(q)
             tile.layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f).apply {
                 if (idx < quick.lastIndex) marginEnd = dp(10)
             }
             if (idx == 0) btnHomeWave = tile
-            quickRow.addView(tile)
+            quickMixRow.addView(tile)
         }
-        col.addView(quickRow)
-
-        scroll.addView(stage)
-        return scroll
+        if (focusedIdx >= 0 && quickMixRow.childCount > 0) {
+            quickMixRow.getChildAt(focusedIdx.coerceAtMost(quickMixRow.childCount - 1))?.requestFocus()
+        }
     }
 
     private data class QuickMix(
@@ -2135,6 +2345,7 @@ class MainActivity : Activity() {
                 marginEnd = dp(14)
             }
         }
+        stationDeviceIv = deviceIv
         row.addView(deviceIv)
         thread(isDaemon = true) {
             val bmp = try {
@@ -2150,9 +2361,10 @@ class MainActivity : Activity() {
                         bmp.recycle()
                         return@post
                     }
-                    stationHeroBitmap?.recycle()
+                    val old = stationHeroBitmap
                     stationHeroBitmap = bmp
                     deviceIv.setImageBitmap(bmp)
+                    if (old != null && old !== bmp && !old.isRecycled) old.recycle()
                 }
             }
         }
@@ -2848,6 +3060,9 @@ class MainActivity : Activity() {
     private fun setPage(targetIdx: Int, animate: Boolean) {
         val clamped = targetIdx.coerceIn(0, 2)
         val prevPage = currentPage
+        if (clamped != prevPage && reorderingPkg != null) {
+            exitReorderMode(showToast = false)
+        }
         currentPage = clamped
         updatePageTabs(clamped)
 
@@ -2924,8 +3139,21 @@ class MainActivity : Activity() {
             v.descendantFocusability = if (active) ViewGroup.FOCUS_AFTER_DESCENDANTS else ViewGroup.FOCUS_BLOCK_DESCENDANTS
         }
         val showDock = (currentPage != 0) && (LiveOrbState.assistantState != "idle")
-        bottomDockBar.visibility = if (showDock) View.VISIBLE else View.GONE
+        if (showDock) {
+            bottomDockBar.visibility = View.VISIBLE
+        } else {
+            hideBottomDockSafely()
+        }
         syncLayerFocusability()
+    }
+
+    private fun hideBottomDockSafely() {
+        if (!::bottomDockBar.isInitialized) return
+        val hadFocus = bottomDockBar.hasFocus()
+        bottomDockBar.visibility = View.GONE
+        if (hadFocus && !appsDrawerOpen && !homeCustomOpen && !appContextOpen && !appInfoOpen) {
+            focusPageControlDirect(currentPage)
+        }
     }
 
     private fun focusPageControlDirect(idx: Int) {
@@ -2981,7 +3209,7 @@ class MainActivity : Activity() {
         if (dockAlpha > 0.01f) {
             if (bottomDockBar.visibility != View.VISIBLE) bottomDockBar.visibility = View.VISIBLE
         } else if (bottomDockBar.visibility != View.GONE && currentPage != 0) {
-            bottomDockBar.visibility = View.GONE
+            hideBottomDockSafely()
         }
 
         // 3. Persistent Alice Sphere Morph: shrinks into dock when busy, smoothly dissolves on idle page slide
@@ -3141,7 +3369,7 @@ class MainActivity : Activity() {
         if (currentPage != 0) {
             val dockActive = (st != "idle")
             if (!dockActive && bottomDockBar.visibility == View.VISIBLE) {
-                bottomDockBar.visibility = View.GONE
+                hideBottomDockSafely()
             } else if (dockActive && bottomDockBar.visibility != View.VISIBLE) {
                 bottomDockBar.visibility = View.VISIBLE
             }
@@ -3358,46 +3586,74 @@ class MainActivity : Activity() {
             .apply()
     }
 
-    private fun loadAndRenderApps() {
+    private fun loadAndRenderApps(focusPkgAfter: String? = null) {
+        val seq = appLoadSeq.incrementAndGet()
         val pm = packageManager
-        val found = LinkedHashMap<String, AppEntry>()
+        val selfPkg = packageName
+        try {
+            appLoadExecutor.execute {
+                val found = LinkedHashMap<String, AppEntry>()
 
-        fun collect(category: String, isLeanback: Boolean) {
-            try {
-                val qi = Intent(Intent.ACTION_MAIN).addCategory(category)
-                val list = pm.queryIntentActivities(qi, 0)
-                for (ri in list) {
+                fun collect(category: String, isLeanback: Boolean) {
                     try {
-                        val pkg = ri.activityInfo?.packageName ?: continue
-                        if (StationAppsPolicy.shouldSkipDiscoveredPackage(pkg, packageName)) continue
-                        val existing = found[pkg]
-                        if (existing != null && existing.leanback) continue
+                        val qi = Intent(Intent.ACTION_MAIN).addCategory(category)
+                        val list = pm.queryIntentActivities(qi, 0)
+                        for (ri in list) {
+                            try {
+                                val pkg = ri.activityInfo?.packageName ?: continue
+                                val isSys = ((ri.activityInfo?.applicationInfo?.flags ?: 0) and android.content.pm.ApplicationInfo.FLAG_SYSTEM) != 0
+                                if (StationAppsPolicy.shouldSkipDiscoveredPackage(pkg, selfPkg, isSys)) continue
+                                val existing = found[pkg]
+                                if (existing != null && existing.leanback) continue
 
-                        val launch = if (isLeanback) {
-                            pm.getLeanbackLaunchIntentForPackage(pkg)
-                        } else {
-                            pm.getLaunchIntentForPackage(pkg)
-                        } ?: Intent(Intent.ACTION_MAIN).setComponent(ComponentName(pkg, ri.activityInfo.name))
-                            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                                val launch = if (isLeanback) {
+                                    pm.getLeanbackLaunchIntentForPackage(pkg)
+                                } else {
+                                    pm.getLaunchIntentForPackage(pkg)
+                                } ?: Intent(Intent.ACTION_MAIN).setComponent(ComponentName(pkg, ri.activityInfo.name))
+                                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
 
-                        val lbl = try { ri.loadLabel(pm).toString() } catch (_: Throwable) { pkg }
-                        val ico = try { ri.loadIcon(pm) } catch (_: Throwable) { applicationInfo.loadIcon(pm) }
-                        found[pkg] = AppEntry(pkg, lbl, ico, launch, isLeanback)
+                                val lbl = try { ri.loadLabel(pm).toString() } catch (_: Throwable) { pkg }
+                                val ico = try { ri.loadIcon(pm) } catch (_: Throwable) { applicationInfo.loadIcon(pm) }
+                                found[pkg] = AppEntry(pkg, lbl, ico, launch, isLeanback)
+                            } catch (_: Throwable) {
+                            }
+                        }
                     } catch (_: Throwable) {
                     }
                 }
-            } catch (_: Throwable) {
+
+                collect(Intent.CATEGORY_LEANBACK_LAUNCHER, true)
+                collect(Intent.CATEGORY_LAUNCHER, false)
+
+                val baseEntries = found.values.sortedWith(
+                    compareByDescending<AppEntry> { it.leanback }
+                        .thenBy { it.label.lowercase(Locale.getDefault()) }
+                )
+
+                val arr = JSONArray()
+                for (a in baseEntries) {
+                    arr.put(
+                        JSONObject()
+                            .put("package", a.pkg)
+                            .put("label", a.label)
+                            .put("leanback", a.leanback)
+                    )
+                }
+                val appsJson = arr.toString()
+                cachedAppsJson = appsJson
+                httpPostJson("http://127.0.0.1:8080/api/apps/cache", appsJson)
+
+                handler.post {
+                    if (isFinishing || isDestroyed || seq != appLoadSeq.get()) return@post
+                    renderLoadedApps(baseEntries, focusPkgAfter)
+                }
             }
-        }
+        } catch (_: Throwable) {}
+    }
 
-        collect(Intent.CATEGORY_LEANBACK_LAUNCHER, true)
-        collect(Intent.CATEGORY_LAUNCHER, false)
-
-        val baseEntries = found.values.sortedWith(
-            compareByDescending<AppEntry> { it.leanback }
-                .thenBy { it.label.lowercase(Locale.getDefault()) }
-        )
-
+    private fun renderLoadedApps(baseEntries: List<AppEntry>, focusPkgAfter: String? = null) {
+        val pm = packageManager
         val appsEntry = AppEntry(
             pkg = PKG_OPENSTATION_APPS,
             label = StationAppsPolicy.MARKET_LABEL,
@@ -3436,7 +3692,7 @@ class MainActivity : Activity() {
             hiddenPackages = hiddenSet,
             pkgOf = { it.pkg }
         )
-        val focusedApp = findAppForView(currentFocus)?.pkg
+        val focusedApp = focusPkgAfter ?: findAppForView(currentFocus)?.pkg
         val restore = StationAppsPolicy.focusAfterRefresh(
             focusedApp, activeAppEntries.indexOfFirst { it.pkg == focusedApp }, visible.map { it.pkg }
         )
@@ -3485,19 +3741,6 @@ class MainActivity : Activity() {
                 else -> "${visible.size} ${appsWord(visible.size)}"
             }
         }
-
-        val arr = JSONArray()
-        for (a in baseEntries) {
-            arr.put(
-                JSONObject()
-                    .put("package", a.pkg)
-                    .put("label", a.label)
-                    .put("leanback", a.leanback)
-            )
-        }
-        val appsJson = arr.toString()
-        cachedAppsJson = appsJson
-        postAsync("http://127.0.0.1:8080/api/apps/cache", appsJson)
     }
 
 
@@ -3608,7 +3851,10 @@ class MainActivity : Activity() {
         }
         card.setOnClickListener { launchApp(app, card) }
         card.setOnLongClickListener {
-            if (!okLongPressFired && !appContextOpen && reorderingPkg == null) {
+            handler.removeCallbacks(okLongPressRunnable)
+            val alreadyFired = okLongPressFired
+            okLongPressFired = true
+            if (!alreadyFired && !appContextOpen && reorderingPkg == null) {
                 showAnchoredAppMenu(app, card)
             }
             true
@@ -3721,7 +3967,7 @@ class MainActivity : Activity() {
         fullDateFmt.timeZone = tz
         clockDate.time = System.currentTimeMillis()
         if (::screensaverOverlay.isInitialized && screensaverOverlay.isOpen) {
-            screensaverOverlay.updateClockAndWeather(timeFmt.format(clockDate), fullDateFmt.format(clockDate), null)
+            screensaverOverlay.updateClockAndWeather("", "", null)
         }
 
         val style = LiveOrbState.clockStyle
@@ -3806,273 +4052,363 @@ class MainActivity : Activity() {
     }
 
     private fun updateNetworkHeader(ipOverride: String? = null, force: Boolean = false) {
-        val ip = ipOverride ?: detectLocalIp(force)
-        val url = SetupAddress.webUrl(ip)
-        val ipLine = if (url != null) {
-            "$ip:8080"
-        } else {
-            "Подключите станцию к сети"
+        if (ipOverride == null) {
+            try {
+                appLoadExecutor.execute {
+                    val detected = detectLocalIp(force)
+                    val url = SetupAddress.webUrl(detected)
+                    val qrAttempted = detected != lastQrIp && url != null
+                    val qrBmp = if (qrAttempted) QrGenerator.generateBitmap(url!!, 180) else null
+                    handler.post {
+                        if (isFinishing || isDestroyed) return@post
+                        applyNetworkHeaderOnUi(detected, url, qrBmp, force, qrAttempted)
+                    }
+                }
+            } catch (_: Throwable) {}
+            return
         }
+        val url = SetupAddress.webUrl(ipOverride)
+        if (ipOverride != lastQrIp && url != null) {
+            try {
+                appLoadExecutor.execute {
+                    val qrBmp = QrGenerator.generateBitmap(url, 180)
+                    handler.post {
+                        if (isFinishing || isDestroyed) return@post
+                        applyNetworkHeaderOnUi(ipOverride, url, qrBmp, force, qrAttempted = true)
+                    }
+                }
+            } catch (_: Throwable) {}
+        } else {
+            applyNetworkHeaderOnUi(ipOverride, url, null, force, qrAttempted = false)
+        }
+    }
+
+    private fun applyNetworkHeaderOnUi(
+        ip: String,
+        url: String?,
+        qrBmp: Bitmap?,
+        force: Boolean,
+        qrAttempted: Boolean = false
+    ) {
+        val ipLine = if (url != null) "$ip:8080" else "Подключите станцию к сети"
         if (force || ipLine != lastIpLineStr) {
             lastIpLineStr = ipLine
             tvIpLine.text = ipLine
         }
         if (ip != lastQrIp) {
+            if (url != null && qrBmp == null && !qrAttempted) {
+                updateNetworkHeader(ipOverride = ip, force = force)
+                return
+            }
             lastQrIp = ip
-            (ivQr.parent as? View)?.visibility = if (url == null) View.GONE else View.VISIBLE
-            ivQr.setImageBitmap(if (url == null) null else QrGenerator.generateBitmap(url, 180))
+            (ivQr.parent as? View)?.visibility = if (url == null || qrBmp == null) View.GONE else View.VISIBLE
+            ivQr.setImageBitmap(if (url == null) null else qrBmp)
         }
     }
 
     private fun pollDaemonStatus() {
-        thread(isDaemon = true) {
-            var conn: HttpURLConnection? = null
-            try {
-                conn = (URL("http://127.0.0.1:8080/api/status").openConnection() as HttpURLConnection).apply {
-                    connectTimeout = 800
-                    readTimeout = 800
-                }
-                val code = conn.responseCode
-                if (code == 200) {
-                    val txt = conn.inputStream.bufferedReader().use { it.readText() }
-                    val root = JSONObject(txt)
-                    StationCapabilities.syncFromDaemonOnce()
-                    val cfg = root.optJSONObject("config")
-                    val audio = root.optJSONObject("audio")
-                    val ringCfg = cfg?.optJSONObject("ledRing")
-                    val audioCfg = cfg?.optJSONObject("audio")
-                    val ast = root.optJSONObject("assistant")
-                    val astCfg = cfg?.optJSONObject("assistant")
+        if (!pollInFlight.compareAndSet(false, true)) return
+        try {
+            pollExecutor.execute {
+                var conn: HttpURLConnection? = null
+                try {
+                    conn = (URL("http://127.0.0.1:8080/api/status").openConnection() as HttpURLConnection).apply {
+                        connectTimeout = 800
+                        readTimeout = 800
+                    }
+                    val code = conn.responseCode
+                    if (code == 200) {
+                        val txt = conn.inputStream.bufferedReader().use { it.readText() }
+                        val root = JSONObject(txt)
+                        StationCapabilities.syncFromDaemonOnce()
+                        val cfg = root.optJSONObject("config")
+                        val audio = root.optJSONObject("audio")
+                        val ringCfg = cfg?.optJSONObject("ledRing")
+                        val audioCfg = cfg?.optJSONObject("audio")
+                        val ast = root.optJSONObject("assistant")
+                        val astCfg = cfg?.optJSONObject("assistant")
 
-                    fwVer = root.optString("firmwareVersion", fwVer).ifBlank { fwVer }
-                    val postOtaPendingRaw = root.optBoolean("postOtaWizardPending", false)
-                    val postOtaVer = root.optString("postOtaWizardVersion", "").trim()
-                    val postOtaPending = OtaUiGuard.shouldLaunchUpdateComplete(postOtaPendingRaw, postOtaVer, fwVer)
-                    if (postOtaPendingRaw && !postOtaPending && !stalePostOtaDismissedThisRun) {
-                        stalePostOtaDismissedThisRun = true
-                        postAsync("http://127.0.0.1:8080/api/setup/dismiss_ota_wizard", "{}")
-                    }
-                    val postOtaNotes = root.optString("postOtaChangelog", "").trim()
-                    val launcherPrefs = getSharedPreferences(SetupWizardActivity.PREFS_NAME, MODE_PRIVATE)
-                    val currentUpdateTime = currentPackageUpdateTime()
-                    ringMode = ringCfg?.optString("mode", ringMode) ?: ringMode
-                    micHardwareMuted = audio?.optBoolean("micHardwareMuted", false) == true
-                    micMuted = micHardwareMuted || (audioCfg?.optBoolean("micMuted", micMuted) ?: micMuted)
-                    outputRoute = audioCfg?.optString("outputRoute", outputRoute) ?: outputRoute
-                    eqPreset = audioCfg?.optString("eqPreset", eqPreset) ?: eqPreset
-                    val eqBandsJson = audioCfg?.optJSONArray("eqBands") ?: audio?.optJSONArray("eqBands")
-                    val eqBassBoost: Int? = when {
-                        audioCfg?.has("bassBoost") == true -> audioCfg.optInt("bassBoost")
-                        audio?.has("bassBoost") == true -> audio.optInt("bassBoost")
-                        else -> null
-                    }
-                    volumePct = audio?.optInt("volumePercent", volumePct) ?: volumePct
-                    assistantState = ast?.optString("state", "idle") ?: "idle"
-                    assistantEnabled = astCfg?.optBoolean("enabled", true) ?: true
-                    val pName = (astCfg?.optString("name", "") ?: "").trim().ifEmpty { "Алиса" }
-                    val pProvider = AssistantPersonalities.providerOf(astCfg)
-                    val pVoiceKey = AssistantPersonalities.voiceKey(pProvider)
-                    val pVoice = (astCfg?.optString(pVoiceKey, "") ?: "").trim().ifEmpty {
-                        if (AssistantPersonalities.isOpenAi(pProvider)) "marin" else "Aoede"
-                    }
-                    val pPrompt = astCfg?.optString("systemPrompt", "") ?: ""
-                    val pVoiceOptions = AssistantPersonalities.voicesFromStatus(ast)
-                    val pVoiceGender = ast?.optString("voiceGender", "") ?: ""
-                    assistantProviderState = pProvider
-                    assistantNameState = pName
-                    assistantVoiceOptions = pVoiceOptions
-                    assistantWakePhraseState = astCfg?.optString("wakePhrase", "alisa") ?: "alisa"
-                    val availArr = ast?.optJSONObject("wakeWord")?.optJSONArray("availablePhrases")
-                    val availSet = LinkedHashSet<String>()
-                    if (availArr != null) {
-                        for (i in 0 until availArr.length()) {
-                            val ph = availArr.optString(i, "").trim().lowercase()
-                            if (ph.isNotEmpty()) availSet.add(ph)
+                        val newFwVer = root.optString("firmwareVersion", fwVer).ifBlank { fwVer }
+                        val postOtaPendingRaw = root.optBoolean("postOtaWizardPending", false)
+                        val postOtaVer = root.optString("postOtaWizardVersion", "").trim()
+                        val postOtaPending = OtaUiGuard.shouldLaunchUpdateComplete(postOtaPendingRaw, postOtaVer, newFwVer)
+                        val postOtaNotes = root.optString("postOtaChangelog", "").trim()
+                        val currentUpdateTime = currentPackageUpdateTime()
+                        val newRingMode = ringCfg?.optString("mode", ringMode) ?: ringMode
+                        val newMicHwMuted = audio?.optBoolean("micHardwareMuted", false) == true
+                        val newMicMuted = newMicHwMuted || (audioCfg?.optBoolean("micMuted", micMuted) ?: micMuted)
+                        val newOutputRoute = audioCfg?.optString("outputRoute", outputRoute) ?: outputRoute
+                        val newEqPreset = audioCfg?.optString("eqPreset", eqPreset) ?: eqPreset
+                        val eqBandsJson = audioCfg?.optJSONArray("eqBands") ?: audio?.optJSONArray("eqBands")
+                        val eqBassBoost: Int? = when {
+                            audioCfg?.has("bassBoost") == true -> audioCfg.optInt("bassBoost")
+                            audio?.has("bassBoost") == true -> audio.optInt("bassBoost")
+                            else -> null
                         }
-                    }
-                    assistantWakeAvailablePhrases = availSet
-                    assistantVoiceState = pVoice
-                    assistantVoiceGenderState = pVoiceOptions.firstOrNull { it.id == pVoice }?.gender ?: pVoiceGender
-                    assistantPromptState = pPrompt
-                    astEchoGuardState = astCfg?.optBoolean("echoGuard", true) ?: true
-                    astVoiceBargeInMode = astCfg?.optString("voiceBargeInMode", "")
-                        ?.takeIf { it in listOf("commands", "full", "off") }
-                        ?: if (astCfg?.optBoolean("voiceBargeIn", true) == false) "off" else "commands"
-                    val inpCfg = cfg?.optJSONObject("input")
-                    if (inpCfg != null) {
-                        remoteShortState = inpCfg.optString("remoteShort", "assistant").ifBlank { "assistant" }
-                        remoteDoubleState = inpCfg.optString("remoteDouble", "play_pause").ifBlank { "play_pause" }
-                        actionLongState = inpCfg.optString("actionLong").ifBlank { "setup_wizard" }
-                        remoteLongState = inpCfg.optString("remoteLong").ifBlank { "setup_wizard" }
-                        remoteLeftLongState = inpCfg.optString("remoteLeftLong", "prev").ifBlank { "prev" }
-                        remoteRightLongState = inpCfg.optString("remoteRightLong", "next").ifBlank { "next" }
-                        remoteBackLongState = inpCfg.optString("remoteBackLong", "stop_alarm").ifBlank { "stop_alarm" }
-                        remotePlayDoubleState = inpCfg.optString("remotePlayDouble", "next").ifBlank { "next" }
-                    }
-                    LiveOrbState.updateAssistantProvider(pProvider)
-                    LiveOrbState.updateAssistantPersona(pName, pVoice, assistantVoiceGenderState)
-
-                    val timersArr = root.optJSONArray("timers")
-                    val alarmsArr = root.optJSONArray("alarms")
-                    val ringingObj = root.optJSONObject("ringingAlarm")
-                    val fetchedNowMs = SystemClock.elapsedRealtime()
-                    lastTimersJson = timersArr
-                    lastAlarmsJson = alarmsArr
-                    lastRingingAlarmJson = ringingObj
-                    lastTimersFetchedMs = fetchedNowMs
-
-                    val setupDone = cfg?.optBoolean("setupCompleted", false) ?: false
-                    val wasOffline = !daemonOnline
-                    daemonOnline = true
-                    if (wasOffline && cachedAppsJson.isNotEmpty()) {
-                        httpPostJson("http://127.0.0.1:8080/api/apps/cache", cachedAppsJson)
-                    }
-                    val daemonMusic = root.optJSONObject("music")
-                    val daemonOta = root.optJSONObject("ota")
-                    val screenVisStyle = cfg?.optJSONObject("ledScreen")?.optString("visualizerStyle", "") ?: ""
-                    if (screenVisStyle.isNotEmpty() && visualizerStyles.any { it.first == screenVisStyle }) {
-                        LiveOrbState.updateStyles(null, screenVisStyle, null)
-                    }
-                    val btObj = root.optJSONObject("bluetooth")
-                    if (btObj != null) {
-                        btEnabledState = btObj.optBoolean("enabled", false)
-                        btDiscoverableState = btObj.optBoolean("discoverable", false)
-                    }
-                    val lw = root.optJSONObject("lastWeather")
-                    if (lw != null && !LiveOrbState.weatherValid) {
-                        val lwTemp = lw.optInt("tempC", Int.MIN_VALUE)
-                        if (lwTemp != Int.MIN_VALUE) {
-                            LiveOrbState.updateWeather(
-                                true,
-                                lwTemp,
-                                lw.optString("condition", "clear"),
-                                lw.optString("conditionText", ""),
-                                lw.optString("city", "")
-                            )
+                        val newVolumePct = audio?.optInt("volumePercent", volumePct) ?: volumePct
+                        val newAssistantState = ast?.optString("state", "idle") ?: "idle"
+                        val newAssistantEnabled = astCfg?.optBoolean("enabled", true) ?: true
+                        val pName = (astCfg?.optString("name", "") ?: "").trim().ifEmpty { "Алиса" }
+                        val pProvider = AssistantPersonalities.providerOf(astCfg)
+                        val pVoiceKey = AssistantPersonalities.voiceKey(pProvider)
+                        val pVoice = (astCfg?.optString(pVoiceKey, "") ?: "").trim().ifEmpty {
+                            if (AssistantPersonalities.isOpenAi(pProvider)) "marin" else "Aoede"
                         }
-                    }
-
-                    // Fallback reconciliation if UDP packet missed or first open after boot
-                    if (ast != null) {
-                        val nowElapsed = SystemClock.elapsedRealtime()
-                        val staleOrb = (LiveOrbState.lastActiveAtMs == 0L && LiveOrbState.lastReplyAtMs == 0L) ||
-                            (assistantState == "idle" && LiveOrbState.assistantState != "idle" &&
-                                (nowElapsed - LiveOrbState.lastActiveAtMs) > 3000L)
-                        if (staleOrb) {
-                            LiveOrbState.updateAssistantEvent(
-                                state = assistantState,
-                                liveUser = ast.optString("liveUserText", ""),
-                                liveModel = ast.optString("liveModelText", ""),
-                                lastModel = ast.optString("lastModelText", ""),
-                                error = ast.optString("lastError", "")
-                            )
-                        }
-                    }
-
-                    val ip = detectLocalIp()
-                    val statusStr = if (micMuted) {
-                        "Громкость $volumePct% · Мик выкл"
-                    } else {
-                        "Громкость $volumePct%"
-                    }
-                    val astTxt = if (assistantState != "idle") {
-                        "${LiveOrbState.effectiveName()} ${LiveOrbState.activeWord()}"
-                    } else {
-                        "${LiveOrbState.effectiveName()} ${LiveOrbState.readyWord()}"
-                    }
-                    val telStr = "$astTxt · v$fwVer"
-                    val statusKey = "1:$statusStr"
-                    val telKey = "1:$telStr"
-
-                    handler.post {
-                        // A late poll must not open another wizard after the user left the launcher.
-                        if (!launcherResumed || isFinishing || isDestroyed) return@post
-                        updateNetworkHeader(ip)
-                        renderOrbAssistantUi()
-                        syncServiceChips()
-                        timersScreenRef?.update(lastTimersJson, lastTimersFetchedMs, lastAlarmsJson, lastRingingAlarmJson)
-                        if (statusKey != lastStatusLineText) {
-                            lastStatusLineText = statusKey
-                            SpriteIcons.setBadge(tvStatusLine, R.drawable.ic_sp_dot_ok, statusStr, 10, 5)
-                        }
-                        if (telKey != lastTelemetryText) {
-                            lastTelemetryText = telKey
-                            SpriteIcons.setBadge(tvStationTelemetry, R.drawable.ic_sp_dot_ok, telStr, 10, 5)
-                        }
-                        val svcSnap = StationAudioService.instance?.activeMusicSnapshot()
-                        if (svcSnap != null) {
-                            if (svcSnap.seq != latestMusicSnap.seq ||
-                                svcSnap.playing != latestMusicSnap.playing ||
-                                svcSnap.sourceType != latestMusicSnap.sourceType ||
-                                svcSnap.currentTrack?.id != latestMusicSnap.currentTrack?.id
-                            ) {
-                                renderMusicSnapshot(svcSnap)
+                        val pPrompt = astCfg?.optString("systemPrompt", "") ?: ""
+                        val pVoiceOptions = AssistantPersonalities.voicesFromStatus(ast)
+                        val pVoiceGender = ast?.optString("voiceGender", "") ?: ""
+                        val newWakePhrase = astCfg?.optString("wakePhrase", "alisa") ?: "alisa"
+                        val availArr = ast?.optJSONObject("wakeWord")?.optJSONArray("availablePhrases")
+                        val availSet = LinkedHashSet<String>()
+                        if (availArr != null) {
+                            for (i in 0 until availArr.length()) {
+                                val ph = availArr.optString(i, "").trim().lowercase()
+                                if (ph.isNotEmpty()) availSet.add(ph)
                             }
-                        } else if (daemonMusic != null && daemonMusic.optLong("seq", 0L) > 0L) {
-                            renderMusicSnapshot(YmPlayerSnapshot.fromJson(daemonMusic))
                         }
-                        applyOtaUi(daemonOta)
-                        syncPills()
-                        if (::eqWidgetController.isInitialized) {
-                            eqWidgetController.syncFromDaemon(eqPreset, eqBandsJson, eqBassBoost)
-                        }
-                        syncHomeWidgetsUi()
+                        val newVoiceGender = pVoiceOptions.firstOrNull { it.id == pVoice }?.gender ?: pVoiceGender
+                        val newEchoGuard = astCfg?.optBoolean("echoGuard", true) ?: true
+                        val newBargeIn = astCfg?.optString("voiceBargeInMode", "")
+                            ?.takeIf { it in listOf("commands", "full", "off") }
+                            ?: if (astCfg?.optBoolean("voiceBargeIn", true) == false) "off" else "commands"
+                        val inpCfg = cfg?.optJSONObject("input")
+                        LiveOrbState.updateAssistantProvider(pProvider)
+                        LiveOrbState.updateAssistantPersona(pName, pVoice, newVoiceGender)
 
-                        val seenUpdateTime = launcherPrefs.getLong(WizardLaunchPolicy.KEY_SEEN_UPDATE_TIME, 0L)
-                        val forceSetupWizard = WizardLaunchPolicy.shouldForceSetupAfterInstall(
-                            seenUpdateTime,
-                            currentUpdateTime,
-                            postOtaPending
-                        )
-                        if (currentUpdateTime > 0L && seenUpdateTime != currentUpdateTime) {
-                            launcherPrefs.edit().putLong(WizardLaunchPolicy.KEY_SEEN_UPDATE_TIME, currentUpdateTime).apply()
+                        val timersArr = root.optJSONArray("timers")
+                        val alarmsArr = root.optJSONArray("alarms")
+                        val ringingObj = root.optJSONObject("ringingAlarm")
+                        val fetchedNowMs = SystemClock.elapsedRealtime()
+
+                        val setupDone = cfg?.optBoolean("setupCompleted", false) ?: false
+                        val wasOffline = !daemonOnline
+                        daemonOnline = true
+                        if (wasOffline && cachedAppsJson.isNotEmpty()) {
+                            httpPostJson("http://127.0.0.1:8080/api/apps/cache", cachedAppsJson)
                         }
-                        val prevSetupDone = setupCompletedState
-                        if (prevSetupDone == true && !setupDone) {
-                            getSharedPreferences(SetupWizardActivity.PREFS_NAME, MODE_PRIVATE)
-                                .edit()
-                                .remove(SetupWizardActivity.KEY_WIZARD_DISMISSED_VER)
-                                .apply()
-                            wizardAutoOpenedThisRun = false
+                        val daemonMusic = root.optJSONObject("music")
+                        val daemonOta = root.optJSONObject("ota")
+                        val screenVisStyle = cfg?.optJSONObject("ledScreen")?.optString("visualizerStyle", "") ?: ""
+                        if (screenVisStyle.isNotEmpty() && visualizerStyles.any { it.first == screenVisStyle }) {
+                            LiveOrbState.updateStyles(null, screenVisStyle, null)
                         }
-                        setupCompletedState = setupDone
-                        if (!wizardAutoOpenedThisRun) {
-                            if (forceSetupWizard) {
-                                launcherPrefs.edit().remove(SetupWizardActivity.KEY_WIZARD_DISMISSED_VER).apply()
-                                // The reset below is ours. A skipped wizard must not look like
-                                // a new reset requested from the web panel on the next resume.
-                                setupCompletedState = null
-                                postAsync("http://127.0.0.1:8080/api/setup/reset", "{}")
-                                wizardAutoOpenedThisRun = true
-                                openSetupWizard(manual = false)
-                            } else if (postOtaPending) {
-                                // UpdateCompleteActivity can reset setup before opening its own wizard.
-                                setupCompletedState = null
-                                wizardAutoOpenedThisRun = true
-                                startActivity(Intent(this, UpdateCompleteActivity::class.java).apply {
-                                    putExtra("version", postOtaVer)
-                                    putExtra("changelog", postOtaNotes)
-                                    putExtra("announce", assistantEnabled && assistantState == "idle" &&
-                                        astCfg?.optBoolean(AssistantPersonalities.keySetField(pProvider), false) == true &&
-                                        daemonMusic?.optBoolean("playing", false) != true)
-                                })
-                            } else {
-                                val dismissedVer = launcherPrefs.getInt(SetupWizardActivity.KEY_WIZARD_DISMISSED_VER, 0)
-                                if (WizardLaunchPolicy.shouldOpenWizard(dismissedVer, SetupWizardActivity.CURRENT_WIZARD_VER, postOtaPending)) {
+                        val btObj = root.optJSONObject("bluetooth")
+                        val lw = root.optJSONObject("lastWeather")
+                        if (lw != null && !LiveOrbState.weatherValid) {
+                            val lwTemp = if (lw.has("tempNum")) lw.optInt("tempNum", Int.MIN_VALUE) else lw.optInt("tempC", Int.MIN_VALUE)
+                            if (lwTemp != Int.MIN_VALUE) {
+                                val lwCode = lw.optString("conditionCode", "").ifBlank { lw.optString("condition", "clear") }
+                                val lwText = lw.optString("condition", "").ifBlank { lw.optString("conditionText", "") }
+                                LiveOrbState.updateWeather(
+                                    true,
+                                    lwTemp,
+                                    lwCode,
+                                    lwText,
+                                    lw.optString("city", "")
+                                )
+                            }
+                        }
+
+                        // Fallback reconciliation if UDP packet missed or first open after boot
+                        if (ast != null) {
+                            val nowElapsed = SystemClock.elapsedRealtime()
+                            val staleOrb = (LiveOrbState.lastActiveAtMs == 0L && LiveOrbState.lastReplyAtMs == 0L) ||
+                                (newAssistantState == "idle" && LiveOrbState.assistantState != "idle" &&
+                                    (nowElapsed - LiveOrbState.lastActiveAtMs) > 3000L)
+                            if (staleOrb) {
+                                LiveOrbState.updateAssistantEvent(
+                                    state = newAssistantState,
+                                    liveUser = ast.optString("liveUserText", ""),
+                                    liveModel = ast.optString("liveModelText", ""),
+                                    lastModel = ast.optString("lastModelText", ""),
+                                    error = ast.optString("lastError", "")
+                                )
+                            }
+                        }
+
+                        val ip = detectLocalIp()
+                        val statusStr = if (newMicMuted) {
+                            "Громкость $newVolumePct% · Мик выкл"
+                        } else {
+                            "Громкость $newVolumePct%"
+                        }
+                        val astTxt = if (newAssistantState != "idle") {
+                            "${LiveOrbState.effectiveName()} ${LiveOrbState.activeWord()}"
+                        } else {
+                            "${LiveOrbState.effectiveName()} ${LiveOrbState.readyWord()}"
+                        }
+                        val telStr = "$astTxt · v$newFwVer"
+                        val statusKey = "1:$statusStr"
+                        val telKey = "1:$telStr"
+
+                        handler.post {
+                            if (isFinishing || isDestroyed) return@post
+                            // Commit all mutable UI fields exclusively on the main thread
+                            fwVer = newFwVer
+                            if (postOtaPendingRaw && !postOtaPending && !stalePostOtaDismissedThisRun) {
+                                stalePostOtaDismissedThisRun = true
+                                postAsync("http://127.0.0.1:8080/api/setup/dismiss_ota_wizard", "{}")
+                            }
+                            ringMode = newRingMode
+                            micHardwareMuted = newMicHwMuted
+                            micMuted = newMicMuted
+                            outputRoute = newOutputRoute
+                            eqPreset = newEqPreset
+                            volumePct = newVolumePct
+                            assistantState = newAssistantState
+                            assistantEnabled = newAssistantEnabled
+                            assistantProviderState = pProvider
+                            assistantNameState = pName
+                            assistantVoiceOptions = pVoiceOptions
+                            assistantWakePhraseState = newWakePhrase
+                            assistantWakeAvailablePhrases = availSet
+                            assistantVoiceState = pVoice
+                            assistantVoiceGenderState = newVoiceGender
+                            assistantPromptState = pPrompt
+                            astEchoGuardState = newEchoGuard
+                            astVoiceBargeInMode = newBargeIn
+                            if (inpCfg != null) {
+                                remoteShortState = inpCfg.optString("remoteShort", "assistant").ifBlank { "assistant" }
+                                remoteDoubleState = inpCfg.optString("remoteDouble", "play_pause").ifBlank { "play_pause" }
+                                actionLongState = inpCfg.optString("actionLong").ifBlank { "setup_wizard" }
+                                remoteLongState = inpCfg.optString("remoteLong").ifBlank { "setup_wizard" }
+                                remoteLeftLongState = inpCfg.optString("remoteLeftLong", "prev").ifBlank { "prev" }
+                                remoteRightLongState = inpCfg.optString("remoteRightLong", "next").ifBlank { "next" }
+                                remoteBackLongState = inpCfg.optString("remoteBackLong", "stop_alarm").ifBlank { "stop_alarm" }
+                                remotePlayDoubleState = inpCfg.optString("remotePlayDouble", "next").ifBlank { "next" }
+                            }
+                            lastTimersJson = timersArr
+                            lastAlarmsJson = alarmsArr
+                            lastRingingAlarmJson = ringingObj
+                            lastTimersFetchedMs = fetchedNowMs
+                            if (btObj != null) {
+                                btEnabledState = btObj.optBoolean("enabled", false)
+                                btDiscoverableState = btObj.optBoolean("discoverable", false)
+                            }
+
+                            // A late poll must not open another wizard after the user left the launcher.
+                            if (!launcherResumed) return@post
+                            val launcherPrefs = getSharedPreferences(SetupWizardActivity.PREFS_NAME, MODE_PRIVATE)
+                            updateNetworkHeader(ip)
+                            renderOrbAssistantUi()
+                            syncServiceChips()
+                            timersScreenRef?.update(lastTimersJson, lastTimersFetchedMs, lastAlarmsJson, lastRingingAlarmJson)
+                            if (statusKey != lastStatusLineText) {
+                                lastStatusLineText = statusKey
+                                SpriteIcons.setBadge(tvStatusLine, R.drawable.ic_sp_dot_ok, statusStr, 10, 5)
+                            }
+                            if (telKey != lastTelemetryText) {
+                                lastTelemetryText = telKey
+                                SpriteIcons.setBadge(tvStationTelemetry, R.drawable.ic_sp_dot_ok, telStr, 10, 5)
+                            }
+                            if (daemonMusic != null) {
+                                val pref = daemonMusic.optString("preferredProvider", "")
+                                if (pref.isNotBlank()) {
+                                    preferredMusicProvider = MusicHomeDisplayPolicy.normalizeProvider(pref)
+                                }
+                                if (daemonMusic.has("spotifyLinked")) {
+                                    spotifyLinkedState = daemonMusic.optBoolean("spotifyLinked", spotifyLinkedState)
+                                }
+                                val parsedDaemon = YmPlayerSnapshot.fromJson(daemonMusic)
+                                val isRem = MusicHomeDisplayPolicy.isRemoteDaemonSource(parsedDaemon.sourceType)
+                                val remActive = isRem && (parsedDaemon.playing || parsedDaemon.paused || parsedDaemon.buffering)
+                                val nowMs = SystemClock.elapsedRealtime()
+                                if (remActive) {
+                                    if (MusicHomeDisplayPolicy.normalizeProvider(parsedDaemon.sourceType) == "spotify") {
+                                        lastSpotifySnap = parsedDaemon
+                                        lastSpotifySnapMs = nowMs
+                                    } else {
+                                        lastExternalSnap = parsedDaemon
+                                        lastExternalSnapMs = nowMs
+                                    }
+                                } else {
+                                    lastSpotifySnap = StationAudioService.lastSpotifySnap
+                                    lastExternalSnap = StationAudioService.lastExternalSnap
+                                }
+                                latestDaemonMusicSnap = MusicHomeDisplayPolicy.selectDaemonSnapshot(
+                                    lastSpotifySnap,
+                                    lastExternalSnap,
+                                    preferredMusicProvider,
+                                    lastSpotifySnapMs,
+                                    lastExternalSnapMs
+                                )
+                            }
+                            val localSnap = StationAudioService.instance?.activeMusicSnapshot() ?: YmPlayerSnapshot()
+                            val resolved = MusicHomeDisplayPolicy.resolveSnapshot(
+                                localSnap,
+                                latestDaemonMusicSnap,
+                                preferredMusicProvider,
+                                spotifyLinkedState
+                            )
+                            if (resolved != latestMusicSnap) {
+                                renderMusicSnapshot(resolved)
+                            }
+                            applyOtaUi(daemonOta)
+                            syncPills()
+                            if (::eqWidgetController.isInitialized) {
+                                eqWidgetController.syncFromDaemon(eqPreset, eqBandsJson, eqBassBoost)
+                            }
+                            syncHomeWidgetsUi()
+
+                            val seenUpdateTime = launcherPrefs.getLong(WizardLaunchPolicy.KEY_SEEN_UPDATE_TIME, 0L)
+                            val forceSetupWizard = WizardLaunchPolicy.shouldForceSetupAfterInstall(
+                                seenUpdateTime,
+                                currentUpdateTime,
+                                postOtaPending
+                            )
+                            if (currentUpdateTime > 0L && seenUpdateTime != currentUpdateTime) {
+                                launcherPrefs.edit().putLong(WizardLaunchPolicy.KEY_SEEN_UPDATE_TIME, currentUpdateTime).apply()
+                            }
+                            val prevSetupDone = setupCompletedState
+                            if (prevSetupDone == true && !setupDone) {
+                                getSharedPreferences(SetupWizardActivity.PREFS_NAME, MODE_PRIVATE)
+                                    .edit()
+                                    .remove(SetupWizardActivity.KEY_WIZARD_DISMISSED_VER)
+                                    .apply()
+                                wizardAutoOpenedThisRun = false
+                            }
+                            setupCompletedState = setupDone
+                            if (!wizardAutoOpenedThisRun) {
+                                if (forceSetupWizard) {
+                                    launcherPrefs.edit().remove(SetupWizardActivity.KEY_WIZARD_DISMISSED_VER).apply()
+                                    // The reset below is ours. A skipped wizard must not look like
+                                    // a new reset requested from the web panel on the next resume.
+                                    setupCompletedState = null
+                                    postAsync("http://127.0.0.1:8080/api/setup/reset", "{}")
                                     wizardAutoOpenedThisRun = true
                                     openSetupWizard(manual = false)
+                                } else if (postOtaPending) {
+                                    // UpdateCompleteActivity can reset setup before opening its own wizard.
+                                    setupCompletedState = null
+                                    wizardAutoOpenedThisRun = true
+                                    startActivity(Intent(this, UpdateCompleteActivity::class.java).apply {
+                                        putExtra("version", postOtaVer)
+                                        putExtra("changelog", postOtaNotes)
+                                        putExtra("announce", assistantEnabled && assistantState == "idle" &&
+                                            astCfg?.optBoolean(AssistantPersonalities.keySetField(pProvider), false) == true &&
+                                            daemonMusic?.optBoolean("playing", false) != true)
+                                    })
+                                } else {
+                                    val dismissedVer = launcherPrefs.getInt(SetupWizardActivity.KEY_WIZARD_DISMISSED_VER, 0)
+                                    if (WizardLaunchPolicy.shouldOpenWizard(dismissedVer, SetupWizardActivity.CURRENT_WIZARD_VER, postOtaPending)) {
+                                        wizardAutoOpenedThisRun = true
+                                        openSetupWizard(manual = false)
+                                    }
                                 }
                             }
                         }
+                    } else {
+                        markDaemonOffline()
                     }
-                } else {
+                } catch (_: Throwable) {
                     markDaemonOffline()
+                } finally {
+                    try { conn?.disconnect() } catch (_: Throwable) {}
+                    pollInFlight.set(false)
                 }
-            } catch (_: Throwable) {
-                markDaemonOffline()
-            } finally {
-                try { conn?.disconnect() } catch (_: Throwable) {}
             }
+        } catch (_: Throwable) {
+            pollInFlight.set(false)
         }
     }
 
@@ -4169,13 +4505,39 @@ class MainActivity : Activity() {
     // -----------------------------------------------------------------------------------------
     // MUSIC SNAPSHOT SYNC
     // -----------------------------------------------------------------------------------------
+    private fun resolveAndRenderMusic(localSnap: YmPlayerSnapshot, forceViews: Boolean = false) {
+        val daemonSnap = latestDaemonMusicSnap ?: StationAudioService.lastDaemonMediaSnap
+        val resolved = MusicHomeDisplayPolicy.resolveSnapshot(
+            localSnap,
+            daemonSnap,
+            preferredMusicProvider,
+            spotifyLinkedState
+        )
+        renderMusicSnapshot(resolved, forceViews = forceViews)
+    }
+
     private fun refreshMusicSnapshotFromService() {
         val svc = StationAudioService.instance
         if (svc != null) {
-            renderMusicSnapshot(svc.activeMusicSnapshot())
+            preferredMusicProvider = StationAudioService.preferredMusicProvider
+            if (lastSpotifySnap == null) lastSpotifySnap = StationAudioService.lastSpotifySnap
+            if (lastExternalSnap == null) lastExternalSnap = StationAudioService.lastExternalSnap
+            latestDaemonMusicSnap = MusicHomeDisplayPolicy.selectDaemonSnapshot(
+                lastSpotifySnap, lastExternalSnap, preferredMusicProvider, lastSpotifySnapMs, lastExternalSnapMs
+            ) ?: StationAudioService.lastDaemonMediaSnap
+            resolveAndRenderMusic(svc.activeMusicSnapshot(), forceViews = true)
         } else {
             handler.postDelayed({
-                StationAudioService.instance?.let { renderMusicSnapshot(it.activeMusicSnapshot()) }
+                if (isFinishing || isDestroyed) return@postDelayed
+                StationAudioService.instance?.let {
+                    preferredMusicProvider = StationAudioService.preferredMusicProvider
+                    if (lastSpotifySnap == null) lastSpotifySnap = StationAudioService.lastSpotifySnap
+                    if (lastExternalSnap == null) lastExternalSnap = StationAudioService.lastExternalSnap
+                    latestDaemonMusicSnap = MusicHomeDisplayPolicy.selectDaemonSnapshot(
+                        lastSpotifySnap, lastExternalSnap, preferredMusicProvider, lastSpotifySnapMs, lastExternalSnapMs
+                    ) ?: StationAudioService.lastDaemonMediaSnap
+                    resolveAndRenderMusic(it.activeMusicSnapshot(), forceViews = true)
+                }
             }, 350L)
         }
     }
@@ -4263,7 +4625,7 @@ class MainActivity : Activity() {
         latestMusicSnap = snap
         updateMusicArtwork(snap.currentTrack)
         if (::screensaverOverlay.isInitialized && screensaverOverlay.isOpen) {
-            screensaverOverlay.updateMusic(snap, (ivHomeCover.drawable as? android.graphics.drawable.BitmapDrawable)?.bitmap)
+            screensaverOverlay.updateMusic(snap, homeCoverBitmap?.takeIf { !it.isRecycled })
         }
         LiveOrbState.musicPlaying = snap.playing
 
@@ -4287,7 +4649,18 @@ class MainActivity : Activity() {
                 ivHomeCover.scaleType = if (radio) ImageView.ScaleType.FIT_CENTER else ImageView.ScaleType.FIT_XY
                 ivHomeCover.setImageResource(if (radio) R.drawable.ic_radio_app else R.drawable.cover_placeholder)
             }
-            tvHomeSourceBadge.text = snap.sourceLabel.uppercase(Locale.getDefault())
+            val srcNorm = MusicHomeDisplayPolicy.normalizeProvider(snap.sourceType)
+            tvHomeSourceBadge.text = snap.sourceLabel.ifBlank { MusicHomeDisplayPolicy.sourceLabel(srcNorm) }.uppercase(Locale.getDefault())
+            val (badgeBg, badgeFg) = when (srcNorm) {
+                "spotify" -> Color.parseColor("#2E1DB954") to Color.parseColor("#86EFAC")
+                "soundcloud" -> Color.parseColor("#2EFF5500") to Color.parseColor("#FDBA74")
+                "radio" -> Color.parseColor("#2E38BDF8") to Color.parseColor("#7DD3FC")
+                "external" -> Color.parseColor("#2EA855F7") to Color.parseColor("#E9D5FF")
+                else -> Color.parseColor("#26FFFFFF") to UiTokens.TEXT_PRIMARY
+            }
+            (tvHomeSourceBadge.background as? GradientDrawable)?.setColor(badgeBg)
+            tvHomeSourceBadge.setTextColor(badgeFg)
+            rebuildQuickMixRow(if (srcNorm == "external") preferredMusicProvider else srcNorm)
 
             tvHomeCodecBadge.visibility = View.GONE
 
@@ -4302,20 +4675,41 @@ class MainActivity : Activity() {
                     SpriteIcons.setBadge(tvHomeAuthBadge, 0, "Загрузка потока...")
                     tvHomeAuthBadge.setTextColor(Color.parseColor("#CBD5E1"))
                 }
-                snap.sourceType == "radio" -> {
+                srcNorm == "spotify" -> {
+                    val spLbl = when {
+                        snap.playing -> "SPOTIFY · ИГРАЕТ"
+                        snap.paused -> "SPOTIFY · ПАУЗА"
+                        snap.spotifyLinked -> "SPOTIFY · ПОДКЛЮЧЁН"
+                        else -> "SPOTIFY CONNECT · ГОТОВ"
+                    }
+                    SpriteIcons.setBadge(tvHomeAuthBadge, R.drawable.ic_sp_dot_ok, spLbl, 10, 5)
+                    tvHomeAuthBadge.setTextColor(Color.parseColor("#86EFAC"))
+                }
+                srcNorm == "external" -> {
+                    val extName = snap.sourceLabel.ifBlank { "ПЛЕЕР" }.uppercase(Locale.getDefault())
+                    val extLbl = if (snap.playing) "$extName · ИГРАЕТ" else "$extName · ПАУЗА"
+                    SpriteIcons.setBadge(tvHomeAuthBadge, R.drawable.ic_sp_dot_ok, extLbl, 10, 5)
+                    tvHomeAuthBadge.setTextColor(Color.parseColor("#E9D5FF"))
+                }
+                srcNorm == "radio" -> {
                     val liveLbl = if (snap.playing) "РАДИО · В ЭФИРЕ" else "РАДИО · ПАУЗА"
                     SpriteIcons.setBadge(tvHomeAuthBadge, R.drawable.ic_sp_dot_ok, liveLbl, 10, 5)
                     tvHomeAuthBadge.setTextColor(Color.parseColor("#7DD3FC"))
+                }
+                srcNorm == "soundcloud" -> {
+                    val scLbl = when {
+                        snap.playing -> "SOUNDCLOUD · ИГРАЕТ"
+                        snap.paused -> "SOUNDCLOUD · ПАУЗА"
+                        else -> "SOUNDCLOUD · ПОТОК"
+                    }
+                    SpriteIcons.setBadge(tvHomeAuthBadge, R.drawable.ic_sp_dot_ok, scLbl, 10, 5)
+                    tvHomeAuthBadge.setTextColor(Color.parseColor("#FDBA74"))
                 }
                 snap.account.loggedIn -> {
                     val nm = snap.account.login.ifBlank { snap.account.fullName.ifBlank { "OK" } }
                     val plus = if (snap.account.hasPlus) " · Плюс" else ""
                     SpriteIcons.setBadge(tvHomeAuthBadge, R.drawable.ic_sp_dot_ok, "$nm$plus", 10, 5)
                     tvHomeAuthBadge.setTextColor(Color.parseColor("#86EFAC"))
-                }
-                snap.sourceType == "soundcloud" -> {
-                    SpriteIcons.setBadge(tvHomeAuthBadge, R.drawable.ic_sp_dot_ok, "SOUNDCLOUD · ПОТОК", 10, 5)
-                    tvHomeAuthBadge.setTextColor(Color.parseColor("#FDBA74"))
                 }
                 else -> {
                     SpriteIcons.setBadge(tvHomeAuthBadge, 0, "Нужен вход · нажмите «Плеер»")
@@ -4330,8 +4724,13 @@ class MainActivity : Activity() {
 
             if (tr != null) {
                 tvHomeTrackTitle.text = tr.title
-                tvHomeTrackArtist.text = if (tr.album.isNotBlank()) "${tr.artists}  ·  ${tr.album}" else tr.artists
-                if (snap.sourceType == "radio") {
+                tvHomeTrackArtist.text = when {
+                    tr.artists.isNotBlank() && tr.album.isNotBlank() -> "${tr.artists}  ·  ${tr.album}"
+                    tr.artists.isNotBlank() -> tr.artists
+                    tr.album.isNotBlank() -> tr.album
+                    else -> snap.sourceLabel
+                }
+                if (srcNorm == "radio") {
                     pbHomeTrack.progress = if (snap.playing) 1000 else 0
                     tvHomeTrackTime.text = if (snap.codecLabel.isNotBlank()) {
                         "ПРЯМОЙ ЭФИР · ${snap.codecLabel}"
@@ -4341,8 +4740,14 @@ class MainActivity : Activity() {
                 } else {
                     val dur = maxOf(snap.durationMs, tr.durationMs)
                     val pos = snap.positionMs.coerceAtLeast(0L)
-                    pbHomeTrack.progress = if (dur > 0L) ((pos * 1000L) / dur).toInt().coerceIn(0, 1000) else 0
-                    tvHomeTrackTime.text = "${formatTimeMs(pos)} / ${formatTimeMs(dur)}"
+                    pbHomeTrack.progress = if (dur > 0L) ((pos * 1000L) / dur).toInt().coerceIn(0, 1000) else if (snap.playing) 1000 else 0
+                    tvHomeTrackTime.text = if (dur > 0L) {
+                        "${formatTimeMs(pos)} / ${formatTimeMs(dur)}"
+                    } else if (pos > 0L) {
+                        formatTimeMs(pos)
+                    } else {
+                        snap.sourceLabel
+                    }
                 }
 
                 if (forceViews || lastTrackLiked != tr.liked) {
@@ -4353,8 +4758,8 @@ class MainActivity : Activity() {
                 }
 
             } else {
-                tvHomeTrackTitle.text = "Моя волна — поток музыки"
-                tvHomeTrackArtist.text = "Скажите «${LiveOrbState.effectiveName()}, включи музыку» или жмите «Моя волна»"
+                tvHomeTrackTitle.text = MusicHomeDisplayPolicy.idleTitle(srcNorm)
+                tvHomeTrackArtist.text = MusicHomeDisplayPolicy.idleSubtitle(srcNorm, LiveOrbState.effectiveName())
                 pbHomeTrack.progress = 0
                 tvHomeTrackTime.text = "00:00 / 00:00"
                 if (forceViews || lastTrackLiked != false) {
@@ -4377,7 +4782,15 @@ class MainActivity : Activity() {
                 }
                 btnHomePlayPause.icon.setImageDrawable(ppIcon)
             }
-            btnHomeShuffle.root.visibility = if (snap.sourceType == "radio" || snap.sourceType == "soundcloud") View.GONE else View.VISIBLE
+            val hideLike = (srcNorm == "external")
+            val hideShuffle = (srcNorm == "radio" || srcNorm == "soundcloud" || srcNorm == "spotify" || srcNorm == "external")
+            if ((hideLike && btnHomeLike.root.hasFocus()) || (hideShuffle && btnHomeShuffle.root.hasFocus())) {
+                btnHomePlayPause.root.requestFocus()
+            }
+            btnHomeLike.root.visibility = if (hideLike) View.GONE else View.VISIBLE
+            btnHomeShuffle.root.visibility = if (hideShuffle) View.GONE else View.VISIBLE
+            (btnHomeOpen.getChildAt(btnHomeOpen.childCount - 1) as? TextView)?.text =
+                if (srcNorm == "external") "Открыть плеер" else "Полный плеер"
             if (forceViews || lastTrackShuffle != snap.shuffle) {
                 lastTrackShuffle = snap.shuffle
                 btnHomeShuffle.root.isSelected = snap.shuffle
@@ -4418,8 +4831,9 @@ class MainActivity : Activity() {
 
     private fun sendMusicAction(action: String) {
         val svc = StationAudioService.instance
+        val targetSvc = MusicHomeDisplayPolicy.resolveTransportService(latestMusicSnap, preferredMusicProvider)
         if (svc != null) {
-            svc.dispatchMusicAction(action)
+            svc.dispatchMusicAction(action, service = targetSvc, externalPackage = latestMusicSnap.externalPackage)
             return
         }
         sendMusicServiceCmd("action", action)
@@ -4631,6 +5045,7 @@ class MainActivity : Activity() {
         otaDialogStatusTv = statusTv
         otaDialogChangelogTv = changelogTv
 
+        if (isFinishing || isDestroyed) return
         val dlg = AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
             .setTitle("Обновление прошивки")
             .setIcon(R.drawable.ic_sp_cloud)
@@ -5099,9 +5514,13 @@ class MainActivity : Activity() {
         launchTimeoutRunnable = safety
         handler.postDelayed(safety, 950L)
 
-        handler.postDelayed({
-            launchBlock()
-        }, 145L)
+        pendingLaunchRunnable?.let { handler.removeCallbacks(it) }
+        val launchTask = Runnable {
+            pendingLaunchRunnable = null
+            if (!isFinishing && !isDestroyed) launchBlock()
+        }
+        pendingLaunchRunnable = launchTask
+        handler.postDelayed(launchTask, 145L)
     }
 
     private fun settleFromExternalAppIfNeeded() {
@@ -5460,7 +5879,13 @@ class MainActivity : Activity() {
         }
         val saverPreviewBtn = makeTextIconPill(R.drawable.ic_play, "Включить сейчас", gold = true) {
             closeHomeCustomizationMenu()
-            handler.postDelayed({ openScreensaver() }, 180L)
+            saverPreviewRunnable?.let { handler.removeCallbacks(it) }
+            val r = Runnable {
+                saverPreviewRunnable = null
+                if (launcherResumed && !isFinishing && !isDestroyed) openScreensaver()
+            }
+            saverPreviewRunnable = r
+            handler.postDelayed(r, 180L)
         }
         saverControlsRow.addView(saverThemeBtn)
         saverControlsRow.addView(saverPreviewBtn)
@@ -6047,16 +6472,17 @@ class MainActivity : Activity() {
                 setText(assistantNameState)
                 setSingleLine(true)
             }
-            AlertDialog.Builder(this)
-                .setTitle("Своё имя ассистента")
-                .setMessage("Ключевое слово Wake Word и фразы приветствия автоматически перестроятся.")
-                .setView(et)
-                .setPositiveButton("Сохранить") { _, _ ->
-                    val entered = et.text?.toString()?.trim().orEmpty()
-                    if (entered.isNotEmpty()) applyName(entered)
-                }
-                .setNegativeButton("Отмена", null)
-                .show()
+            showTrackedDialog(
+                AlertDialog.Builder(this)
+                    .setTitle("Своё имя ассистента")
+                    .setMessage("Ключевое слово Wake Word и фразы приветствия автоматически перестроятся.")
+                    .setView(et)
+                    .setPositiveButton("Сохранить") { _, _ ->
+                        val entered = et.text?.toString()?.trim().orEmpty()
+                        if (entered.isNotEmpty()) applyName(entered)
+                    }
+                    .setNegativeButton("Отмена", null)
+            )
         }
         nameMap["custom"] = customBtn
         nameRow.addView(customBtn)
@@ -6223,30 +6649,31 @@ class MainActivity : Activity() {
             pill = makeModalChoicePill(actionLabels[getter()] ?: getter(), true) {
                 if (saving) return@makeModalChoicePill
                 val labels = opts.map { actionLabels[it] ?: it }.toTypedArray()
-                AlertDialog.Builder(this)
-                    .setTitle(title)
-                    .setSingleChoiceItems(labels, opts.indexOf(getter())) { dialog, index ->
-                        val action = opts[index]
-                        dialog.dismiss()
-                        if (action != getter()) {
-                            saving = true
-                            pill.text = "Сохраняем…"
-                            val patch = JSONObject().put("input", JSONObject().put(field, action)).toString()
-                            thread(isDaemon = true) {
-                                val ok = httpPostJson("http://127.0.0.1:8080/api/config", patch, timeoutMs = 4000)
-                                handler.post {
-                                    if (isFinishing || isDestroyed) return@post
-                                    saving = false
-                                    if (ok) setter(action)
-                                    else Toast.makeText(this, "Не удалось подтвердить назначение кнопки.", Toast.LENGTH_SHORT).show()
-                                    pill.text = actionLabels[getter()] ?: getter()
-                                    if (allowPtt) syncRemoteTaps()
+                showTrackedDialog(
+                    AlertDialog.Builder(this)
+                        .setTitle(title)
+                        .setSingleChoiceItems(labels, opts.indexOf(getter())) { dialog, index ->
+                            val action = opts[index]
+                            dialog.dismiss()
+                            if (action != getter()) {
+                                saving = true
+                                pill.text = "Сохраняем…"
+                                val patch = JSONObject().put("input", JSONObject().put(field, action)).toString()
+                                thread(isDaemon = true) {
+                                    val ok = httpPostJson("http://127.0.0.1:8080/api/config", patch, timeoutMs = 4000)
+                                    handler.post {
+                                        if (isFinishing || isDestroyed) return@post
+                                        saving = false
+                                        if (ok) setter(action)
+                                        else Toast.makeText(this, "Не удалось подтвердить назначение кнопки.", Toast.LENGTH_SHORT).show()
+                                        pill.text = actionLabels[getter()] ?: getter()
+                                        if (allowPtt) syncRemoteTaps()
+                                    }
                                 }
                             }
                         }
-                    }
-                    .setNegativeButton("Отмена", null)
-                    .show()
+                        .setNegativeButton("Отмена", null)
+                )
             }
             if (field == "remoteShort" || field == "remoteDouble") remoteTaps.add(pill)
             row.addView(pill)
@@ -6296,19 +6723,20 @@ class MainActivity : Activity() {
         val bargeLabels = arrayOf("По имени и командам", "Выключено", "На любую речь (бэта)")
         fun bargeLabel() = bargeLabels[bargeModes.indexOf(astVoiceBargeInMode).coerceAtLeast(0)]
         pillBarge = makeModalChoicePill(bargeLabel(), true) {
-            AlertDialog.Builder(this)
-                .setTitle("Голосовое перебивание")
-                .setSingleChoiceItems(bargeLabels, bargeModes.indexOf(astVoiceBargeInMode).coerceAtLeast(0)) { dialog, which ->
-                    astVoiceBargeInMode = bargeModes[which]
-                    pillBarge.text = bargeLabel()
-                    postAsync(
-                        "http://127.0.0.1:8080/api/config",
-                        JSONObject().put("assistant", JSONObject().put("voiceBargeInMode", astVoiceBargeInMode)).toString()
-                    )
-                    dialog.dismiss()
-                }
-                .setNegativeButton("Отмена", null)
-                .show()
+            showTrackedDialog(
+                AlertDialog.Builder(this)
+                    .setTitle("Голосовое перебивание")
+                    .setSingleChoiceItems(bargeLabels, bargeModes.indexOf(astVoiceBargeInMode).coerceAtLeast(0)) { dialog, which ->
+                        astVoiceBargeInMode = bargeModes[which]
+                        pillBarge.text = bargeLabel()
+                        postAsync(
+                            "http://127.0.0.1:8080/api/config",
+                            JSONObject().put("assistant", JSONObject().put("voiceBargeInMode", astVoiceBargeInMode)).toString()
+                        )
+                        dialog.dismiss()
+                    }
+                    .setNegativeButton("Отмена", null)
+            )
         }
         bargeRow.addView(pillBarge)
         panel.addView(bargeRow)
@@ -6796,13 +7224,23 @@ class MainActivity : Activity() {
         tiles[targetPkg]?.requestFocus()
     }
 
-    private fun finishReorderMode() {
+    private fun showTrackedDialog(builder: AlertDialog.Builder): AlertDialog? {
+        if (isFinishing || isDestroyed) return null
+        val dlg = builder.create()
+        activeDialogs.add(dlg)
+        dlg.setOnDismissListener { activeDialogs.remove(dlg) }
+        dlg.show()
+        return dlg
+    }
+
+    private fun exitReorderMode(showToast: Boolean = false) {
         val pkg = reorderingPkg ?: return
         reorderingPkg = null
-        loadAndRenderApps()
-        focusAppTileByPkg(pkg)
-        Toast.makeText(this, "Расположение сохранено", Toast.LENGTH_SHORT).show()
+        loadAndRenderApps(focusPkgAfter = pkg)
+        if (showToast) Toast.makeText(this, "Расположение сохранено", Toast.LENGTH_SHORT).show()
     }
+
+    private fun finishReorderMode() = exitReorderMode(showToast = true)
 
     private fun hideAppPackage(app: AppEntry) {
         if (app.pkg == PKG_OPENSTATION_APPS) {
@@ -6812,8 +7250,7 @@ class MainActivity : Activity() {
         val hidden = getHiddenAppPackages()
         hidden.add(app.pkg)
         saveHiddenAppPackages(hidden)
-        loadAndRenderApps()
-        focusAppTileByPkg(PKG_OPENSTATION_APPS)
+        loadAndRenderApps(focusPkgAfter = PKG_OPENSTATION_APPS)
         Toast.makeText(this, "«${app.label}» скрыто (вернуть можно через удерж. OK на главном экране)", Toast.LENGTH_SHORT).show()
     }
 
@@ -6829,10 +7266,10 @@ class MainActivity : Activity() {
         Toast.makeText(this, "Удаление ${app.label}...", Toast.LENGTH_SHORT).show()
         MarketInstaller.uninstallPackage(this, app.pkg, MarketPrefs.isPreferDaemonRoot(this)) { ok, msg ->
             runOnUiThread {
+                if (isFinishing || isDestroyed) return@runOnUiThread
                 Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
                 if (ok) {
-                    loadAndRenderApps()
-                    focusAppTileByPkg(PKG_OPENSTATION_APPS)
+                    loadAndRenderApps(focusPkgAfter = PKG_OPENSTATION_APPS)
                 }
             }
         }
@@ -7172,6 +7609,12 @@ class MainActivity : Activity() {
     }
 
     private fun closeAllOverlays(immediate: Boolean = false) {
+        if (::screensaverOverlay.isInitialized && screensaverOverlay.isOpen) {
+            screensaverOverlay.close(immediate = immediate)
+            if (::heroOrbView.isInitialized) {
+                heroOrbView.setAnimationEnabled(hdmiRenderAllowed && heroOrbView.alpha > 0.01f)
+            }
+        }
         closeAppInfoModal(immediate = immediate)
         closeAnchoredAppMenu(immediate = immediate, restoreFocus = false)
         closeHomeCustomizationMenu(immediate = immediate)
@@ -7218,6 +7661,10 @@ class MainActivity : Activity() {
     }
 
     private fun handleOkLongPress(anchor: View?) {
+        if (isFinishing || isDestroyed || !launcherResumed || appInfoOpen || appContextOpen || homeCustomOpen ||
+            (::screensaverOverlay.isInitialized && screensaverOverlay.isOpen) ||
+            (::weatherOverlay.isInitialized && weatherOverlay.visibility == View.VISIBLE)
+        ) return
         anchor?.isPressed = false
         anchor?.refreshDrawableState()
         if (appsDrawerOpen) {

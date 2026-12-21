@@ -26,9 +26,11 @@ window.createHouse = function({api,showToast,haCall,loadHome}) {
   const fmt=(n,d=1)=>Number(n).toLocaleString("ru",{maximumFractionDigits:d});
   const reading=s=>{
     const k=kind(s.key);
-    return binary[k]?.[s.value]||fmt(s.value,k==="energy"?3:1)+" "+metrics[k][1];
+    if(binary[k])return binary[k][s.value]??String(s.value??"");
+    const unit=metrics[k]?.[1]||"";
+    return fmt(s.value,k==="energy"?3:1)+(unit?" "+unit:"");
   };
-  const title=s=>(s.key.startsWith("zb:")?"Zigbee":"HA")+" · "+(s.label||s.key.split("/")[0])+" · "+metrics[kind(s.key)][0];
+  const title=s=>(s.key.startsWith("zb:")?"Zigbee":"HA")+" · "+(s.label||s.key.split("/")[0])+" · "+(metrics[kind(s.key)]?.[0]||kind(s.key));
   const stamp=t=>new Date(t*1000).toLocaleString("ru",{day:"2-digit",month:"2-digit",hour:"2-digit",minute:"2-digit"});
   let home={rules:[],sensors:[],haDevices:[],rev:0},devices=[],timer,token=0,chartToken=0,active=false;
   const post=(op,fields={})=>api("/api/home","POST",{op,rev:home.rev,...fields});
@@ -116,7 +118,7 @@ window.createHouse = function({api,showToast,haCall,loadHome}) {
         },"favorite-tile favorite-sensor");
         tile.dataset.sensorKey=sensor.key;
         tile.append(el("strong",sensor.fresh?reading(sensor):"Нет данных"),
-          el("small",sensor.label||metrics[kind(sensor.key)][0]));
+          el("small",sensor.label||metrics[kind(sensor.key)]?.[0]||kind(sensor.key)));
         tile.title=title(sensor);
       }else continue;
       tile.dataset.favorite=key;
@@ -304,7 +306,8 @@ window.createHouse = function({api,showToast,haCall,loadHome}) {
       previous=t;
     }
     node("path",{d:path,stroke:"#60ede6","stroke-width":2,fill:"none"});
-    caption.textContent="Мин. "+fmt(min,3)+" · макс. "+fmt(max,3)+" "+metrics[metric][1]+" · "+samples.length+" точек";
+    const unit=metrics[metric]?.[1]||"";
+    caption.textContent="Мин. "+fmt(min,3)+" · макс. "+fmt(max,3)+(unit?" "+unit:"")+" · "+samples.length+" точек";
     if(metric==="energy"&&samples.length>1){
       let sum=0;
       for(let i=1;i<values.length;i++)sum+=Math.max(0,values[i]-values[i-1]);

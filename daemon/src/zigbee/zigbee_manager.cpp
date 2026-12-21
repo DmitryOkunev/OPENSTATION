@@ -42,7 +42,7 @@ constexpr uint32_t kPropSrcMatchExt = 0x1305;
 constexpr int64_t kZigbeeEpochOffsetSec = 946684800LL; // 2000-01-01T00:00:00Z - 1970-01-01T00:00:00Z
 
 bool read_urandom(uint8_t* out, size_t n) {
-    int fd = open("/dev/urandom", O_RDONLY);
+    int fd = open("/dev/urandom", O_RDONLY | O_CLOEXEC);
     if (fd < 0) return false;
     size_t got = 0;
     while (got < n) {
@@ -124,7 +124,7 @@ std::string ZigbeeManager::normalize_ascii_lower(const std::string& s) {
 }
 
 bool ZigbeeManager::write_sysfs_gpio(const char* path, const char* val) {
-    int fd = open(path, O_WRONLY);
+    int fd = open(path, O_WRONLY | O_CLOEXEC);
     if (fd < 0) return false;
     ssize_t w = write(fd, val, strlen(val));
     close(fd);
@@ -219,6 +219,7 @@ bool ZigbeeManager::send_mux_spinel_wait(const std::vector<uint8_t>& spinel,
     // Serialize request+response waiters across threads since pending_ is single-slot.
     std::lock_guard<std::mutex> tx_lk(spinel_tx_mu_);
     const uint8_t tid = static_cast<uint8_t>(spinel[0] & 0x0F);
+    const bool is_reset_cmd = (tid == 0 && spinel.size() >= 2 && spinel[1] == 0x01);
 
     {
         std::lock_guard<std::mutex> wlk(uart_write_mu_);
@@ -228,6 +229,7 @@ bool ZigbeeManager::send_mux_spinel_wait(const std::vector<uint8_t>& spinel,
     {
         std::lock_guard<std::mutex> plk(pending_mu_);
         pending_.tid = tid;
+        pending_.wait_reset = is_reset_cmd;
         pending_.done = false;
         pending_.resp.clear();
     }
@@ -238,6 +240,7 @@ bool ZigbeeManager::send_mux_spinel_wait(const std::vector<uint8_t>& spinel,
         if (uart_fd_ < 0) {
             std::lock_guard<std::mutex> plk(pending_mu_);
             pending_.tid = 0;
+            pending_.wait_reset = false;
             return false;
         }
         size_t off = 0;
@@ -247,6 +250,7 @@ bool ZigbeeManager::send_mux_spinel_wait(const std::vector<uint8_t>& spinel,
             if (!running_.load() || std::chrono::steady_clock::now() >= tx_deadline) {
                 std::lock_guard<std::mutex> plk(pending_mu_);
                 pending_.tid = 0;
+                pending_.wait_reset = false;
                 return false;
             }
             ssize_t w = write(uart_fd_, mux.data() + off, mux.size() - off);
@@ -258,6 +262,7 @@ bool ZigbeeManager::send_mux_spinel_wait(const std::vector<uint8_t>& spinel,
                 }
                 std::lock_guard<std::mutex> plk(pending_mu_);
                 pending_.tid = 0;
+                pending_.wait_reset = false;
                 return false;
             }
             if (w == 0) {
@@ -274,10 +279,12 @@ bool ZigbeeManager::send_mux_spinel_wait(const std::vector<uint8_t>& spinel,
     });
     if (!pending_.done) {
         pending_.tid = 0;
+        pending_.wait_reset = false;
         return false;
     }
     reply_out = std::move(pending_.resp);
     pending_.tid = 0;
+    pending_.wait_reset = false;
     return true;
 }
 
@@ -301,6 +308,7 @@ bool ZigbeeManager::send_raw_mac_frame(const std::vector<uint8_t>& psdu,
         item.retries = retries;
         item.max_csma_backoffs = max_csma_backoffs;
         item.delay_before_ms = delay_before_ms;
+        item.not_before_ms = (delay_before_ms > 0) ? (steady_ms_now() + delay_before_ms) : 0;
         item.urgent = urgent;
         if (urgent) tx_queue_.push_front(std::move(item));
         else tx_queue_.push_back(std::move(item));
@@ -325,21 +333,46 @@ void ZigbeeManager::worker_loop() {
         tx_thread = std::thread([&]() {
             while (running_.load()) {
                 QueuedTx item;
+                bool have_item = false;
                 {
                     std::unique_lock<std::mutex> lk(tx_mu_);
-                    tx_cv_.wait_for(lk, std::chrono::milliseconds(100), [&]() {
-                        return !tx_queue_.empty() || !running_.load();
-                    });
+                    auto find_ready = [&](int64_t now_ms, int64_t& earliest_future_ms) -> std::deque<QueuedTx>::iterator {
+                        earliest_future_ms = 0;
+                        for (auto it = tx_queue_.begin(); it != tx_queue_.end(); ++it) {
+                            if (it->not_before_ms == 0 || it->not_before_ms <= now_ms) {
+                                return it;
+                            }
+                            if (earliest_future_ms == 0 || it->not_before_ms < earliest_future_ms) {
+                                earliest_future_ms = it->not_before_ms;
+                            }
+                        }
+                        return tx_queue_.end();
+                    };
+
+                    int64_t now_ms = steady_ms_now();
+                    int64_t earliest_future = 0;
+                    auto ready_it = find_ready(now_ms, earliest_future);
+                    if (ready_it == tx_queue_.end()) {
+                        int64_t wait_ms = 100;
+                        if (earliest_future > now_ms) {
+                            wait_ms = std::clamp<int64_t>(earliest_future - now_ms, 1, 100);
+                        }
+                        tx_cv_.wait_for(lk, std::chrono::milliseconds(wait_ms), [&]() {
+                            if (!running_.load()) return true;
+                            int64_t dummy = 0;
+                            return find_ready(steady_ms_now(), dummy) != tx_queue_.end();
+                        });
+                        if (!running_.load()) break;
+                        ready_it = find_ready(steady_ms_now(), earliest_future);
+                    }
                     if (!running_.load()) break;
-                    if (tx_queue_.empty()) continue;
-                    item = std::move(tx_queue_.front());
-                    tx_queue_.pop_front();
+                    if (ready_it != tx_queue_.end()) {
+                        item = std::move(*ready_it);
+                        tx_queue_.erase(ready_it);
+                        have_item = true;
+                    }
                 }
-                if (!ready_.load()) continue;
-                if (item.delay_before_ms > 0) {
-                    usleep(static_cast<useconds_t>(item.delay_before_ms) * 1000);
-                    if (!running_.load()) break;
-                }
+                if (!have_item || !ready_.load()) continue;
                 std::vector<uint8_t> reply;
                 if (!item.raw_spinel.empty()) {
                     send_mux_spinel_wait(item.raw_spinel, reply, 250);
@@ -423,7 +456,7 @@ void ZigbeeManager::worker_loop() {
             known_hw = dt_present_ || pcba_has_zigbee_;
         }
 
-        int fd = open(active_uart.c_str(), O_RDWR | O_NOCTTY | O_NONBLOCK);
+        int fd = open(active_uart.c_str(), O_RDWR | O_NOCTTY | O_NONBLOCK | O_CLOEXEC);
         if (fd < 0) {
             const int err_no = errno;
             LOGW("Zigbee", "open %s failed: %s; re-probing in 2.5s", active_uart.c_str(), strerror(err_no));
@@ -596,19 +629,35 @@ void ZigbeeManager::worker_loop() {
             std::vector<uint8_t> pan_bytes;
             zigbee::write_le16(pan_bytes, pid);
 
-            send_mux_spinel_wait(zigbee::build_spinel_prop_set(alloc_tid(), kPropPhyEnabled, {1}), reply, 400);
-            send_mux_spinel_wait(zigbee::build_spinel_prop_set(alloc_tid(), kPropMacRawEn, {1}), reply, 400);
-            send_mux_spinel_wait(zigbee::build_spinel_prop_set(alloc_tid(), kPropMacLaddr, laddr_bytes), reply, 400);
-            send_mux_spinel_wait(zigbee::build_spinel_prop_set(alloc_tid(), kPropMacSaddr, saddr_bytes), reply, 400);
-            send_mux_spinel_wait(zigbee::build_spinel_prop_set(alloc_tid(), kPropMacPanId, pan_bytes), reply, 400);
-            send_mux_spinel_wait(zigbee::build_spinel_prop_set(alloc_tid(), kPropPhyTxPower,
-                {static_cast<uint8_t>(static_cast<int8_t>(pwr))}), reply, 400);
-            send_mux_spinel_wait(zigbee::build_spinel_prop_set(alloc_tid(), kPropPhyChan,
-                {static_cast<uint8_t>(ch)}), reply, 400);
-            send_mux_spinel_wait(zigbee::build_spinel_prop_set(alloc_tid(), kPropSrcMatchEn, {1}), reply, 400);
-            send_mux_spinel_wait(zigbee::build_spinel_prop_set(alloc_tid(), kPropSrcMatchShort, {}), reply, 300);
-            send_mux_spinel_wait(zigbee::build_spinel_prop_set(alloc_tid(), kPropSrcMatchExt, {}), reply, 300);
+            bool setup_ok = true;
+            auto set_prop_checked = [&](uint32_t prop, const std::vector<uint8_t>& val, int timeout_ms, bool required) {
+                if (!send_mux_spinel_wait(zigbee::build_spinel_prop_set(alloc_tid(), prop, val), reply, timeout_ms)) {
+                    LOGW("Zigbee", "Spinel prop_set 0x%04X failed (required=%d)", prop, required ? 1 : 0);
+                    if (required) setup_ok = false;
+                }
+            };
+            set_prop_checked(kPropPhyEnabled, {1}, 400, true);
+            set_prop_checked(kPropMacRawEn, {1}, 400, true);
+            set_prop_checked(kPropMacLaddr, laddr_bytes, 400, true);
+            set_prop_checked(kPropMacSaddr, saddr_bytes, 400, true);
+            set_prop_checked(kPropMacPanId, pan_bytes, 400, true);
+            set_prop_checked(kPropPhyTxPower, {static_cast<uint8_t>(static_cast<int8_t>(pwr))}, 400, false);
+            set_prop_checked(kPropPhyChan, {static_cast<uint8_t>(ch)}, 400, true);
+            set_prop_checked(kPropSrcMatchEn, {1}, 400, false);
+            set_prop_checked(kPropSrcMatchShort, {}, 300, false);
+            set_prop_checked(kPropSrcMatchExt, {}, 300, false);
 
+            if (!setup_ok) {
+                LOGW("Zigbee", "Spinel radio init incomplete; retrying link");
+                {
+                    std::lock_guard<std::mutex> lk(state_mu_);
+                    diag_error_ = "Ошибка настройки радиомодуля Spinel; повтор инициализации";
+                }
+                init_ok = false;
+            }
+        }
+
+        if (init_ok) {
             ready_.store(true);
             save_network_db(true);
             {
@@ -718,6 +767,14 @@ void ZigbeeManager::handle_spinel_frame(const std::vector<uint8_t>& sp) {
             pending_.done = true;
             pending_cv_.notify_all();
         }
+    } else if (sp[1] == 0x06 && sp[2] == 0x00) {
+        // Asynchronous LAST_STATUS (e.g. STATUS_RESET_*) completes pending CMD_RESET wait.
+        std::lock_guard<std::mutex> lk(pending_mu_);
+        if (pending_.wait_reset && !pending_.done) {
+            pending_.resp = sp;
+            pending_.done = true;
+            pending_cv_.notify_all();
+        }
     }
 }
 
@@ -792,6 +849,8 @@ void ZigbeeManager::handle_mac_frame(const zigbee::MacFrame& mac, int8_t rssi, u
                         it->second.lqi = lqi;
                         it->second.rssi = rssi;
                         it->second.last_seen_epoch = epoch_sec_now();
+                        it->second.last_nwk_fc = 0;
+                        it->second.has_pending_link_key = false;
                     }
                     assigned = it->second.short_addr;
                     status = 0x00;
@@ -894,6 +953,7 @@ void ZigbeeManager::handle_nwk_frame(const zigbee::MacFrame& mac, uint8_t lqi, i
                     it->second.lqi = lqi;
                     it->second.rssi = rssi;
                     it->second.last_seen_epoch = epoch_sec_now();
+                    it->second.last_nwk_fc = 0;
                     if (nwk.payload.size() >= 2) {
                         it->second.rx_on_when_idle = (nwk.payload[1] & 0x08) != 0;
                     }
@@ -933,16 +993,43 @@ void ZigbeeManager::handle_nwk_frame(const zigbee::MacFrame& mac, uint8_t lqi, i
     if (dev_ieee == 0) return;
 
     std::array<uint8_t, 16> dev_tclk = zigbee::kDefaultTrustCenterLinkKey;
+    std::array<uint8_t, 16> pending_tclk = zigbee::kDefaultTrustCenterLinkKey;
+    bool has_pending_tclk = false;
+    bool replayed = false;
     {
         std::lock_guard<std::mutex> lk(state_mu_);
         auto it = devices_.find(dev_ieee);
         if (it == devices_.end()) return;
+        if (nwk.security && nwk.frame_counter > 0) {
+            if (it->second.last_nwk_fc > 0 && nwk.frame_counter <= it->second.last_nwk_fc &&
+                (it->second.last_nwk_fc - nwk.frame_counter) < 0x80000000u) {
+                replayed = true;
+            } else {
+                it->second.last_nwk_fc = nwk.frame_counter;
+            }
+        }
+        if (replayed) {
+            const int64_t now_ms = steady_ms_now();
+            if ((now_ms - last_decrypt_err_log_ms_) > 2000) {
+                last_decrypt_err_log_ms_ = now_ms;
+                LOGW("Zigbee", "Dropped replayed NWK frame from %s (fc=%u <= last=%u)",
+                     zigbee::ieee_to_hex(dev_ieee).c_str(), nwk.frame_counter, it->second.last_nwk_fc);
+            }
+            return;
+        }
         if (zigbee::is_valid_device_short_addr(nwk.src_short) && it->second.short_addr != nwk.src_short) {
-            const uint16_t old_short = it->second.short_addr;
-            it->second.short_addr = nwk.src_short;
-            db_dirty_ = true;
-            sync_src_match_locked(dev_ieee, old_short);
-            sync_src_match_locked(dev_ieee, nwk.src_short);
+            auto* existing = find_device_by_short_locked(nwk.src_short);
+            if (!existing || existing->ieee == dev_ieee) {
+                const uint16_t old_short = it->second.short_addr;
+                it->second.short_addr = nwk.src_short;
+                db_dirty_ = true;
+                sync_src_match_locked(dev_ieee, old_short);
+                sync_src_match_locked(dev_ieee, nwk.src_short);
+            } else {
+                LOGW("Zigbee", "Short addr collision 0x%04X for %s (owned by %s)",
+                     nwk.src_short, zigbee::ieee_to_hex(dev_ieee).c_str(),
+                     zigbee::ieee_to_hex(existing->ieee).c_str());
+            }
         }
         it->second.lqi = lqi;
         it->second.rssi = rssi;
@@ -950,12 +1037,15 @@ void ZigbeeManager::handle_nwk_frame(const zigbee::MacFrame& mac, uint8_t lqi, i
         it->second.last_seen_epoch = epoch_sec_now();
         pending_transport_key_.erase(dev_ieee);
         dev_tclk = it->second.link_key;
+        pending_tclk = it->second.pending_link_key;
+        has_pending_tclk = it->second.has_pending_link_key;
         dev_ieee_for_update = dev_ieee;
     }
 
     zigbee::ApsFrame aps;
     if (!zigbee::parse_aps_frame(nwk.payload, dev_tclk, dev_ieee, aps)) {
-        if (!zigbee::parse_aps_frame(nwk.payload, zigbee::kDefaultTrustCenterLinkKey, dev_ieee, aps)) {
+        if (!(has_pending_tclk && zigbee::parse_aps_frame(nwk.payload, pending_tclk, dev_ieee, aps)) &&
+            !zigbee::parse_aps_frame(nwk.payload, zigbee::kDefaultTrustCenterLinkKey, dev_ieee, aps)) {
             LOGW("Zigbee", "APS parse/decrypt failed from %s (short=0x%04X)",
                  zigbee::ieee_to_hex(dev_ieee).c_str(), nwk.src_short);
             return;
@@ -1013,11 +1103,11 @@ void ZigbeeManager::handle_aps_command(ZigbeeDevice& dev, const zigbee::ApsFrame
         if (aps.payload[1] == 0x04) {
             std::array<uint8_t, 16> new_tclk{};
             if (!read_urandom(new_tclk.data(), new_tclk.size())) new_tclk = zigbee::kDefaultTrustCenterLinkKey;
-            dev.link_key = new_tclk;
+            dev.pending_link_key = new_tclk;
+            dev.has_pending_link_key = true;
             tclk_pending_[dev.ieee] = true;
-            db_dirty_ = true;
 
-            LOGI("Zigbee", "APS RequestKey(TCLK) from %s -> issuing new TCLK (direct)",
+            LOGI("Zigbee", "APS RequestKey(TCLK) from %s -> issuing pending TCLK (direct)",
                  zigbee::ieee_to_hex(dev.ieee).c_str());
 
             auto hdr = zigbee::build_aps_transport_link_key(
@@ -1032,17 +1122,27 @@ void ZigbeeManager::handle_aps_command(ZigbeeDevice& dev, const zigbee::ApsFrame
     } else if (cmd == 0x0F && aps.payload.size() >= 10) { // Verify Key Req (Zigbee 3.0 BDB)
         const uint8_t key_type = aps.payload[1];
         if (key_type == 0x04) {
-            uint8_t status = 0x00;
+            uint8_t status = 0xAD; // SECURITY_FAIL until hash verified
+            std::array<uint8_t, 16> confirmed_key = dev.link_key;
             if (aps.payload.size() >= 26) {
-                if (!zigbee::verify_aps_key_hash(dev.link_key, aps.payload.data() + 10)) {
-                    status = 0xAD; // SECURITY_FAIL
+                if (dev.has_pending_link_key &&
+                    zigbee::verify_aps_key_hash(dev.pending_link_key, aps.payload.data() + 10)) {
+                    dev.link_key = dev.pending_link_key;
+                    dev.has_pending_link_key = false;
+                    confirmed_key = dev.link_key;
+                    status = 0x00;
+                    db_dirty_ = true;
+                } else if (zigbee::verify_aps_key_hash(dev.link_key, aps.payload.data() + 10)) {
+                    dev.has_pending_link_key = false;
+                    confirmed_key = dev.link_key;
+                    status = 0x00;
                 }
             }
             LOGI("Zigbee", "APS VerifyKey(TCLK) from %s -> ConfirmKey status=0x%02X (urgent direct)",
                  zigbee::ieee_to_hex(dev.ieee).c_str(), status);
             purge_indirect_for_locked(dev.ieee, true);
             auto confirm = zigbee::build_aps_verify_key_confirm(
-                aps_seq_++, dev.ieee, dev.link_key, dev.link_key, aps_frame_counter_++, status, 0x04);
+                aps_seq_++, dev.ieee, confirmed_key, confirmed_key, aps_frame_counter_++, status, 0x04);
             send_nwk_aps_to_device(dev.ieee, confirm, true, false, false, 0, false, true, true);
             if (!dev.rx_on_when_idle) {
                 send_nwk_aps_to_device(dev.ieee, confirm, true, true, false, 0, false, false, true);
@@ -1144,10 +1244,17 @@ void ZigbeeManager::handle_zdo_message(ZigbeeDevice& dev,
     if (cluster_id == 0x0013 && zdo_pay.size() >= 12) { // Device_annce
         const uint16_t new_short = zigbee::read_le16(zdo_pay.data() + 1);
         if (zigbee::is_valid_device_short_addr(new_short) && dev.short_addr != new_short) {
-            const uint16_t old_short = dev.short_addr;
-            dev.short_addr = new_short;
-            sync_src_match_locked(dev.ieee, old_short);
-            sync_src_match_locked(dev.ieee, new_short);
+            auto* existing = find_device_by_short_locked(new_short);
+            if (!existing || existing->ieee == dev.ieee) {
+                const uint16_t old_short = dev.short_addr;
+                dev.short_addr = new_short;
+                sync_src_match_locked(dev.ieee, old_short);
+                sync_src_match_locked(dev.ieee, new_short);
+            } else {
+                LOGW("Zigbee", "Device_annce short addr collision 0x%04X for %s (owned by %s)",
+                     new_short, zigbee::ieee_to_hex(dev.ieee).c_str(),
+                     zigbee::ieee_to_hex(existing->ieee).c_str());
+            }
         }
         const uint8_t cap = zdo_pay[11];
         dev.is_ffd = (cap & 0x02) != 0;
@@ -1393,7 +1500,8 @@ void ZigbeeManager::handle_zcl_message(ZigbeeDevice& dev,
         localtime_r(&now_utc, &tm_loc);
         const uint32_t utc32 = static_cast<uint32_t>(now_utc > 0 ? now_utc : 0);
         const uint32_t loc32 = static_cast<uint32_t>(static_cast<int64_t>(now_utc) + tm_loc.tm_gmtoff);
-        std::vector<uint8_t> pay{0x18, tsn, 0x24};
+        // 0x19 = cluster-specific (0x01) | server->client (0x08) | disable default response (0x10)
+        std::vector<uint8_t> pay{0x19, tsn, 0x24};
         if (zcl_pay.size() >= 5) {
             pay.push_back(zcl_pay[3]);
             pay.push_back(zcl_pay[4]);
@@ -1888,10 +1996,19 @@ void ZigbeeManager::flush_indirect_for(uint64_t src_ext, uint16_t src_short) {
 
 uint16_t ZigbeeManager::allocate_short_addr_locked() {
     for (int tries = 0; tries < 500; ++tries) {
-        uint16_t candidate = static_cast<uint16_t>(0x1000u + (rand() % 0xE000u));
+        uint16_t rnd = 0;
+        if (!read_urandom(reinterpret_cast<uint8_t*>(&rnd), sizeof(rnd))) {
+            rnd = static_cast<uint16_t>(steady_ms_now() ^ (tries * 2654435761u));
+        }
+        uint16_t candidate = static_cast<uint16_t>(0x1000u + (rnd % 0xE000u));
         if (find_device_by_short_locked(candidate) == nullptr) return candidate;
     }
-    return 0x1234;
+    for (uint32_t candidate = 0x1000u; candidate < 0xF000u; ++candidate) {
+        if (find_device_by_short_locked(static_cast<uint16_t>(candidate)) == nullptr) {
+            return static_cast<uint16_t>(candidate);
+        }
+    }
+    return 0xFFFE;
 }
 
 ZigbeeDevice* ZigbeeManager::find_device_by_short_locked(uint16_t short_addr) {
@@ -2222,13 +2339,24 @@ bool ZigbeeManager::remove_device(const std::string& ieee_hex, bool send_leave) 
         std::lock_guard<std::mutex> lk(state_mu_);
         auto it = devices_.find(*parsed);
         if (it == devices_.end()) return false;
+        const uint64_t rem_ieee = it->second.ieee;
+        const uint16_t rem_short = it->second.short_addr;
+        const bool rem_rx_on = it->second.rx_on_when_idle;
+        purge_indirect_for_locked(rem_ieee, false);
         if (send_leave && ready_.load()) {
             std::vector<uint8_t> req;
-            zigbee::write_le64(req, it->second.ieee);
+            zigbee::write_le64(req, rem_ieee);
             req.push_back(0x00);
-            send_zdo_request(it->second.ieee, 0x0034, req); // Mgmt_Leave_req
+            send_zdo_request(rem_ieee, 0x0034, req); // Mgmt_Leave_req
         }
+        pending_transport_key_.erase(rem_ieee);
+        tclk_pending_.erase(rem_ieee);
+        last_interview_ms_.erase(rem_ieee);
         devices_.erase(it);
+        if (!send_leave || !ready_.load() || rem_rx_on) {
+            purge_indirect_for_locked(rem_ieee, false);
+            sync_src_match_locked(rem_ieee, rem_short);
+        }
         db_dirty_ = true;
     }
     save_network_db(true);
@@ -2242,6 +2370,8 @@ bool ZigbeeManager::reset_network() {
         devices_.clear();
         indirect_queue_.clear();
         pending_transport_key_.clear();
+        tclk_pending_.clear();
+        last_interview_ms_.clear();
         src_matched_exts_.clear();
         src_matched_shorts_.clear();
         if (!read_urandom(nwk_key_.data(), nwk_key_.size())) {
@@ -2400,7 +2530,7 @@ bool ZigbeeManager::load_network_db() {
     if (!read_urandom(nwk_key_.data(), nwk_key_.size())) {
         nwk_key_ = {0x4F,0x50,0x45,0x4E,0x53,0x54,0x41,0x54,0x49,0x4F,0x4E,0x5A,0x42,0x33,0x30,0x21};
     }
-    FILE* fp = fopen(db_path_.c_str(), "rb");
+    FILE* fp = fopen(db_path_.c_str(), "rbe");
     if (!fp) return false;
     std::string raw;
     char buf[4096];
@@ -2419,10 +2549,12 @@ bool ZigbeeManager::load_network_db() {
         if (hex_to_bytes(x->as_str(), tmp.data(), 16)) nwk_key_ = tmp;
     }
     if (auto* x = v.get("nwkFrameCounter"); x && x->is_num()) {
-        nwk_frame_counter_ = static_cast<uint32_t>(std::max<int64_t>(2000, x->as_int(2000) + 2000));
+        const int64_t fc = std::clamp<int64_t>(x->as_i64(2000), 0, 0xFFFFF000LL) + 2000;
+        nwk_frame_counter_ = static_cast<uint32_t>(std::clamp<int64_t>(fc, 2000, 0xFFFFFFFFLL));
     }
     if (auto* x = v.get("apsFrameCounter"); x && x->is_num()) {
-        aps_frame_counter_ = static_cast<uint32_t>(std::max<int64_t>(100, x->as_int(100) + 100));
+        const int64_t fc = std::clamp<int64_t>(x->as_i64(100), 0, 0xFFFFFF00LL) + 100;
+        aps_frame_counter_ = static_cast<uint32_t>(std::clamp<int64_t>(fc, 100, 0xFFFFFFFFLL));
     }
 
     if (auto* arr = v.get("devices"); arr && arr->is_arr()) {
@@ -2542,8 +2674,15 @@ bool ZigbeeManager::save_network_db(bool force) {
     auto slash = db_path_.find_last_of('/');
     if (slash != std::string::npos) mkdir(db_path_.substr(0, slash).c_str(), 0755);
     std::string tmp = db_path_ + ".tmp";
-    FILE* fp = fopen(tmp.c_str(), "wb");
-    if (!fp) return retry_later();
+    int fd = open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+    if (fd < 0) return retry_later();
+    (void)fchmod(fd, 0600);
+    FILE* fp = fdopen(fd, "wb");
+    if (!fp) {
+        close(fd);
+        unlink(tmp.c_str());
+        return retry_later();
+    }
     bool ok = fwrite(body.data(), 1, body.size(), fp) == body.size();
     if (fflush(fp) != 0) ok = false;
     if (fsync(fileno(fp)) != 0) ok = false;

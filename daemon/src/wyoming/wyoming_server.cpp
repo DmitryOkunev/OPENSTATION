@@ -1,6 +1,7 @@
 #include "wyoming/wyoming_server.hpp"
 #include "utils/logger.hpp"
 
+#include <algorithm>
 #include <arpa/inet.h>
 #include <cerrno>
 #include <cstring>
@@ -35,9 +36,9 @@ bool WyomingServer::start(const WyomingConfig& cfg, TtsAudioCallback tts_cb, Sta
     {
         std::lock_guard<std::mutex> lk(cfg_mu_);
         cfg_ = cfg;
+        tts_cb_ = std::move(tts_cb);
+        state_cb_ = std::move(state_cb);
     }
-    tts_cb_ = std::move(tts_cb);
-    state_cb_ = std::move(state_cb);
 
     if (!cfg.enabled) {
         LOGI("Wyoming", "Wyoming server disabled in config");
@@ -82,7 +83,10 @@ bool WyomingServer::start(const WyomingConfig& cfg, TtsAudioCallback tts_cb, Sta
 }
 
 void WyomingServer::stop() {
-    running_.store(false);
+    {
+        std::lock_guard<std::mutex> tlk(tx_mu_);
+        running_.store(false);
+    }
     if (listen_fd_ >= 0) {
         shutdown(listen_fd_, SHUT_RDWR);
     }
@@ -94,6 +98,24 @@ void WyomingServer::stop() {
     shutdown_conn(conn);
     tx_cv_.notify_all();
     if (accept_thread_.joinable()) accept_thread_.join();
+    {
+        // Re-check client_conn_ after accept_thread_ exits so any peer accepted concurrently
+        // with stop() is shut down before ct.join() (prevents shutdown deadlock in recv()).
+        std::shared_ptr<ClientConn> late_conn;
+        {
+            std::lock_guard<std::mutex> lk(client_mu_);
+            late_conn = client_conn_;
+        }
+        shutdown_conn(late_conn);
+    }
+    {
+        std::thread ct;
+        {
+            std::lock_guard<std::mutex> clk(client_thread_mu_);
+            ct.swap(client_thread_);
+        }
+        if (ct.joinable()) ct.join();
+    }
     if (tx_thread_.joinable()) tx_thread_.join();
     {
         std::lock_guard<std::mutex> lk(client_mu_);
@@ -113,16 +135,20 @@ void WyomingServer::update_config(const WyomingConfig& cfg) {
     bool restart_needed = false;
     bool prev_enabled = false;
     int prev_port = 0;
+    TtsAudioCallback tts;
+    StateCallback st;
     {
         std::lock_guard<std::mutex> lk(cfg_mu_);
         prev_enabled = cfg_.enabled;
         prev_port = cfg_.port;
         restart_needed = (cfg.enabled != prev_enabled) || (cfg.enabled && cfg.port != prev_port);
         cfg_ = cfg;
+        if (restart_needed) {
+            tts = tts_cb_;
+            st = state_cb_;
+        }
     }
-    if (restart_needed && (tts_cb_ || state_cb_)) {
-        auto tts = tts_cb_;
-        auto st = state_cb_;
+    if (restart_needed && (tts || st)) {
         stop();
         start(cfg, std::move(tts), std::move(st));
     }
@@ -188,7 +214,9 @@ void WyomingServer::tx_loop() {
                 if (!send_raw(frame.conn->fd, frame.bytes.data(), frame.bytes.size())) {
                     shutdown_conn(frame.conn);
                     std::lock_guard<std::mutex> lk(tx_mu_);
-                    tx_q_.clear();
+                    tx_q_.erase(std::remove_if(tx_q_.begin(), tx_q_.end(),
+                                               [&](const QueuedFrame& f) { return f.conn == frame.conn; }),
+                                tx_q_.end());
                 }
             }
         }
@@ -197,6 +225,7 @@ void WyomingServer::tx_loop() {
 
 void WyomingServer::trigger_button_session(int duration_ms) {
     auto now = std::chrono::steady_clock::now();
+    bool started = false;
     {
         std::lock_guard<std::mutex> lk(client_mu_);
         stream_started_tp_ = now;
@@ -214,9 +243,17 @@ void WyomingServer::trigger_button_session(int duration_ms) {
             enqueue_event(client_conn_, "audio-start", astart);
             audio_start_sent_ = true;
             streaming_active_.store(true);
+            started = true;
         }
     }
-    if (state_cb_) state_cb_("streaming");
+    if (started) {
+        StateCallback cb;
+        {
+            std::lock_guard<std::mutex> lk(cfg_mu_);
+            cb = state_cb_;
+        }
+        if (cb) cb("streaming");
+    }
 }
 
 void WyomingServer::stop_session() {
@@ -230,7 +267,12 @@ void WyomingServer::stop_session() {
         stream_until_ = {};
         stream_started_tp_ = {};
     }
-    if (state_cb_) state_cb_("idle");
+    StateCallback cb;
+    {
+        std::lock_guard<std::mutex> lk(cfg_mu_);
+        cb = state_cb_;
+    }
+    if (cb) cb("idle");
 }
 
 void WyomingServer::feed_audio_16k(const int16_t* samples, size_t count, float rms) {
@@ -303,7 +345,14 @@ void WyomingServer::feed_audio_16k(const int16_t* samples, size_t count, float r
             notify_state = "thinking";
         }
     }
-    if (!notify_state.empty() && state_cb_) state_cb_(notify_state);
+    if (!notify_state.empty()) {
+        StateCallback cb;
+        {
+            std::lock_guard<std::mutex> lk(cfg_mu_);
+            cb = state_cb_;
+        }
+        if (cb) cb(notify_state);
+    }
 }
 
 bool WyomingServer::send_raw(int fd, const void* buf, size_t len) {
@@ -349,11 +398,16 @@ void WyomingServer::accept_loop() {
     while (running_.load()) {
         struct sockaddr_in caddr {};
         socklen_t clen = sizeof(caddr);
-        int cfd = accept(listen_fd_, reinterpret_cast<struct sockaddr*>(&caddr), &clen);
+        int cfd = accept4(listen_fd_, reinterpret_cast<struct sockaddr*>(&caddr), &clen, SOCK_CLOEXEC);
         if (cfd < 0) {
             if (!running_.load()) break;
+            if (errno == EINTR) continue;
             usleep(100000);
             continue;
+        }
+        if (!running_.load()) {
+            ::close(cfd);
+            break;
         }
         int nodelay = 1;
         setsockopt(cfd, IPPROTO_TCP, TCP_NODELAY, &nodelay, sizeof(nodelay));
@@ -371,7 +425,8 @@ void WyomingServer::accept_loop() {
 
         char ip[INET_ADDRSTRLEN] = {0};
         inet_ntop(AF_INET, &caddr.sin_addr, ip, sizeof(ip));
-        LOGI("Wyoming", "Home Assistant connected from %s", ip);
+        std::string ip_str(ip);
+        LOGI("Wyoming", "Home Assistant connected from %s", ip_str.c_str());
 
         auto conn = std::make_shared<ClientConn>();
         conn->fd = cfd;
@@ -380,30 +435,58 @@ void WyomingServer::accept_loop() {
             std::lock_guard<std::mutex> lk(client_mu_);
             prev = std::move(client_conn_);
             client_conn_ = conn;
-            peer_addr_ = ip;
+            peer_addr_ = ip_str;
             audio_start_sent_ = false;
+            streaming_active_.store(false);
+            remote_run_pipeline_.store(false);
         }
+        // Evict any previous/half-open peer immediately so HA reconnects without waiting for keepalive.
         shutdown_conn(prev);
         prev.reset();
-        client_connected_.store(true);
-        handle_client(conn);
-        client_connected_.store(false);
-        streaming_active_.store(false);
-        remote_run_pipeline_.store(false);
         {
-            std::lock_guard<std::mutex> lk(client_mu_);
-            if (client_conn_ == conn) {
-                client_conn_.reset();
+            std::thread old_ct;
+            {
+                std::lock_guard<std::mutex> clk(client_thread_mu_);
+                old_ct.swap(client_thread_);
             }
-            peer_addr_.clear();
+            if (old_ct.joinable()) old_ct.join();
         }
-        shutdown_conn(conn);
         {
             std::lock_guard<std::mutex> tlk(tx_mu_);
             tx_q_.clear();
         }
-        if (state_cb_) state_cb_("idle");
-        LOGI("Wyoming", "Client disconnected (%s)", ip);
+        client_connected_.store(true);
+        std::lock_guard<std::mutex> clk(client_thread_mu_);
+        client_thread_ = std::thread([this, conn, ip_str]() {
+            handle_client(conn);
+            bool was_current = false;
+            {
+                std::lock_guard<std::mutex> lk(client_mu_);
+                if (client_conn_ == conn) {
+                    client_conn_.reset();
+                    peer_addr_.clear();
+                    audio_start_sent_ = false;
+                    was_current = true;
+                }
+            }
+            shutdown_conn(conn);
+            if (was_current) {
+                client_connected_.store(false);
+                streaming_active_.store(false);
+                remote_run_pipeline_.store(false);
+                {
+                    std::lock_guard<std::mutex> tlk(tx_mu_);
+                    tx_q_.clear();
+                }
+                StateCallback scb;
+                {
+                    std::lock_guard<std::mutex> clk(cfg_mu_);
+                    scb = state_cb_;
+                }
+                if (scb) scb("idle");
+            }
+            LOGI("Wyoming", "Client disconnected (%s)", ip_str.c_str());
+        });
     }
 }
 
@@ -496,9 +579,17 @@ void WyomingServer::handle_client(const std::shared_ptr<ClientConn>& conn) {
             LOGI("Wyoming", "Wake word detected by Home Assistant!");
             {
                 std::lock_guard<std::mutex> lk(client_mu_);
-                stream_until_ = std::chrono::steady_clock::now() + std::chrono::milliseconds(5500);
+                const auto now = std::chrono::steady_clock::now();
+                stream_started_tp_ = now;
+                last_voice_tp_ = now;
+                stream_until_ = now + std::chrono::milliseconds(5500);
             }
-            if (state_cb_) state_cb_("streaming");
+            StateCallback cb;
+            {
+                std::lock_guard<std::mutex> lk(cfg_mu_);
+                cb = state_cb_;
+            }
+            if (cb) cb("streaming");
         } else if (type == "transcript") {
             if (auto* t = data_obj.get("text")) {
                 std::string txt = t->as_str();
@@ -511,21 +602,40 @@ void WyomingServer::handle_client(const std::shared_ptr<ClientConn>& conn) {
         } else if (type == "audio-start") {
             tts_rate_ = data_obj.get("rate") ? data_obj.get("rate")->as_int(22050) : 22050;
             tts_channels_ = data_obj.get("channels") ? data_obj.get("channels")->as_int(1) : 1;
-            LOGI("Wyoming", "TTS audio-start: %d Hz, %d ch", tts_rate_, tts_channels_);
-            if (state_cb_) state_cb_("tts");
+            tts_width_ = data_obj.get("width") ? data_obj.get("width")->as_int(2) : 2;
+            LOGI("Wyoming", "TTS audio-start: %d Hz, %d ch, width=%d", tts_rate_, tts_channels_, tts_width_);
+            StateCallback cb;
+            {
+                std::lock_guard<std::mutex> lk(cfg_mu_);
+                cb = state_cb_;
+            }
+            if (cb) cb("tts");
         } else if (type == "audio-chunk") {
             int rate = data_obj.get("rate") ? data_obj.get("rate")->as_int(tts_rate_) : tts_rate_;
             int ch = data_obj.get("channels") ? data_obj.get("channels")->as_int(tts_channels_) : tts_channels_;
+            int width = data_obj.get("width") ? data_obj.get("width")->as_int(tts_width_) : tts_width_;
             // Reject absurd network-supplied formats: tiny rates blow up the 48 kHz resample buffer,
-            // huge channel counts overflow the frame-size math.
-            if (rate < 8000 || rate > 96000 || ch < 1 || ch > 8) continue;
-            if (!payload.empty() && tts_cb_) {
-                size_t frames = payload.size() / (2 * std::max(1, ch));
-                tts_cb_(reinterpret_cast<const int16_t*>(payload.data()), frames, rate, std::max(1, ch));
+            // huge channel counts overflow the frame-size math, and only 16-bit PCM (width==2) is supported.
+            if (rate < 8000 || rate > 96000 || ch < 1 || ch > 8 || width != 2) continue;
+            if (!payload.empty()) {
+                TtsAudioCallback tcb;
+                {
+                    std::lock_guard<std::mutex> lk(cfg_mu_);
+                    tcb = tts_cb_;
+                }
+                size_t frames = payload.size() / (2 * static_cast<size_t>(ch));
+                if (frames > 0 && tcb) {
+                    tcb(reinterpret_cast<const int16_t*>(payload.data()), frames, rate, ch);
+                }
             }
         } else if (type == "audio-stop") {
             LOGI("Wyoming", "TTS audio-stop");
-            if (state_cb_) state_cb_("idle");
+            StateCallback cb;
+            {
+                std::lock_guard<std::mutex> lk(cfg_mu_);
+                cb = state_cb_;
+            }
+            if (cb) cb("idle");
         } else if (type == "ping") {
             send_event(conn, "pong", json::Value::make_obj());
         }

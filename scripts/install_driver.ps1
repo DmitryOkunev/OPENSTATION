@@ -95,8 +95,14 @@ try {
 
 # Шаг 2: Установка драйвера через pnputil
 Write-Host "[2/4] Регистрация драйвера в Windows DriverStore (pnputil)..." -ForegroundColor Yellow
-$pnpOut = (& pnputil.exe /add-driver $InfPath /install 2>&1 | Out-String)
-$pnpRc = $LASTEXITCODE
+$prevEap = $ErrorActionPreference
+$ErrorActionPreference = "Continue"
+try {
+    $pnpOut = (& pnputil.exe /add-driver $InfPath /install 2>&1 | Out-String)
+    $pnpRc = $LASTEXITCODE
+} finally {
+    $ErrorActionPreference = $prevEap
+}
 Write-Host $pnpOut.Trim() -ForegroundColor Gray
 if ($pnpRc -notin @(0, 259, 3010)) { throw "pnputil завершился с кодом $pnpRc" }
 

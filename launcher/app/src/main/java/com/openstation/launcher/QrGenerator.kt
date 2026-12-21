@@ -5,7 +5,7 @@ import android.graphics.Color
 import java.nio.charset.StandardCharsets
 
 /**
- * Pure-Kotlin ISO 18004 QR Code encoder (Byte mode, ECC Level L, Versions 1..3 up to 53 bytes).
+ * Pure-Kotlin ISO 18004 QR Code encoder (Byte mode, ECC Level L, Versions 1..6 up to 134 bytes).
  * Zero third-party dependencies so OpenStationLauncher compiles standalone offline.
  */
 object QrGenerator {
@@ -57,16 +57,21 @@ object QrGenerator {
         return ByteArray(ecCount) { rem[it].toByte() }
     }
 
-    fun generateBitmap(text: String, sizePx: Int = 220): Bitmap? {
+    internal fun encodeMatrix(text: String): Array<IntArray>? {
         val raw = text.toByteArray(StandardCharsets.UTF_8)
+        if (raw.isEmpty()) return null
         val version: Int
         val dataCw: Int
-        val ecCw: Int
+        val ecPerBlock: Int
+        val numBlocks: Int
         val alignPos: Int
         when {
-            raw.size <= 17 -> { version = 1; dataCw = 19; ecCw = 7; alignPos = -1 }
-            raw.size <= 32 -> { version = 2; dataCw = 34; ecCw = 10; alignPos = 18 }
-            raw.size <= 53 -> { version = 3; dataCw = 55; ecCw = 15; alignPos = 22 }
+            raw.size <= 17 -> { version = 1; dataCw = 19; ecPerBlock = 7; numBlocks = 1; alignPos = -1 }
+            raw.size <= 32 -> { version = 2; dataCw = 34; ecPerBlock = 10; numBlocks = 1; alignPos = 18 }
+            raw.size <= 53 -> { version = 3; dataCw = 55; ecPerBlock = 15; numBlocks = 1; alignPos = 22 }
+            raw.size <= 78 -> { version = 4; dataCw = 80; ecPerBlock = 20; numBlocks = 1; alignPos = 26 }
+            raw.size <= 106 -> { version = 5; dataCw = 108; ecPerBlock = 26; numBlocks = 1; alignPos = 30 }
+            raw.size <= 134 -> { version = 6; dataCw = 136; ecPerBlock = 18; numBlocks = 2; alignPos = 34 }
             else -> return null
         }
 
@@ -94,10 +99,26 @@ object QrGenerator {
             for (j in 0 until 8) b = (b shl 1) or bits[i * 8 + j]
             b.toByte()
         }
-        val ecBytes = rsCompute(dataBytes, ecCw)
-        val allBits = ArrayList<Int>((dataCw + ecCw) * 8)
-        for (b in dataBytes) for (j in 7 downTo 0) allBits.add(((b.toInt() and 0xFF) ushr j) and 1)
-        for (b in ecBytes) for (j in 7 downTo 0) allBits.add(((b.toInt() and 0xFF) ushr j) and 1)
+        val blockDataSize = dataCw / numBlocks
+        val dataBlocks = Array(numBlocks) { blk ->
+            dataBytes.copyOfRange(blk * blockDataSize, (blk + 1) * blockDataSize)
+        }
+        val ecBlocks = Array(numBlocks) { blk ->
+            rsCompute(dataBlocks[blk], ecPerBlock)
+        }
+        val allBits = ArrayList<Int>((dataCw + ecPerBlock * numBlocks) * 8)
+        for (i in 0 until blockDataSize) {
+            for (blk in 0 until numBlocks) {
+                val b = dataBlocks[blk][i].toInt() and 0xFF
+                for (j in 7 downTo 0) allBits.add((b ushr j) and 1)
+            }
+        }
+        for (i in 0 until ecPerBlock) {
+            for (blk in 0 until numBlocks) {
+                val b = ecBlocks[blk][i].toInt() and 0xFF
+                for (j in 7 downTo 0) allBits.add((b ushr j) and 1)
+            }
+        }
 
         val dim = version * 4 + 17
         val base = Array(dim) { IntArray(dim) { -1 } } // -1 free, 0 white, 1 black
@@ -200,8 +221,12 @@ object QrGenerator {
                 bestGrid = g
             }
         }
+        return bestGrid
+    }
 
-        val grid = bestGrid ?: return null
+    fun generateBitmap(text: String, sizePx: Int = 220): Bitmap? {
+        val grid = encodeMatrix(text) ?: return null
+        val dim = grid.size
         val quiet = 2
         val total = dim + quiet * 2
         val scale = maxOf(1, sizePx / total)

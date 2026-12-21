@@ -126,8 +126,9 @@ OfflineAsrStream::~OfflineAsrStream() {
 }
 
 void OfflineAsrStream::accept(const int16_t* pcm, size_t count) {
-    if (!pcm || count == 0 || finished_) return;
+    if (!pcm || count == 0) return;
     std::lock_guard<std::mutex> lock(owner_.mutex_);
+    if (finished_) return;
     auto& im = *owner_.impl_;
     if (!im.recognizer) return;
     scratch_.resize(count);

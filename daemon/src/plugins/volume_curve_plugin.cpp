@@ -62,13 +62,16 @@ std::map<std::string, json::Value> VolumeCurvePlugin::to_settings(const QuietLow
     return m;
 }
 
-void VolumeCurvePlugin::push_locked() {
-    // Called with mu_ held: copy what the host needs, then call it without our lock.
-    const QuietLowEnd snap = cfg_;
-    const auto apply = host_.apply_curve;
-    mu_.unlock();
+void VolumeCurvePlugin::push_latest() {
+    std::lock_guard<std::mutex> alk(apply_mu_);
+    QuietLowEnd snap;
+    std::function<void(const QuietLowEnd&)> apply;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        snap = cfg_;
+        apply = host_.apply_curve;
+    }
     if (apply) apply(snap);
-    mu_.lock();
 }
 
 json::Value VolumeCurvePlugin::manifest_json() const {
@@ -117,25 +120,31 @@ json::Value VolumeCurvePlugin::manifest_json() const {
 }
 
 bool VolumeCurvePlugin::on_init(const std::map<std::string, json::Value>& settings, bool enabled) {
-    std::lock_guard<std::mutex> lk(mu_);
-    cfg_ = parse_settings(settings, enabled);
-    push_locked();
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        cfg_ = parse_settings(settings, enabled);
+    }
+    push_latest();
     return true;
 }
 
 bool VolumeCurvePlugin::on_set_enabled(bool enabled, std::string& /*out_error*/) {
-    std::lock_guard<std::mutex> lk(mu_);
-    cfg_.enabled = enabled;
-    push_locked();
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        cfg_.enabled = enabled;
+    }
+    push_latest();
     return true;
 }
 
 bool VolumeCurvePlugin::on_settings_changed(std::map<std::string, json::Value>& io_settings,
                                             std::string& /*out_error*/) {
-    std::lock_guard<std::mutex> lk(mu_);
-    cfg_ = parse_settings(io_settings, cfg_.enabled);
-    for (auto& kv : to_settings(cfg_)) io_settings[kv.first] = kv.second;  // store the clamped values
-    push_locked();
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        cfg_ = parse_settings(io_settings, cfg_.enabled);
+        for (auto& kv : to_settings(cfg_)) io_settings[kv.first] = kv.second;  // store the clamped values
+    }
+    push_latest();
     return true;
 }
 
@@ -150,16 +159,20 @@ json::Value VolumeCurvePlugin::on_action(const std::string& action_id,
         res["error"] = Value::make_str("Неизвестное действие");
         return res;
     }
-    std::lock_guard<std::mutex> lk(mu_);
-    cfg_.floor_db = p->floor_db;
-    cfg_.blend_pct = p->blend_pct;
-    cfg_ = clamp_quiet_low_end(cfg_);
-    for (auto& kv : to_settings(cfg_)) io_settings[kv.first] = kv.second;
-    push_locked();
+    QuietLowEnd snap;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        cfg_.floor_db = p->floor_db;
+        cfg_.blend_pct = p->blend_pct;
+        cfg_ = clamp_quiet_low_end(cfg_);
+        snap = cfg_;
+        for (auto& kv : to_settings(cfg_)) io_settings[kv.first] = kv.second;
+    }
+    push_latest();
     res["ok"] = Value::make_bool(true);
     res["message"] = Value::make_str(std::string("Режим «") + p->label + "»: на 1% тише на " +
-                                     std::to_string(-cfg_.floor_db) + " дБ, обычная громкость с " +
-                                     std::to_string(cfg_.blend_pct) + "%");
+                                     std::to_string(-snap.floor_db) + " дБ, обычная громкость с " +
+                                     std::to_string(snap.blend_pct) + "%");
     return res;
 }
 

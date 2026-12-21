@@ -557,9 +557,11 @@ if ($UsePrebuilt -and -not $UseFirmware) {
     Write-Host "[1/7] Скачивание готовых бинарников из GitHub Releases ($ReleaseRepo) с проверкой SHA-256..." -ForegroundColor Yellow
     [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
     New-Item -ItemType Directory -Force -Path (Split-Path -Parent $DaemonBin) | Out-Null
+    New-Item -ItemType Directory -Force -Path (Split-Path -Parent $BootLogodBin) | Out-Null
     New-Item -ItemType Directory -Force -Path (Split-Path -Parent $ImeApk) | Out-Null
     New-Item -ItemType Directory -Force -Path (Split-Path -Parent $LauncherApk) | Out-Null
     New-Item -ItemType Directory -Force -Path (Split-Path -Parent $BootAnimZip) | Out-Null
+    New-Item -ItemType Directory -Force -Path (Split-Path -Parent $BootLogoImg) | Out-Null
 
     $manifestUrl = "https://raw.githubusercontent.com/$ReleaseRepo/main/firmware/manifest.json"
     $remoteManifest = Invoke-RestMethod -Uri $manifestUrl -UseBasicParsing -TimeoutSec 20
@@ -572,10 +574,12 @@ if ($UsePrebuilt -and -not $UseFirmware) {
         @{ Key = "bootlogod"; Out = $BootLogodBin; Required = $false },
         @{ Key = "ime"; Out = $ImeApk; Required = $true },
         @{ Key = "launcher"; Out = $LauncherApk; Required = $true },
-        @{ Key = "bootanimation"; Out = $BootAnimZip; Required = $false }
+        @{ Key = "bootanimation"; Out = $BootAnimZip; Required = $false },
+        @{ Key = "bootlogo"; Out = $BootLogoImg; Required = $false }
     )
     foreach ($item in $dlMap) {
-        $entry = $remoteManifest.files.PSObject.Properties[$item.Key].Value
+        $prop = $remoteManifest.files.PSObject.Properties[$item.Key]
+        $entry = if ($prop) { $prop.Value } else { $null }
         if (-not $entry) {
             if ($item.Required) { throw "В manifest.json отсутствует обязательный компонент '$($item.Key)'" }
             continue
@@ -848,14 +852,14 @@ if [ ! -f /data/local/openstation/backup/orig_setup.txt ]; then
         echo "user_setup_complete=$(settings get secure user_setup_complete | tr -d '\r')"
     } > /data/local/openstation/backup/orig_setup.txt
 fi
-for hv in hardvol_sy.xml hardvol_ti.xml device_volume_tables.xml; do
+for hv in hardvol_sy.xml hardvol_ti.xml device_volume_tables.xml audio_policy_volumes.xml; do
     if [ ! -f "/data/local/openstation/backup/$hv" ] && [ -f "/vendor/etc/$hv" ] && ! grep -q "OPENSTATION_" "/vendor/etc/$hv" 2>/dev/null; then
         cp -f "/vendor/etc/$hv" "/data/local/openstation/backup/$hv" 2>/dev/null || true
         chmod 644 "/data/local/openstation/backup/$hv" 2>/dev/null || true
     fi
 done
 chmod 755 /data/local/openstation /data/local/openstation/backup
-for bf in rc_local.sh hardvol_sy.xml hardvol_ti.xml device_volume_tables.xml bootanimation.zip.stock bootlogod.stock logo.img.stock device_owner_2.xml device_owner.xml device_policies.xml users_0.xml orig_ime.txt orig_setup.txt; do
+for bf in rc_local.sh hardvol_sy.xml hardvol_ti.xml device_volume_tables.xml audio_policy_volumes.xml bootanimation.zip.stock bootlogod.stock logo.img.stock device_owner_2.xml device_owner.xml device_policies.xml users_0.xml orig_ime.txt orig_setup.txt; do
     if [ -f "/data/local/openstation/backup/$bf" ]; then
         echo "$bf"
     fi

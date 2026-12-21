@@ -134,12 +134,15 @@ function Test-WorldCupDriverInstalled {
 
 function Install-WorldCupDriver {
     $installScript = Join-Path $RootDir "scripts\install_driver.ps1"
-    if (Test-Path $installScript) {
-        Write-Host "[*] Запуск автоматической установки драйвера WorldCup..." -ForegroundColor Yellow
-        & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $installScript -NoPause
-        return
+    if (-not (Test-Path $installScript)) {
+        throw "Закреплённый установщик драйвера не найден: $installScript"
     }
-    throw "Закреплённый установщик драйвера не найден: $installScript"
+    Write-Host "[*] Запуск автоматической установки драйвера WorldCup..." -ForegroundColor Yellow
+    & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $installScript -NoPause
+    $rc = $LASTEXITCODE
+    if ($rc -ne 0) {
+        throw "Установка USB-драйвера завершилась с кодом $rc"
+    }
 }
 
 function Test-RomDirValid {
@@ -152,7 +155,8 @@ function Test-RomDirValid {
 }
 
 function Verify-RomImages {
-    param([string]$Dir)
+    param([string]$Dir, [object]$TrustedManifest = $null)
+    if ($null -eq $TrustedManifest) { $TrustedManifest = $RepoManifest }
     $mfPath = Join-Path $Dir "rom_manifest.json"
     if (-not (Test-Path $mfPath)) { throw "Обязательный rom_manifest.json не найден: $mfPath" }
     try { $mf = Get-Content -Raw $mfPath -Encoding UTF8 | ConvertFrom-Json }
@@ -180,12 +184,12 @@ function Verify-RomImages {
         }
         $expectedSha = ([string]$entry.sha256).ToLowerInvariant()
         $expectedSz = [int64]$entry.size
-        if ($RepoManifest -and $RepoManifest.files) {
-            $trustedEntry = $RepoManifest.files.($spec.Key)
+        if ($TrustedManifest -and $TrustedManifest.files) {
+            $trustedEntry = $TrustedManifest.files.($spec.Key)
             if (-not $trustedEntry -or [string]$trustedEntry.fileName -ne $spec.Name -or
                 ([string]$trustedEntry.sha256).ToLowerInvariant() -ne $expectedSha -or
                 [int64]$trustedEntry.size -ne $expectedSz) {
-                throw "ROM-манифест не совпадает с доверенной версией из репозитория для $($spec.Name)"
+                throw "ROM-манифест не совпадает с доверенным манифестом релиза для $($spec.Name)"
             }
         }
         if ($fi.Length -ne $expectedSz) {
@@ -227,9 +231,16 @@ print("UNZIP_OK")
     $pyFile = Join-Path $TargetDir ".unzip_tmp.py"
     [System.IO.File]::WriteAllText($pyFile, $pyExtract, [System.Text.UTF8Encoding]::new($false))
     try {
-        $out = (& $PythonExe $pyFile $ZipPath $TargetDir | Out-String)
+        $prevEap = $ErrorActionPreference
+        $ErrorActionPreference = "Continue"
+        try {
+            $out = (& $PythonExe $pyFile $ZipPath $TargetDir 2>&1 | Out-String)
+            $unzipRc = $LASTEXITCODE
+        } finally {
+            $ErrorActionPreference = $prevEap
+        }
         Write-Host ($out.Trim()) -ForegroundColor Gray
-        if ($LASTEXITCODE -ne 0 -or $out -notmatch "UNZIP_OK") {
+        if ($unzipRc -ne 0 -or $out -notmatch "UNZIP_OK") {
             throw "Ошибка распаковки архива ${ZipPath}: $out"
         }
     } finally {
@@ -238,7 +249,13 @@ print("UNZIP_OK")
 }
 
 function Resolve-RomReleaseZipDownload {
-    param([string]$Repo, [string]$DestDir, [string]$ExpectedFileName, [string]$ExpectedSha256)
+    param(
+        [string]$Repo,
+        [string]$DestDir,
+        [string]$ExpectedFileName,
+        [string]$ExpectedSha256,
+        [string]$ExpectedTag = "v1.6.73-rom"
+    )
     [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
     New-Item -ItemType Directory -Force -Path $DestDir | Out-Null
 
@@ -246,35 +263,76 @@ function Resolve-RomReleaseZipDownload {
     $fileName = $ExpectedFileName
     $resolvedSha256 = $null
     $resolvedSize = $null
+    $resolvedManifest = $null
+    $resolvedManifestRaw = $null
     $apiHeaders = @{ "User-Agent" = "OpenStationMax-Flasher" }
 
     try {
-        $releases = Invoke-RestMethod -Uri "https://api.github.com/repos/$Repo/releases?per_page=10" -Headers $apiHeaders -UseBasicParsing -TimeoutSec 20
+        $releases = Invoke-RestMethod -Uri "https://api.github.com/repos/$Repo/releases?per_page=100" -Headers $apiHeaders -UseBasicParsing -TimeoutSec 20
         foreach ($rel in $releases) {
+            if ($rel.draft) { continue }
+            $manifestAsset = $null
+            $zipAssets = @()
             foreach ($asset in $rel.assets) {
-                if ($asset.name -like "OpenStationMax-ROM-*.zip") {
-                    $dlUrl = [string]$asset.browser_download_url
-                    $fileName = [string]$asset.name
-                    if ($asset.PSObject.Properties.Name -contains "digest" -and [string]$asset.digest -match '^sha256:([0-9a-fA-F]{64})$') {
-                        $resolvedSha256 = $Matches[1].ToLowerInvariant()
-                    }
-                    if ($asset.PSObject.Properties.Name -contains "size" -and $asset.size) {
-                        $resolvedSize = [int64]$asset.size
-                    }
-                    break
+                if ($asset.name -eq "rom_manifest.json") {
+                    $manifestAsset = $asset
+                } elseif ($asset.name -like "OpenStationMax-ROM-*.zip") {
+                    $zipAssets += $asset
                 }
             }
-            if ($dlUrl) { break }
+            if ($zipAssets.Count -eq 0) { continue }
+
+            if ($manifestAsset -and $manifestAsset.browser_download_url) {
+                try {
+                    $mfResp = Invoke-WebRequest -Uri ([string]$manifestAsset.browser_download_url) -Headers $apiHeaders -UseBasicParsing -TimeoutSec 20
+                    $mfText = if ($mfResp.Content -is [byte[]]) { [System.Text.Encoding]::UTF8.GetString($mfResp.Content) } else { [string]$mfResp.Content }
+                    if ($mfText.Length -gt 0 -and $mfText[0] -eq [char]0xFEFF) { $mfText = $mfText.Substring(1) }
+                    $remoteMf = $mfText | ConvertFrom-Json
+                    if ($remoteMf -and $remoteMf.files -and $remoteMf.archive) {
+                        $archName = [string]$remoteMf.archive.fileName
+                        $archSha = ([string]$remoteMf.archive.sha256).Trim().ToLowerInvariant()
+                        $archSize = [int64]$remoteMf.archive.size
+                        $matchedZip = $zipAssets | Where-Object { $_.name -eq $archName } | Select-Object -First 1
+                        if ($matchedZip -and $archSize -gt 0 -and $archSha -match '^[0-9a-f]{64}$') {
+                            $dlUrl = [string]$matchedZip.browser_download_url
+                            $fileName = [string]$matchedZip.name
+                            $resolvedSha256 = $archSha
+                            $resolvedSize = $archSize
+                            $resolvedManifest = $remoteMf
+                            $resolvedManifestRaw = $mfText
+                            break
+                        }
+                    }
+                } catch {}
+            }
+
+            $pinnedZip = $zipAssets | Where-Object { $ExpectedFileName -and $_.name -eq $ExpectedFileName } | Select-Object -First 1
+            if ($pinnedZip) {
+                $dlUrl = [string]$pinnedZip.browser_download_url
+                $fileName = [string]$pinnedZip.name
+                if ($pinnedZip.PSObject.Properties.Name -contains "digest" -and [string]$pinnedZip.digest -match '^sha256:([0-9a-fA-F]{64})$') {
+                    $resolvedSha256 = $Matches[1].ToLowerInvariant()
+                }
+                if ($pinnedZip.PSObject.Properties.Name -contains "size" -and $pinnedZip.size) {
+                    $resolvedSize = [int64]$pinnedZip.size
+                }
+                $resolvedManifest = $RepoManifest
+                break
+            }
         }
     } catch {}
 
     if (-not $dlUrl) {
-        $fallbackTag = "v1.6.73"
-        if (-not $fileName) { $fileName = "OpenStationMax-ROM-$fallbackTag.zip" }
+        $fallbackTag = if ($ExpectedTag) { $ExpectedTag } else { "v1.6.73-rom" }
+        if (-not $fileName) { $fileName = "OpenStationMax-ROM-v1.6.73.zip" }
         $dlUrl = "https://github.com/$Repo/releases/download/$fallbackTag/$fileName"
+        $resolvedManifest = $RepoManifest
     }
     if (-not $resolvedSha256 -and $ExpectedSha256 -and ($fileName -eq $ExpectedFileName)) {
         $resolvedSha256 = $ExpectedSha256.ToLowerInvariant()
+    }
+    if (-not $resolvedSize -and $RepoManifest -and $RepoManifest.archive -and $RepoManifest.archive.size -and ($fileName -eq $ExpectedFileName)) {
+        $resolvedSize = [int64]$RepoManifest.archive.size
     }
 
     $finalPath = Join-Path $DestDir $fileName
@@ -284,6 +342,7 @@ function Resolve-RomReleaseZipDownload {
     Write-Host "Скачивание сервисной прошивки с GitHub Releases..." -ForegroundColor Yellow
     Write-Host "  URL: $dlUrl" -ForegroundColor Gray
 
+    $wc = $null
     try {
         $wc = New-Object System.Net.WebClient
         $wc.Headers.Add("User-Agent", "OpenStationMax-Flasher")
@@ -304,10 +363,11 @@ function Resolve-RomReleaseZipDownload {
         if ($task.IsFaulted) {
             throw $task.Exception.InnerException
         }
-        $wc.Dispose()
     } catch {
         Remove-Item -Force $partPath -ErrorAction SilentlyContinue
         throw "Не удалось скачать архив прошивки ($dlUrl): $($_.Exception.Message). Поместите OpenStationMax-ROM-*.zip в папку dist\ или соберите образы командой .\scripts\build_service_images.ps1"
+    } finally {
+        if ($null -ne $wc) { $wc.Dispose() }
     }
 
     if ($resolvedSize -and ((Get-Item $partPath).Length -ne $resolvedSize)) {
@@ -326,7 +386,34 @@ function Resolve-RomReleaseZipDownload {
         Write-Host "  [!] Внешний SHA-256 релизного ZIP не передан API; проверка содержимого продолжится по rom_manifest.json." -ForegroundColor DarkYellow
     }
     Move-Item -Force $partPath $finalPath
-    return $finalPath
+    return [pscustomobject]@{
+        Path        = $finalPath
+        Manifest    = $resolvedManifest
+        ManifestRaw = $resolvedManifestRaw
+    }
+}
+
+function Test-UpdateOutputFailed {
+    param([string]$Output, [int]$ExitCode)
+    if ($ExitCode -ne 0) { return $true }
+    if (-not $Output) { return $false }
+    return ($Output -imatch '(?:\bERR\b|ERR\(L\d+\)|ERR:|can\s+not\s+find|cannot\s+find|no\s+\[worldcup\s+device\]|\bno\s+device\b|scan\s+usb\s+devices\s+failed|fail\s+to\s+open\s+file|\bfailed\b)')
+}
+
+function Test-UbootMmcReady {
+    Push-Location $ServiceFlashDir
+    $prevEap = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    try {
+        $out = (& (Join-Path $ServiceFlashDir "update.exe") bulkcmd "mmc dev 1" 2>&1 | Out-String)
+        $rc = $LASTEXITCODE
+        return (-not (Test-UpdateOutputFailed -Output $out -ExitCode $rc))
+    } catch {
+        return $false
+    } finally {
+        $ErrorActionPreference = $prevEap
+        Pop-Location
+    }
 }
 
 function Invoke-UpdateExe {
@@ -334,15 +421,25 @@ function Invoke-UpdateExe {
     if ($StepTitle) {
         Write-Host ("  -> {0}" -f $StepTitle) -ForegroundColor Gray
     }
+    $outLines = New-Object System.Collections.Generic.List[string]
     Push-Location $ServiceFlashDir
+    $prevEap = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
     try {
-        & (Join-Path $ServiceFlashDir "update.exe") @CmdArgs
+        & (Join-Path $ServiceFlashDir "update.exe") @CmdArgs 2>&1 | ForEach-Object {
+            $line = $_.ToString()
+            $outLines.Add($line)
+            Write-Host $line
+        }
         $rc = $LASTEXITCODE
     } finally {
+        $ErrorActionPreference = $prevEap
         Pop-Location
     }
-    if ($rc -ne 0) {
-        throw "Ошибка update.exe ($($CmdArgs -join ' ')) с кодом $rc"
+    $combined = ($outLines -join "`n").Trim()
+    if (Test-UpdateOutputFailed -Output $combined -ExitCode $rc) {
+        $detail = if ($combined) { ": $combined" } else { "" }
+        throw "Ошибка update.exe ($($CmdArgs -join ' ')) с кодом $rc$detail"
     }
 }
 
@@ -359,7 +456,6 @@ Write-Host "Python : $PythonExe" -ForegroundColor Gray
 
 if ($InstallDriver) {
     Install-WorldCupDriver
-    if ($LASTEXITCODE -ne 0) { throw "Установка USB-драйвера завершилась с кодом $LASTEXITCODE" }
     exit 0
 } elseif (-not $SkipDriverCheck -and -not (Test-WorldCupDriverInstalled)) {
     Write-Host "[!] USB-драйвер WorldCup (1B8E:C003) ещё не установлен в Windows." -ForegroundColor DarkYellow
@@ -384,15 +480,29 @@ if (-not $RepoManifest.files) { throw "В доверенном rom_manifest.json
 Write-Host "[1/4] Поиск и проверка образов OpenStation Max (vbmeta, vendor, system)..." -ForegroundColor Yellow
 
 $ResolvedRomDir = $null
+$TrustedManifest = $RepoManifest
+$ExtractedRomDir = Join-Path $RepoDistDir "rom_extracted"
 if ($RomDir) {
-    if (-not (Test-RomDirValid $RomDir)) {
+    if (-not (Test-Path $RomDir) -or -not (Test-RomDirValid $RomDir)) {
         throw "В папке '$RomDir' не найдены vbmeta.img, vendor.img и system.img"
     }
     $ResolvedRomDir = (Resolve-Path $RomDir).Path
+    $dirManifestPath = Join-Path $ResolvedRomDir "rom_manifest.json"
+    if (Test-Path $dirManifestPath) {
+        try { $TrustedManifest = Get-Content -Raw $dirManifestPath -Encoding UTF8 | ConvertFrom-Json } catch {}
+    }
 } elseif ($RomZip) {
     if (-not (Test-Path $RomZip)) { throw "Архив не найден: $RomZip" }
-    Expand-RomZipWithPython -ZipPath (Resolve-Path $RomZip).Path -TargetDir $RepoRomDir -PythonExe $PythonExe
-    $ResolvedRomDir = $RepoRomDir
+    if (Test-Path $ExtractedRomDir) { Remove-Item -Recurse -Force $ExtractedRomDir }
+    New-Item -ItemType Directory -Force -Path $ExtractedRomDir | Out-Null
+    Expand-RomZipWithPython -ZipPath (Resolve-Path $RomZip).Path -TargetDir $ExtractedRomDir -PythonExe $PythonExe
+    $ResolvedRomDir = $ExtractedRomDir
+    $zipManifestPath = Join-Path $ExtractedRomDir "rom_manifest.json"
+    if (Test-Path $zipManifestPath) {
+        try { $TrustedManifest = Get-Content -Raw $zipManifestPath -Encoding UTF8 | ConvertFrom-Json } catch {}
+    } else {
+        Copy-Item -Force $repoManifestPath $zipManifestPath
+    }
 } elseif (Test-RomDirValid $RepoRomDir) {
     $ResolvedRomDir = $RepoRomDir
 } else {
@@ -404,17 +514,61 @@ if ($RomDir) {
     ) | Where-Object { $_ -and (Test-Path $_) }
 
     $foundZip = $zipCandidates | Select-Object -First 1
-    if (-not $foundZip) {
-        $expName = if ($RepoManifest -and $RepoManifest.archive) { [string]$RepoManifest.archive.fileName } else { "OpenStationMax-ROM-v1.6.73.zip" }
-        $expSha = if ($RepoManifest -and $RepoManifest.archive) { [string]$RepoManifest.archive.sha256 } else { $null }
-        $foundZip = Resolve-RomReleaseZipDownload -Repo $ReleaseRepo -DestDir $RepoDistDir -ExpectedFileName $expName -ExpectedSha256 $expSha
+    $canReuseExtracted = $false
+    if (Test-RomDirValid $ExtractedRomDir) {
+        $extManifestPath = Join-Path $ExtractedRomDir "rom_manifest.json"
+        $extNewest = (Get-Item $extManifestPath -ErrorAction SilentlyContinue).LastWriteTime
+        $zipNewer = $foundZip -and $extNewest -and ((Get-Item $foundZip).LastWriteTime -gt $extNewest)
+        $releaseManifestCache = Join-Path $RepoDistDir "rom_release_manifest.json"
+        if (-not $zipNewer -and (Test-Path $extManifestPath)) {
+            if (Test-Path $releaseManifestCache) {
+                try {
+                    $TrustedManifest = Get-Content -Raw $releaseManifestCache -Encoding UTF8 | ConvertFrom-Json
+                    $canReuseExtracted = $true
+                } catch {}
+            } else {
+                $TrustedManifest = $RepoManifest
+                $canReuseExtracted = $true
+            }
+        }
     }
-    Expand-RomZipWithPython -ZipPath $foundZip -TargetDir $RepoRomDir -PythonExe $PythonExe
-    $ResolvedRomDir = $RepoRomDir
+
+    if ($canReuseExtracted) {
+        $ResolvedRomDir = $ExtractedRomDir
+    } else {
+        $dlManifestRaw = $null
+        $fromDownload = $false
+        if (-not $foundZip) {
+            $expName = if ($RepoManifest -and $RepoManifest.archive -and $RepoManifest.archive.fileName) { [string]$RepoManifest.archive.fileName } else { "OpenStationMax-ROM-v1.6.73.zip" }
+            $expSha = if ($RepoManifest -and $RepoManifest.archive -and $RepoManifest.archive.sha256) { [string]$RepoManifest.archive.sha256 } else { $null }
+            $expTag = if ($RepoManifest -and $RepoManifest.archive -and $RepoManifest.archive.tag) { [string]$RepoManifest.archive.tag } else { "v1.6.73-rom" }
+            $dlInfo = Resolve-RomReleaseZipDownload -Repo $ReleaseRepo -DestDir $RepoDistDir -ExpectedFileName $expName -ExpectedSha256 $expSha -ExpectedTag $expTag
+            $foundZip = $dlInfo.Path
+            $fromDownload = $true
+            if ($dlInfo.Manifest) { $TrustedManifest = $dlInfo.Manifest }
+            $dlManifestRaw = $dlInfo.ManifestRaw
+        }
+        if (Test-Path $ExtractedRomDir) { Remove-Item -Recurse -Force $ExtractedRomDir }
+        New-Item -ItemType Directory -Force -Path $ExtractedRomDir | Out-Null
+        Expand-RomZipWithPython -ZipPath $foundZip -TargetDir $ExtractedRomDir -PythonExe $PythonExe
+        $extManifestPath = Join-Path $ExtractedRomDir "rom_manifest.json"
+        if ($dlManifestRaw) {
+            [System.IO.File]::WriteAllText($extManifestPath, $dlManifestRaw, [System.Text.UTF8Encoding]::new($false))
+            [System.IO.File]::WriteAllText((Join-Path $RepoDistDir "rom_release_manifest.json"), $dlManifestRaw, [System.Text.UTF8Encoding]::new($false))
+        } elseif (-not (Test-Path $extManifestPath)) {
+            Copy-Item -Force $repoManifestPath $extManifestPath
+        } elseif (-not $fromDownload) {
+            $releaseManifestCache = Join-Path $RepoDistDir "rom_release_manifest.json"
+            if (Test-Path $releaseManifestCache) {
+                try { $TrustedManifest = Get-Content -Raw $releaseManifestCache -Encoding UTF8 | ConvertFrom-Json } catch {}
+            }
+        }
+        $ResolvedRomDir = $ExtractedRomDir
+    }
 }
 
 Write-Host "  Образы: $ResolvedRomDir" -ForegroundColor Gray
-Verify-RomImages -Dir $ResolvedRomDir
+Verify-RomImages -Dir $ResolvedRomDir -TrustedManifest $TrustedManifest
 
 Show-ServicePortPinout
 
@@ -437,16 +591,9 @@ Write-Host "[2/4] Инициализация BootROM и проверка U-Boot.
 $ubootReady = $false
 
 # 1. Прямая проверка update.exe bulkcmd "mmc dev 1" (если U-Boot уже загружен в память или после UBT)
-Push-Location $ServiceFlashDir
-try {
-    & (Join-Path $ServiceFlashDir "update.exe") bulkcmd "mmc dev 1" 2>&1 | Out-Null
-    if ($LASTEXITCODE -eq 0) {
-        Write-Host "  [✓] U-Boot уже активен на станции (mmc dev 1 OK)! Пропускаем этап загрузки aml.img." -ForegroundColor Green
-        $ubootReady = $true
-    }
-} catch {}
-finally {
-    Pop-Location
+if (Test-UbootMmcReady) {
+    Write-Host "  [✓] U-Boot уже активен на станции (mmc dev 1 OK)! Пропускаем этап загрузки aml.img." -ForegroundColor Green
+    $ubootReady = $true
 }
 
 # 2. Если update.exe еще не отвечает, проверяем стадию через Python probe
@@ -472,7 +619,13 @@ if len(idb) >= 6:
     print("NEED_PW=" + str(ord(idb[4])))
     print("PW_OK=" + str(ord(idb[5])))
 '@
-    $stageOut = ($probeStagePy | & $PythonExe - $ServiceFlashDir 2>$null | Out-String).Trim()
+    $prevEap = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    try {
+        $stageOut = ($probeStagePy | & $PythonExe - $ServiceFlashDir 2>$null | Out-String).Trim()
+    } finally {
+        $ErrorActionPreference = $prevEap
+    }
     if ($stageOut -match 'ROM=3\.\d+' -and $stageOut -match 'STAGE=0' -and $stageOut -match 'NEED_PW=(\d+)' -and $stageOut -match 'PW_OK=(\d+)') {
         $needPw = [int]($stageOut | Select-String -Pattern 'NEED_PW=(\d+)').Matches[0].Groups[1].Value
         $pwOk = [int]($stageOut | Select-String -Pattern 'PW_OK=(\d+)').Matches[0].Groups[1].Value
@@ -484,16 +637,10 @@ if len(idb) >= 6:
         }
     }
     if ($stageOut -match 'STAGE=(\d+)' -and [int]$Matches[1] -ne 0) {
-        Push-Location $ServiceFlashDir
-        try {
-            & (Join-Path $ServiceFlashDir "update.exe") bulkcmd "mmc dev 1" 2>&1 | Out-Null
-            if ($LASTEXITCODE -eq 0) {
-                Write-Host "  [✓] U-Boot Update уже активен (Stage=$($Matches[1])), пропускаем повторную загрузку aml.img." -ForegroundColor Green
-                $ubootReady = $true
-            }
-        } catch {}
-        finally {
-            Pop-Location
+        $detectedStage = $Matches[1]
+        if (Test-UbootMmcReady) {
+            Write-Host "  [✓] U-Boot Update уже активен (Stage=$detectedStage), пропускаем повторную загрузку aml.img." -ForegroundColor Green
+            $ubootReady = $true
         }
     }
 }
@@ -501,8 +648,14 @@ if len(idb) >= 6:
 # 3. Если устройство находится в BootROM (Stage 0), запускаем boot-g12.py
 if (-not $ubootReady) {
     Write-Host "  -> Запуск boot-g12.py (ревизия: $Revision)..." -ForegroundColor Yellow
-    $bootOut = (& $PythonExe (Join-Path $ServiceFlashDir "boot-g12.py") "--revision" $Revision "--retries" "3" 2>&1 | Out-String)
-    $bootExit = $LASTEXITCODE
+    $prevEap = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    try {
+        $bootOut = (& $PythonExe (Join-Path $ServiceFlashDir "boot-g12.py") "--revision" $Revision "--retries" "3" 2>&1 | Out-String)
+        $bootExit = $LASTEXITCODE
+    } finally {
+        $ErrorActionPreference = $prevEap
+    }
     Write-Host ($bootOut.Trim()) -ForegroundColor Gray
     if ($bootExit -eq 2) {
         throw "BootROM требует парольную авторизацию (Need Password=1, Password OK=0). Передача BL2 остановлена.`n`nЛог boot-g12.py:`n$bootOut"
@@ -510,40 +663,28 @@ if (-not $ubootReady) {
 
     # Проверяем готовность после вызова boot-g12.py
     Start-Sleep -Seconds 2
-    Push-Location $ServiceFlashDir
-    try {
-        & (Join-Path $ServiceFlashDir "update.exe") bulkcmd "mmc dev 1" 2>&1 | Out-Null
-        if ($LASTEXITCODE -eq 0) {
-            Write-Host "  [✓] U-Boot успешно откликнулся после boot-g12.py!" -ForegroundColor Green
-            $ubootReady = $true
-        }
-    } catch {}
-    finally {
-        Pop-Location
-    }
-
-    if (-not $ubootReady) {
+    if (Test-UbootMmcReady) {
+        Write-Host "  [✓] U-Boot успешно откликнулся после boot-g12.py!" -ForegroundColor Green
+        $ubootReady = $true
+    } elseif ($bootExit -ne 0) {
         throw "Не удалось инициализировать Amlogic USB Boot (1B8E:C003).`n`nВозможные причины:`n1) Станция не переведена в BootROM (проверьте перемычку пина 6 на пин 3 GND);`n2) Нет питания 19V или кабель Type-C не передает данные (нужны D+, D-, GND);`n3) Драйвер WorldCup Device не установлен в Диспетчере устройств Windows.`n`nЛог boot-g12.py:`n$bootOut"
     }
 
-    Write-Host "  Ожидание переподключения USB-интерфейса WorldCup Update..." -ForegroundColor Gray
-    Start-Sleep -Seconds 3
-    $deadline = (Get-Date).AddSeconds(30)
-    while ((Get-Date) -lt $deadline) {
-        Push-Location $ServiceFlashDir
-        try {
-            & (Join-Path $ServiceFlashDir "update.exe") bulkcmd "mmc dev 1" 2>&1 | Out-Null
-            if ($LASTEXITCODE -eq 0) {
+    if (-not $ubootReady) {
+        Write-Host "  Ожидание переподключения USB-интерфейса WorldCup Update..." -ForegroundColor Gray
+        Start-Sleep -Seconds 3
+        $deadline = (Get-Date).AddSeconds(30)
+        while ((Get-Date) -lt $deadline) {
+            if (Test-UbootMmcReady) {
+                Write-Host "  [✓] U-Boot успешно откликнулся после переподключения USB!" -ForegroundColor Green
                 $ubootReady = $true
                 break
             }
-        } finally {
-            Pop-Location
+            Start-Sleep -Seconds 2
         }
-        Start-Sleep -Seconds 2
-    }
-    if (-not $ubootReady) {
-        throw "U-Boot aml.img загрузился, но update.exe не видит WorldCup Device. Проверьте установку драйвера из service_flash\Drivers\dpinst64.exe."
+        if (-not $ubootReady) {
+            throw "U-Boot aml.img загрузился, но update.exe не видит WorldCup Device. Проверьте установку драйвера из service_flash\Drivers\dpinst64.exe."
+        }
     }
 }
 
@@ -564,9 +705,6 @@ Write-Host "[!] Запись разделов не имеет автоматич
 $vbmetaPath = Join-Path $ResolvedRomDir "vbmeta.img"
 $vendorPath = Join-Path $ResolvedRomDir "vendor.img"
 $systemPath = Join-Path $ResolvedRomDir "system.img"
-
-# Раздел misc не прошивается: заводской загрузочный профиль остаётся без изменений.
-Write-Host "  -> misc: не прошивается (раздел оставлен без изменений)" -ForegroundColor Cyan
 
 function Expand-BasePartitionsWithPython {
     param([string]$ZipPath, [string]$TargetDir, [string]$PythonExe)
@@ -603,8 +741,15 @@ print("BASE_OK")
     $pyFile = Join-Path $TargetDir ".unzip_base.py"
     [System.IO.File]::WriteAllText($pyFile, $pyBase, [System.Text.UTF8Encoding]::new($false))
     try {
-        $out = (& $PythonExe $pyFile $ZipPath $TargetDir | Out-String)
-        if ($LASTEXITCODE -ne 0 -or $out -notmatch "BASE_OK") {
+        $prevEap = $ErrorActionPreference
+        $ErrorActionPreference = "Continue"
+        try {
+            $out = (& $PythonExe $pyFile $ZipPath $TargetDir 2>&1 | Out-String)
+            $baseRc = $LASTEXITCODE
+        } finally {
+            $ErrorActionPreference = $prevEap
+        }
+        if ($baseRc -ne 0 -or $out -notmatch "BASE_OK") {
             throw "Ошибка распаковки/проверки base-partitions: $out"
         }
     } finally {
@@ -658,10 +803,15 @@ Write-Host ""
 if (-not $ForceWipe -and -not $NoPause) {
     $ansReset = Read-Host "Если вы УЖЕ сняли перемычку с 6 пина, нажмите R + Enter для программной перезагрузки (или просто Enter для выхода)"
     if ($ansReset -match '^[Rr]') {
+        Push-Location $ServiceFlashDir
+        $prevEap = $ErrorActionPreference
+        $ErrorActionPreference = "Continue"
         try {
-            Push-Location $ServiceFlashDir
             & (Join-Path $ServiceFlashDir "update.exe") bulkcmd "reset" 2>&1 | Out-Null
-            Pop-Location
         } catch {}
+        finally {
+            $ErrorActionPreference = $prevEap
+            Pop-Location
+        }
     }
 }

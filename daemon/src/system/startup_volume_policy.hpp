@@ -54,7 +54,7 @@ inline int startup_boot_target(int last_user_pct, int cap_pct) {
     return std::clamp(std::min(last_user_pct, cap_pct), 0, 100);
 }
 
-enum class AndroidVolumeWrite { User, Internal, RampStep, SyncAndroid };
+enum class AndroidVolumeWrite { User, Internal, RampStep, SyncAndroid, AlarmAlert };
 
 struct AndroidVolumePlan {
     int previous_pct;  // Base for volume keys when the launcher is unavailable.
@@ -68,6 +68,8 @@ inline std::optional<AndroidVolumePlan> plan_android_volume_write(
     if (source == AndroidVolumeWrite::RampStep && ramp_cancelled) return std::nullopt;
     if (source == AndroidVolumeWrite::SyncAndroid)
         return AndroidVolumePlan{requested, std::clamp(current, 0, cap)};
+    if (source == AndroidVolumeWrite::AlarmAlert)
+        return AndroidVolumePlan{current, std::clamp(requested, 0, 100)};
     return AndroidVolumePlan{current, std::clamp(requested, 0, cap)};
 }
 

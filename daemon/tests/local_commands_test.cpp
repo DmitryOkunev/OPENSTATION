@@ -1,3 +1,4 @@
+#include "test_directory.hpp"
 #include "assistant/local_commands.hpp"
 #include <cassert>
 #include <cstdio>
@@ -201,7 +202,8 @@ int main() {
     c.assistant.voice_name="Kore";
     c.assistant.memory_notes={"вторая заметка"};
     c.assistant.routing="hybrid";
-    c.path="listener_test_"+std::to_string(getpid())+".json";
+    TestDirectory dir("local_commands_test");
+    c.path=dir.path()+"/listener_test.json";
     assert(c.save());
     DaemonConfig d;
     d.path=c.path;

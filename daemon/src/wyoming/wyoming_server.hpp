@@ -86,6 +86,7 @@ private:
     bool audio_start_sent_ = false;
     int tts_rate_ = 22050;
     int tts_channels_ = 1;
+    int tts_width_ = 2;
 
     struct QueuedFrame {
         std::shared_ptr<ClientConn> conn;
@@ -97,6 +98,8 @@ private:
     std::deque<QueuedFrame> tx_q_;
     std::thread tx_thread_;
     std::thread accept_thread_;
+    std::mutex client_thread_mu_;
+    std::thread client_thread_;
 };
 
 } // namespace openstation

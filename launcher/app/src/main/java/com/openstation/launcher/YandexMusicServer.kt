@@ -58,7 +58,11 @@ object YandexMusicServer {
                     try {
                         val sock = ss.accept()
                         sock.soTimeout = 30000
-                        pool.execute { handleClient(sock) }
+                        try {
+                            pool.execute { handleClient(sock) }
+                        } catch (_: Throwable) {
+                            try { sock.close() } catch (_: Throwable) {}
+                        }
                     } catch (e: Throwable) {
                         if (running) Log.w(TAG, "accept error: ${e.message}")
                     }
@@ -93,7 +97,7 @@ object YandexMusicServer {
                 if (s.endsWith("\r")) s = s.dropLast(1)
                 return s
             }
-            if (baos.size() < 32768) baos.write(b)
+            if (baos.size() < 8192) baos.write(b)
         }
     }
 
@@ -132,6 +136,7 @@ object YandexMusicServer {
 
     private fun handleClient(sock: Socket) {
         sock.use { s ->
+            if (!s.inetAddress.isLoopbackAddress) return
             val inp = s.getInputStream()
             val out = s.getOutputStream()
 
@@ -218,9 +223,9 @@ object YandexMusicServer {
     private fun sendCorsPreflight(out: OutputStream) {
         val hdr = buildString {
             append("HTTP/1.1 204 No Content\r\n")
-            append("Access-Control-Allow-Origin: *\r\n")
+            append("Access-Control-Allow-Origin: http://127.0.0.1:$PORT\r\n")
             append("Access-Control-Allow-Methods: GET, POST, PUT, PATCH, DELETE, OPTIONS, HEAD\r\n")
-            append("Access-Control-Allow-Headers: *\r\n")
+            append("Access-Control-Allow-Headers: Content-Type, Authorization, X-Requested-With\r\n")
             append("Access-Control-Max-Age: 86400\r\n")
             append("Connection: close\r\n\r\n")
         }
@@ -305,7 +310,7 @@ object YandexMusicServer {
                         append("Content-Length: $len\r\n")
                         append("Content-Range: bytes $start-$end/$totalLen\r\n")
                         append("Accept-Ranges: bytes\r\n")
-                        append("Access-Control-Allow-Origin: *\r\n")
+                        append("Access-Control-Allow-Origin: http://127.0.0.1:$PORT\r\n")
                         append("Cache-Control: $cacheHdr\r\n")
                         append("Connection: close\r\n\r\n")
                     }
@@ -335,7 +340,7 @@ object YandexMusicServer {
             append("Content-Type: $mime\r\n")
             append("Content-Length: $totalLen\r\n")
             append("Accept-Ranges: bytes\r\n")
-            append("Access-Control-Allow-Origin: *\r\n")
+            append("Access-Control-Allow-Origin: http://127.0.0.1:$PORT\r\n")
             append("Cache-Control: $cacheHdr\r\n")
             append("Connection: close\r\n\r\n")
         }
@@ -397,8 +402,16 @@ object YandexMusicServer {
             for (hop in 0 until 6) {
                 val parsed = URL(curUrl)
                 val hostLow = parsed.host.lowercase(Locale.US)
-                if (hostLow == "127.0.0.1" || hostLow == "localhost" || hostLow == "::1") {
-                    sendSimple(out, 403, "Forbidden loopback proxy")
+                if (!isTrustedYandexHost(hostLow)) {
+                    sendSimple(out, 403, "Forbidden proxy target")
+                    return
+                }
+                val resolvedAddrs = try { InetAddress.getAllByName(hostLow) } catch (_: Throwable) { emptyArray() }
+                if (resolvedAddrs.isEmpty() || resolvedAddrs.any {
+                        it.isLoopbackAddress || it.isSiteLocalAddress || it.isLinkLocalAddress || it.isAnyLocalAddress
+                    }
+                ) {
+                    sendSimple(out, 403, "Forbidden private proxy target")
                     return
                 }
                 val c = (parsed.openConnection() as HttpURLConnection).apply {
@@ -492,8 +505,7 @@ object YandexMusicServer {
                         append("HTTP/1.1 $code $statusMsg\r\n")
                         for ((k, v) in respHdrs) append("$k: $v\r\n")
                         append("Content-Length: 0\r\n")
-                        append("Access-Control-Allow-Origin: *\r\n")
-                        append("Access-Control-Expose-Headers: *\r\n")
+                        append("Access-Control-Allow-Origin: http://127.0.0.1:$PORT\r\n")
                         append("Connection: close\r\n\r\n")
                     }
                     out.write(hdr.toByteArray(Charsets.US_ASCII))
@@ -510,8 +522,7 @@ object YandexMusicServer {
                             val hdr = buildString {
                                 append("HTTP/1.1 $code $statusMsg\r\n")
                                 for ((k, v) in respHdrs) append("$k: $v\r\n")
-                                append("Access-Control-Allow-Origin: *\r\n")
-                                append("Access-Control-Expose-Headers: *\r\n")
+                                append("Access-Control-Allow-Origin: http://127.0.0.1:$PORT\r\n")
                                 append("Connection: close\r\n\r\n")
                             }
                             out.write(hdr.toByteArray(Charsets.US_ASCII))
@@ -529,8 +540,7 @@ object YandexMusicServer {
                             append("HTTP/1.1 $code $statusMsg\r\n")
                             for ((k, v) in respHdrs) append("$k: $v\r\n")
                             append("Content-Length: ${bytes.size}\r\n")
-                            append("Access-Control-Allow-Origin: *\r\n")
-                            append("Access-Control-Expose-Headers: *\r\n")
+                            append("Access-Control-Allow-Origin: http://127.0.0.1:$PORT\r\n")
                             append("Connection: close\r\n\r\n")
                         }
                         out.write(hdr.toByteArray(Charsets.US_ASCII))
@@ -541,8 +551,7 @@ object YandexMusicServer {
                     val hdr = buildString {
                         append("HTTP/1.1 $code $statusMsg\r\n")
                         for ((k, v) in respHdrs) append("$k: $v\r\n")
-                        append("Access-Control-Allow-Origin: *\r\n")
-                        append("Access-Control-Expose-Headers: *\r\n")
+                        append("Access-Control-Allow-Origin: http://127.0.0.1:$PORT\r\n")
                         append("Connection: close\r\n\r\n")
                     }
                     out.write(hdr.toByteArray(Charsets.US_ASCII))
@@ -578,7 +587,7 @@ object YandexMusicServer {
             append("HTTP/1.1 $code $reason\r\n")
             append("Content-Type: text/plain; charset=utf-8\r\n")
             append("Content-Length: ${bytes.size}\r\n")
-            append("Access-Control-Allow-Origin: *\r\n")
+            append("Access-Control-Allow-Origin: http://127.0.0.1:$PORT\r\n")
             append("Connection: close\r\n\r\n")
         }
         try {

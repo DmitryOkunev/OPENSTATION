@@ -101,6 +101,7 @@ bool send_all(int fd, const void* buf, size_t len) {
     size_t sent = 0;
     while (sent < len) {
         ssize_t n = send(fd, p + sent, len - sent, MSG_NOSIGNAL);
+        if (n < 0 && errno == EINTR) continue;
         if (n <= 0) return false;
         sent += static_cast<size_t>(n);
     }
@@ -110,7 +111,9 @@ bool send_all(int fd, const void* buf, size_t len) {
 const char* status_text(int code) {
     switch (code) {
         case 200: return "OK";
+        case 202: return "Accepted";
         case 204: return "No Content";
+        case 304: return "Not Modified";
         case 401: return "Unauthorized";
         case 400: return "Bad Request";
         case 403: return "Forbidden";
@@ -119,6 +122,7 @@ const char* status_text(int code) {
         case 408: return "Request Timeout";
         case 409: return "Conflict";
         case 413: return "Payload Too Large";
+        case 429: return "Too Many Requests";
         case 500: return "Internal Server Error";
         case 501: return "Not Implemented";
         case 502: return "Bad Gateway";
@@ -139,7 +143,7 @@ bool HttpWsServer::start(int port, ApiHandler api_cb, WsCmdHandler ws_cb) {
     api_cb_ = std::move(api_cb);
     ws_cb_ = std::move(ws_cb);
 
-    listen_fd_ = socket(AF_INET, SOCK_STREAM, 0);
+    listen_fd_ = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
     if (listen_fd_ < 0) {
         LOGE("HttpServer", "socket() failed: %s", strerror(errno));
         return false;
@@ -206,8 +210,9 @@ void HttpWsServer::accept_loop() {
     while (running_.load()) {
         struct sockaddr_in ca {};
         socklen_t cl = sizeof(ca);
-        int cfd = accept(listen_fd_, reinterpret_cast<struct sockaddr*>(&ca), &cl);
+        int cfd = accept4(listen_fd_, reinterpret_cast<struct sockaddr*>(&ca), &cl, SOCK_CLOEXEC);
         if (cfd < 0) {
+            if (errno == EINTR) continue;
             if (!running_.load()) break;
             usleep(50000);
             continue;
@@ -231,8 +236,13 @@ void HttpWsServer::accept_loop() {
             } else {
                 auto slot = std::make_shared<ConnSlot>();
                 slot->fd = cfd;
-                slot->thr = std::thread(&HttpWsServer::handle_connection, this, slot);
-                conns_.push_back(std::move(slot));
+                try {
+                    slot->thr = std::thread(&HttpWsServer::handle_connection, this, slot);
+                    conns_.push_back(std::move(slot));
+                } catch (const std::exception& e) {
+                    LOGW("HttpServer", "Failed to spawn connection thread: %s", e.what());
+                    ::close(cfd);
+                }
             }
         }
         for (auto& r : reaped) {
@@ -332,6 +342,7 @@ void HttpWsServer::broadcast_ws_frame(uint8_t opcode, const uint8_t* data, size_
                 off += static_cast<size_t>(w);
                 continue;
             }
+            if (w < 0 && errno == EINTR) continue;
             if (w < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
                 if (off == 0) {
                     // Socket send buffer full before any header bytes went out: drop frame cleanly.
@@ -340,7 +351,7 @@ void HttpWsServer::broadcast_ws_frame(uint8_t opcode, const uint8_t* data, size_
                 // Partial frame already on the wire: give up to 150 ms to finish so WS framing stays intact.
                 struct pollfd pfd {c->fd, POLLOUT, 0};
                 int pr = ::poll(&pfd, 1, 150);
-                if (pr > 0) continue;
+                if (pr > 0 || (pr < 0 && errno == EINTR)) continue;
             }
             c->dead = true;
             shutdown(c->fd, SHUT_RDWR);
@@ -466,6 +477,7 @@ void HttpWsServer::handle_connection(std::shared_ptr<ConnSlot> slot) {
 
     // Parse headers
     size_t content_length = 0;
+    bool invalid_content_length = false;
     bool is_chunked = false;
     bool expect_continue = false;
     bool is_ws = false;
@@ -482,8 +494,17 @@ void HttpWsServer::handle_connection(std::shared_ptr<ConnSlot> slot) {
             std::string v = hline.substr(colon + 1);
             for (char& c : k) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
             while (!v.empty() && (v.front() == ' ' || v.front() == '\t')) v.erase(v.begin());
+            while (!v.empty() && (v.back() == ' ' || v.back() == '\t')) v.pop_back();
             if (k == "content-length") {
-                content_length = static_cast<size_t>(std::strtoull(v.c_str(), nullptr, 10));
+                if (v.empty() || v.front() == '-') {
+                    invalid_content_length = true;
+                } else {
+                    char* endp = nullptr;
+                    errno = 0;
+                    unsigned long long clv = std::strtoull(v.c_str(), &endp, 10);
+                    if (!endp || *endp != '\0' || errno != 0 || clv > std::numeric_limits<size_t>::max()) invalid_content_length = true;
+                    else content_length = static_cast<size_t>(clv);
+                }
             } else if (k == "transfer-encoding") {
                 std::string lv = v;
                 for (char& c : lv) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
@@ -513,11 +534,14 @@ void HttpWsServer::handle_connection(std::shared_ptr<ConnSlot> slot) {
     }
 
     auto write_http_response = [&](const HttpResponse& r) {
+        const bool suppress_body = (req.method == "HEAD" || r.status == 204 || r.status == 304);
         std::string hdr =
-            "HTTP/1.1 " + std::to_string(r.status) + " " + status_text(r.status) + "\r\n" +
-            "Content-Type: " + r.content_type + "\r\n" +
-            "Content-Length: " + std::to_string(r.body.size()) + "\r\n" +
-            "Cache-Control: " + (r.cache_control.empty() ? std::string("no-store") : r.cache_control) + "\r\n";
+            "HTTP/1.1 " + std::to_string(r.status) + " " + status_text(r.status) + "\r\n";
+        if (r.status != 204 && r.status != 304) {
+            hdr += "Content-Type: " + r.content_type + "\r\n";
+            hdr += "Content-Length: " + std::to_string(r.body.size()) + "\r\n";
+        }
+        hdr += "Cache-Control: " + (r.cache_control.empty() ? std::string("no-store") : r.cache_control) + "\r\n";
         if (!r.attachment_name.empty()) {
             hdr += "Content-Disposition: attachment; filename=\"" + r.attachment_name + "\"\r\n";
             hdr += "X-Content-Type-Options: nosniff\r\n";
@@ -527,10 +551,15 @@ void HttpWsServer::handle_connection(std::shared_ptr<ConnSlot> slot) {
         }
         hdr += "Connection: close\r\n\r\n";
         send_all(cfd, hdr.data(), hdr.size());
-        if (!r.body.empty()) {
+        if (!suppress_body && !r.body.empty()) {
             send_all(cfd, r.body.data(), r.body.size());
         }
     };
+
+    if (invalid_content_length) {
+        write_http_response(HttpResponse::json("{\"error\":\"invalid content-length\"}", 400));
+        return;
+    }
 
     // WebSocket upgrade path
     // An explicitly opened audio receiver accepts a paired controller on another
@@ -614,9 +643,12 @@ void HttpWsServer::handle_connection(std::shared_ptr<ConnSlot> slot) {
             return got == n;
         };
 
+        std::string frag_buf;
+        uint8_t frag_opcode = 0;
         while (running_.load()) {
             uint8_t b[2];
             if (!recv_exact_ws(b, 2, true)) break;
+            const bool fin = (b[0] & 0x80) != 0;
             uint8_t opcode = b[0] & 0x0F;
             bool masked = (b[1] & 0x80) != 0;
             uint64_t plen = b[1] & 0x7F;
@@ -631,7 +663,7 @@ void HttpWsServer::handle_connection(std::shared_ptr<ConnSlot> slot) {
                 for (int i = 0; i < 8; ++i) plen = (plen << 8) | ext[i];
             }
             if (plen > 262144) break;
-            if (room && (!masked || !(b[0]&0x80) || (b[0]&0x70) || plen>15368 ||
+            if (room && (!masked || !fin || (b[0]&0x70) || plen>15368 ||
                          (!paired && (opcode!=1 || plen>128)))) break;
 
             uint8_t mask[4] = {0};
@@ -660,13 +692,33 @@ void HttpWsServer::handle_connection(std::shared_ptr<ConnSlot> slot) {
                 if ((opcode!=1&&opcode!=2)||!connect_room->message(cfd,opcode==2,pl,answer,ConnectRoom::clock_ms()))break;
                 paired=true;
                 if(!answer.empty()&&!send_ws_frame(cfd,1,reinterpret_cast<const uint8_t*>(answer.data()),answer.size()))break;
-            } else if (opcode == 0x01) {
-                if (pl.find("\"mic_audio\"") != std::string::npos) {
-                    bool en = pl.find("true") != std::string::npos;
-                    std::lock_guard<std::mutex> lk(ws_mu_);
-                    ws_client->want_audio = en;
-                } else if (ws_cb_) {
-                    ws_cb_(pl);
+            } else {
+                // Reassemble RFC 6455 fragmented text frames cleanly (bounded at 262144 bytes).
+                if (opcode == 0x00) {
+                    if (frag_opcode == 0) break;
+                    if (frag_buf.size() + pl.size() > 262144) break;
+                    frag_buf.append(pl);
+                    if (!fin) continue;
+                    pl = std::move(frag_buf);
+                    frag_buf.clear();
+                    opcode = frag_opcode;
+                    frag_opcode = 0;
+                } else if (frag_opcode != 0) {
+                    // RFC 6455 §5.4: interleaved non-control data frame during fragmentation is a protocol error
+                    break;
+                } else if (!fin) {
+                    frag_opcode = opcode;
+                    frag_buf = std::move(pl);
+                    continue;
+                }
+                if (opcode == 0x01) {
+                    if (pl.find("\"mic_audio\"") != std::string::npos) {
+                        bool en = pl.find("true") != std::string::npos;
+                        std::lock_guard<std::mutex> lk(ws_mu_);
+                        ws_client->want_audio = en;
+                    } else if (ws_cb_) {
+                        ws_cb_(pl);
+                    }
                 }
             }
         }
@@ -736,7 +788,7 @@ void HttpWsServer::handle_connection(std::shared_ptr<ConnSlot> slot) {
         ::mkdir("/data/local/openstation/app_upload_tmp", 0755);
         std::string ufile = "/data/local/openstation/app_upload_tmp/upload_" +
                             std::to_string(upload_seq.fetch_add(1) + 1) + ".apk";
-        FILE* fp = ::fopen(ufile.c_str(), "wb");
+        FILE* fp = ::fopen(ufile.c_str(), "wbe");
         if (!fp) {
             write_early_error(HttpResponse::json("{\"ok\":false,\"error\":\"failed to open upload staging file\"}", 500));
             return;
@@ -751,9 +803,8 @@ void HttpWsServer::handle_connection(std::shared_ptr<ConnSlot> slot) {
                 return ::fwrite(data, 1, len, fp) == len;
             };
             const ChunkedStatus cst = read_chunked_body(rd, leftover, max_body, sink, written);
-            ::fflush(fp);
-            ::fsync(::fileno(fp));
-            ::fclose(fp);
+            const bool flush_ok = (::fflush(fp) == 0 && ::fsync(::fileno(fp)) == 0);
+            const bool close_ok = (::fclose(fp) == 0);
             if (cst == ChunkedStatus::TooLarge) {
                 char ebuf[96];
                 snprintf(ebuf, sizeof(ebuf), "{\"ok\":false,\"error\":\"file too large (max %llu MB)\"}",
@@ -765,7 +816,7 @@ void HttpWsServer::handle_connection(std::shared_ptr<ConnSlot> slot) {
                 write_early_error(HttpResponse::json("{\"ok\":false,\"error\":\"upload timeout\"}", 408));
                 return;
             }
-            if (cst == ChunkedStatus::SinkError) {
+            if (cst == ChunkedStatus::SinkError || !flush_ok || !close_ok) {
                 write_early_error(HttpResponse::json("{\"ok\":false,\"error\":\"disk write failed\"}", 500));
                 return;
             }
@@ -798,11 +849,14 @@ void HttpWsServer::handle_connection(std::shared_ptr<ConnSlot> slot) {
                 }
                 written += static_cast<size_t>(n);
             }
-            ::fflush(fp);
-            ::fsync(::fileno(fp));
-            ::fclose(fp);
+            const bool flush_ok = (::fflush(fp) == 0 && ::fsync(::fileno(fp)) == 0);
+            const bool close_ok = (::fclose(fp) == 0);
             if (io_timeout) {
                 write_early_error(HttpResponse::json("{\"ok\":false,\"error\":\"upload timeout\"}", 408));
+                return;
+            }
+            if (!flush_ok || !close_ok) {
+                write_early_error(HttpResponse::json("{\"ok\":false,\"error\":\"disk write failed\"}", 500));
                 return;
             }
             if (io_err || written != content_length) {

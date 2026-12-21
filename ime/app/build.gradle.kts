@@ -11,8 +11,8 @@ android {
         applicationId = "com.openstation.ime"
         minSdk = 26
         targetSdk = 28
-        versionCode = 11
-        versionName = "1.6.73"
+        versionCode = 12
+        versionName = "2.0.19"
     }
 
     buildTypes {

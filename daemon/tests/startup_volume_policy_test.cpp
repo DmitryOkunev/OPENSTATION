@@ -65,6 +65,11 @@ int main() {
     assert(capped && capped->target_pct == 15);
     const auto internal = plan_android_volume_write(Write::Internal, 28, 15, 15, true);
     assert(internal && internal->target_pct == 15);
+    // Dedicated alarm/timer volume bypasses night cap (15%) while preserving the previous level.
+    const auto alarm = plan_android_volume_write(Write::AlarmAlert, 15, 70, 15, true);
+    assert(alarm && alarm->previous_pct == 15 && alarm->target_pct == 70);
+    const auto alarm_clamped = plan_android_volume_write(Write::AlarmAlert, 15, 130, 15, true);
+    assert(alarm_clamped && alarm_clamped->target_pct == 100);
 
     // First background sync from Android during power-on: a louder restored value is rejected...
     assert(reject_android_boot_volume(true, false, 79, 30));

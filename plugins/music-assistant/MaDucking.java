@@ -165,7 +165,10 @@ public final class MaDucking {
         if(!tmp.renameTo(dest))throw new IOException("status_write_failed");
     }
     static float approach(float value,float target,long dt,int attackMs,int releaseMs,float db) {
-        float delta=Math.abs(db)*dt/(target<value?attackMs:releaseMs);
+        if(value==target)return target;
+        float span=Math.abs(db);
+        if(!(span>0f))return target;
+        float delta=span*dt/(target<value?attackMs:releaseMs);
         return target<value?Math.max(target,value-delta):Math.min(target,value+delta);
     }
     static void daemon()throws Exception {
@@ -243,17 +246,37 @@ public final class MaDucking {
                         boolean ducking=observed||(lastDucking!=0&&now-lastDucking<800000000L);
                         float target=ducking?depth:0;
                         float nextGain=approach(gain,target,dt,attack,release,depth);
-                        if(nextGain!=gain || (attached&&nextGain!=0))
-                            for(DynamicsProcessing effect:effects.values()){effect.setInputGainAllChannelsTo(nextGain);gainWrites++;}
+                        if(nextGain!=gain || (attached&&nextGain!=0)){
+                            Iterator<Map.Entry<Integer,DynamicsProcessing>> it=effects.entrySet().iterator();
+                            while(it.hasNext()){
+                                Map.Entry<Integer,DynamicsProcessing> en=it.next();
+                                try{en.getValue().setInputGainAllChannelsTo(nextGain);gainWrites++;}
+                                catch(Exception e){
+                                    effectError="effect_write_failed";
+                                    try{en.getValue().release();}catch(Exception ignored){}
+                                    it.remove();retries.put(en.getKey(),now+2000000000L);
+                                }
+                            }
+                        }
                         gain=nextGain;
                         if(now-lastStatus>1000000000L||(gain!=publishedGain&&now-lastStatus>50000000L)){
                             JSONArray active=new JSONArray();for(Integer id:effects.keySet())active.put(id);
+                            Object readback=JSONObject.NULL;
+                            if(!effects.isEmpty()){
+                                Map.Entry<Integer,DynamicsProcessing> first=effects.entrySet().iterator().next();
+                                try{readback=first.getValue().getInputGainByChannelIndex(0);}
+                                catch(Exception e){
+                                    effectError="effect_readback_failed";
+                                    try{first.getValue().release();}catch(Exception ignored){}
+                                    effects.remove(first.getKey());retries.put(first.getKey(),now+2000000000L);
+                                }
+                            }
                             publish(object("version",VERSION,"pid",android.os.Process.myPid(),"heartbeat_ms",System.currentTimeMillis(),
                                 "running",true,"speech",speech,"dialog_active",dialogActive,"playback_active",playbackActive,"ducking",ducking,"assistant_state",assistantState,
                                 "reduction_percent",reductionPercent,"remaining_percent",100*Math.pow(10,gain/20),"gain_db",gain,"target_db",target,"sessions",active,
                                 "discovery",discovery,"observer",observer,"error",effectError,
                                 "status_reads",statusReads,"configuration_reads",configurationReads,"session_scans",sessionScans,"gain_writes",gainWrites,
-                                "readback_db",effects.isEmpty()?JSONObject.NULL:effects.values().iterator().next().getInputGainByChannelIndex(0)));lastStatus=now;publishedGain=gain;
+                                "readback_db",readback));lastStatus=now;publishedGain=gain;
                         }
                         // Keep the release tail responsive; settled idle has no 50 Hz loop.
                         long waitMs=(gain!=target || (lastDucking!=0&&now-lastDucking<800000000L))?20:rampDelay(gain,target);
@@ -264,7 +287,8 @@ public final class MaDucking {
                     synchronized(observerSignal){observerSignal.notifyAll();}
                     synchronized(discoverySignal){discoverySignal.notifyAll();}
                     // Smooth restoration on disable; release removes attenuation even after process death.
-                    while(gain<0){gain=approach(gain,0,20,attack,release,depth);for(DynamicsProcessing e:effects.values())try{e.setInputGainAllChannelsTo(gain);}catch(Exception ignored){}Thread.sleep(20);}
+                    float restoreDb=depth<0?depth:-18f;
+                    while(gain<0){gain=approach(gain,0,20,attack,release,restoreDb);for(DynamicsProcessing e:effects.values())try{e.setInputGainAllChannelsTo(gain);}catch(Exception ignored){}Thread.sleep(20);}
                     for(DynamicsProcessing e:effects.values())e.release();
                     if(DIR.isDirectory())publish(object("running",false,"gain_db",0,"heartbeat_ms",System.currentTimeMillis()));
                 }

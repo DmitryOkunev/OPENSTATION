@@ -333,8 +333,12 @@ class AdtsAacStreamPlayer(
                         val payloadLen = hdr.frameLength - hdr.headerSize
                         if (inBuf != null && payloadLen > 0) {
                             inBuf.clear()
-                            inBuf.put(adtsBuf, pos + hdr.headerSize, payloadLen)
-                            mc.queueInputBuffer(inIdx, 0, payloadLen, 0L, 0)
+                            if (payloadLen <= inBuf.remaining()) {
+                                inBuf.put(adtsBuf, pos + hdr.headerSize, payloadLen)
+                                mc.queueInputBuffer(inIdx, 0, payloadLen, 0L, 0)
+                            } else {
+                                mc.queueInputBuffer(inIdx, 0, 0, 0L, 0)
+                            }
                         } else {
                             mc.queueInputBuffer(inIdx, 0, 0, 0L, 0)
                         }

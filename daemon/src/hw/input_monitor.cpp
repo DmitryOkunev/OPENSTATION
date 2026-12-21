@@ -297,8 +297,9 @@ void InputMonitor::poll_loop() {
                     auto ev_now = clock::now();
                     if (is_remote_assistant_key(fds_[i].name, ev.code)) {
                         const bool was_down = fds_[i].assistant_press.pressed();
+                        RemoteAssistantGesture rel_gesture = RemoteAssistantGesture::None;
                         if (ev.value == 0 && was_down) {
-                            fds_[i].assistant_press.event(ev.value, ev_now);
+                            rel_gesture = fds_[i].assistant_press.event(ev.value, ev_now);
                             if (cb_) cb_(HwEventType::RemoteAssistantRelease);
                         }
                         if (remote_assistant_double_.load()) {
@@ -306,7 +307,10 @@ void InputMonitor::poll_loop() {
                             if (g == RemoteGesture::Short && cb_) cb_(HwEventType::RemoteAssistant);
                             else if (g == RemoteGesture::Double && cb_) cb_(HwEventType::RemoteAssistantDouble);
                             else if (g == RemoteGesture::Long && cb_) cb_(HwEventType::RemoteAssistantLong);
-                        } else if (!(ev.value == 0 && was_down)) {
+                        } else if (ev.value == 0 && was_down) {
+                            if (rel_gesture == RemoteAssistantGesture::Short && cb_) cb_(HwEventType::RemoteAssistant);
+                            else if (rel_gesture == RemoteAssistantGesture::Long && cb_) cb_(HwEventType::RemoteAssistantLong);
+                        } else {
                             const auto gesture = fds_[i].assistant_press.event(ev.value, ev_now);
                             if (ev.value == 1 && !was_down && cb_) {
                                 LOGI("InputMonitor", "Remote assistant key down");
@@ -365,6 +369,10 @@ void InputMonitor::poll_loop() {
                 } else {
                     // Pending taps must not fire after switching to PTT and back.
                     w.assistant_gesture.reset();
+                    if (w.assistant_press.tick(tick_now) == RemoteAssistantGesture::Long && cb_) {
+                        LOGI("InputMonitor", "Yandex remote assistant long press");
+                        cb_(HwEventType::RemoteAssistantLong);
+                    }
                 }
                 if (w.left_gesture.tick(tick_now, 650) == RemoteGesture::Long && cb_) cb_(HwEventType::RemoteLeftLong);
                 if (w.right_gesture.tick(tick_now, 650) == RemoteGesture::Long && cb_) cb_(HwEventType::RemoteRightLong);

@@ -123,7 +123,7 @@ inline bool parse_volume_number(const std::vector<std::string>& words, int& numb
     number = value;
     return true;
 }
-inline VolumeCommand parse_volume_command(const std::string& raw,const std::string& names) {
+inline VolumeCommand parse_volume_command(const std::string& raw,const std::string& names,int default_step=kVoiceVolumeStep) {
     if (raw.find('"')!=std::string::npos || raw.find("«")!=std::string::npos ||
         raw.find("“")!=std::string::npos) return {};
     auto text=normalize_volume_phrase(raw);
@@ -163,7 +163,8 @@ inline VolumeCommand parse_volume_command(const std::string& raw,const std::stri
     if(!noun&&!direction)return {};
     // A bare "добавь/убавь" without volume context is not a volume command.
     if(verb&&!noun&&!music&&text.find("громче")==std::string::npos&&text.find("тише")==std::string::npos)return {};
-    if(w.empty())return direction?VolumeCommand{VolumeOperation::Relative,direction*kVoiceVolumeStep}:VolumeCommand{VolumeOperation::Clarify};
+    const int clamped_step = std::clamp(default_step, 1, 30);
+    if(w.empty())return direction?VolumeCommand{VolumeOperation::Relative,direction*clamped_step}:VolumeCommand{VolumeOperation::Clarify};
     // Multipliers and other non-percentage controls retain the general tool path.
     if(w.front()=="в" || w.front()=="наполовину" || w.front()=="максимум" || w.front()=="минимум")return {};
     bool to=false,by=false;

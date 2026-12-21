@@ -13,7 +13,8 @@ public final class MaLifecycle {
   if(!id.matches("[0-9a-f-]{36}"))throw new IOException("invalid_boot_id");return id;
  }
  static JSONObject state(String boot)throws Exception {
-  JSONObject s=STATE.exists()?new JSONObject(MaDucking.read(STATE,16384)):new JSONObject();
+  JSONObject s=new JSONObject();
+  if(STATE.exists()){try{s=new JSONObject(MaDucking.read(STATE,16384));}catch(Exception ignored){s=new JSONObject();}}
   return boot.equals(s.optString("boot_id"))?s:MaDucking.object("boot_id",boot,"attempts",0,"complete",false);
  }
  static boolean due(boolean enabled,boolean complete,int attempts,long last,long now) {

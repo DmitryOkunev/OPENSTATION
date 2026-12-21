@@ -170,7 +170,7 @@ window.createStationPanel = function({api, switchTab, showToast, pushSystemVolum
     } catch(e){$("layoutMsg").textContent=e.message;$("tvLayout").scrollTop=0;}
     finally{$("tvApply").disabled=false;$("tvForm").inert=false;}
   };
-  let market=[],filter="all",shopId=0,pollTimer,installing=false;
+  let market=[],filter="all",shopId=0,pollTimer,pollGen=0,installing=false;
   const running=t=>["download","verify","install"].includes(t?.stage);
   function renderMarket(){
     const root=$("marketList");root.replaceChildren();
@@ -199,17 +199,20 @@ window.createStationPanel = function({api, switchTab, showToast, pushSystemVolum
     $("marketFilter").querySelector('[data-filter="update"]').textContent="Обновления · "+market.filter(a=>a.state==="update").length;
   }
   function track(t){
-    clearTimeout(pollTimer);installing=running(t);
+    clearTimeout(pollTimer);const gen=++pollGen;installing=running(t);
     const stage={download:"Загрузка",verify:"Проверка",install:"Установка",done:"Готово",failed:"Ошибка"};
     $("marketProgress").textContent=stage[t?.stage]?t.name+" · "+stage[t.stage]+" "+(t.message||t.percent+"%"):"";
     if(!installing){renderMarket();return;}
     if(!$("tvMarket").open)return;
     pollTimer=setTimeout(async()=>{
+      if(gen!==pollGen||!$("tvMarket").open)return;
       try{
         const next=await post("progress");
+        if(gen!==pollGen||!$("tvMarket").open)return;
         track(next);
         if(next.stage==="done"&&$("tvMarket").open){loadApps();shop(false);}
       }catch(e){
+        if(gen!==pollGen)return;
         installing=false;
         $("marketProgress").textContent=e.message;
         renderMarket();
@@ -244,7 +247,7 @@ window.createStationPanel = function({api, switchTab, showToast, pushSystemVolum
     filter=b.dataset.filter;
     $("marketFilter").querySelectorAll("button").forEach(x=>x.classList.toggle("active",x===b));renderMarket();
   });
-  $("tvMarket").onclose=()=>{shopId++;clearTimeout(pollTimer);};
+  $("tvMarket").onclose=()=>{shopId++;pollGen++;clearTimeout(pollTimer);installing=false;};
   $("marketRefresh").onclick=()=>shop(true);
   document.querySelectorAll("[data-open]").forEach(b=>b.onclick=()=>{
     $(b.dataset.open).showModal();
@@ -366,14 +369,15 @@ window.createStationPanel = function({api, switchTab, showToast, pushSystemVolum
     },
     sync(d,populate){
       const cfg=d.config||{},m=d.music||{},s=cfg.ledScreen||{};
-      if(d.time&&typeof d.time.epochMs==="number"){
+      if(d.time&&Number.isFinite(d.time.epochMs)){
         clockOffsetMs=d.time.epochMs-Date.now();
-        if(typeof d.time.utcOffsetSec==="number")clockUtcOffsetSec=d.time.utcOffsetSec;
+        if(Number.isFinite(d.time.utcOffsetSec))clockUtcOffsetSec=d.time.utcOffsetSec;
       }
       const mockClock=document.querySelector("#tvMock strong");
       if(mockClock)mockClock.textContent=stationHHMM();
       hasTrack=!!(m.playing||m.paused||m.title);
-      $("dashSource").textContent=m.buffering?"Загрузка":m.playing?"Сейчас играет":m.paused?"На паузе":"Музыка";
+      const srcLbl=m.sourceLabel&&m.sourceType&&m.sourceType!=="idle"?m.sourceLabel:"";
+      $("dashSource").textContent=m.buffering?"Загрузка":m.playing?(srcLbl?srcLbl+" · играет":"Сейчас играет"):m.paused?(srcLbl?srcLbl+" · пауза":"На паузе"):(srcLbl||"Музыка");
       $("dashSource").classList.toggle("playing",!!m.playing&&!m.buffering);
       dashboardPlay.setAttribute("aria-label",m.playing?"Пауза":m.paused?"Продолжить":"Включить музыку");
       $("dashCover").title=[m.title,m.artist].filter(Boolean).join(" — ")||"Открыть музыку";

@@ -197,9 +197,12 @@ class MainActivity : Activity() {
                 error: SslError?,
             ) {
                 handler?.cancel()
-                val sslUrl = error?.url ?: currentBaseUrl
-                val mainUrl = view?.url ?: currentBaseUrl
-                if (sslUrl == mainUrl || sslUrl == currentBaseUrl) {
+                val sslUrl = error?.url?.takeIf { it.isNotBlank() } ?: currentBaseUrl
+                val mainUrl = view?.url?.takeIf { it.isNotBlank() } ?: currentBaseUrl
+                val normalizedSsl = sslUrl.trimEnd('/')
+                val normalizedMain = mainUrl.trimEnd('/')
+                val normalizedBase = currentBaseUrl.trimEnd('/')
+                if (normalizedSsl == normalizedMain || normalizedSsl == normalizedBase) {
                     mainFrameError = true
                     showError(getString(R.string.error_ssl), sslUrl)
                 }

@@ -21,7 +21,9 @@
   let nextOffset = null;
   let browseGeneration = 0;
   let pollTimer;
-  let visible = document.visibilityState !== "hidden";
+  let pageVisible = document.visibilityState !== "hidden";
+  let parentVisible = window.parent === window;
+  const isVisible = () => pageVisible && parentVisible;
   let refreshPending = false;
   let actionPending = false;
   let receiverActionPending = false;
@@ -165,7 +167,7 @@
 
   async function refresh() {
     clearTimeout(pollTimer);
-    if (!visible || refreshPending) return;
+    if (!isVisible() || refreshPending) return;
     refreshPending = true;
     let delay = 9000;
     try {
@@ -183,22 +185,22 @@
       }
     } finally {
       refreshPending = false;
-      if (visible) pollTimer = setTimeout(refresh, delay);
+      if (isVisible()) pollTimer = setTimeout(refresh, delay);
     }
   }
 
   function updateVisibility() {
-    if (visible) refresh();
+    if (isVisible()) refresh();
     else clearTimeout(pollTimer);
   }
-  window.spotifyVisible = (active) => { visible = active; updateVisibility(); };
+  window.spotifyVisible = (active) => { parentVisible = !!active; updateVisibility(); };
   window.setSpotifySetupQr = (url, png) => {
     byId("spSetupAddress").textContent = "Откройте веб-пульт на телефоне: " + url;
     byId("spSetupQr").src = "data:image/png;base64," + png;
     byId("spSetupQr").hidden = false;
   };
   document.addEventListener("visibilitychange", () => {
-    visible = document.visibilityState !== "hidden";
+    pageVisible = document.visibilityState !== "hidden";
     updateVisibility();
   });
   if (window.parent !== window) {
@@ -433,6 +435,9 @@
   byId("spPlayAll").addEventListener("click", () => { if (context) play(context); });
   byId("spMore").addEventListener("click", () => { if (typeof nextOffset === "number") loadPage(nextOffset); });
   buttons("[data-transport]").forEach((button) => button.addEventListener("click", () => window.spotifyTransport(button.dataset.transport)));
+  byId("spSeek").addEventListener("pointerdown", () => { seekDrag = true; });
+  byId("spSeek").addEventListener("pointerup", () => { seekDrag = false; });
+  byId("spSeek").addEventListener("pointercancel", () => { seekDrag = false; });
   byId("spSeek").addEventListener("input", () => {
     seekDrag = true;
     byId("spPosition").textContent = time(Number(byId("spSeek").value));
@@ -458,9 +463,16 @@
       const direction = directions[event.key];
       if (!direction) return;
       const focused = document.activeElement;
-      if (focused.tagName === "INPUT" && direction[0]) return;
-      const candidates = buttons("button, input, a[href], summary").filter((node) =>
+      if (focused && focused.tagName === "INPUT" && direction[0]) return;
+      const candidates = buttons("button, input, select, a[href], summary").filter((node) =>
         !node.disabled && node.getClientRects().length && node !== focused);
+      if (!focused || focused === document.body) {
+        if (candidates.length) {
+          event.preventDefault();
+          candidates[0].focus({ preventScroll: true });
+        }
+        return;
+      }
       const current = focused.getBoundingClientRect();
       const cx = (current.left + current.right) / 2;
       const cy = (current.top + current.bottom) / 2;
@@ -482,6 +494,6 @@
       }
     });
   }
-  setInterval(() => { if (visible) renderClock(); }, 500);
+  setInterval(() => { if (isVisible()) renderClock(); }, 500);
   refresh();
 })();

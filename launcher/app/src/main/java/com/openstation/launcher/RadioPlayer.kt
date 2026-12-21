@@ -27,6 +27,7 @@ class RadioPlayer(
 ) {
     companion object {
         private const val TAG = "RadioPlayer"
+        private const val TRANSIENT_RESUME_WINDOW_MS = 3 * 60_000L
     }
 
     data class Station(
@@ -42,6 +43,7 @@ class RadioPlayer(
     private val audioManager = context.getSystemService(AudioManager::class.java)
     private val mainHandler = Handler(Looper.getMainLooper())
     private val worker = Executors.newSingleThreadExecutor()
+    private val preparePool = Executors.newSingleThreadExecutor()
     private val netPool = Executors.newCachedThreadPool()
 
     private val lock = Any()
@@ -63,6 +65,8 @@ class RadioPlayer(
     private var assistantDucked = false
     private var focusDucked = false
     private var pausedByTransientFocus = false
+    private var transientLossAtMs = 0L
+    private var sessionDeactivatedByFocusLoss = false
     private var userStoppedOrPaused = true
     private var streamStartedElapsed = 0L
 
@@ -111,13 +115,28 @@ class RadioPlayer(
     private val focusListener = AudioManager.OnAudioFocusChangeListener { change ->
         when (change) {
             AudioManager.AUDIOFOCUS_LOSS -> {
-                val shouldPause = synchronized(lock) { isPlaying || isBuffering }
-                if (shouldPause) pause()
+                val shouldPause = synchronized(lock) {
+                    focusDucked = false
+                    pausedByTransientFocus = false
+                    sessionDeactivatedByFocusLoss = true
+                    abandonFocusLocked()
+                    try { mediaSession?.isActive = false } catch (_: Throwable) {}
+                    if (isBuffering) playGen.incrementAndGet()
+                    isPlaying || isBuffering
+                }
+                if (shouldPause) pauseInternal(clearTransientFocus = true, deactivateSession = true)
             }
             AudioManager.AUDIOFOCUS_LOSS_TRANSIENT -> {
-                val wasPlaying = synchronized(lock) { isPlaying && !isPaused }
-                if (wasPlaying) {
-                    synchronized(lock) { pausedByTransientFocus = true }
+                val wasActive = synchronized(lock) {
+                    val active = (isPlaying || isBuffering) && !isPaused
+                    if (active) {
+                        pausedByTransientFocus = true
+                        transientLossAtMs = SystemClock.elapsedRealtime()
+                        if (isBuffering) playGen.incrementAndGet()
+                    }
+                    active
+                }
+                if (wasActive) {
                     pauseInternal(clearTransientFocus = false)
                 }
             }
@@ -130,7 +149,8 @@ class RadioPlayer(
             AudioManager.AUDIOFOCUS_GAIN -> {
                 val resumeAfter = synchronized(lock) {
                     focusDucked = false
-                    val r = pausedByTransientFocus
+                    val r = !released && !yieldedToExternal && pausedByTransientFocus &&
+                        (SystemClock.elapsedRealtime() - transientLossAtMs <= TRANSIENT_RESUME_WINDOW_MS)
                     pausedByTransientFocus = false
                     applyVolumeLocked()
                     r
@@ -171,6 +191,13 @@ class RadioPlayer(
         if (released) return
         try {
             worker.submit { task() }
+        } catch (_: RejectedExecutionException) {}
+    }
+
+    private fun submitPrepare(task: () -> Unit) {
+        if (released) return
+        try {
+            preparePool.submit { task() }
         } catch (_: RejectedExecutionException) {}
     }
 
@@ -222,17 +249,21 @@ class RadioPlayer(
                 .build()
             val req = focusRequest ?: AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
                 .setAudioAttributes(attrs)
-                .setAcceptsDelayedFocusGain(true)
+                .setAcceptsDelayedFocusGain(false)
                 .setWillPauseWhenDucked(false)
                 .setOnAudioFocusChangeListener(focusListener)
                 .build().also { focusRequest = it }
-            audioManager.requestAudioFocus(req) == AudioManager.AUDIOFOCUS_REQUEST_GRANTED
+            val granted = audioManager.requestAudioFocus(req) == AudioManager.AUDIOFOCUS_REQUEST_GRANTED
+            if (granted) focusDucked = false
+            granted
         } catch (_: Throwable) {
+            focusDucked = false
             true
         }
     }
 
     private fun abandonFocusLocked() {
+        focusDucked = false
         try {
             focusRequest?.let { audioManager.abandonAudioFocusRequest(it) }
         } catch (_: Throwable) {}
@@ -245,6 +276,7 @@ class RadioPlayer(
 
     private fun startStationInternal(station: Station) {
         yieldedToExternal = false
+        synchronized(lock) { sessionDeactivatedByFocusLoss = false }
         onActivationRequested?.invoke()
         val gen = playGen.incrementAndGet()
         stopTicker()
@@ -267,17 +299,27 @@ class RadioPlayer(
             }
             emitSnapshot(forceDaemon = true)
 
-            submitNet {
-                if (released || playGen.get() != gen) return@submitNet
+            submitPrepare {
+                if (released || playGen.get() != gen) return@submitPrepare
                 try {
-                    val prepared = proxy.prepareStream(station.url, station.name)
-                    if (released || playGen.get() != gen) return@submitNet
+                    val prepared = proxy.prepareStream(station.url, station.name) {
+                        released || playGen.get() != gen
+                    } ?: return@submitPrepare
+                    if (released || playGen.get() != gen) return@submitPrepare
 
                     var startAac: AdtsAacStreamPlayer? = null
                     synchronized(lock) {
-                        if (released || playGen.get() != gen) return@submitNet
+                        if (released || playGen.get() != gen) return@submitPrepare
                         activeProxyToken = prepared.token
-                        requestFocusLocked()
+                        if (!requestFocusLocked()) {
+                            isBuffering = false
+                            isPlaying = false
+                            isPaused = true
+                            userStoppedOrPaused = true
+                            updateMediaSessionLocked()
+                            emitSnapshot(forceDaemon = true)
+                            return@submitPrepare
+                        }
 
                         if (prepared.isAac) {
                             val token = prepared.token
@@ -288,12 +330,17 @@ class RadioPlayer(
                                 onPrepared = {
                                     if (released || playGen.get() != gen) return@AdtsAacStreamPlayer
                                     retryCount.set(0)
+                                    var started = false
                                     synchronized(lock) {
-                                        if (released || playGen.get() != gen) return@synchronized
-                                        markStreamPreparedLocked(station)
+                                        if (!released && playGen.get() == gen) {
+                                            markStreamPreparedLocked(station)
+                                            started = true
+                                        }
                                     }
-                                    startTicker()
-                                    emitSnapshot(forceDaemon = true)
+                                    if (started) {
+                                        startTicker()
+                                        emitSnapshot(forceDaemon = true)
+                                    }
                                 },
                                 onMetadata = { artist, title ->
                                     if (released || playGen.get() != gen) return@AdtsAacStreamPlayer
@@ -322,16 +369,20 @@ class RadioPlayer(
                                     return@setOnPreparedListener
                                 }
                                 retryCount.set(0)
+                                var started = false
                                 synchronized(lock) {
                                     if (released || playGen.get() != gen) {
                                         try { readyMp.release() } catch (_: Throwable) {}
-                                        return@synchronized
+                                    } else {
+                                        markStreamPreparedLocked(station)
+                                        readyMp.start()
+                                        started = true
                                     }
-                                    markStreamPreparedLocked(station)
-                                    readyMp.start()
                                 }
-                                startTicker()
-                                emitSnapshot(forceDaemon = true)
+                                if (started) {
+                                    startTicker()
+                                    emitSnapshot(forceDaemon = true)
+                                }
                             }
                             mp.setOnCompletionListener {
                                 if (released || playGen.get() != gen) return@setOnCompletionListener
@@ -374,51 +425,65 @@ class RadioPlayer(
     }
 
     private fun handleUnexpectedDrop(station: Station, gen: Long, fallbackError: String) {
-        val stopRetry = synchronized(lock) { userStoppedOrPaused || released || yieldedToExternal }
+        val stopRetry = synchronized(lock) { playGen.get() != gen || userStoppedOrPaused || released || yieldedToExternal }
         if (stopRetry) return
         val attempt = retryCount.incrementAndGet()
         if (attempt <= 2) {
             val delayMs = attempt * 1500L
             Log.i(TAG, "Reconnecting radio ${station.name} (attempt $attempt) in ${delayMs}ms")
-            synchronized(lock) {
-                releaseMediaPlayerLocked()
-                isPlaying = false
-                isBuffering = true
-                liveTitle = "Переподключение..."
-                updateMediaSessionLocked()
+            val scheduled = synchronized(lock) {
+                if (playGen.get() != gen || userStoppedOrPaused || released || yieldedToExternal) {
+                    false
+                } else {
+                    releaseMediaPlayerLocked()
+                    isPlaying = false
+                    isBuffering = true
+                    liveTitle = "Переподключение..."
+                    updateMediaSessionLocked()
+                    true
+                }
             }
+            if (!scheduled) return
             emitSnapshot(forceDaemon = true)
             mainHandler.postDelayed({
-                if (!released && !userStoppedOrPaused && playGen.get() == gen) {
+                val stillActive = synchronized(lock) { !released && !userStoppedOrPaused && !yieldedToExternal && playGen.get() == gen }
+                if (stillActive) {
                     startStationInternal(station)
                 }
             }, delayMs)
             return
         }
-        synchronized(lock) {
-            releaseMediaPlayerLocked()
-            abandonFocusLocked()
-            proxy.invalidateStreams()
-            isBuffering = false
-            isPlaying = false
-            isPaused = false
-            lastError = fallbackError
-            liveTitle = station.name
-            updateMediaSessionLocked()
+        val finalized = synchronized(lock) {
+            if (playGen.get() != gen || userStoppedOrPaused || released || yieldedToExternal) {
+                false
+            } else {
+                releaseMediaPlayerLocked()
+                abandonFocusLocked()
+                proxy.invalidateStreams()
+                isBuffering = false
+                isPlaying = false
+                isPaused = false
+                lastError = fallbackError
+                liveTitle = station.name
+                updateMediaSessionLocked()
+                true
+            }
         }
+        if (!finalized) return
         stopTicker()
         emitSnapshot(forceDaemon = true)
     }
 
-    fun pause() = pauseInternal(clearTransientFocus = true)
+    fun pause() = pauseInternal(clearTransientFocus = true, deactivateSession = false)
 
-    private fun pauseInternal(clearTransientFocus: Boolean) {
+    private fun pauseInternal(clearTransientFocus: Boolean, deactivateSession: Boolean = false) {
         val hadStation = synchronized(lock) { currentStation != null && !yieldedToExternal }
         if (!hadStation) return
         playGen.incrementAndGet()
         stopTicker()
         submitWorker {
             synchronized(lock) {
+                if (deactivateSession) sessionDeactivatedByFocusLoss = true
                 userStoppedOrPaused = true
                 releaseMediaPlayerLocked()
                 if (clearTransientFocus) {
@@ -587,7 +652,7 @@ class RadioPlayer(
                 .setState(stCode, 0L, if (stCode == PlaybackState.STATE_PLAYING) 1.0f else 0f)
                 .build()
             ms.setPlaybackState(pb)
-            ms.isActive = (!yieldedToExternal && stCode != PlaybackState.STATE_STOPPED)
+            ms.isActive = (!yieldedToExternal && !sessionDeactivatedByFocusLoss && stCode != PlaybackState.STATE_STOPPED)
             val st = currentStation
             if (st != null && !yieldedToExternal) {
                 ms.setMetadata(
@@ -655,6 +720,7 @@ class RadioPlayer(
             mediaSession = null
         }
         proxy.stop()
+        preparePool.shutdownNow()
         worker.shutdownNow()
         netPool.shutdownNow()
     }

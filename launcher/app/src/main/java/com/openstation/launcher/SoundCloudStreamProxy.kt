@@ -713,11 +713,13 @@ class SoundCloudStreamProxy {
                     return
                 }
                 var code = conn.responseCode
+                var headFallbackGet = false
                 // Many CDN signed progressive URLs reject HEAD (403/405) — fall back to 1-byte Range GET.
                 if (headOnly && (code == 403 || code == 405)) {
                     try { conn.disconnect() } catch (_: Throwable) {}
                     conn = openFollowingRedirects(entry.upstreamUrl, "GET", rangeHeader ?: "bytes=0-0", readTimeoutMs = 5500)
                     code = conn?.responseCode ?: 502
+                    headFallbackGet = (rangeHeader.isNullOrBlank())
                 }
                 if ((code == 401 || code == 403) && !retriedRefresh && refreshEntryUrl(entry)) {
                     retriedRefresh = true
@@ -739,12 +741,18 @@ class SoundCloudStreamProxy {
                 val len = conn.contentLengthLong
                 val cr = conn.getHeaderField("Content-Range")
                 val ar = conn.getHeaderField("Accept-Ranges") ?: "bytes"
+                val outCode = if (headOnly && headFallbackGet && code == 206) 200 else code
+                val outLen = if (headOnly && headFallbackGet && code == 206) {
+                    parseContentRangeTotal(cr) ?: -1L
+                } else {
+                    len
+                }
                 val hdr = StringBuilder()
-                hdr.append("HTTP/1.1 ").append(code).append(if (code == 206) " Partial Content" else " OK").append("\r\n")
+                hdr.append("HTTP/1.1 ").append(outCode).append(if (outCode == 206) " Partial Content" else " OK").append("\r\n")
                 hdr.append("Content-Type: ").append(ct).append("\r\n")
                 hdr.append("Accept-Ranges: ").append(ar).append("\r\n")
-                if (!cr.isNullOrBlank()) hdr.append("Content-Range: ").append(cr).append("\r\n")
-                if (len >= 0 && !headOnly) hdr.append("Content-Length: ").append(len).append("\r\n")
+                if (!cr.isNullOrBlank() && !(headOnly && headFallbackGet)) hdr.append("Content-Range: ").append(cr).append("\r\n")
+                if (outLen >= 0) hdr.append("Content-Length: ").append(outLen).append("\r\n")
                 hdr.append("Connection: close\r\n\r\n")
                 out.write(hdr.toString().toByteArray(Charsets.US_ASCII))
                 out.flush()
@@ -773,6 +781,8 @@ class SoundCloudStreamProxy {
                     Log.w(TAG, "Progressive stall at $written/${if (len >= 0) len else -1}, switching to chunked resume: ${t.message}")
                 }
                 if (forceRangeChunk) {
+                    try { conn?.disconnect() } catch (_: Throwable) {}
+                    conn = null
                     val reqEnd = parseByteRangeSpan(rangeHeader)?.second
                     var curPos = baseStart + written
                     val totalEnd = when {
@@ -795,6 +805,10 @@ class SoundCloudStreamProxy {
                             if (chunkRes.status == 416) break
                             if (++emptyRetries >= 2) break
                             continue
+                        }
+                        if (chunkRes.status != 206) {
+                            Log.w(TAG, "Chunked resume expected HTTP 206 but got ${chunkRes.status}, aborting")
+                            break
                         }
                         emptyRetries = 0
                         out.write(bytes)
@@ -1087,20 +1101,20 @@ class SoundCloudStreamProxy {
             entry.keyCache.putIfAbsent(keyUri, downloaded)
             downloaded
         }
-        val iv = ByteArray(16)
-        if (!ivHex.isNullOrBlank()) {
-            val clean = ivHex.removePrefix("0x").removePrefix("0X").padStart(32, '0').takeLast(32)
-            for (i in 0 until 16) {
-                iv[i] = clean.substring(i * 2, i * 2 + 2).toInt(16).toByte()
-            }
-        } else {
-            var v = seqNum
-            for (i in 15 downTo 8) {
-                iv[i] = (v and 0xFFL).toByte()
-                v = v ushr 8
-            }
-        }
         return try {
+            val iv = ByteArray(16)
+            if (!ivHex.isNullOrBlank()) {
+                val clean = ivHex.removePrefix("0x").removePrefix("0X").padStart(32, '0').takeLast(32)
+                for (i in 0 until 16) {
+                    iv[i] = clean.substring(i * 2, i * 2 + 2).toInt(16).toByte()
+                }
+            } else {
+                var v = seqNum
+                for (i in 15 downTo 8) {
+                    iv[i] = (v and 0xFFL).toByte()
+                    v = v ushr 8
+                }
+            }
             val cipher = javax.crypto.Cipher.getInstance("AES/CBC/PKCS5Padding")
             cipher.init(
                 javax.crypto.Cipher.DECRYPT_MODE,
@@ -1330,10 +1344,13 @@ class SoundCloudStreamProxy {
         val out = ByteArray(spanTotal.toInt())
         System.arraycopy(firstBytes, 0, out, 0, firstBytes.size)
         var offset = firstBytes.size
+        val deadlineNs = System.nanoTime() + TimeUnit.SECONDS.toNanos(30)
         for (i in futures.indices) {
+            val remMs = TimeUnit.NANOSECONDS.toMillis(deadlineNs - System.nanoTime()).coerceAtLeast(1L)
             val part = try {
-                futures[i].get()
+                futures[i].get(remMs, TimeUnit.MILLISECONDS)
             } catch (_: Throwable) {
+                futures[i].cancel(true)
                 null
             }
             if (part == null || offset + part.size > out.size) {
@@ -1374,7 +1391,10 @@ class SoundCloudStreamProxy {
             if (b < 0) return if (gotAny) baos.toString("US-ASCII") else null
             gotAny = true
             if (b == '\n'.code) break
-            if (b != '\r'.code) baos.write(b)
+            if (b != '\r'.code) {
+                if (baos.size() >= 8192) throw java.io.IOException("HTTP header line too long")
+                baos.write(b)
+            }
         }
         return baos.toString("US-ASCII")
     }

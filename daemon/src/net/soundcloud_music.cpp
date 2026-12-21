@@ -112,10 +112,31 @@ std::string resolve_share_url_if_needed(const std::string& url, const std::atomi
     req.max_redirects = 4;
     req.abort_req = &shutdown;
     const HttpClientResponse resp = http_perform(req);
-    if (!resp.final_url.empty() && resp.final_url.rfind("https://soundcloud.com/", 0) == 0) {
-        return resp.final_url;
+    const std::string norm = normalize_sc_url(resp.final_url);
+    if (!norm.empty() && norm.rfind("https://soundcloud.com/", 0) == 0) {
+        return norm;
     }
     return url;
+}
+
+std::string replace_or_append_client_id(std::string url, const std::string& cid) {
+    if (cid.empty()) return url;
+    const size_t qm = url.find('?');
+    if (qm != std::string::npos) {
+        size_t pos = qm + 1;
+        while (pos < url.size()) {
+            size_t amp = url.find('&', pos);
+            const size_t end = (amp == std::string::npos) ? url.size() : amp;
+            if (end - pos >= 10 && url.compare(pos, 10, "client_id=") == 0) {
+                url.replace(pos + 10, end - (pos + 10), cid);
+                return url;
+            }
+            if (amp == std::string::npos) break;
+            pos = amp + 1;
+        }
+        return url + "&client_id=" + cid;
+    }
+    return url + "?client_id=" + cid;
 }
 
 } // namespace
@@ -300,9 +321,7 @@ int SoundCloudMusic::api_method(const std::string& method,
             if (full.empty() || full[0] != '/') full.insert(full.begin(), '/');
             full = "https://api-v2.soundcloud.com" + full;
         }
-        if (full.find("client_id=") == std::string::npos) {
-            full += (full.find('?') == std::string::npos ? "?client_id=" : "&client_id=") + cid;
-        }
+        full = replace_or_append_client_id(std::move(full), cid);
         HttpClientRequest req;
         req.method = method;
         req.url = full;
@@ -348,13 +367,17 @@ int SoundCloudMusic::api_method(const std::string& method,
         out = Value::make_null();
         if (perform_once(code, false)) return code;
     }
+    bool cid_refreshed_and_retried = false;
     if ((code == 401 || code == 403) && ensure_client_id(true)) {
         out = Value::make_null();
+        cid_refreshed_and_retried = true;
         if (perform_once(code, send_oauth && (is_private_ep || override_oauth != nullptr), &used_tok)) {
             return code;
         }
     }
-    if (code == 401 && is_private_ep && send_oauth && !override_oauth) {
+    // Only wipe stored OAuth token if we actually verified/refreshed client_id and the retried
+    // private request STILL returned 401 (never wipe a valid user token on transient client_id failure).
+    if (code == 401 && cid_refreshed_and_retried && is_private_ep && send_oauth && !override_oauth) {
         bool cleared = false;
         {
             std::lock_guard<std::mutex> lk(mu_);
@@ -471,7 +494,7 @@ void SoundCloudMusic::append_hydrated_tracks(const Value* arr,
     std::map<int64_t, Value> hydrated;
     if (!ids_csv.empty() && !shutdown_.load()) {
         Value full_arr;
-        const int hcode = api_get("/tracks?ids=" + ids_csv, full_arr, false);
+        const int hcode = api_get("/tracks?ids=" + ids_csv, full_arr, is_logged_in());
         if (hcode >= 200 && hcode < 300 && full_arr.is_arr()) {
             for (const auto& row : full_arr.arr_val) {
                 if (!row.is_obj()) continue;
@@ -878,6 +901,7 @@ HttpResponse SoundCloudMusic::post_command(const Value& input) {
             const int code = api_get("/tracks/" + tid, raw, is_logged_in());
             if (code < 200 || code >= 300) return error_json("Трек SoundCloud не найден.", code == 503 ? 503 : 404);
             track = soundcloud::normalize_track_json(raw);
+            if (!track.is_obj()) return error_json("Не удалось разобрать метаданные трека SoundCloud.", 502);
         }
         if (track.get("playable") && !track.get("playable")->as_bool(true)) {
             const bool drm = track.get("drmProtected") && track.get("drmProtected")->as_bool(false);
@@ -1047,10 +1071,20 @@ HttpResponse SoundCloudMusic::voice_command(const Value& args, const std::atomic
         Value browse_in = Value::make_obj();
         browse_in["section"] = Value::make_str("likes");
         const auto br = post_browse(browse_in);
+        if (br.status == 401) {
+            Value err = Value::make_obj();
+            err["ok"] = Value::make_bool(false);
+            err["authRequired"] = Value::make_bool(true);
+            err["error"] = Value::make_str("Сессия SoundCloud истекла — войдите заново.");
+            return reply_json(std::move(err), 401);
+        }
+        if (br.status >= 500) {
+            return error_json("Не удалось загрузить лайки SoundCloud.", br.status);
+        }
         Value parsed;
         if (br.status != 200 || !json::Parser::parse(std::string(br.body.begin(), br.body.end()), parsed) ||
             !parsed.get("items") || !parsed.get("items")->is_arr() || parsed.get("items")->arr_val.empty()) {
-            return error_json("Список ваших лайков в SoundCloud пуст.", br.status == 401 ? 401 : 404);
+            return error_json("Список ваших лайков в SoundCloud пуст.", 404);
         }
         Value first;
         Value queue = Value::make_arr();

@@ -2,6 +2,9 @@
 
 #include "config.hpp"
 #include "hw/webrtc_apm_filter.hpp"
+#include "hw/clarity_vx_f64.hpp"
+#include "hw/pro_dynamics_f64.hpp"
+#include "hw/room_calibration_f64.hpp"
 #include "hw/room_measurement.hpp"
 #include "hw/render_reference.hpp"
 #include "hw/render_alignment.hpp"
@@ -74,6 +77,36 @@ private:
     bool streamed_ = false;
 };
 
+struct StudioDspConfig {
+    bool clarity_vx_enabled = false; // Enabled by DspPlugin in production; false by default for standalone capture tests
+    double clarity_vx_strength = 0.55;
+    double clarity_vx_dereverb = 0.30;
+    bool pro_c2_enabled = false;
+    dsp_f64::ProC2Style pro_c2_style = dsp_f64::ProC2Style::Clean;
+    double pro_c2_amount = 0.25; // 0..1
+    bool pro_l2_enabled = false;
+    dsp_f64::ProL2Style pro_l2_style = dsp_f64::ProL2Style::Transparent;
+    double pro_l2_ceiling_dbtp = -0.5;
+    int pro_l2_oversampling = 4;
+    bool pro_l2_true_peak = true;
+    double pre_gain_db = 0.0;
+};
+
+struct StudioDspTelemetry {
+    bool clarity_vx_active = false;
+    double clarity_spp = 0.0;
+    double clarity_gain_db = 0.0;
+    double clarity_snr_db = 0.0;
+    double clarity_pitch_hz = 0.0;
+    bool pro_c2_active = false;
+    double pro_c2_gr_db = 0.0;
+    bool pro_l2_active = false;
+    double pro_l2_gr_db = 0.0;
+    double pro_l2_true_peak_dbtp = -120.0;
+    double pro_l2_momentary_lufs = -70.0;
+    double pro_l2_short_term_lufs = -70.0;
+};
+
 class AudioEngine {
 public:
     // rms: level of the frame as delivered (after AGC). raw_rms: the same frame before the AGC,
@@ -97,12 +130,14 @@ public:
     void stop();
 
     void update_config(const AudioConfig& cfg);
+    void update_studio_dsp(const StudioDspConfig& cfg);
+    StudioDspTelemetry get_studio_dsp_telemetry() const;
     void set_mic_muted(bool muted);
     // Independent of configuration snapshots and slow hardware reconfiguration.
     void set_hardware_mic_muted(bool muted);
     void set_capture_enabled(bool enabled);
-    bool start_room_measurement(std::function<bool()> output_allowed);
-    void cancel_room_measurement() { room_.cancel(); }
+    bool start_room_measurement(std::function<bool()> output_allowed, bool precision = false);
+    void cancel_room_measurement();
     json::Value room_status();
     int64_t last_capture_ms() const { return last_capture_ms_.load(); }
     bool capture_enabled() const { return capture_enabled_.load(); }
@@ -242,8 +277,9 @@ private:
 
     mutable std::mutex stat_mu_;
     std::array<float, 16> ch_rms_{};
-    std::array<float, 16> dc_prev_x_{};
-    std::array<float, 16> dc_prev_y_{};
+    std::array<double, 16> dc_prev_x_{};
+    std::array<double, 16> dc_prev_y_{};
+    int prev_best_c_ = -1;
     float mono_rms_ = 0.0f;
     std::array<float, 24> ext_spectrum_{};
     std::chrono::steady_clock::time_point ext_spec_tp_{};
@@ -255,6 +291,28 @@ private:
     std::mutex wav_mu_;
 
     WebRtcApmFilter webrtc_apm_;
+    dsp_f64::ClarityVxProF64 clarity_vx_;
+    size_t clarity_silent_samples_ = 512;
+    bool prev_use_clarity_ = false;
+    size_t clarity_fade_rem_ = 0;
+    std::array<bool, 4> clarity_vad_fifo_{};
+    size_t clarity_vad_pos_ = 0;
+    mutable std::mutex studio_dsp_mu_;
+    StudioDspConfig studio_dsp_cfg_{};
+    StudioDspTelemetry studio_dsp_tele_{};
+
+    std::mutex dsp_play_mu_;
+    dsp_f64::PolyphaseSincResamplerF64 play_resampler_;
+    dsp_f64::PolyphaseSincResamplerF64 play_resampler_oneshot_;
+    dsp_f64::ProC2CompressorF64 pro_c2_;
+    dsp_f64::ProL2LimiterF64 pro_l2_;
+    dsp_f64::TpdfDitherF64 tpdf_dither_;
+    std::vector<double> play_dsp_l_;
+    std::vector<double> play_dsp_r_;
+    uint64_t play_dsp_epoch_ = UINT64_MAX;
+    bool play_dsp_c2_was_on_ = false;
+    bool play_dsp_l2_was_on_ = false;
+
     RenderReference render_reference_;
     RenderAlignment render_alignment_;
     uint64_t render_epoch_ = 0;
@@ -270,13 +328,14 @@ private:
     std::atomic<float> last_erle_db_{0.0f};
     float pre_emph_x_ = 0.0f;
     float agc_gain_ = 1.0f;
+    float prev_applied_gain_ = 1.0f;
     float agc_noise_floor_ = 55.0f;
     VqeFloorGuard vqe_floor_guard_;
     int agc_hold_frames_ = 0;
     int cap_warmup_frames_ = 48;
     std::atomic<float> last_agc_gain_{1.0f};
     std::atomic<float> last_noise_floor_{55.0f};
-    bool mic_spec_zero_sent_ = false;
+    std::atomic<bool> mic_spec_zero_sent_{false};
 
     double resamp_phase_ = 0.0;
     double ref_resamp_phase_ = 0.0;
@@ -297,9 +356,22 @@ private:
 
     static constexpr size_t kMaxPlayQueueChunks = 1024;
     RoomMeasurement room_;
+    std::atomic<bool> precision_room_mode_{false};
+    std::atomic<uint64_t> prec_room_gen_{0};
+    mutable std::mutex prec_room_mu_;
+    std::vector<float> prec_room_samples_;
+    std::vector<int16_t> prec_room_tone_48k_stereo_;
+    std::vector<int16_t> prec_room_tone_16k_stereo_;
+    int prec_room_rate_ = 48000;
+    int prec_room_progress_ = 0;
+    std::string prec_room_state_ = "idle";
+    dsp_f64::RoomCalibrationResult prec_room_res_{};
+    std::mutex prec_room_worker_mu_;
+    std::thread prec_room_worker_;
     std::mutex play_mu_;
     std::condition_variable play_cv_;
     std::queue<PlayChunk> play_q_;
+    bool playback_chunk_in_flight_ = false;
 
     mutable std::mutex hold_mu_;
     PlaybackResponseLedger hold_ledger_;

@@ -29,7 +29,8 @@ active_pid() {
     [ -f "$root/receiver.pid" ] || return 1
     read -r pid < "$root/receiver.pid"
     case "$pid" in ''|*[!0-9]*) return 1;; esac
-    [ "$(readlink "/proc/$pid/exe" 2>/dev/null)" = "$root/librespot" ]
+    exe="$(readlink "/proc/$pid/exe" 2>/dev/null || true)"
+    [ "$exe" = "$root/librespot" ] || [ "$exe" = "$root/librespot (deleted)" ]
 }
 
 {
@@ -73,6 +74,10 @@ case "${1:-}" in
                 sleep 0.1
                 tries=$((tries + 1))
             done
+            if active_pid; then
+                kill -KILL -"$pid" 2>/dev/null || kill -KILL "$pid" 2>/dev/null || true
+                sleep 0.2
+            fi
             if active_pid; then
                 echo 'Spotify Connect ещё останавливается' >&2
                 exit 75

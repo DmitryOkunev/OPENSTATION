@@ -49,12 +49,18 @@ class AesCtrProxyServer {
         port = ss.localPort
         running = true
         acceptExec.submit {
-            while (running) {
-                try {
-                    val sock = ss.accept()
-                    clientExec.submit { handleClient(sock) }
+            while (running && !ss.isClosed) {
+                val sock = try {
+                    ss.accept()
                 } catch (t: Throwable) {
                     if (running) Log.w(TAG, "Accept error: ${t.message}")
+                    if (!running || ss.isClosed) break
+                    continue
+                }
+                try {
+                    clientExec.submit { handleClient(sock) }
+                } catch (_: Throwable) {
+                    try { sock.close() } catch (_: Throwable) {}
                 }
             }
         }
@@ -234,6 +240,28 @@ class AesCtrProxyServer {
                 else -> -1L
             }
 
+            // Validate keyHex and construct Cipher BEFORE sending response headers so a corrupt key returns HTTP 500 cleanly.
+            val cipher: Cipher? = if (target.keyHex.isNotEmpty()) {
+                if (target.keyHex.length != 32) {
+                    out.write("HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".toByteArray())
+                    out.flush()
+                    return
+                }
+                try {
+                    val keyBytes = hexToBytes(target.keyHex)
+                    val iv = buildCtrIv(alignedStart / 16L)
+                    Cipher.getInstance("AES/CTR/NoPadding").apply {
+                        init(Cipher.DECRYPT_MODE, SecretKeySpec(keyBytes, "AES"), IvParameterSpec(iv))
+                    }
+                } catch (_: Throwable) {
+                    out.write("HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".toByteArray())
+                    out.flush()
+                    return
+                }
+            } else {
+                null
+            }
+
             val mime = mimeForCodec(target.codec)
             val hdr = StringBuilder()
             if (hasRange && (code == 206 || totalSize > 0L)) {
@@ -262,16 +290,6 @@ class AesCtrProxyServer {
             out.flush()
 
             if (method == "HEAD") return
-
-            val cipher: Cipher? = if (target.keyHex.length == 32) {
-                val keyBytes = hexToBytes(target.keyHex)
-                val iv = buildCtrIv(alignedStart / 16L)
-                Cipher.getInstance("AES/CTR/NoPadding").apply {
-                    init(Cipher.DECRYPT_MODE, SecretKeySpec(keyBytes, "AES"), IvParameterSpec(iv))
-                }
-            } else {
-                null
-            }
 
             val upStream: InputStream = conn.inputStream
             val buf = ByteArray(16384)
@@ -327,7 +345,10 @@ class AesCtrProxyServer {
         if (b < 0) return null
         while (b >= 0) {
             if (b == '\n'.code) break
-            if (b != '\r'.code) sb.append(b.toChar())
+            if (b != '\r'.code) {
+                if (sb.length >= 8192) throw java.io.IOException("HTTP header line too long")
+                sb.append(b.toChar())
+            }
             b = ins.read()
         }
         return sb.toString()

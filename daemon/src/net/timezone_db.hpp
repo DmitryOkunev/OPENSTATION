@@ -183,6 +183,8 @@ inline bool timezone_available(const std::string& zone) {
 }
 
 // Re-sync libc localtime_r() with Android's persist.sys.timezone property whenever it changes.
+// Note: TZ is cleared once at process startup in main() before threads spawn, so Bionic tzset()
+// reads persist.sys.timezone directly without unsafe multithreaded setenv("TZ", ...).
 inline void refresh_process_timezone(bool force = false) {
 #ifdef __ANDROID__
     static std::mutex mu;
@@ -192,9 +194,6 @@ inline void refresh_process_timezone(bool force = false) {
     const std::string cur(prop);
     std::lock_guard<std::mutex> lk(mu);
     if (force || (!cur.empty() && cur != last_tz)) {
-        if (!cur.empty() && std::getenv("TZ") != nullptr) {
-            setenv("TZ", cur.c_str(), 1);
-        }
         tzset();
         if (!cur.empty()) last_tz = cur;
     }

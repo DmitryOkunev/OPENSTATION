@@ -27,6 +27,12 @@ int64_t epoch_now() {
     return static_cast<int64_t>(std::time(nullptr));
 }
 
+int64_t steady_now_s() {
+    return std::chrono::duration_cast<std::chrono::seconds>(
+               std::chrono::steady_clock::now().time_since_epoch())
+        .count();
+}
+
 std::string trim_copy(std::string s) {
     while (!s.empty() && std::isspace(static_cast<unsigned char>(s.front()))) s.erase(s.begin());
     while (!s.empty() && std::isspace(static_cast<unsigned char>(s.back()))) s.pop_back();
@@ -34,12 +40,32 @@ std::string trim_copy(std::string s) {
 }
 
 bool is_loopback_or_private_ip(const std::string& ip) {
-    return ip.empty() || ip == "0.0.0.0" || ip.rfind("127.", 0) == 0 ||
-           ip.rfind("10.", 0) == 0 || ip.rfind("192.168.", 0) == 0;
+    if (ip.empty() || ip == "0.0.0.0" || ip == "::" || ip == "::1" ||
+        ip.rfind("127.", 0) == 0 || ip.rfind("10.", 0) == 0 ||
+        ip.rfind("192.168.", 0) == 0 || ip.rfind("169.254.", 0) == 0) {
+        return true;
+    }
+    if (ip.rfind("172.", 0) == 0) {
+        int b = std::atoi(ip.c_str() + 4);
+        if (b >= 16 && b <= 31) return true;
+    }
+    if (ip.rfind("100.", 0) == 0) {
+        int b = std::atoi(ip.c_str() + 4);
+        if (b >= 64 && b <= 127) return true;
+    }
+    if (ip.size() >= 2 && (ip[0] == 'f' || ip[0] == 'F')) {
+        const char c1 = static_cast<char>(std::tolower(static_cast<unsigned char>(ip[1])));
+        if (c1 == 'c' || c1 == 'd') return true;
+        if (c1 == 'e' && ip.size() >= 3) {
+            const char c2 = static_cast<char>(std::tolower(static_cast<unsigned char>(ip[2])));
+            if (c2 == '8' || c2 == '9' || c2 == 'a' || c2 == 'b') return true;
+        }
+    }
+    return false;
 }
 
 std::string read_small_file(const std::string& path) {
-    FILE* f = std::fopen(path.c_str(), "rb");
+    FILE* f = std::fopen(path.c_str(), "rbe");
     if (!f) return {};
     std::string out;
     char buf[4096];
@@ -208,7 +234,8 @@ bool parse_codex_sse(const std::string& sse_body, CodexTurnResult& out) {
                                   : (item.get("id") ? item.get("id")->as_str() : "");
             const std::string name = item.get("name") ? item.get("name")->as_str() : "";
             const std::string args = item.get("arguments") ? item.get("arguments")->as_str() : "{}";
-            if (!name.empty() && (cid.empty() || seen_calls.insert(cid).second)) {
+            const std::string dedup_key = cid.empty() ? ("anon:" + name + ":" + args) : cid;
+            if (!name.empty() && seen_calls.insert(dedup_key).second) {
                 out.tool_calls.push_back({cid.empty() ? ("call_" + std::to_string(out.tool_calls.size())) : cid,
                                           name, args});
             }
@@ -545,7 +572,7 @@ json::Value ChatGptOAuthManager::status_json() const {
 void ChatGptOAuthManager::remember_good_proxy(const std::string& target_host, const std::string& ip) {
     if (target_host.empty() || ip.empty()) return;
     std::lock_guard<std::mutex> lk(proxy_mu_);
-    last_good_proxy_by_host_[target_host] = CachedHostIp{ip, epoch_now() + 600};
+    last_good_proxy_by_host_[target_host] = CachedHostIp{ip, steady_now_s() + 600};
 }
 
 std::vector<std::string> ChatGptOAuthManager::candidate_connect_hosts(const std::string& proxy_mode,
@@ -560,7 +587,7 @@ std::vector<std::string> ChatGptOAuthManager::candidate_connect_hosts(const std:
         if (std::find(out.begin(), out.end(), ip) == out.end()) out.push_back(ip);
     };
 
-    const int64_t now = epoch_now();
+    const int64_t now = steady_now_s();
     std::string cached_good, cached_doh;
     {
         std::lock_guard<std::mutex> lk(proxy_mu_);
@@ -656,7 +683,9 @@ bool ChatGptOAuthManager::perform_post(const std::string& url,
                     : ("Шлюз вернул HTTP " + std::to_string(resp.status_code) + " (" + (ip.empty() ? "direct" : ip) + ")");
                 continue;
             }
-            if (!ip.empty() && resp.status_code < 500) remember_good_proxy(target_host, ip);
+            if (!ip.empty() && ((resp.status_code >= 200 && resp.status_code < 300) || resp.status_code == 401)) {
+                remember_good_proxy(target_host, ip);
+            }
             out_status = resp.status_code;
             out_body = std::move(resp.body);
             return true;
@@ -796,6 +825,7 @@ bool ChatGptOAuthManager::start_device_login(const std::string& proxy_mode,
     }
 
     const int64_t deadline = epoch_now() + 15 * 60;
+    const int64_t steady_deadline = steady_now_s() + 15 * 60;
     uint64_t login_epoch = 0;
     {
         std::lock_guard<std::mutex> lk(mu_);
@@ -815,7 +845,7 @@ bool ChatGptOAuthManager::start_device_login(const std::string& proxy_mode,
 
     poll_cancel_.store(false);
     poll_thread_ = std::thread(&ChatGptOAuthManager::poll_loop, this,
-                               device_auth_id, user_code, interval_sec, deadline,
+                               device_auth_id, user_code, interval_sec, steady_deadline,
                                sanitize_proxy(proxy_mode), login_epoch);
     LOGI("ChatGptOAuth", "Started device login: code=%s interval=%ds", user_code.c_str(), interval_sec);
     return true;
@@ -824,11 +854,11 @@ bool ChatGptOAuthManager::start_device_login(const std::string& proxy_mode,
 void ChatGptOAuthManager::poll_loop(std::string device_auth_id,
                                     std::string user_code,
                                     int interval_sec,
-                                    int64_t deadline_epoch,
+                                    int64_t deadline_steady_s,
                                     std::string proxy_mode,
                                     uint64_t expected_epoch) {
     using json::Value;
-    while (!poll_cancel_.load() && !stopping_.load() && epoch_now() < deadline_epoch) {
+    while (!poll_cancel_.load() && !stopping_.load() && steady_now_s() < deadline_steady_s) {
         {
             std::unique_lock<std::mutex> lk(poll_cv_mu_);
             poll_cv_.wait_for(lk, std::chrono::seconds(interval_sec), [&] {
@@ -1007,7 +1037,7 @@ void ChatGptOAuthManager::mark_realtime_unavailable(const std::string& reason) {
     std::lock_guard<std::mutex> lk(mu_);
     realtime_state_ = "fallback";
     realtime_hint_ = reason;
-    realtime_unavail_until_ = epoch_now() + 300; // retry Realtime after 5 minutes
+    realtime_unavail_until_ = steady_now_s() + 300; // retry Realtime after 5 minutes
 }
 
 void ChatGptOAuthManager::reset_realtime_availability() {
@@ -1032,7 +1062,7 @@ bool ChatGptOAuthManager::mint_realtime_ephemeral_key(const std::string& request
 
     {
         std::lock_guard<std::mutex> lk(mu_);
-        if (realtime_unavail_until_ > epoch_now()) {
+        if (realtime_unavail_until_ > steady_now_s()) {
             out_err = realtime_hint_.empty() ? "Realtime voice временно в режиме Codex fallback" : realtime_hint_;
             return false;
         }

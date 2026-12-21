@@ -314,11 +314,18 @@ class RadioActivity : Activity() {
         heroCard.addView(spacer)
 
         tvWebHint = TextView(this).apply {
-            val ip = LocalNetworkAddress.find(this@RadioActivity).ifBlank { "station-max.local" }
-            text = "Голосом: «Алиса, включи радио Маяк» · Добавить URL: http://$ip:8080"
+            text = "Голосом: «Алиса, включи радио Маяк» · Добавить URL: http://station-max.local:8080"
             textSize = 11.5f
             setTextColor(Color.parseColor("#64748B"))
             gravity = Gravity.CENTER
+        }
+        submitIo {
+            val ip = LocalNetworkAddress.find(this@RadioActivity).ifBlank { "station-max.local" }
+            handler.post {
+                if (!isFinishing && !isDestroyed) {
+                    tvWebHint.text = "Голосом: «Алиса, включи радио Маяк» · Добавить URL: http://$ip:8080"
+                }
+            }
         }
         heroCard.addView(tvWebHint)
         bodyRow.addView(heroCard)
@@ -535,6 +542,7 @@ class RadioActivity : Activity() {
         visibleStations = when (activeFilter) {
             "all" -> allStations
             "fav" -> allStations.filter { it.favorite }
+            "Свои" -> allStations.filter { it.custom || it.genre.equals("Свои", ignoreCase = true) }
             "online" -> onlineStations
             else -> allStations.filter { it.genre.equals(activeFilter, ignoreCase = true) }
         }
@@ -630,7 +638,9 @@ class RadioActivity : Activity() {
                 httpJson("$API_BASE/api/radio/play", method = "POST", body = payload.toString())
             } catch (t: Throwable) {
                 handler.post {
-                    Toast.makeText(this, "Не удалось запустить радио: ${t.message}", Toast.LENGTH_SHORT).show()
+                    if (!isFinishing && !isDestroyed) {
+                        Toast.makeText(this, "Не удалось запустить радио: ${t.message}", Toast.LENGTH_SHORT).show()
+                    }
                 }
             }
         }
@@ -678,7 +688,9 @@ class RadioActivity : Activity() {
                 }
             } catch (t: Throwable) {
                 handler.post {
-                    Toast.makeText(this, "Ошибка: ${t.message}", Toast.LENGTH_SHORT).show()
+                    if (!isFinishing && !isDestroyed) {
+                        Toast.makeText(this, "Ошибка: ${t.message}", Toast.LENGTH_SHORT).show()
+                    }
                 }
             }
         }
@@ -690,8 +702,37 @@ class RadioActivity : Activity() {
         val st = allStations.firstOrNull { it.id == sid } ?: onlineStations.firstOrNull { it.id == sid }
         if (st != null) {
             toggleFavoriteStation(st, addIfOnline = !allStations.any { it.id == st.id })
-        } else if (allStations.isNotEmpty()) {
-            sendRadioCommand("toggle")
+        } else if (sid.isNotBlank()) {
+            val nextFav = !(lastSnapshot.currentTrack?.liked == true)
+            submitIo {
+                try {
+                    val body = JSONObject()
+                        .put("action", "favorite")
+                        .put("id", sid)
+                        .put("favorite", nextFav)
+                    val resp = httpJson("$API_BASE/api/radio/stations", method = "POST", body = body.toString())
+                    val updated = parseStationsArray(resp.optJSONArray("stations"))
+                    StationAudioService.instance?.radioPlayer?.updateFavoriteState(sid, nextFav)
+                    handler.post {
+                        if (isFinishing || isDestroyed) return@post
+                        if (updated.isNotEmpty()) allStations = updated
+                        if (activeFilter != "online") refreshVisibleStations()
+                        Toast.makeText(
+                            this,
+                            if (nextFav) "Добавлено в избранное" else "Убрано из избранного",
+                            Toast.LENGTH_SHORT
+                        ).show()
+                    }
+                } catch (t: Throwable) {
+                    handler.post {
+                        if (!isFinishing && !isDestroyed) {
+                            Toast.makeText(this, "Ошибка: ${t.message}", Toast.LENGTH_SHORT).show()
+                        }
+                    }
+                }
+            }
+        } else {
+            Toast.makeText(this, "Сначала выберите радиостанцию", Toast.LENGTH_SHORT).show()
         }
     }
 

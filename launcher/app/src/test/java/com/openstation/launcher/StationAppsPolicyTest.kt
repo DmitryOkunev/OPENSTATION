@@ -89,4 +89,22 @@ class StationAppsPolicyTest {
         assertTrue(StationAppsPolicy.shouldSkipDiscoveredPackage("com.openstation.ime", "com.openstation.launcher"))
         assertFalse(StationAppsPolicy.shouldSkipDiscoveredPackage("org.smarttube.stable", "com.openstation.launcher"))
     }
+
+    @Test
+    fun userInstalledYandexAppsLikeBrowserStayVisibleWhileStockSystemShellStaysHidden() {
+        assertFalse(StationAppsPolicy.shouldSkipDiscoveredPackage("com.yandex.browser", "com.openstation.launcher", isSystemApp = false))
+        assertFalse(StationAppsPolicy.shouldSkipDiscoveredPackage("com.yandex.browser.beta", "com.openstation.launcher", isSystemApp = false))
+        assertFalse(StationAppsPolicy.shouldSkipDiscoveredPackage("com.yandex.browser.tv", "com.openstation.launcher", isSystemApp = false))
+        assertFalse(StationAppsPolicy.shouldSkipDiscoveredPackage("com.yandex.browser.tv", "com.openstation.launcher", isSystemApp = true))
+        assertFalse(StationAppsPolicy.shouldSkipDiscoveredPackage("ru.yandex.music", "com.openstation.launcher", isSystemApp = false))
+        assertFalse(StationAppsPolicy.shouldSkipDiscoveredPackage("com.yandex.customapp", "com.openstation.launcher", isSystemApp = false))
+
+        assertTrue(StationAppsPolicy.shouldSkipDiscoveredPackage("com.yandex.tv.settings", "com.openstation.launcher", isSystemApp = true))
+        assertTrue(StationAppsPolicy.shouldSkipDiscoveredPackage("com.yandex.tv.input.efir", "com.openstation.launcher", isSystemApp = true))
+        assertTrue(StationAppsPolicy.shouldSkipDiscoveredPackage("com.yandex.tv.vendor.config", "com.openstation.launcher", isSystemApp = true))
+        assertTrue(StationAppsPolicy.shouldSkipDiscoveredPackage("ru.yandex.bleremotecontrol", "com.openstation.launcher", isSystemApp = true))
+        assertTrue(StationAppsPolicy.shouldSkipDiscoveredPackage("ru.yandex.quasar.app", "com.openstation.launcher", isSystemApp = true))
+        assertTrue(StationAppsPolicy.shouldSkipDiscoveredPackage("com.yandex.server.SystemExtensionService", "com.openstation.launcher", isSystemApp = true))
+        assertTrue(StationAppsPolicy.shouldSkipDiscoveredPackage("com.yandex.unknown.system", "com.openstation.launcher", isSystemApp = true))
+    }
 }

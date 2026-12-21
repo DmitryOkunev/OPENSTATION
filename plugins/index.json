@@ -32,7 +32,7 @@
     {
       "id": "dsp",
       "name": "DSP Audio Studio",
-      "version": "2.0.0",
+      "version": "2.1.0",
       "author": "OpenStation",
       "category": "Аудио",
       "icon": "/sprites/dsp.svg",
@@ -40,13 +40,13 @@
       "builtin": true,
       "apiVersion": 2,
       "permissions": [],
-      "description": "Многоступенчатый аудиопроцессор: глобальный DynamicsProcessing (3-полосный компрессор, тонкомпенсация, пост-EQ, брикволл-лимитер) + аппаратный IIR-тракт SY6045S (сабсоник, 120 Гц режекция, фаза, воздух ВЧ).",
-      "manifestSha256": "fb8e2180bbf5998574b307dffbb1fb5bd446898ab17c91b521c0165d9e9b9cd5",
+      "description": "Многоступенчатый аудиопроцессор: pure f64 Studio Engine (Clarity Vx Pro f64, Pro-C 2 f64, Pro-L 2 True-Peak f64), глобальный DynamicsProcessing + аппаратный 64-битный IIR-тракт SY6045S с прецизионной 6-полосной калибровкой комнаты.",
+      "manifestSha256": "b16c06926d9a497aa789e9e0b6266ac76c9c6c41da6a03498188e86d34bd142e",
       "tools": [
         "plugin_dsp"
       ],
       "hasSettings": true,
-      "actionsCount": 3
+      "actionsCount": 5
     },
     {
       "id": "live-personas",
@@ -67,7 +67,7 @@
         "storage.kv"
       ],
       "description": "Живые ИИ-персонажи на Gemini Live: 30 голосов, характер, эмоции, LED-лицо, приветствие и память беседы.",
-      "manifestSha256": "07a08d4baa70bbfd98f9801516a106bd682025d64bff7b615aabfe17e7e34b7f",
+      "manifestSha256": "f8b4adcae05da87682db678365d8c59b3a9acdeadfdd7283931533dd4157f143",
       "tools": [
         "switch_persona",
         "list_personas",

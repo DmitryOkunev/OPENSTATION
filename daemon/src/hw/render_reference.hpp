@@ -58,11 +58,14 @@ public:
     void write(const int16_t* stereo, size_t frames, int64_t now_ms) {
         std::array<float, 512> block;
         while (frames) {
-            const size_t take = std::min(frames, block.size() * 3);
+            // Up to (block.size() - 1) * 3 input frames can emit at most block.size() decimated outputs
+            // even when decimator_.phase_ is already 2 at entry.
+            const size_t take = std::min(frames, (block.size() - 1) * 3);
             size_t n = 0;
             for (size_t i = 0; i < take; ++i) {
                 const float sample = stereo ? 0.5f * (stereo[2*i] + stereo[2*i + 1]) : 0.0f;
-                if (decimator_.push(sample, block[n])) ++n;
+                float out = 0.0f;
+                if (decimator_.push(sample, out) && n < block.size()) block[n++] = out;
             }
             if (stereo) stereo += take * 2;
             frames -= take;

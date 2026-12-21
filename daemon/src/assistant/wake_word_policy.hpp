@@ -77,7 +77,10 @@ struct WakeIdleGate {
         }
 
         if (!initialized) {
-            stationary_rms = std::clamp(std::min(rms_i16, std::max(audio_noise_rms, rms_i16)), 25.0f, 800.0f);
+            const float init_ref = (audio_noise_rms > 1.0f)
+                ? std::min(rms_i16, audio_noise_rms)
+                : rms_i16;
+            stationary_rms = std::clamp(init_ref, 25.0f, 800.0f);
             initialized = true;
         } else if (!kws_active && !command_open) {
             if (rms_i16 < stationary_rms) {

@@ -52,7 +52,7 @@ void UinputKeys::close() {
 bool UinputKeys::init() {
     std::lock_guard<std::mutex> lk(mu_);
     if (fd_ >= 0) return true;
-    fd_ = open("/dev/uinput", O_WRONLY | O_NONBLOCK);
+    fd_ = open("/dev/uinput", O_WRONLY | O_NONBLOCK | O_CLOEXEC);
     if (fd_ < 0) {
         LOGE("Uinput", "Failed to open /dev/uinput: %s", strerror(errno));
         return false;

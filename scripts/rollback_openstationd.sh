@@ -46,12 +46,18 @@ if [ "$WITH_CONFIG" = 1 ] && [ -f "$TS/config.json" ]; then
     cp "$TS/config.json" "$BASE/config.json"
 fi
 if [ -d "$TS/plugins" ]; then
-    rm -rf "$BASE/plugins.rollback"
+    rm -rf "$BASE/plugins.rollback" "$BASE/plugins.new"
+    cp -a "$TS/plugins" "$BASE/plugins.new"
+    sync
     if [ -d "$BASE/plugins" ]; then
-        cp -a "$BASE/plugins" "$BASE/plugins.rollback"
+        mv "$BASE/plugins" "$BASE/plugins.rollback"
     fi
-    mkdir -p "$BASE/plugins"
-    cp -a "$TS/plugins/." "$BASE/plugins/"
+    if ! mv "$BASE/plugins.new" "$BASE/plugins"; then
+        if [ -d "$BASE/plugins.rollback" ]; then
+            mv "$BASE/plugins.rollback" "$BASE/plugins" 2>/dev/null || true
+        fi
+        exit 1
+    fi
 fi
 sync
 echo "Restored $TS (binary$( [ "$WITH_CONFIG" = 1 ] && echo ', config' ), plugins); restart openstationd to apply."

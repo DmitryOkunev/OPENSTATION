@@ -107,9 +107,19 @@ def main():
                 shell(f"/system/bin/sh {stage}/manage.sh install off off")
                 shell(f"/system/bin/sh {root}/manage.sh stop")
             else:
-                shell(f"cd {stage} && chmod 700 librespot audiosink control.sh && "
-                      f"echo {REVISION} > OPENSTATION_MEDIA_REVISION && "
-                      f"[ ! -e {root} ] && [ ! -L {root} ] && mv {stage} {root}")
+                shell(
+                    f"set -e; "
+                    f"cd {stage} && chmod 700 librespot audiosink control.sh && "
+                    f"echo {REVISION} > OPENSTATION_MEDIA_REVISION && "
+                    f"cd {parent} && [ ! -L {root} ] && [ ! -L {root}.old ]; "
+                    f"if [ -e {root}.old ]; then rm -rf {root}.old; fi; "
+                    f"if [ -e {root} ]; then "
+                    f"if [ -f {root}/control.sh ]; then /system/bin/sh {root}/control.sh stop >/dev/null 2>&1 || true; fi; "
+                    f"mv {root} {root}.old; "
+                    f"if ! mv {stage} {root}; then mv {root}.old {root} 2>/dev/null || true; exit 1; fi; "
+                    f"rm -rf {root}.old; "
+                    f"else mv {stage} {root}; fi"
+                )
         finally:
             names = " ".join(path.name for path, _ in files)
             subprocess.run([*adb, "shell", f"if [ -d {stage} ]; then cd {stage} && "

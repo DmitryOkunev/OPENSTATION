@@ -1,6 +1,6 @@
 # Экраны восстановления OpenStation Max
 
-Текст и компоновка описаны в [генераторе](../../scripts/render_recovery_ui.cjs). На экранах используется [иллюстрация колонки из лаунчера](../../launcher/app/src/main/res/drawable-nodpi/sprite_station_hero.png). Фон непрозрачный чёрный.
+Текст и компоновка описаны в [генераторе](../../scripts/render_recovery_ui.cjs). На экранах используется [иллюстрация колонки из лаунчера](../../launcher/app/src/main/res/drawable-nodpi/sprite_station_hero.webp). Фон непрозрачный чёрный.
 
 | Файл | Размер в пикселях |
 |---|---:|

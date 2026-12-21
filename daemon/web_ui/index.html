@@ -204,9 +204,9 @@
           <button class="seg" type="button" data-provider="radio" aria-pressed="false">Радио</button>
         </div>
         <div class="music-voice-row" id="musicVoiceDefaultRow">
-          <label class="music-voice-label" for="musicVoiceDefault">Сервис для голосовых команд</label>
+          <label class="music-voice-label" for="musicVoiceDefault">Предпочтительный сервис (голос и экран ТВ)</label>
           <div class="music-voice-controls">
-            <select id="musicVoiceDefault" aria-label="Сервис для голосовых команд">
+            <select id="musicVoiceDefault" aria-label="Предпочтительный сервис для голоса и экрана ТВ">
               <option value="yandex">Яндекс Музыка</option>
             </select>
             <label class="music-voice-lock">
@@ -214,7 +214,7 @@
               <span>Закрепить</span>
             </label>
           </div>
-          <p class="hint" id="musicVoiceHint">По команде «включи трек» запустится выбранный сервис. Переключение вкладок выше его не меняет.</p>
+          <p class="hint" id="musicVoiceHint">По команде «включи трек» и на экране «Музыка» ТВ откроется выбранный сервис. Переключение вкладок выше его не меняет.</p>
         </div>
         <div id="musicYandexLogin">
         <div class="card login-card" id="musicLoginCard" hidden style="margin-bottom:18px;">
@@ -389,6 +389,17 @@
             <div class="card" id="timersCard">
               <h2>Таймеры и будильники</h2>
               <div class="timer-list" id="timerList"><div class="hint">Нет активных таймеров и будильников.</div></div>
+              <div class="grid-2-tight" style="margin: 12px 0 6px;">
+                <div class="form-row">
+                  <label for="alarmVolume">Громкость будильника <span id="lblAlarmVolume">Общая</span></label>
+                  <input type="range" id="alarmVolume" min="0" max="100" step="1" value="0" />
+                </div>
+                <div class="form-row">
+                  <label for="timerVolume">Громкость таймера <span id="lblTimerVolume">Общая</span></label>
+                  <input type="range" id="timerVolume" min="0" max="100" step="1" value="0" />
+                </div>
+              </div>
+              <p class="hint" style="margin-top:-2px; margin-bottom:12px;">0% — общая громкость станции. После остановки громкость возвращается обратно. Выключить звонок без имени: «Стоп» или «Хватит».</p>
               <div class="create-box">
                 <h3>Создать</h3>
                 <div class="seg-group" id="tmKind">
@@ -445,7 +456,7 @@
               <div class="apk-installer">
                 <!-- iOS Files may disable APKs when filtered by MIME/extension. Validate after selection. -->
                 <input type="file" id="apkFileInput" style="display:none;" />
-                <div class="apk-dropzone" id="apkDropzone" tabindex="0" role="button" aria-label="Установить APK на станцию">
+                <div class="apk-dropzone" id="apkDropzone">
                   <div class="apk-dropzone-icon"><img class="sp-ico sp-ico-lg" src="/sprites/apk.svg" alt="" aria-hidden="true" /></div>
                   <div class="apk-dropzone-meta">
                     <div class="apk-dropzone-title">Установить приложение (.apk)</div>
@@ -660,13 +671,13 @@
               <div id="astWorkspaceRow" hidden>
                 <div class="form-row">
                   <label for="astCloudWorkspace">ID пространства и регион</label>
-                  <input id="astCloudWorkspace" maxlength="96" placeholder="ws-abc.ap-southeast-1" autocomplete="off" />
+                  <input type="text" id="astCloudWorkspace" maxlength="96" placeholder="ws-abc.ap-southeast-1" autocomplete="off" />
                 </div>
                 <p class="hint">Скопируйте часть адреса перед .maas.aliyuncs.com из кабинета Model Studio.</p>
               </div>
               <div class="form-row">
                 <label for="astCloudModel">ID модели</label>
-                <input id="astCloudModel" maxlength="128" placeholder="Из кабинета провайдера" autocomplete="off" />
+                <input type="text" id="astCloudModel" maxlength="128" placeholder="Из кабинета провайдера" autocomplete="off" />
               </div>
               <div class="form-row">
                 <label for="astCloudKey">Ключ API</label>
@@ -935,9 +946,15 @@
                 <div class="form-row toggle-row">
                   <div>
                     <label for="astQuickMusic">Команды без имени во время музыки</label>
-                    <div class="hint">«Стоп» и «Следующая» при включённом голосовом отклике.</div>
+                    <div class="hint">«Стоп», «Дальше», «Пауза», «Тише» и «Громче» во время музыки; «Стоп» / «Хватит» для будильника и таймера работают всегда при включённом голосовом отклике.</div>
                   </div>
                   <input type="checkbox" id="astQuickMusic" checked />
+                </div>
+
+                <div class="form-row">
+                  <label for="astVoiceVolStep">Шаг «Тише» / «Громче» <span id="lblAstVoiceVolStep">10%</span></label>
+                  <input type="range" id="astVoiceVolStep" min="1" max="30" step="1" value="10" />
+                  <div class="hint">На сколько процентов менять громкость по командам «Тише» и «Громче» (во время музыки и с именем ассистента).</div>
                 </div>
 
                 <div class="form-row toggle-row">
@@ -1189,6 +1206,7 @@
                   <button class="seg" data-mode="solid">Сплошной</button>
                   <button class="seg" data-mode="spinner">Спиннер</button>
                   <button class="seg" data-mode="music">Музыка</button>
+                  <button class="seg" data-mode="voice">Голос</button>
                   <button class="seg" data-mode="off">Выкл</button>
                 </div>
                 <p class="hint" id="ringOffHint" style="margin-top:8px;">В режиме «Выкл» кольцо не светится в покое, но загорается при активации Алисы, громкости, Bluetooth и уведомлениях.</p>
@@ -1816,7 +1834,7 @@
                     </div>
                     <div class="form-row">
                       <label>Порог речи</label>
-                      <input type="number" id="wyoVad" min="50" max="15000" value="450" />
+                      <input type="number" id="wyoVad" min="0" max="32767" value="450" />
                     </div>
                   </div>
                   <div class="form-row toggle-row">
@@ -1945,7 +1963,7 @@
             </div>
           </div>
           <div class="wizard-header-actions">
-            <span class="badge ok" id="wizFwBadge">v2.0.18</span>
+            <span class="badge ok" id="wizFwBadge">v2.0.19</span>
             <button class="btn btn-sm" id="btnWizClose" type="button" title="Свернуть мастер" aria-label="Свернуть мастер"><img class="sp-ico sp-ico-btn" src="/sprites/close.svg" alt="" aria-hidden="true" /></button>
           </div>
         </div>

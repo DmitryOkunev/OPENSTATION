@@ -1261,7 +1261,7 @@
   "files": [
     {
       "path": "run.sh",
-      "sha256": "143fed21b992198a033ebd388ba2f73fbed4005dc3a6e0966897de3c814364a2"
+      "sha256": "c6bc05e73e7f935032b639286bb3bbedbb13877b1d32e7c23fcceb049e7c29df"
     },
     {
       "path": "duck.sh",
@@ -1269,11 +1269,11 @@
     },
     {
       "path": "plugin.jar",
-      "sha256": "ace5609133d95bbe92ac5c15afb8f67e2ab045b3247b22963f75a0a42ed0b2e0"
+      "sha256": "516674471f473934c42dc385ccb0dcf2df5ccd40063282ab555272a02e885941"
     },
     {
       "path": "worker-client",
-      "sha256": "075e00ad39a9b7e2b31ff60a0e7d6f05321b45195b116a26ce6c2b117e9fe3e9"
+      "sha256": "fdfb389b95ec07ef2033a2c8679585f054013cd34f6ac40427ce48909994ea2d"
     }
   ],
   "hooks": {

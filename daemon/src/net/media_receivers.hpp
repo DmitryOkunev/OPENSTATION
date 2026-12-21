@@ -28,7 +28,10 @@ public:
     ~MediaReceiverManager();
 
     json::Value get_all_status();
-    HttpResponse handle_post(const HttpRequest& req, const std::function<void()>& on_spotify_started);
+    HttpResponse handle_post(const HttpRequest& req,
+                             const std::function<void()>& on_spotify_started,
+                             const std::function<void()>& on_spotify_stopped = {});
+    bool is_spotify_running() const;
     void sync_dns_and_runtime();
     void join();
 

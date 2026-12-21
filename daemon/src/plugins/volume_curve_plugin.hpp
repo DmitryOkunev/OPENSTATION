@@ -56,9 +56,10 @@ public:
     static std::map<std::string, json::Value> to_settings(const QuietLowEnd& q);
 
 private:
-    void push_locked();
+    void push_latest();
 
     mutable std::mutex mu_;
+    std::mutex apply_mu_;
     VolumeCurveHost host_;
     QuietLowEnd cfg_;
 };

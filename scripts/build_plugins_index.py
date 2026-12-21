@@ -54,6 +54,40 @@ def validate_plugin(folder_name: str, mf_path: str) -> dict:
         if not isinstance(mf.get(req), str) or not mf[req].strip():
             raise ValueError(f"{mf_path}: missing non-empty '{req}'")
 
+    is_builtin = bool(mf.get("builtin", False))
+    files_meta = mf.get("files", [])
+    if not isinstance(files_meta, list):
+        raise ValueError(f"{mf_path}: files must be a list")
+    bundled_files = set()
+    for entry in files_meta:
+        if not isinstance(entry, dict):
+            raise ValueError(f"{mf_path}: invalid file entry")
+        rel = entry.get("path", "")
+        if not is_safe_rel_path(rel):
+            raise ValueError(f"{mf_path}: unsafe file path '{rel}'")
+        bundled_files.add(rel)
+
+    def check_runner(runner, ctx: str) -> None:
+        if not isinstance(runner, dict) or runner.get("type") not in ALLOWED_RUNNERS:
+            raise ValueError(f"{mf_path}: {ctx} has invalid runner")
+        rtype = runner.get("type")
+        if not is_builtin:
+            if rtype in ("wol", "mqtt"):
+                raise ValueError(f"{mf_path}: {ctx} runner '{rtype}' requires a built-in plugin")
+            if rtype == "shell":
+                scr = runner.get("script")
+                if isinstance(scr, str) and scr:
+                    if scr not in bundled_files:
+                        raise ValueError(f"{mf_path}: {ctx} shell script '{scr}' must be declared in files")
+                    return
+                cmd = (runner.get("command") or "").strip() if isinstance(runner.get("command"), str) else ""
+                prefix = "/system/bin/sh ./"
+                if not cmd.startswith(prefix) or any(ch in cmd for ch in ';|&$`><()\r\n\'"\\'):
+                    raise ValueError(f"{mf_path}: {ctx} inline shell command is not permitted for JSON plugins")
+                script_rel = cmd[len(prefix):].split(" ", 1)[0]
+                if script_rel not in bundled_files:
+                    raise ValueError(f"{mf_path}: {ctx} shell script '{script_rel}' must be declared in files")
+
     tools = mf.get("tools", [])
     if not isinstance(tools, list):
         raise ValueError(f"{mf_path}: tools must be a list")
@@ -62,18 +96,14 @@ def validate_plugin(folder_name: str, mf_path: str) -> dict:
         tn = t.get("name", "")
         if not TOOL_RE.match(tn):
             raise ValueError(f"{mf_path}: invalid tool name '{tn}'")
-        runner = t.get("runner")
-        if not isinstance(runner, dict) or runner.get("type") not in ALLOWED_RUNNERS:
-            raise ValueError(f"{mf_path}: tool '{tn}' has invalid runner")
+        check_runner(t.get("runner"), f"tool '{tn}'")
         tool_names.append(tn)
 
     actions = mf.get("actions", [])
     if not isinstance(actions, list):
         raise ValueError(f"{mf_path}: actions must be a list")
     for a in actions:
-        runner = a.get("runner")
-        if not isinstance(runner, dict) or runner.get("type") not in ALLOWED_RUNNERS:
-            raise ValueError(f"{mf_path}: action '{a.get('id')}' has invalid runner")
+        check_runner(a.get("runner"), f"action '{a.get('id')}'")
 
     api_version = mf.get("apiVersion")
     if api_version is not None and (not isinstance(api_version, int) or api_version < 2):
@@ -89,16 +119,13 @@ def validate_plugin(folder_name: str, mf_path: str) -> dict:
     for perm in permissions:
         if perm not in KNOWN_PERMISSIONS:
             raise ValueError(f"{mf_path}: unknown permission '{perm}'")
-        if not mf.get("builtin", False) and perm not in JSON_PLUGIN_PERMISSIONS:
+        if not is_builtin and perm not in JSON_PLUGIN_PERMISSIONS:
             raise ValueError(f"{mf_path}: permission '{perm}' requires a built-in plugin")
 
-    files_meta = mf.get("files", [])
     if files_meta:
         plugin_dir = os.path.dirname(mf_path)
         for entry in files_meta:
             rel = entry.get("path", "")
-            if not is_safe_rel_path(rel):
-                raise ValueError(f"{mf_path}: unsafe file path '{rel}'")
             fpath = os.path.join(plugin_dir, rel)
             if not os.path.isfile(fpath):
                 raise ValueError(f"{mf_path}: declared file missing: {rel}")

@@ -41,17 +41,23 @@ void on_signal(int) {
 
 bool is_udp_port_bound(int port) {
     char needle[16];
-    snprintf(needle, sizeof(needle), ":%04X ", static_cast<unsigned int>(port) & 0xFFFF);
+    snprintf(needle, sizeof(needle), ":%04X", static_cast<unsigned int>(port) & 0xFFFF);
+    const size_t nlen = std::strlen(needle);
     const char* files[] = {"/proc/net/udp", "/proc/net/udp6"};
     for (const char* path : files) {
-        FILE* f = fopen(path, "r");
+        FILE* f = fopen(path, "re");
         if (!f) continue;
         char line[512];
         if (fgets(line, sizeof(line), f)) {
             while (fgets(line, sizeof(line), f)) {
-                if (strstr(line, needle) != nullptr) {
-                    fclose(f);
-                    return true;
+                // Columns: sl  local_address rem_address ...  Match ONLY local_address port!
+                char sl[32]{}, local_addr[96]{};
+                if (std::sscanf(line, "%31s %95s", sl, local_addr) == 2) {
+                    const size_t l = std::strlen(local_addr);
+                    if (l >= nlen && std::strcmp(local_addr + (l - nlen), needle) == 0) {
+                        fclose(f);
+                        return true;
+                    }
                 }
             }
         }
@@ -120,6 +126,7 @@ json::Value MusicPlaybackState::to_json() const {
     o["userLogin"] = Value::make_str(user_login);
     o["hasPlus"] = Value::make_bool(has_plus);
     o["permalinkUrl"] = Value::make_str(permalink_url);
+    o["streamUrl"] = Value::make_str(stream_url);
     o["error"] = Value::make_str(error);
     o["seq"] = Value::make_int(static_cast<int64_t>(seq));
     o["updatedMs"] = Value::make_int(updated_ms);
@@ -133,8 +140,11 @@ void MusicPlaybackState::update_from_json(const json::Value& v, int64_t now_ms) 
     const uint64_t in_seq = (v.get("seq") && v.get("seq")->is_num())
                                 ? static_cast<uint64_t>(std::max<int64_t>(0, v.get("seq")->as_i64(0)))
                                 : 0ULL;
-    // Ignore stale out-of-order asynchronous HTTP snapshots from the same Android player.
-    if (in_seq > 0 && remote_seq > 0 && in_src == remote_source && in_seq < remote_seq) {
+    // Ignore stale out-of-order asynchronous HTTP snapshots from the same Android player,
+    // UNLESS the Launcher service restarted (in_seq reset to <= 3) or >30s elapsed.
+    const bool launcher_restarted = (in_seq > 0 && in_seq <= 3 && remote_seq > 5) ||
+                                    (updated_ms > 0 && now_ms - updated_ms > 30000);
+    if (!launcher_restarted && in_seq > 0 && remote_seq > 0 && in_src == remote_source && in_seq < remote_seq) {
         return;
     }
     if (in_seq > 0) {
@@ -163,6 +173,12 @@ void MusicPlaybackState::update_from_json(const json::Value& v, int64_t now_ms) 
         if (const auto* pu = ct->get("permalinkUrl"); pu && pu->is_str()) permalink_url = pu->as_str();
     } else if (v.get("trackId")) {
         permalink_url.clear();
+    }
+    if (const auto* p = v.get("streamUrl"); p && p->is_str()) stream_url = p->as_str();
+    else if (const auto* ct = v.get("currentTrack"); ct && ct->is_obj()) {
+        if (const auto* su = ct->get("streamUrl"); su && su->is_str()) stream_url = su->as_str();
+    } else if (v.get("trackId")) {
+        stream_url.clear();
     }
     if (const auto* p = v.get("durationMs"); p && p->is_num()) duration_ms = p->as_i64(duration_ms);
     if (const auto* p = v.get("positionMs"); p && p->is_num()) position_ms = p->as_i64(position_ms);
@@ -366,11 +382,12 @@ bool ensure_daemon_watchdog() {
                     "\n    [ -e /data/local/openstation/ota_apply.sh ] && return 0" +
                     body.substr(pos + needle.size());
                 const std::string tmp = std::string(rc_path) + ".tmp";
-                if (FILE* out = std::fopen(tmp.c_str(), "wb")) {
-                    std::fwrite(updated.data(), 1, updated.size(), out);
-                    std::fclose(out);
-                    ::chmod(tmp.c_str(), 0755);
-                    if (::rename(tmp.c_str(), rc_path) == 0) {
+                if (FILE* out = std::fopen(tmp.c_str(), "wbe")) {
+                    bool ok = (std::fwrite(updated.data(), 1, updated.size(), out) == updated.size());
+                    if (ok && std::fflush(out) != 0) ok = false;
+                    if (ok && ::fsync(fileno(out)) != 0) ok = false;
+                    if (std::fclose(out) != 0) ok = false;
+                    if (ok && ::chmod(tmp.c_str(), 0755) == 0 && ::rename(tmp.c_str(), rc_path) == 0) {
                         LOGI("Main", "Patched rc_block.sh ensure_openstationd to pause during OTA");
                     } else {
                         ::unlink(tmp.c_str());
@@ -693,6 +710,9 @@ ShellResult run_argv_with_timeout(const std::vector<std::string>& args, int time
             if (stdin_fd != STDIN_FILENO) {
                 dup2(stdin_fd, STDIN_FILENO);
                 ::close(stdin_fd);
+            } else {
+                int sfl = fcntl(STDIN_FILENO, F_GETFD, 0);
+                if (sfl >= 0 && (sfl & FD_CLOEXEC)) fcntl(STDIN_FILENO, F_SETFD, sfl & ~FD_CLOEXEC);
             }
         } else {
             int devnull = open("/dev/null", O_RDONLY);
@@ -705,7 +725,9 @@ ShellResult run_argv_with_timeout(const std::vector<std::string>& args, int time
         dup2(pipefd[1], STDERR_FILENO);
         ::close(pipefd[0]);
         ::close(pipefd[1]);
-        for (int fd = 3; fd < 1024; ++fd) ::close(fd);
+        long max_fd = ::sysconf(_SC_OPEN_MAX);
+        if (max_fd < 1024 || max_fd > 4096) max_fd = 1024;
+        for (int fd = 3; fd < static_cast<int>(max_fd); ++fd) ::close(fd);
         execvp(c_args[0], c_args.data());
         _exit(127);
     }
@@ -755,15 +777,37 @@ ShellResult run_argv_with_timeout(const std::vector<std::string>& args, int time
     ::close(pipefd[0]);
 
     int st = 0;
-    const int wait_flags = (sr.timed_out || g_stop.load()) ? WNOHANG : 0;
-    pid_t wp = -1;
-    do {
-        wp = waitpid(pid, &st, wait_flags);
-    } while (wp < 0 && errno == EINTR);
+    pid_t wp = 0;
+    if (!sr.timed_out && !g_stop.load()) {
+        // Bounded wait after pipe EOF so a child that closed stdout but hung never stalls forever.
+        const auto wait_end = std::min(deadline, std::chrono::steady_clock::now() + std::chrono::seconds(2));
+        while (true) {
+            wp = waitpid(pid, &st, WNOHANG);
+            if (wp != 0) {
+                if (wp < 0 && errno == EINTR) continue;
+                break;
+            }
+            if (g_stop.load() || std::chrono::steady_clock::now() >= wait_end) break;
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+    } else {
+        do {
+            wp = waitpid(pid, &st, WNOHANG);
+        } while (wp < 0 && errno == EINTR);
+    }
     if (wp == 0) {
-        kill(-pid, SIGKILL);
-        kill(pid, SIGKILL);
-        while (waitpid(pid, &st, 0) < 0 && errno == EINTR) {}
+        kill(-pid, SIGTERM);
+        kill(pid, SIGTERM);
+        for (int i = 0; i < 15; ++i) {
+            wp = waitpid(pid, &st, WNOHANG);
+            if (wp > 0 || (wp < 0 && errno != EINTR)) break;
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        if (wp == 0) {
+            kill(-pid, SIGKILL);
+            kill(pid, SIGKILL);
+            while (waitpid(pid, &st, 0) < 0 && errno == EINTR) {}
+        }
         sr.timed_out = true;
     } else if (wp > 0) {
         if (WIFEXITED(st)) sr.exit_code = WEXITSTATUS(st);
@@ -815,18 +859,24 @@ json::Value probe_gemini_live_json(const std::string& api_key_in,
     std::string proxy_host = trim_ws_copy(proxy_host_in);
 
     Value res = Value::make_obj();
-    if (key.empty()) {
+    auto has_ctl = [](const std::string& s) {
+        for (unsigned char c : s) {
+            if (c < 0x20 || c == 0x7F || std::isspace(c)) return true;
+        }
+        return false;
+    };
+    if (key.empty() || has_ctl(key)) {
         res["ok"] = Value::make_bool(false);
         res["via"] = Value::make_str("");
         res["latencyMs"] = Value::make_int(0);
         res["code"] = Value::make_int(0);
-        res["error"] = Value::make_str("Укажите Gemini API Key");
+        res["error"] = Value::make_str(key.empty() ? "Укажите Gemini API Key" : "Некорректные символы в Gemini API Key");
         return res;
     }
 
     ensure_sntp_time(1500);
 
-    std::string path = "/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent?key=" + key;
+    std::string path = "/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent?key=" + url_encode(key);
     Value gen_cfg = Value::make_obj();
     Value mods = Value::make_arr();
     mods.push(Value::make_str("AUDIO"));
@@ -1336,18 +1386,34 @@ std::string extract_focused_window_token(const std::string& win_dump) {
 }
 
 std::string extract_media_session_summary(const std::string& ms_dump) {
-    std::string active_line;
+    struct Sess {
+        std::string pkg;
+        std::string state;
+        std::string desc;
+        int score = 0;
+    };
+    std::vector<Sess> active;
     std::istringstream iss(ms_dump);
     std::string line;
     std::string cur_pkg;
     std::string cur_state;
     std::string cur_desc;
     bool in_active = false;
+    auto flush = [&]() {
+        if (!in_active || cur_pkg.empty()) return;
+        int sc = 1;
+        if (cur_state == "3" || cur_state == "6") sc = 100; // PLAYING / BUFFERING
+        else if (cur_state == "2") sc = 40;                 // PAUSED
+        else if (!cur_state.empty() && cur_state != "0" && cur_state != "1") sc = 20;
+        if (cur_pkg == "com.android.bluetooth" && cur_state.empty()) sc = 0;
+        if (!cur_desc.empty() && cur_desc != "null" && cur_desc != "null, null, null") sc += 5;
+        active.push_back(Sess{cur_pkg, cur_state, cur_desc, sc});
+    };
     while (std::getline(iss, line)) {
         std::string tr = trim_ws_copy(line);
         if (tr.find("Sessions Stack") != std::string::npos) continue;
         if (tr.find("package=") != std::string::npos && tr.find("state=") == std::string::npos) {
-            if (in_active && !cur_pkg.empty()) break;
+            flush();
             cur_pkg.clear(); cur_state.clear(); cur_desc.clear();
             in_active = false;
             size_t p = tr.find("package=");
@@ -1367,10 +1433,15 @@ std::string extract_media_session_summary(const std::string& ms_dump) {
             cur_desc = trim_ws_copy(tr.substr(dp + 12));
         }
     }
-    if (in_active && !cur_pkg.empty()) {
-        active_line = cur_pkg;
-        if (!cur_state.empty()) active_line += " [" + cur_state + "]";
-        if (!cur_desc.empty() && cur_desc != "null, null, null") active_line += ": " + cur_desc;
+    flush();
+    if (active.empty()) return "";
+    const auto best = std::max_element(active.begin(), active.end(),
+                                       [](const Sess& a, const Sess& b) { return a.score < b.score; });
+    if (best->score == 0 && active.size() > 1) return "";
+    std::string active_line = best->pkg;
+    if (!best->state.empty()) active_line += " [" + best->state + "]";
+    if (!best->desc.empty() && best->desc != "null" && best->desc != "null, null, null") {
+        active_line += ": " + best->desc;
     }
     return active_line;
 }

@@ -43,6 +43,7 @@ struct MusicPlaybackState {
     std::string user_login;
     bool has_plus = false;
     std::string permalink_url;
+    std::string stream_url;
     std::string error;
     uint64_t seq = 0;
     uint64_t remote_seq = 0;

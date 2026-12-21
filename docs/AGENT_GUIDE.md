@@ -11,24 +11,24 @@ OpenStation Max превращает **Яндекс Станцию Макс** (`
 
 ### Основные компоненты
 1. **`daemon/` (`openstationd` + `bootlogod`, ARM64 C++ / NDK):**
-   - `daemon/src/main.cpp` — оркестратор, config/telemetry, HTTP/WS API (`:8080`), OTA, аудиороутинг, микшер, `misc`/ревизия, таймеры, плагины, тулы ассистента (`ha_get_states`, `ha_call_service`, и т.д.).
+   - `daemon/src/main.cpp` — оркестратор, config/telemetry, HTTP/WS API (`:8080`), OTA, аудиороутинг, микшер, ревизия железа, таймеры, плагины, тулы ассистента (`ha_get_states`, `ha_call_service`, и т.д.).
    - `daemon/bootlogod/bootlogod.cpp` — ранний демон матричного экрана/кольца, запускаемый из `/init.rc` до старта Android UI (`kHandoffFlag = /dev/.openstation_boot_handoff`).
-   - `daemon/src/hw/` — ALSA/AAudio аудиодвижок, NLMS AEC, микшер, матричный экран `fb4` (`25x16`) и кольцо `fb5` (`24x1`), перехват кнопок/пульта (`input_monitor`, `uinput_keys`), политика `hardvol_policy` и диагностика/ремонт `misc_repair`.
+   - `daemon/src/hw/` — ALSA/AAudio аудиодвижок, NLMS AEC, микшер, матричный экран `fb4` (`25x16`) и кольцо `fb5` (`24x1`), перехват кнопок/пульта (`input_monitor`, `uinput_keys`), политика `hardvol_policy`.
    - `daemon/src/assistant/` — `assistant_manager`, Wake Word (`sherpa-onnx` + `silero_vad`), офлайн ASR, `proxy_selector` (`smart-auto` + DNS fallback), `tls_ws_client` (Gemini Live), `timer_manager`.
    - `daemon/src/net/` — `http_client`, `ha_client.hpp` (Home Assistant REST), `spotify_music`, `media_receivers`, `mqtt_client`, `mdns_responder`, `adb_manager`, `web_tools`.
    - `daemon/src/plugins/` — `plugin_manager` + `dsp_plugin` (v2).
    - `daemon/web_ui/` — `index.html`, `app.js`, `plugins.js`, `spotify.js`, `style.css` (встраиваются в `web_assets.hpp` скриптом `daemon/tools/embed_web.py`).
 
 2. **`launcher/` (`OpenStationLauncher.apk`, Kotlin Android TV):**
-   - Главный экран со сферой (`MainActivity.kt`, `AliceOrbView.kt`, `HomeEqWidgetController.kt`), экраны музыки (`YandexMusicActivity.kt`, `YandexMusicApi.kt`, `YandexMusicPlayer.kt`, `StationAudioService.kt`), встроенный **Маркет** (`MarketActivity.kt`, `market/*`, принудительно закреплён), скринсейвер (`ScreensaverScenes.kt`, `SpatialScreensaverOverlay.kt`, 4K WebP), `DspEffectEngine.kt`, мастер настройки (`SetupWizardActivity.kt`), BLE-пульт (`BleRemoteManager.kt`), OTA UI (`OtaProgressActivity.kt`, `UpdateCompleteActivity.kt`), диалог `MiscRepairDialogHelper.kt`.
+   - Главный экран со сферой (`MainActivity.kt`, `AliceOrbView.kt`, `HomeEqWidgetController.kt`), экраны музыки (`YandexMusicActivity.kt`, `YandexMusicApi.kt`, `YandexMusicPlayer.kt`, `StationAudioService.kt`), встроенный **Маркет** (`MarketActivity.kt`, `market/*`, принудительно закреплён), скринсейвер (`ScreensaverScenes.kt`, `SpatialScreensaverOverlay.kt`, 4K WebP), `DspEffectEngine.kt`, мастер настройки (`SetupWizardActivity.kt`), BLE-пульт (`BleRemoteManager.kt`), OTA UI (`OtaProgressActivity.kt`, `UpdateCompleteActivity.kt`).
 
 3. **`ime/` (`OpenStationIME.apk`):**
    - Клавиатура OpenStation. **Важно:** `scripts/build_firmware.ps1` по умолчанию оставляет `firmware/OpenStationIME.apk` без пересборки (для совместимости OTA со старых версий v1.3.x), если не передан `-RebuildIme`.
 
 4. **`service_flash/` + `src_flasher/` (`OpenStationFlasher.exe`):**
    - GUI-инсталлятор на C#/.NET (`src_flasher/OpenStationFlasher.cs`) оборачивает Python PyInstaller движок (`service_flash/flash_service.py`), `pyamlboot` / `update.exe`, драйверы WorldCup USB (`1B8E:C003`) и разделы из комплекта [«Сервисная база 1.99»](../THIRD_PARTY.md#сервисная-база-199) (`service_flash/OpenStationMax-base-1.99-partitions.zip` с образами `boot.img`, `dtbo.img`, `odm.img`, `product.img`).
-   - Прошивает через 7-пиновый сервисный USB-порт: `boot`, `dtbo`, `odm`, `product`, `vbmeta`, `vendor`, `system`, затем `after_ubt.bat` (`store init`, `amlmmc enc`, `setenv silent 0`, `setenv lock 10000000`, `setenv avb2 0`, `saveenv`).
-   - С версии 2.0.4 `flash_service.py` **никогда не пишет `misc`** и **не стирает `data`** (`--wipe-data` есть только в `scripts/flash_service_port.ps1`, но не в GUI/Python потоке `run_flash`). Отдельная утилита ремонта профиля — `POST_FIX_MISC.bat` / `scripts/post_fix_misc.ps1`; встроенные данные для распознавания профиля остаются в `openstationd`.
+   - Прошивает через 7-пиновый сервисный USB-порт: `boot`, `dtbo`, `odm`, `product`, `vbmeta`, `vendor`, `system`, затем `after_ubt.bat` (`store init`, `amlmmc enc`, `setenv silent 0`, `setenv lock 10000000`, `setenv avb2 1`, `setenv jtag disable`, `saveenv`).
+   - `flash_service.py` **не стирает `data`** (`-WipeData` есть только в `scripts/flash_service_port.ps1`, но не в GUI/Python потоке `run_flash`).
 
 5. **`plugins/`:**
    - Каталог плагинов v2 (`plugins/index.json`, `plugins/dsp/plugin.json`).
@@ -51,7 +51,7 @@ OpenStation Max превращает **Яндекс Станцию Макс** (`
 | **YNDX-00053 (Unisoc)** | `g12a_s905x2_rev375f` / `_rev376f` | `5` | **Unisoc UWE5621** (SDIO `0000:0000`, `uwe5621_bsp_sdio.ko`, `sprdwl_ng.ko`, `sprdbt_tty.ko`, `/dev/ttyBT0`, `vendor.bluetooth-1-0`) | **Silergy SY6045S** (`2-002a`, `2-002b`), **ES8156** (`0-0008`), **ES7210** (`2-0040`) | `_tv_5.xml` (`TDMOUT_B`, `hardvol_sy.xml`) |
 
 ### 2.2. Идентификация реального железа через EEPROM (`quasar_pcba_ids`)
-Независимо от того, что прописано в `misc`/DTB, модуль ядра `quasar_pcba_ids.ko` читает EEPROM всех плат на шине I2C-0 (`0-0051`..`0-0057`):
+Независимо от того, что прописано в DTB, модуль ядра `quasar_pcba_ids.ko` читает EEPROM всех плат на шине I2C-0 (`0-0051`..`0-0057`):
 ```sh
 cat /sys/devices/platform/pcba_ids/pcba_ids_drv/pcba_ids
 ```
@@ -63,12 +63,10 @@ cat /sys/devices/platform/pcba_ids/pcba_ids_drv/pcba_ids
 
 ---
 
-### 2.3. Как U-Boot собирает параметры ядра и зачем нужен `misc` (универсальный misc, v1.6.64)
-- `preboot` -> `run storeargs` (из env: `initargs`, `jtag=${jtag}`, `androidboot.hardware.revision=${hw_rev}`, `androidboot.hardware.amlogic_dt_id=${aml_dt}`, яркость кольца/экрана) -> `run cmdline_keys` (серийник/MAC/deviceid из keyman) -> `bcb uboot-command` -> `switch_bootmode` -> `storeboot`. DTB ядра выбирается по `${aml_dt}`.
-- `bcb uboot-command` выполняет команду из `misc` (тег `uboot-command` по смещению 0, текст по смещению 64) **один раз** и очищает её. Блок A/B (`AB0`) лежит со смещения 2048 и не трогается.
-- Старые образы (`service_flash/legacy/`) делали `setenv bootargs "..."` с шаблонным серийником `X10PBB0005RM1K`, без MAC, `androidboot.selinux=permissive`, `vbmeta.skip=1` и сразу `bootm` — в обход `switch_bootmode` (recovery/сброс не работали) и без смены DTB ядра (`aml_dt`).
-- Универсальная команда (`daemon/src/hw/misc_universal.hpp`): `setenv silent 0;setenv lock 10000000;setenv avb2 1;setenv jtag disable;[setenv aml_dt X;setenv hw_rev N;]saveenv;`. Проверено на живой станции: команда выполняется, `saveenv` сохраняет env, misc очищается, cmdline остаётся штатным.
-- `avb2 1` + разблокировка + наш `vbmeta` (флаги 2) — проверенная комбинация: U-Boot передаёт параметры AVB, загрузка «orange». При `avb2 0` раздел `vendor` (в DT fstab `fsmgr_flags=wait,avb`) монтируется только с `androidboot.vbmeta.skip=1`, который добавляли старые образы.
+### 2.3. Как U-Boot собирает параметры ядра
+- `preboot` -> `run storeargs` (из env: `initargs`, `jtag=${jtag}`, `androidboot.hardware.revision=${hw_rev}`, `androidboot.hardware.amlogic_dt_id=${aml_dt}`, яркость кольца/экрана) -> `run cmdline_keys` (серийник/MAC/deviceid из keyman) -> `switch_bootmode` -> `storeboot`. DTB ядра выбирается по `${aml_dt}`.
+- Настройка env выполняется в `service_flash/after_ubt.bat`: `setenv silent 0`, `setenv lock 10000000`, `setenv avb2 1`, `setenv jtag disable`, `saveenv`. Заводские `serialno`, MAC, `aml_dt` и `hw_rev` остаются штатными.
+- `avb2 1` + разблокировка (`lock 10000000`) + наш `vbmeta` (флаги 2) — проверенная комбинация: U-Boot передаёт параметры AVB, загрузка «orange», `switch_bootmode` и recovery работают штатно.
 - В Android от `amlogic_dt_id` зависит BT HAL: `btlinux-1.0` (Intel: dvt/pvt/rev3/rev3f/rev35f) или `vendor.bluetooth-1-0` (Realtek/Unisoc: rev375f/rev376f); аудио-HAL смотрит `hardware.revision`.
 
 ## 3. Как стартует аудиосистема, Wi-Fi и I2C в ядре
@@ -92,7 +90,6 @@ cat /sys/devices/platform/pcba_ids/pcba_ids_drv/pcba_ids
 
 ### 3.3. Wi-Fi / BT и особенность Realtek `RTL8822ES`
 - На `00053` при запуске под чужим `rev35f` DTB скрипт `init.amlogic.board.rc` не подаёт питание на SDIO (`/vendor/bin/wifi_power 1` срабатывает только под `rev375f`/`rev376f`).
-- `misc_repair.hpp` (`detect_wireless_chip`) умеет дёрнуть `wifi_power 1` и найти Realtek (`024c:a822`) или Unisoc (`0000:0000`) в обход `amlogic_dt_id`.
 - **Важный баг Realtek `RTL8822ES` (исправлен в v1.6.48):**
   - В `hardvol_policy.cpp` и `multiwifi.sh` (`scripts/build_service_images.ps1:1054-1073`): вызов `/vendor/bin/wifi_power 1` при **уже работающем** `wlan0`/`88x2es` сбрасывает или ломает модуль! И наоборот: если `wlan0` не поднялся, нужно `rmmod 88x2es` -> `wifi_power 0` -> `sleep 1` -> `wifi_power 1` перед `insmod 88x2es.ko`.
   - Ветка Realtek пока **не проверена на живой плате `00053`** (тестовая плата — Intel `00052`).
@@ -101,21 +98,18 @@ cat /sys/devices/platform/pcba_ids/pcba_ids_drv/pcba_ids
 
 ## 4. Решённые корневые проблемы и актуальный статус (на момент v1.6.49)
 
-### 4.1. РЕШЕНО В v1.6.49: `AMLAUGESOUND card absent (cards=0:Loopback)` на станциях с прошитым `misc` (`jtag=disable` / `gpio-503`)
-- **Как проявлялось (`192.168.1.51` и др.):** После прошивки `service_flash/misc.img` / `misc_00053.img` / `post_fix_misc.sh` на станциях `0008`/`00052` (с чипами `SY6045S + ES8156 + ES7210`, `pcba_ids bp 2.5.2`) в WebUI `v1.6.48` появилось:
+### 4.1. РЕШЕНО В v1.6.49: `AMLAUGESOUND card absent (cards=0:Loopback)` при активном JTAG (`jtag=disable` / `gpio-503`)
+- **Как проявлялось:** На станциях `0008`/`00052` (с чипами `SY6045S + ES8156 + ES7210`, `pcba_ids bp 2.5.2`) при потере параметра `jtag=disable` в `bootargs` появлялось:
   `I2C: 0-0008:es8156,2-002a:sy6045s(no-drv),2-002b:sy6045s,2-0040:es7210; cards=0:Loopback`.
-- **Доказанная корневая причина (live verification на `192.168.1.51`):**
+- **Доказанная корневая причина:**
   1. В стоковом `env` U-Boot задаёт `jtag=disable`, отключая узел `/jtag` (`status = "disabled"`).
-  2. Старые `misc.img` / `misc_00053.img` полностью перезаписывали `bootargs` командой `setenv bootargs "..."` **без параметра `jtag=disable`**.
-  3. С активным `/jtag/status = "okay"` драйвер ядра `jtag` (`apao`) забирал `jtagao-gpios` (`gpio-502..505`), включая **`gpio-503` — пин `reset-gpios` усилителя `sy6045s 2-002a`**, из-за чего `dmesg` выдавал `sy6045s 2-002a: error requesting reset_gpio: -16` (`EBUSY`), и `AML-AUGESOUND` не регистрировалась.
-- **Исправление в v1.6.49:**
-  1. **В образах и скриптах (`misc.img`, `misc_00053.img`, `misc_repair_data.inc`, `post_fix_misc.sh`, `flash_service.py`):** в `bootargs` добавлен `jtag=disable`.
-  2. **Постоянный ремонт по OTA (`misc_repair.hpp::ensure_misc_jtag_disabled`):** при старте `openstationd` проверяет `misc` и безопасно добавляет `jtag=disable` (без авто-перезагрузки, сохраняя `serialno`/`deviceid`, DTB и хвост `[1549..]`).
-  3. **Мгновенный runtime-ремонт до `mixer.init(-1)` (`hardvol_policy.cpp::repair_jtag_audio_conflict_if_needed`):** останавливает `audioserver`/`vendor.audio-hal-2-0`, временно выгружает `snd_aloop`, отвязывает `/sys/bus/platform/drivers/jtag/unbind`, привязывает `2-002a`/`2-002b`, возвращает `AML-AUGESOUND` на `card 0`, загружает `snd-aloop` на `card 1`, прогоняет `/vendor/bin/amplifiers_fw.sh` и перезапускает аудиосервисы.
-  4. **Ранний фикс в `/vendor/bin/rc_local.sh` (`build_service_images.ps1`, `deploy.ps1`):** отвязывает `jtag` перед `setprop vendor.load_i2c_modules 1`.
+  2. Если в `bootargs` отсутствовал `jtag=disable`, с активным `/jtag/status = "okay"` драйвер ядра `jtag` (`apao`) забирал `jtagao-gpios` (`gpio-502..505`), включая **`gpio-503` — пин `reset-gpios` усилителя `sy6045s 2-002a`**, из-за чего `dmesg` выдавал `sy6045s 2-002a: error requesting reset_gpio: -16` (`EBUSY`), и `AML-AUGESOUND` не регистрировалась.
+- **Исправление:**
+  1. **В U-Boot env (`service_flash/after_ubt.bat`):** выставляется `setenv jtag disable` + `saveenv`.
+  2. **Мгновенный runtime-ремонт до `mixer.init(-1)` (`hardvol_policy.cpp::repair_jtag_audio_conflict_if_needed`):** останавливает `audioserver`/`vendor.audio-hal-2-0`, временно выгружает `snd_aloop`, отвязывает `/sys/bus/platform/drivers/jtag/unbind`, привязывает `2-002a`/`2-002b`, возвращает `AML-AUGESOUND` на `card 0`, загружает `snd-aloop` на `card 1`, прогоняет `/vendor/bin/amplifiers_fw.sh` и перезапускает аудиосервисы.
+  3. **Ранний фикс в `/vendor/bin/rc_local.sh` (`build_service_images.ps1`, `deploy.ps1`):** отвязывает `jtag` перед `setprop vendor.load_i2c_modules 1`.
 
 ### 4.2. Остающийся техдолг / наблюдения
-- **Ранние платы TI `YNDX-0008` (`rev=1..3`, `TAS5825M` + `PCM1774` + `TLV320ADC3101`):** образ `misc` для них по-прежнему отсутствует в репо (есть только `rev35f` и `rev376f`); `ensure_hardvol_passthrough_active()` пока патчит только `hardvol_sy.xml` (для TI в системе лежит `hardvol_ti.xml`).
 - **Ветка Realtek `RTL8822ES` (`00053`):** фикс `wifi_power 0 -> 1` при отсутствии `wlan0` реализован, но ещё не проверен на живой плате `00053`.
 - `OpenStationFlasher.exe` в `service_flash/flash_service.py` (`run_flash`) **не стирает раздел `data`** (пользователи после UBT-перепрошивки иногда удивляются, что Wi-Fi/данные сохранились). Полный вайп с запросом `-WipeData` есть только в `scripts/flash_service_port.ps1`.
 - В `openstationd`, при ручном `adb install -r OpenStationLauncher.apk`, OTA-модуль хранит `localSha8` лаунчера отдельно от `/data/app/.../base.apk` (для тестирования OTA надёжнее проверять `/api/status -> firmwareVersion` и `pm path` / `dumpsys package com.openstation.launcher`).

@@ -133,5 +133,9 @@ int main() {
     assert(gate.ready(false,650));expect(gate.text,O::Relative,25,"джарвис");
     assert(short_voice_stop("Макс стоп","макс"));
     assert(short_music_command("Алиса дальше","алиса")==ShortMusicCommand::Next);
+    // Custom configurable default step (voiceVolumeStep from Web UI)
+    assert(parse_volume_command("Алиса тише","алиса",12).amount==-12);
+    assert(parse_volume_command("увеличь громкость","алиса",15).amount==15);
+    assert(parse_volume_command("громче на 7 процентов","алиса",15).amount==7);
     std::cout<<"PASS numeric/spoken 0..100, relative/absolute, unsafe inputs, names and transcript ordering\n";
 }

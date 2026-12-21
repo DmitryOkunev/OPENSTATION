@@ -22,8 +22,10 @@
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
+#include <ctime>
 #include <fcntl.h>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <netdb.h>
 #include <poll.h>
@@ -45,6 +47,69 @@ std::chrono::steady_clock::time_point cache_until;
 std::map<std::string, std::chrono::steady_clock::time_point> failed_ips;
 std::map<std::string, int> failed_ip_strikes;
 std::atomic<bool> g_proxy_preferred{false};
+
+struct CachedDnsProbe {
+    std::vector<DnsProbeResult> results;
+    bool direct_ok = false;
+    std::chrono::steady_clock::time_point at{};
+    bool valid = false;
+};
+std::mutex dns_probe_cache_mu;
+CachedDnsProbe g_dns_probe_cache;
+
+struct CachedCaBundle {
+    mbedtls_x509_crt chain;
+    int certs_ok = 0;
+    CachedCaBundle() { mbedtls_x509_crt_init(&chain); }
+    ~CachedCaBundle() { mbedtls_x509_crt_free(&chain); }
+};
+
+std::shared_ptr<const CachedCaBundle> get_cached_ca_bundle(const std::string& ca_path) {
+    static std::mutex mu;
+    static std::string cached_path;
+    static std::shared_ptr<const CachedCaBundle> cached;
+    std::lock_guard<std::mutex> lk(mu);
+    if (cached && cached_path == ca_path) return cached;
+    auto bundle = std::make_shared<CachedCaBundle>();
+    if (!ca_path.empty() && ::access(ca_path.c_str(), R_OK) == 0 &&
+        mbedtls_x509_crt_parse_file(&bundle->chain, ca_path.c_str()) >= 0) {
+        bundle->certs_ok++;
+    }
+    if (mbedtls_x509_crt_parse(&bundle->chain,
+                               reinterpret_cast<const unsigned char*>(kFallbackCaRootsPem),
+                               sizeof(kFallbackCaRootsPem)) >= 0) {
+        bundle->certs_ok++;
+    }
+    cached_path = ca_path;
+    cached = bundle;
+    return cached;
+}
+
+bool is_non_transport_gemini_error(const std::string& err) {
+    // Do not blacklist an IP when Gemini itself responded with API-key/model/quota errors
+    // (geo-block 1007 "location is not supported" SHOULD still blacklist the IP).
+    std::string low = err;
+    for (char& c : low) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    if (low.find("location") != std::string::npos || low.find("region") != std::string::npos) return false;
+    return low.find("api key") != std::string::npos ||
+           low.find("api_key") != std::string::npos ||
+           low.find("quota") != std::string::npos ||
+           low.find("resource_exhausted") != std::string::npos ||
+           low.find("not found for api version") != std::string::npos ||
+           low.find("invalid argument") != std::string::npos ||
+           low.find("permission_denied") != std::string::npos;
+}
+
+std::string json_escape_str(const std::string& s) {
+    std::string out;
+    out.reserve(s.size() + 8);
+    for (unsigned char c : s) {
+        if (c == '\\') out += "\\\\";
+        else if (c == '"') out += "\\\"";
+        else if (c >= 0x20 && c != 0x7f) out.push_back(static_cast<char>(c));
+    }
+    return out;
+}
 
 void mark_ip_failed(const std::string& ip, int base_ttl_sec = 180) {
     if (ip.empty()) return;
@@ -89,7 +154,8 @@ bool build_dns_sockaddr(const std::string& ip, int port, sockaddr_in& out) {
     return inet_pton(AF_INET, ip.c_str(), &out.sin_addr) == 1;
 }
 
-int connect_ipv4_nonblock(const std::string& ip, int port, int timeout_ms) {
+int connect_ipv4_nonblock(const std::string& ip, int port, int timeout_ms,
+                          const std::atomic<bool>* abort_req = nullptr) {
     sockaddr_in server{};
     if (!build_dns_sockaddr(ip, port, server)) return -1;
     int fd = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
@@ -97,12 +163,26 @@ int connect_ipv4_nonblock(const std::string& ip, int port, int timeout_ms) {
     int rc = ::connect(fd, reinterpret_cast<sockaddr*>(&server), sizeof(server));
     if (rc == 0) return fd;
     if (errno == EINPROGRESS) {
-        pollfd pfd{fd, POLLOUT, 0};
-        if (poll(&pfd, 1, timeout_ms) > 0 && (pfd.revents & POLLOUT)) {
-            int err = 0;
-            socklen_t elen = sizeof(err);
-            if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &err, &elen) == 0 && err == 0) {
-                return fd;
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(std::max(1, timeout_ms));
+        while (true) {
+            if (abort_req && abort_req->load()) break;
+            int rem = static_cast<int>(std::chrono::duration_cast<std::chrono::milliseconds>(
+                deadline - std::chrono::steady_clock::now()).count());
+            if (rem <= 0) break;
+            pollfd pfd{fd, POLLOUT, 0};
+            int pr = ::poll(&pfd, 1, std::min(rem, 250));
+            if (pr < 0) {
+                if (errno == EINTR) continue;
+                break;
+            }
+            if (pr == 0) continue;
+            if (pfd.revents & (POLLOUT | POLLERR | POLLHUP)) {
+                int err = 0;
+                socklen_t elen = sizeof(err);
+                if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &err, &elen) == 0 && err == 0) {
+                    return fd;
+                }
+                break;
             }
         }
     }
@@ -113,6 +193,8 @@ int connect_ipv4_nonblock(const std::string& ip, int port, int timeout_ms) {
 struct DotBioCtx {
     int fd = -1;
     int timeout_ms = 2200;
+    std::chrono::steady_clock::time_point deadline{};
+    const std::atomic<bool>* abort_req = nullptr;
 };
 
 int dot_bio_send(void* ctx, const unsigned char* buf, size_t len) {
@@ -127,11 +209,29 @@ int dot_bio_send(void* ctx, const unsigned char* buf, size_t len) {
 
 int dot_bio_recv_timeout(void* ctx, unsigned char* buf, size_t len, uint32_t timeout) {
     auto* c = static_cast<DotBioCtx*>(ctx);
+    if (c->abort_req && c->abort_req->load()) return MBEDTLS_ERR_SSL_TIMEOUT;
     int tmo = timeout > 0 ? static_cast<int>(timeout) : c->timeout_ms;
-    pollfd pfd{c->fd, POLLIN, 0};
-    int pr = poll(&pfd, 1, tmo);
-    if (pr == 0) return MBEDTLS_ERR_SSL_TIMEOUT;
-    if (pr < 0) return (errno == EINTR) ? MBEDTLS_ERR_SSL_WANT_READ : MBEDTLS_ERR_NET_RECV_FAILED;
+    const auto now = std::chrono::steady_clock::now();
+    if (c->deadline.time_since_epoch().count() > 0) {
+        int rem = static_cast<int>(std::chrono::duration_cast<std::chrono::milliseconds>(c->deadline - now).count());
+        if (rem <= 0) return MBEDTLS_ERR_SSL_TIMEOUT;
+        tmo = std::min(tmo, rem);
+    }
+    const auto call_deadline = now + std::chrono::milliseconds(std::max(1, tmo));
+    while (true) {
+        if (c->abort_req && c->abort_req->load()) return MBEDTLS_ERR_SSL_TIMEOUT;
+        int rem = static_cast<int>(std::chrono::duration_cast<std::chrono::milliseconds>(
+            call_deadline - std::chrono::steady_clock::now()).count());
+        if (rem <= 0) return MBEDTLS_ERR_SSL_TIMEOUT;
+        pollfd pfd{c->fd, POLLIN, 0};
+        int pr = ::poll(&pfd, 1, std::min(rem, 250));
+        if (pr < 0) {
+            if (errno == EINTR) continue;
+            return MBEDTLS_ERR_NET_RECV_FAILED;
+        }
+        if (pr == 0) continue;
+        break;
+    }
     ssize_t n = ::recv(c->fd, buf, len, 0);
     if (n < 0) {
         if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) return MBEDTLS_ERR_SSL_WANT_READ;
@@ -150,101 +250,104 @@ std::vector<std::string> query_dns_dot(const std::string& server_ip,
                                        uint16_t id,
                                        const std::vector<unsigned char>& question,
                                        const std::string& ca_path,
-                                       int timeout_ms = 2200) {
+                                       int timeout_ms = 2200,
+                                       const std::atomic<bool>* abort_req = nullptr) {
     if (packet.size() > 65000 || sni_host.empty()) return {};
-    int fd = connect_ipv4_nonblock(server_ip, 853, timeout_ms);
+    if (abort_req && abort_req->load()) return {};
+    int fd = connect_ipv4_nonblock(server_ip, 853, timeout_ms, abort_req);
     if (fd < 0) return {};
 
     static std::once_flag s_psa_once;
     std::call_once(s_psa_once, []() { psa_crypto_init(); });
 
     std::vector<std::string> answers;
+    auto ca_bundle = get_cached_ca_bundle(ca_path);
     mbedtls_ssl_context ssl;
     mbedtls_ssl_config conf;
-    mbedtls_x509_crt cacert;
     mbedtls_ctr_drbg_context drbg;
     mbedtls_entropy_context ent;
     mbedtls_ssl_init(&ssl);
     mbedtls_ssl_config_init(&conf);
-    mbedtls_x509_crt_init(&cacert);
     mbedtls_ctr_drbg_init(&drbg);
     mbedtls_entropy_init(&ent);
 
-    DotBioCtx bio{fd, timeout_ms};
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+    DotBioCtx bio{fd, timeout_ms, deadline, abort_req};
     const char* pers = "openstation_dot";
-    if (mbedtls_ctr_drbg_seed(&drbg, mbedtls_entropy_func, &ent,
-                              reinterpret_cast<const unsigned char*>(pers), strlen(pers)) == 0) {
-        int certs_ok = 0;
-        if (!ca_path.empty() && ::access(ca_path.c_str(), R_OK) == 0 &&
-            mbedtls_x509_crt_parse_file(&cacert, ca_path.c_str()) >= 0) {
-            certs_ok++;
-        }
-        if (mbedtls_x509_crt_parse(&cacert,
-                                   reinterpret_cast<const unsigned char*>(kFallbackCaRootsPem),
-                                   sizeof(kFallbackCaRootsPem)) >= 0) {
-            certs_ok++;
-        }
-        if (certs_ok > 0 &&
-            mbedtls_ssl_config_defaults(&conf, MBEDTLS_SSL_IS_CLIENT,
-                                        MBEDTLS_SSL_TRANSPORT_STREAM, MBEDTLS_SSL_PRESET_DEFAULT) == 0) {
-            mbedtls_ssl_conf_authmode(&conf, MBEDTLS_SSL_VERIFY_REQUIRED);
-            mbedtls_ssl_conf_ca_chain(&conf, &cacert, nullptr);
-            mbedtls_ssl_conf_rng(&conf, mbedtls_ctr_drbg_random, &drbg);
-            mbedtls_ssl_conf_read_timeout(&conf, static_cast<uint32_t>(timeout_ms));
-            if (mbedtls_ssl_setup(&ssl, &conf) == 0 &&
-                mbedtls_ssl_set_hostname(&ssl, sni_host.c_str()) == 0) {
-                mbedtls_ssl_set_bio(&ssl, &bio, dot_bio_send, dot_bio_recv, dot_bio_recv_timeout);
-                const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
-                auto wait_dot_io = [&](int rc) -> bool {
+    if (ca_bundle && ca_bundle->certs_ok > 0 &&
+        mbedtls_ctr_drbg_seed(&drbg, mbedtls_entropy_func, &ent,
+                              reinterpret_cast<const unsigned char*>(pers), strlen(pers)) == 0 &&
+        mbedtls_ssl_config_defaults(&conf, MBEDTLS_SSL_IS_CLIENT,
+                                    MBEDTLS_SSL_TRANSPORT_STREAM, MBEDTLS_SSL_PRESET_DEFAULT) == 0) {
+        mbedtls_ssl_conf_authmode(&conf, MBEDTLS_SSL_VERIFY_REQUIRED);
+        mbedtls_ssl_conf_ca_chain(&conf, const_cast<mbedtls_x509_crt*>(&ca_bundle->chain), nullptr);
+        mbedtls_ssl_conf_rng(&conf, mbedtls_ctr_drbg_random, &drbg);
+        mbedtls_ssl_conf_read_timeout(&conf, static_cast<uint32_t>(timeout_ms));
+        if (mbedtls_ssl_setup(&ssl, &conf) == 0 &&
+            mbedtls_ssl_set_hostname(&ssl, sni_host.c_str()) == 0) {
+            mbedtls_ssl_set_bio(&ssl, &bio, dot_bio_send, dot_bio_recv, dot_bio_recv_timeout);
+            auto wait_dot_io = [&](int rc) -> bool {
+                while (true) {
+                    if (abort_req && abort_req->load()) return false;
                     const auto rem = std::chrono::duration_cast<std::chrono::milliseconds>(
                                          deadline - std::chrono::steady_clock::now())
                                          .count();
                     if (rem <= 0) return false;
-                    struct pollfd pfd {fd, static_cast<short>(rc == MBEDTLS_ERR_SSL_WANT_WRITE ? POLLOUT : POLLIN), 0};
-                    int pr = ::poll(&pfd, 1, static_cast<int>(rem));
-                    return pr > 0 && !(pfd.revents & (POLLERR | POLLHUP | POLLNVAL));
-                };
-                int hrc = 0;
-                while ((hrc = mbedtls_ssl_handshake(&ssl)) == MBEDTLS_ERR_SSL_WANT_READ ||
-                       hrc == MBEDTLS_ERR_SSL_WANT_WRITE) {
-                    if (!wait_dot_io(hrc)) break;
+                    const bool want_write = (rc == MBEDTLS_ERR_SSL_WANT_WRITE);
+                    struct pollfd pfd {fd, static_cast<short>(want_write ? POLLOUT : POLLIN), 0};
+                    int pr = ::poll(&pfd, 1, static_cast<int>(std::min<long long>(rem, 250)));
+                    if (pr < 0) {
+                        if (errno == EINTR) continue;
+                        return false;
+                    }
+                    if (pr == 0) continue;
+                    if (pfd.revents & (POLLERR | POLLNVAL)) return false;
+                    // Allow POLLHUP when reading so mbedtls_ssl_read can drain buffered records before EOF.
+                    if (want_write && (pfd.revents & POLLHUP)) return false;
+                    return (pfd.revents & (want_write ? POLLOUT : (POLLIN | POLLHUP))) != 0;
                 }
-                if (hrc == 0) {
-                    std::vector<unsigned char> framed(2 + packet.size());
-                    framed[0] = static_cast<unsigned char>(packet.size() >> 8);
-                    framed[1] = static_cast<unsigned char>(packet.size() & 0xff);
-                    std::copy(packet.begin(), packet.end(), framed.begin() + 2);
-                    size_t sent = 0;
-                    while (sent < framed.size()) {
-                        int w = mbedtls_ssl_write(&ssl, framed.data() + sent, framed.size() - sent);
-                        if (w > 0) {
-                            sent += static_cast<size_t>(w);
-                        } else if (w == MBEDTLS_ERR_SSL_WANT_READ || w == MBEDTLS_ERR_SSL_WANT_WRITE) {
-                            if (!wait_dot_io(w)) break;
+            };
+            int hrc = 0;
+            while ((hrc = mbedtls_ssl_handshake(&ssl)) == MBEDTLS_ERR_SSL_WANT_READ ||
+                   hrc == MBEDTLS_ERR_SSL_WANT_WRITE) {
+                if (!wait_dot_io(hrc)) break;
+            }
+            if (hrc == 0) {
+                std::vector<unsigned char> framed(2 + packet.size());
+                framed[0] = static_cast<unsigned char>(packet.size() >> 8);
+                framed[1] = static_cast<unsigned char>(packet.size() & 0xff);
+                std::copy(packet.begin(), packet.end(), framed.begin() + 2);
+                size_t sent = 0;
+                while (sent < framed.size()) {
+                    int w = mbedtls_ssl_write(&ssl, framed.data() + sent, framed.size() - sent);
+                    if (w > 0) {
+                        sent += static_cast<size_t>(w);
+                    } else if (w == MBEDTLS_ERR_SSL_WANT_READ || w == MBEDTLS_ERR_SSL_WANT_WRITE) {
+                        if (!wait_dot_io(w)) break;
+                    } else {
+                        break;
+                    }
+                }
+                if (sent == framed.size()) {
+                    unsigned char buf[4098];
+                    size_t got = 0;
+                    while (got < sizeof(buf) && std::chrono::steady_clock::now() < deadline) {
+                        if (abort_req && abort_req->load()) break;
+                        int n = mbedtls_ssl_read(&ssl, buf + got, sizeof(buf) - got);
+                        if (n > 0) {
+                            got += static_cast<size_t>(n);
+                            if (got >= 2) {
+                                uint16_t exp = static_cast<uint16_t>((buf[0] << 8) | buf[1]);
+                                if (exp > 4096) break;
+                                if (got >= static_cast<size_t>(2 + exp)) {
+                                    answers = parse_smart_dns_reply(buf + 2, exp, id, question);
+                                    break;
+                                }
+                            }
+                        } else if (n == MBEDTLS_ERR_SSL_WANT_READ || n == MBEDTLS_ERR_SSL_WANT_WRITE) {
+                            if (!wait_dot_io(n)) break;
                         } else {
                             break;
-                        }
-                    }
-                    if (sent == framed.size()) {
-                        unsigned char buf[4098];
-                        size_t got = 0;
-                        while (got < sizeof(buf) && std::chrono::steady_clock::now() < deadline) {
-                            int n = mbedtls_ssl_read(&ssl, buf + got, sizeof(buf) - got);
-                            if (n > 0) {
-                                got += static_cast<size_t>(n);
-                                if (got >= 2) {
-                                    uint16_t exp = static_cast<uint16_t>((buf[0] << 8) | buf[1]);
-                                    if (exp > 4096) break;
-                                    if (got >= static_cast<size_t>(2 + exp)) {
-                                        answers = parse_smart_dns_reply(buf + 2, exp, id, question);
-                                        break;
-                                    }
-                                }
-                            } else if (n == MBEDTLS_ERR_SSL_WANT_READ || n == MBEDTLS_ERR_SSL_WANT_WRITE) {
-                                if (!wait_dot_io(n)) break;
-                            } else {
-                                break;
-                            }
                         }
                     }
                 }
@@ -254,7 +357,6 @@ std::vector<std::string> query_dns_dot(const std::string& server_ip,
 
     mbedtls_ssl_free(&ssl);
     mbedtls_ssl_config_free(&conf);
-    mbedtls_x509_crt_free(&cacert);
     mbedtls_ctr_drbg_free(&drbg);
     mbedtls_entropy_free(&ent);
     ::close(fd);
@@ -263,8 +365,10 @@ std::vector<std::string> query_dns_dot(const std::string& server_ip,
 
 std::vector<std::string> query_dns_doh(const std::string& doh_url,
                                        const std::vector<unsigned char>& question,
-                                       int timeout_ms = 2500) {
+                                       int timeout_ms = 2500,
+                                       const std::atomic<bool>* abort_req = nullptr) {
     if (doh_url.empty() || question.empty()) return {};
+    if (abort_req && abort_req->load()) return {};
     const std::vector<unsigned char> pkt = build_dns_query_packet(0, question);
     const std::string b64 = base64url_encode_nopad(pkt.data(), pkt.size());
     HttpClientRequest req;
@@ -274,6 +378,7 @@ std::vector<std::string> query_dns_doh(const std::string& doh_url,
     req.timeout_ms = timeout_ms;
     req.max_redirects = 2;
     req.max_body_bytes = 16384;
+    req.abort_req = abort_req;
     HttpClientResponse resp = http_perform(req);
     if (!resp.ok || resp.status_code != 200 || resp.body.empty()) return {};
     return parse_smart_dns_reply(reinterpret_cast<const unsigned char*>(resp.body.data()),
@@ -284,7 +389,9 @@ std::vector<std::string> query_dns_udp(const std::string& server_ip,
                                        const std::vector<unsigned char>& packet,
                                        uint16_t id,
                                        const std::vector<unsigned char>& question,
-                                       int timeout_ms = 900) {
+                                       int timeout_ms = 900,
+                                       const std::atomic<bool>* abort_req = nullptr) {
+    if (abort_req && abort_req->load()) return {};
     sockaddr_in server{};
     if (!build_dns_sockaddr(server_ip, 53, server)) return {};
     int fd = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
@@ -292,11 +399,26 @@ std::vector<std::string> query_dns_udp(const std::string& server_ip,
     std::vector<std::string> answers;
     if (connect(fd, reinterpret_cast<sockaddr*>(&server), sizeof(server)) == 0 &&
         send(fd, packet.data(), packet.size(), 0) == static_cast<ssize_t>(packet.size())) {
-        pollfd pfd{fd, POLLIN, 0};
-        if (poll(&pfd, 1, timeout_ms) > 0 && (pfd.revents & POLLIN)) {
-            unsigned char buf[4096];
-            ssize_t n = recv(fd, buf, sizeof(buf), 0);
-            if (n > 0) answers = parse_smart_dns_reply(buf, static_cast<size_t>(n), id, question);
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(std::max(1, timeout_ms));
+        while (true) {
+            if (abort_req && abort_req->load()) break;
+            int rem = static_cast<int>(std::chrono::duration_cast<std::chrono::milliseconds>(
+                deadline - std::chrono::steady_clock::now()).count());
+            if (rem <= 0) break;
+            pollfd pfd{fd, POLLIN, 0};
+            int pr = ::poll(&pfd, 1, std::min(rem, 250));
+            if (pr < 0) {
+                if (errno == EINTR) continue;
+                break;
+            }
+            if (pr == 0) continue;
+            if (pfd.revents & POLLIN) {
+                unsigned char buf[4096];
+                ssize_t n;
+                do { n = ::recv(fd, buf, sizeof(buf), 0); } while (n < 0 && errno == EINTR);
+                if (n > 0) answers = parse_smart_dns_reply(buf, static_cast<size_t>(n), id, question);
+            }
+            break;
         }
     }
     ::close(fd);
@@ -307,36 +429,52 @@ std::vector<std::string> query_dns_tcp(const std::string& server_ip,
                                        const std::vector<unsigned char>& packet,
                                        uint16_t id,
                                        const std::vector<unsigned char>& question,
-                                       int timeout_ms = 1100) {
+                                       int timeout_ms = 1100,
+                                       const std::atomic<bool>* abort_req = nullptr) {
     if (packet.size() > 65000) return {};
-    int fd = connect_ipv4_nonblock(server_ip, 53, timeout_ms);
+    if (abort_req && abort_req->load()) return {};
+    int fd = connect_ipv4_nonblock(server_ip, 53, timeout_ms, abort_req);
     if (fd < 0) return {};
     std::vector<std::string> answers;
     std::vector<unsigned char> framed(2 + packet.size());
     framed[0] = static_cast<unsigned char>(packet.size() >> 8);
     framed[1] = static_cast<unsigned char>(packet.size() & 0xff);
     std::copy(packet.begin(), packet.end(), framed.begin() + 2);
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(std::max(1, timeout_ms));
     size_t sent = 0;
     while (sent < framed.size()) {
+        if (abort_req && abort_req->load()) break;
         ssize_t n = send(fd, framed.data() + sent, framed.size() - sent, MSG_NOSIGNAL);
         if (n > 0) { sent += static_cast<size_t>(n); continue; }
+        if (n < 0 && errno == EINTR) continue;
         if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+            int rem = static_cast<int>(std::chrono::duration_cast<std::chrono::milliseconds>(
+                deadline - std::chrono::steady_clock::now()).count());
+            if (rem <= 0) break;
             pollfd wp{fd, POLLOUT, 0};
-            if (poll(&wp, 1, timeout_ms) > 0) continue;
+            int pr = ::poll(&wp, 1, std::min(rem, 250));
+            if (pr >= 0 || errno == EINTR) continue;
         }
         break;
     }
     if (sent == framed.size()) {
         unsigned char buf[4098];
         size_t got = 0;
-        const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
         while (got < sizeof(buf)) {
+            if (abort_req && abort_req->load()) break;
             int rem = static_cast<int>(std::chrono::duration_cast<std::chrono::milliseconds>(
                 deadline - std::chrono::steady_clock::now()).count());
             if (rem <= 0) break;
             pollfd rp{fd, POLLIN, 0};
-            if (poll(&rp, 1, rem) <= 0 || !(rp.revents & POLLIN)) break;
-            ssize_t n = recv(fd, buf + got, sizeof(buf) - got, 0);
+            int pr = ::poll(&rp, 1, std::min(rem, 250));
+            if (pr < 0) {
+                if (errno == EINTR) continue;
+                break;
+            }
+            if (pr == 0) continue;
+            if (!(rp.revents & (POLLIN | POLLHUP))) break;
+            ssize_t n;
+            do { n = ::recv(fd, buf + got, sizeof(buf) - got, 0); } while (n < 0 && errno == EINTR);
             if (n <= 0) break;
             got += static_cast<size_t>(n);
             if (got >= 2) {
@@ -380,16 +518,16 @@ std::vector<std::string> resolve_host_ips(const char* hostname, size_t max_ips =
 std::vector<std::string> query_single_dns_server(const DnsServerSpec& spec,
                                                  const std::string& ca_path,
                                                  bool allow_system_resolve,
-                                                 bool* out_dot_ok = nullptr) {
+                                                 bool* out_dot_ok = nullptr,
+                                                 const std::atomic<bool>* abort_req = nullptr) {
     if (out_dot_ok) *out_dot_ok = false;
+    if (abort_req && abort_req->load()) return {};
     const std::vector<unsigned char> question = build_dns_a_question(kGeminiHost);
     const auto ticks = std::chrono::steady_clock::now().time_since_epoch().count();
     const uint16_t id = static_cast<uint16_t>((ticks ^ static_cast<decltype(ticks)>(getpid())) | 1);
     const std::vector<unsigned char> pkt = build_dns_query_packet(id, question);
 
     std::vector<std::string> candidates;
-    // Smart DNS resolver IPs often double as their SNI proxy entrypoint even when
-    // one of the DNS-returned edge IPs is filtered on an ISP (e.g. Pereval 153.80.200.170).
     if (spec.is_smart_dns) {
         for (const char* ip : spec.resolver_ips) {
             if (ip && *ip) append_unique_ip(candidates, ip);
@@ -406,31 +544,30 @@ std::vector<std::string> query_single_dns_server(const DnsServerSpec& spec,
         }
     }
 
-    // Try encrypted DNS first (DoH / DoT) so ISP/router port-53 drops do not block discovery.
-    // When out_dot_ok is requested (Android Private DNS selection), ALWAYS probe DoT TCP/853
-    // even if DoH succeeded, because Android 9 Private DNS uses DoT exclusively.
     std::vector<std::string> dns_answers;
     std::vector<std::string> dot_answers;
     if (out_dot_ok) {
         for (size_t i = 0; i < resolved_resolvers.size() && dot_answers.empty() && i < 2; ++i) {
-            dot_answers = query_dns_dot(resolved_resolvers[i], spec.host, pkt, id, question, ca_path, 2200);
+            if (abort_req && abort_req->load()) break;
+            dot_answers = query_dns_dot(resolved_resolvers[i], spec.host, pkt, id, question, ca_path, 2000, abort_req);
         }
         *out_dot_ok = !dot_answers.empty();
         for (const auto& ip : dot_answers) append_unique_ip(dns_answers, ip);
     }
-    if (spec.doh_url && *spec.doh_url && dns_answers.empty()) {
-        dns_answers = query_dns_doh(spec.doh_url, question, 2400);
+    if (spec.doh_url && *spec.doh_url && dns_answers.empty() && !(abort_req && abort_req->load())) {
+        dns_answers = query_dns_doh(spec.doh_url, question, 2000, abort_req);
     }
     if (!out_dot_ok) {
         for (size_t i = 0; i < resolved_resolvers.size() && dns_answers.empty() && i < 2; ++i) {
-            dns_answers = query_dns_dot(resolved_resolvers[i], spec.host, pkt, id, question, ca_path, 2200);
+            if (abort_req && abort_req->load()) break;
+            dns_answers = query_dns_dot(resolved_resolvers[i], spec.host, pkt, id, question, ca_path, 2000, abort_req);
         }
     }
-    if (dns_answers.empty() && !resolved_resolvers.empty()) {
-        dns_answers = query_dns_udp(resolved_resolvers[0], pkt, id, question, 900);
+    if (dns_answers.empty() && !resolved_resolvers.empty() && !(abort_req && abort_req->load())) {
+        dns_answers = query_dns_udp(resolved_resolvers[0], pkt, id, question, 900, abort_req);
     }
-    if (dns_answers.empty() && !resolved_resolvers.empty()) {
-        dns_answers = query_dns_tcp(resolved_resolvers[0], pkt, id, question, 1100);
+    if (dns_answers.empty() && !resolved_resolvers.empty() && !(abort_req && abort_req->load())) {
+        dns_answers = query_dns_tcp(resolved_resolvers[0], pkt, id, question, 1100, abort_req);
     }
     for (const auto& ip : dns_answers) append_unique_ip(candidates, ip);
     return candidates;
@@ -478,15 +615,20 @@ bool probe_gemini_endpoint(const std::string& ip_override,
                            const std::string& model,
                            const std::string& ca_path,
                            int& out_ms,
-                           std::string& out_err) {
+                           std::string& out_err,
+                           const std::atomic<bool>* abort_req = nullptr) {
     out_ms = -1;
     out_err.clear();
+    if (abort_req && abort_req->load()) {
+        out_err = "aborted";
+        return false;
+    }
     const auto t0 = std::chrono::steady_clock::now();
     TlsWsClient ws;
     std::string err;
 
     if (api_key.empty()) {
-        bool ok = ws.connect(kGeminiHost, 443, "", ca_path, err, 2800, ip_override, true);
+        bool ok = ws.connect(kGeminiHost, 443, "", ca_path, err, 2400, ip_override, true);
         if (ok) {
             out_ms = static_cast<int>(std::chrono::duration_cast<std::chrono::milliseconds>(
                 std::chrono::steady_clock::now() - t0).count());
@@ -496,14 +638,19 @@ bool probe_gemini_endpoint(const std::string& ip_override,
         return false;
     }
 
-    const std::string path = std::string(kGeminiWsPathPrefix) + api_key;
-    if (!ws.connect(kGeminiHost, 443, path, ca_path, err, 3500, ip_override, false)) {
+    const std::string path = std::string(kGeminiWsPathPrefix) + url_encode(api_key);
+    if (!ws.connect(kGeminiHost, 443, path, ca_path, err, 2800, ip_override, false)) {
         out_err = err;
+        return false;
+    }
+    if (abort_req && abort_req->load()) {
+        ws.close();
+        out_err = "aborted";
         return false;
     }
     std::string clean_model = model.empty() ? std::string("gemini-3.8-live") : model;
     if (clean_model.rfind("models/", 0) != 0) clean_model = "models/" + clean_model;
-    const std::string setup = "{\"setup\":{\"model\":\"" + clean_model +
+    const std::string setup = "{\"setup\":{\"model\":\"" + json_escape_str(clean_model) +
                               "\",\"generationConfig\":{\"responseModalities\":[\"AUDIO\"]}}}";
     if (!ws.send_text(setup)) {
         ws.close();
@@ -512,7 +659,7 @@ bool probe_gemini_endpoint(const std::string& ip_override,
     }
     WsFrame fr;
     std::string rerr;
-    WsRecvStatus st = ws.recv_frame(fr, 3800, rerr);
+    WsRecvStatus st = ws.recv_frame(fr, 3000, rerr);
     ws.close();
     if (st == WsRecvStatus::Frame) {
         json::Value j;
@@ -540,6 +687,9 @@ std::vector<std::pair<std::string, int>> probe_ranked_tls_candidates(const std::
                                                                      const std::string& ca_path,
                                                                      const std::string& exclude) {
     if (host.empty()) return {};
+    if (std::time(nullptr) < 1700000000LL) {
+        ensure_sntp_time(1500);
+    }
     unsigned char numeric[sizeof(in6_addr)];
     if (inet_pton(AF_INET, host.c_str(), numeric) == 1 ||
         inet_pton(AF_INET6, host.c_str(), numeric) == 1) {
@@ -661,7 +811,8 @@ std::string select_fast_proxy(const std::string& host, const std::string& ca_pat
 
 bool connect_best_proxy(TlsWsClient& client, const std::string& host,
                         const std::string& path, const std::string& ca_path,
-                        std::string& error, int timeout_ms) {
+                        std::string& error, int timeout_ms,
+                        const std::string& model) {
     std::string cached;
     {
         std::lock_guard<std::mutex> lock(cache_mu);
@@ -707,9 +858,10 @@ bool connect_best_proxy(TlsWsClient& client, const std::string& host,
                 vthreads.emplace_back([&, i]() {
                     int ms = -1;
                     std::string verr;
-                    if (probe_gemini_endpoint(ranked[i].first, api_key, "", ca_path, ms, verr)) {
+                    if (probe_gemini_endpoint(ranked[i].first, api_key, model, ca_path, ms, verr)) {
                         verified_ms[i] = ms;
-                    } else {
+                        clear_ip_failed(ranked[i].first);
+                    } else if (!is_non_transport_gemini_error(verr)) {
                         mark_ip_failed(ranked[i].first, 180);
                     }
                 });
@@ -751,14 +903,104 @@ bool connect_best_proxy(TlsWsClient& client, const std::string& host,
     return false;
 }
 
+bool quick_check_dns_for_gemini(const std::string& dns_host,
+                                const std::string& api_key,
+                                const std::string& model,
+                                const std::string& ca_path,
+                                DnsProbeResult& out_result,
+                                const std::atomic<bool>* abort_req) {
+    out_result = DnsProbeResult{};
+    if (dns_host.empty() || (abort_req && abort_req->load())) return false;
+    const auto& specs = known_dns_servers();
+    const DnsServerSpec* found = nullptr;
+    for (const auto& s : specs) {
+        if (dns_host == s.host) {
+            found = &s;
+            break;
+        }
+    }
+    if (!found) return false;
+    if (std::time(nullptr) < 1700000000LL) ensure_sntp_time(1500);
+
+    out_result.host = found->host;
+    out_result.label = found->label;
+    out_result.is_smart_dns = found->is_smart_dns;
+    auto candidates = query_single_dns_server(*found, ca_path, false, &out_result.dot_ok, abort_req);
+    if (candidates.empty()) return false;
+
+    // Prefer a currently cached healthy IP first to minimize socket count.
+    std::string pref = cached_proxy_address("smart-auto");
+    if (!pref.empty()) {
+        auto it = std::find(candidates.begin(), candidates.end(), pref);
+        if (it != candidates.end() && it != candidates.begin()) {
+            std::iter_swap(candidates.begin(), it);
+        }
+    }
+
+    size_t tried = 0;
+    for (const auto& ip : candidates) {
+        if (abort_req && abort_req->load()) return false;
+        if (is_ip_recently_failed(ip)) continue;
+        int tls_ms = -1;
+        std::string err;
+        ++tried;
+        if (probe_gemini_endpoint(ip, api_key, model, ca_path, tls_ms, err, abort_req)) {
+            clear_ip_failed(ip);
+            out_result.gemini_ok = true;
+            out_result.tls_ms = tls_ms;
+            out_result.working_ip = ip;
+            out_result.error.clear();
+            return true;
+        }
+        if (err != "aborted" && !is_non_transport_gemini_error(err)) {
+            mark_ip_failed(ip, 300);
+        }
+        if (tried >= 2) break;
+    }
+    return false;
+}
+
+bool get_cached_dns_probe_results(std::vector<DnsProbeResult>& out_results,
+                                  bool* direct_works_out,
+                                  int max_age_sec) {
+    std::lock_guard<std::mutex> lk(dns_probe_cache_mu);
+    if (!g_dns_probe_cache.valid || g_dns_probe_cache.results.empty()) return false;
+    const auto age = std::chrono::duration_cast<std::chrono::seconds>(
+        std::chrono::steady_clock::now() - g_dns_probe_cache.at).count();
+    if (age < 0 || age > max_age_sec) return false;
+    out_results = g_dns_probe_cache.results;
+    if (direct_works_out) *direct_works_out = g_dns_probe_cache.direct_ok;
+    return true;
+}
+
 std::vector<DnsProbeResult> probe_all_dns_for_gemini(const std::string& api_key,
                                                      const std::string& model,
                                                      const std::string& ca_path,
                                                      bool check_direct_too,
-                                                     bool* direct_works_out) {
-    ensure_sntp_time(1500);
+                                                     bool* direct_works_out,
+                                                     const std::atomic<bool>* abort_req) {
+    // Serialize full DNS+TLS probes across boot auto-selection and HTTP /api/system/dns/latency
+    // so concurrent callers coalesce onto one probe instead of launching duplicate TLS storms,
+    // while explicit ?refresh=1 calls when idle still execute a fresh probe.
+    static std::mutex g_dns_probe_exec_mu;
+    std::unique_lock<std::mutex> exec_lk(g_dns_probe_exec_mu, std::try_to_lock);
+    const bool waited = !exec_lk.owns_lock();
+    if (waited) exec_lk.lock();
+    if (waited && !check_direct_too && !direct_works_out) {
+        std::vector<DnsProbeResult> fresh;
+        if (get_cached_dns_probe_results(fresh, nullptr, 15) && !fresh.empty()) {
+            return fresh;
+        }
+    }
+    if (std::time(nullptr) < 1700000000LL) {
+        ensure_sntp_time(1500);
+    }
     const auto& specs = known_dns_servers();
     std::vector<DnsProbeResult> results(specs.size());
+    if (abort_req && abort_req->load()) {
+        if (direct_works_out) *direct_works_out = false;
+        return results;
+    }
 
     std::atomic<bool> direct_ok{false};
     std::thread direct_thread;
@@ -766,7 +1008,7 @@ std::vector<DnsProbeResult> probe_all_dns_for_gemini(const std::string& api_key,
         direct_thread = std::thread([&]() {
             int ms = -1;
             std::string err;
-            direct_ok.store(probe_gemini_endpoint("", api_key, model, ca_path, ms, err));
+            direct_ok.store(probe_gemini_endpoint("", api_key, model, ca_path, ms, err, abort_req));
         });
     }
 
@@ -782,12 +1024,19 @@ std::vector<DnsProbeResult> probe_all_dns_for_gemini(const std::string& api_key,
             res.host = spec.host;
             res.label = spec.label;
             res.is_smart_dns = spec.is_smart_dns;
+            if (abort_req && abort_req->load()) {
+                res.error = "aborted";
+                results[i] = std::move(res);
+                return;
+            }
 
             std::vector<std::string> candidates;
             std::thread ping_t([&]() {
-                res.ping_ms = measure_ping_ms(spec.ping_target);
+                if (!(abort_req && abort_req->load())) {
+                    res.ping_ms = measure_ping_ms(spec.ping_target);
+                }
             });
-            candidates = query_single_dns_server(spec, ca_path, false, &res.dot_ok);
+            candidates = query_single_dns_server(spec, ca_path, false, &res.dot_ok, abort_req);
             ping_t.join();
 
             if (candidates.empty()) {
@@ -796,9 +1045,20 @@ std::vector<DnsProbeResult> probe_all_dns_for_gemini(const std::string& api_key,
                 return;
             }
 
-            const size_t try_count = std::min<size_t>(candidates.size(), 4);
+            // Filter recently-failed dead IPs (e.g. blocked/blackholed proxies) to avoid 8s timeouts.
+            // If ALL candidates are in backoff, still allow probing at most 1 so recovery can happen.
+            std::vector<std::string> active_candidates;
+            for (const auto& ip : candidates) {
+                if (!is_ip_recently_failed(ip)) active_candidates.push_back(ip);
+            }
+            if (active_candidates.empty()) {
+                active_candidates.push_back(candidates.front());
+            }
+
+            const size_t try_count = std::min<size_t>(active_candidates.size(), 3);
             for (size_t k = 0; k < try_count; ++k) {
-                const std::string& ip = candidates[k];
+                if (abort_req && abort_req->load()) break;
+                const std::string& ip = active_candidates[k];
                 bool cached_hit = false;
                 bool ok = false;
                 int tls_ms = -1;
@@ -814,7 +1074,12 @@ std::vector<DnsProbeResult> probe_all_dns_for_gemini(const std::string& api_key,
                     }
                 }
                 if (!cached_hit) {
-                    ok = probe_gemini_endpoint(ip, api_key, model, ca_path, tls_ms, err);
+                    ok = probe_gemini_endpoint(ip, api_key, model, ca_path, tls_ms, err, abort_req);
+                    if (ok) {
+                        clear_ip_failed(ip);
+                    } else if (err != "aborted" && !is_non_transport_gemini_error(err)) {
+                        mark_ip_failed(ip, 300);
+                    }
                     std::lock_guard<std::mutex> lk(shared_ip_mu);
                     shared_ip_cache[ip] = {ok, {tls_ms, err}};
                 }
@@ -825,9 +1090,8 @@ std::vector<DnsProbeResult> probe_all_dns_for_gemini(const std::string& api_key,
                         res.working_ip = ip;
                         res.error.clear();
                     }
-                    // For Smart DNS, keep checking remaining candidates only if first was slower;
-                    // for regular DNS, stop as soon as one IP works.
-                    if (!spec.is_smart_dns) break;
+                    // Stop as soon as a fast working IP is confirmed (<= 450 ms) or for non-Smart DNS.
+                    if (!spec.is_smart_dns || (tls_ms >= 0 && tls_ms <= 450)) break;
                 } else if (res.error.empty() && !err.empty()) {
                     res.error = err;
                 }
@@ -840,6 +1104,14 @@ std::vector<DnsProbeResult> probe_all_dns_for_gemini(const std::string& api_key,
     }
     for (auto& w : workers) w.join();
     if (direct_thread.joinable()) direct_thread.join();
+
+    if (!(abort_req && abort_req->load())) {
+        std::lock_guard<std::mutex> lk(dns_probe_cache_mu);
+        g_dns_probe_cache.results = results;
+        g_dns_probe_cache.direct_ok = direct_ok.load();
+        g_dns_probe_cache.at = std::chrono::steady_clock::now();
+        g_dns_probe_cache.valid = true;
+    }
 
     if (direct_works_out) *direct_works_out = direct_ok.load();
     return results;

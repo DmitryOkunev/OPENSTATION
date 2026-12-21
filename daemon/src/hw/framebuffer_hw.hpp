@@ -135,6 +135,7 @@ private:
     LedRingConfig ring_cfg_;
     LedScreenConfig screen_cfg_;
     std::array<float, 24> spectrum_{};
+    std::chrono::steady_clock::time_point last_spectrum_tp_{};
     std::array<Rgb, 24> ring_pixels_{};
     VoiceVisualState voice_state_ = VoiceVisualState::Idle;
     std::chrono::steady_clock::time_point voice_state_start_{};

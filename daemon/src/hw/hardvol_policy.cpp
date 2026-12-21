@@ -36,7 +36,7 @@ constexpr const char* kRtwHealStatePath = "/data/local/openstation/.rtw_heal_sta
 
 std::string read_text_head(const char* path, size_t max_bytes = 4096) {
     std::string out;
-    if (FILE* f = fopen(path, "rb")) {
+    if (FILE* f = fopen(path, "rbe")) {
         char buf[1024];
         size_t n = 0;
         while (out.size() < max_bytes && (n = fread(buf, 1, sizeof(buf), f)) > 0) out.append(buf, n);
@@ -132,6 +132,8 @@ void watch_realtek_sdio_health() {
                      "RTL8822ES lost its SDIO chip (bSurpriseRemoved at %.1fs, wlan0=%d up=%d); clean reload #%d",
                      in.last_surprise_ts, in.wlan0_present ? 1 : 0, in.wlan0_up ? 1 : 0, heals);
                 const ShellResult sr = run_shell_with_timeout(hw::realtek_clean_reload_sh(), 45, 1024);
+                healed_at = kernel_uptime_s();
+                save_rtw_heal_state(boot_id, heals, healed_at);
                 LOGI("Hardware", "RTL8822ES clean reload finished (rc=%d, out=%s)",
                      sr.exit_code, trim_ws_copy(sr.output).c_str());
             }
@@ -402,7 +404,7 @@ constexpr const char* kAudioPolicyVolumesStagingPath = "/data/local/openstation/
 
 std::string read_small_vendor_file(const std::string& p) {
     std::string cur;
-    if (FILE* f = fopen(p.c_str(), "rb")) {
+    if (FILE* f = fopen(p.c_str(), "rbe")) {
         char buf[1024];
         size_t n = 0;
         while ((n = fread(buf, 1, sizeof(buf), f)) > 0) {
@@ -628,7 +630,7 @@ std::string hwc_sha256_hex(const uint8_t* data, size_t len) {
 
 bool read_vendor_bin_bounded(const char* path, size_t max_bytes, std::vector<uint8_t>& out) {
     out.clear();
-    FILE* f = fopen(path, "rb");
+    FILE* f = fopen(path, "rbe");
     if (!f) return false;
     uint8_t buf[16384];
     size_t n = 0;
@@ -646,7 +648,7 @@ bool read_vendor_bin_bounded(const char* path, size_t max_bytes, std::vector<uin
 
 bool write_bin_atomic(const char* path, const std::vector<uint8_t>& data, mode_t mode) {
     std::string tmp = std::string(path) + ".tmp";
-    FILE* f = fopen(tmp.c_str(), "wb");
+    FILE* f = fopen(tmp.c_str(), "wbe");
     if (!f) return false;
     size_t off = 0;
     while (off < data.size()) {

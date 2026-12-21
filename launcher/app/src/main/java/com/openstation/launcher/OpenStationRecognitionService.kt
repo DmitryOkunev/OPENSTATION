@@ -4,6 +4,7 @@ import android.content.Intent
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.speech.RecognitionService
 import android.speech.RecognizerIntent
 import android.speech.SpeechRecognizer
@@ -19,49 +20,62 @@ import java.util.concurrent.atomic.AtomicBoolean
  */
 class OpenStationRecognitionService : RecognitionService() {
 
+    private class SessionState(
+        val id: String,
+        val listener: Callback,
+        val wantPartial: Boolean,
+        val maxResults: Int
+    ) {
+        val speechStarted = AtomicBoolean(false)
+        val resultDelivered = AtomicBoolean(false)
+        val stopping = AtomicBoolean(false)
+        var lastPartialText = ""
+        var consecutiveStatusErrors = 0
+        var firstStatusErrorAtMs = 0L
+    }
+
     private val mainHandler = Handler(Looper.getMainLooper())
     private val io: ScheduledExecutorService = Executors.newSingleThreadScheduledExecutor()
 
-    @Volatile private var currentSessionId = ""
-    @Volatile private var currentCallback: Callback? = null
     private val pollLock = Any()
+    @Volatile private var currentSession: SessionState? = null
     private var pollFuture: ScheduledFuture<*>? = null
-    private val speechStarted = AtomicBoolean(false)
-    private val resultDelivered = AtomicBoolean(false)
-    private var lastPartialText = ""
 
     override fun onStartListening(recognizerIntent: Intent, listener: Callback) {
         stopCurrentSession(cancelDaemon = true)
 
-        val sessionId = "sr_${System.currentTimeMillis()}"
-        currentSessionId = sessionId
-        currentCallback = listener
-        speechStarted.set(false)
-        resultDelivered.set(false)
-        lastPartialText = ""
         val wantPartial = recognizerIntent.getBooleanExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
-        val maxResults = recognizerIntent.getIntExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 5)
+        val maxResults = recognizerIntent.getIntExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 5).coerceAtLeast(1)
+        val session = SessionState(
+            id = "sr_${System.currentTimeMillis()}_${System.nanoTime() and 0xFFFF}",
+            listener = listener,
+            wantPartial = wantPartial,
+            maxResults = maxResults
+        )
+        synchronized(pollLock) {
+            currentSession = session
+        }
 
         io.execute {
-            val startRes = DictationHttpClient.start(sessionId)
-            if (currentSessionId != sessionId) return@execute
+            val startRes = DictationHttpClient.start(session.id)
+            if (currentSession !== session) return@execute
             if (!startRes.ok) {
                 deliverError(
-                    listener,
+                    session,
                     SpeechSearchPolicy.mapDictationErrorToSpeechError(startRes.error, "error")
                 )
                 return@execute
             }
             mainHandler.post {
-                if (currentSessionId == sessionId && !resultDelivered.get()) {
-                    try { listener.readyForSpeech(Bundle()) } catch (_: Throwable) {}
+                if (currentSession === session && !session.resultDelivered.get()) {
+                    try { session.listener.readyForSpeech(Bundle()) } catch (_: Throwable) {}
                 }
             }
             synchronized(pollLock) {
-                if (currentSessionId == sessionId && !resultDelivered.get()) {
+                if (currentSession === session && !session.resultDelivered.get() && !session.stopping.get()) {
                     pollFuture?.cancel(false)
                     pollFuture = io.scheduleWithFixedDelay({
-                        pollTick(sessionId, listener, wantPartial, maxResults)
+                        pollTick(session)
                     }, 60L, 80L, TimeUnit.MILLISECONDS)
                 }
             }
@@ -69,35 +83,36 @@ class OpenStationRecognitionService : RecognitionService() {
     }
 
     override fun onStopListening(listener: Callback) {
-        val sessionId = currentSessionId
-        if (sessionId.isBlank() || currentCallback !== listener || resultDelivered.get()) return
-        io.execute {
-            val stopRes = DictationHttpClient.stop(sessionId)
-            if (currentSessionId != sessionId || resultDelivered.get()) {
-                synchronized(pollLock) {
-                    if (currentSessionId != sessionId) {
-                        pollFuture?.cancel(false)
-                        pollFuture = null
-                    }
-                }
-                return@execute
+        val session = currentSession ?: return
+        if (session.listener !== listener || session.resultDelivered.get()) return
+        if (!session.stopping.compareAndSet(false, true)) return
+        synchronized(pollLock) {
+            if (currentSession === session) {
+                pollFuture?.cancel(false)
+                pollFuture = null
             }
+        }
+        io.execute {
+            val stopRes = DictationHttpClient.stop(session.id)
+            if (currentSession !== session || session.resultDelivered.get()) return@execute
             if (stopRes.ok) {
-                deliverFinal(listener, stopRes.text, maxResults = 5)
+                deliverFinal(session, stopRes.text)
             } else {
-                deliverError(listener, SpeechRecognizer.ERROR_NO_MATCH)
+                deliverError(session, SpeechRecognizer.ERROR_NO_MATCH)
             }
         }
     }
 
     override fun onCancel(listener: Callback) {
-        if (currentCallback === listener) {
+        val session = currentSession
+        if (session != null && session.listener === listener) {
             stopCurrentSession(cancelDaemon = true)
         }
     }
 
     override fun onDestroy() {
         val sid = stopCurrentSession(cancelDaemon = false)
+        mainHandler.removeCallbacksAndMessages(null)
         io.shutdownNow()
         if (sid.isNotBlank()) {
             Thread({ DictationHttpClient.cancel(sid) }, "RecSvcCancel").apply { isDaemon = true }.start()
@@ -105,51 +120,52 @@ class OpenStationRecognitionService : RecognitionService() {
         super.onDestroy()
     }
 
-    private fun pollTick(
-        sessionId: String,
-        listener: Callback,
-        wantPartial: Boolean,
-        maxResults: Int
-    ) {
-        if (currentSessionId != sessionId || resultDelivered.get()) {
+    private fun pollTick(session: SessionState) {
+        if (currentSession !== session || session.resultDelivered.get() || session.stopping.get()) {
             synchronized(pollLock) {
-                if (currentSessionId != sessionId) {
+                if (currentSession !== session || session.stopping.get()) {
                     pollFuture?.cancel(false)
                     pollFuture = null
                 }
             }
             return
         }
-        val snap = DictationHttpClient.status(sessionId) ?: return
-        if (currentSessionId != sessionId || resultDelivered.get()) {
-            synchronized(pollLock) {
-                if (currentSessionId != sessionId) {
-                    pollFuture?.cancel(false)
-                    pollFuture = null
-                }
+        val snap = DictationHttpClient.status(session.id)
+        if (snap == null) {
+            val now = SystemClock.elapsedRealtime()
+            if (session.consecutiveStatusErrors == 0) session.firstStatusErrorAtMs = now
+            session.consecutiveStatusErrors++
+            if (session.consecutiveStatusErrors >= 15 && now - session.firstStatusErrorAtMs >= 2500L) {
+                deliverError(session, SpeechRecognizer.ERROR_NETWORK)
             }
+            return
+        }
+        session.consecutiveStatusErrors = 0
+        session.firstStatusErrorAtMs = 0L
+
+        if (currentSession !== session || session.resultDelivered.get() || session.stopping.get()) {
             return
         }
 
         if (snap.state == "listening") {
-            if (speechStarted.compareAndSet(false, true)) {
+            if (session.speechStarted.compareAndSet(false, true)) {
                 mainHandler.post {
-                    if (currentSessionId == sessionId && !resultDelivered.get()) {
-                        try { listener.beginningOfSpeech() } catch (_: Throwable) {}
+                    if (currentSession === session && !session.resultDelivered.get()) {
+                        try { session.listener.beginningOfSpeech() } catch (_: Throwable) {}
                     }
                 }
             }
             val rmsDb = SpeechSearchPolicy.levelToSpeechRmsDb(snap.level)
             val cleanPartial = SpeechSearchPolicy.normalizeRecognizedQuery(snap.text)
             mainHandler.post {
-                if (currentSessionId == sessionId && !resultDelivered.get()) {
-                    try { listener.rmsChanged(rmsDb) } catch (_: Throwable) {}
-                    if (wantPartial && cleanPartial.isNotEmpty() && cleanPartial != lastPartialText) {
-                        lastPartialText = cleanPartial
+                if (currentSession === session && !session.resultDelivered.get()) {
+                    try { session.listener.rmsChanged(rmsDb) } catch (_: Throwable) {}
+                    if (session.wantPartial && cleanPartial.isNotEmpty() && cleanPartial != session.lastPartialText) {
+                        session.lastPartialText = cleanPartial
                         val bundle = Bundle().apply {
                             putStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION, arrayListOf(cleanPartial))
                         }
-                        try { listener.partialResults(bundle) } catch (_: Throwable) {}
+                        try { session.listener.partialResults(bundle) } catch (_: Throwable) {}
                     }
                 }
             }
@@ -157,24 +173,25 @@ class OpenStationRecognitionService : RecognitionService() {
         }
 
         when (snap.state) {
-            "final" -> deliverFinal(listener, snap.text, maxResults)
+            "final" -> deliverFinal(session, snap.text)
             "error" -> deliverError(
-                listener,
+                session,
                 SpeechSearchPolicy.mapDictationErrorToSpeechError(snap.error, snap.state)
             )
-            "cancelled", "idle" -> deliverError(listener, SpeechRecognizer.ERROR_NO_MATCH)
+            "cancelled", "idle", "unknown" -> deliverError(session, SpeechRecognizer.ERROR_NO_MATCH)
         }
     }
 
-    private fun deliverFinal(listener: Callback, rawText: String, maxResults: Int) {
-        if (!resultDelivered.compareAndSet(false, true)) return
-        stopCurrentSession(cancelDaemon = false)
-        val results = SpeechSearchPolicy.buildResultsList(rawText, maxResults)
+    private fun deliverFinal(session: SessionState, rawText: String) {
+        if (!session.resultDelivered.compareAndSet(false, true)) return
+        clearSessionIfCurrent(session)
+        val results = SpeechSearchPolicy.buildResultsList(rawText, session.maxResults)
+        val hadSpeech = session.speechStarted.get()
         mainHandler.post {
             try {
-                if (speechStarted.get()) listener.endOfSpeech()
+                if (hadSpeech) session.listener.endOfSpeech()
                 if (results.isEmpty()) {
-                    listener.error(SpeechRecognizer.ERROR_NO_MATCH)
+                    session.listener.error(SpeechRecognizer.ERROR_NO_MATCH)
                 } else {
                     val bundle = Bundle().apply {
                         putStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION, results)
@@ -183,17 +200,27 @@ class OpenStationRecognitionService : RecognitionService() {
                             SpeechSearchPolicy.buildConfidenceArray(results.size)
                         )
                     }
-                    listener.results(bundle)
+                    session.listener.results(bundle)
                 }
             } catch (_: Throwable) {}
         }
     }
 
-    private fun deliverError(listener: Callback, code: Int) {
-        if (!resultDelivered.compareAndSet(false, true)) return
-        stopCurrentSession(cancelDaemon = false)
+    private fun deliverError(session: SessionState, code: Int) {
+        if (!session.resultDelivered.compareAndSet(false, true)) return
+        clearSessionIfCurrent(session)
         mainHandler.post {
-            try { listener.error(code) } catch (_: Throwable) {}
+            try { session.listener.error(code) } catch (_: Throwable) {}
+        }
+    }
+
+    private fun clearSessionIfCurrent(session: SessionState) {
+        synchronized(pollLock) {
+            if (currentSession === session) {
+                pollFuture?.cancel(false)
+                pollFuture = null
+                currentSession = null
+            }
         }
     }
 
@@ -202,9 +229,10 @@ class OpenStationRecognitionService : RecognitionService() {
         synchronized(pollLock) {
             pollFuture?.cancel(false)
             pollFuture = null
-            sid = currentSessionId
-            currentSessionId = ""
-            currentCallback = null
+            val prev = currentSession
+            sid = prev?.id ?: ""
+            prev?.resultDelivered?.set(true)
+            currentSession = null
         }
         if (cancelDaemon && sid.isNotBlank()) {
             try {

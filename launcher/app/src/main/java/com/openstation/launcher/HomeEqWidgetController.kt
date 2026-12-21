@@ -320,7 +320,13 @@ class HomeEqWidgetController(
         }
     }
 
+    fun release() {
+        handler.removeCallbacks(pendingPushRunnable)
+        handler.removeCallbacksAndMessages(null)
+    }
+
     fun setLocalPreset(newPreset: String) {
+        lastTouchUserEditMs = System.currentTimeMillis()
         preset = newPreset
         when (newPreset) {
             "flat" -> bands10.fill(0f)

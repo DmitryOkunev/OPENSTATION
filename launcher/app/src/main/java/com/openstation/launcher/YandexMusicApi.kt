@@ -791,6 +791,9 @@ class YandexMusicApi(private val context: Context) {
             val url = "/search/instant/mixed?text=$encQ&type=$types" +
                 "&withLikesCount=true&page=0&pageSize=$limit&withBestResults=true"
             val r = request(url, "GET")
+            if (r.code == 401 || r.code == 403) {
+                throw AuthException(r.code, "Требуется вход в Яндекс Музыку")
+            }
             if (r.code in 200..299) {
                 val obj = unwrapObject(r.body)
                 if (obj != null) {
@@ -808,6 +811,8 @@ class YandexMusicApi(private val context: Context) {
                     }
                 }
             }
+        } catch (ae: AuthException) {
+            throw ae
         } catch (t: Throwable) {
             Log.w(TAG, "search/instant/mixed failed: ${t.message}")
         }
@@ -920,6 +925,9 @@ class YandexMusicApi(private val context: Context) {
             try {
                 val url = "/search?text=$encQ&type=all&page=0&pageSize=$limit"
                 val r = request(url, "GET")
+                if (r.code == 401 || r.code == 403) {
+                    throw AuthException(r.code, "Требуется вход в Яндекс Музыку")
+                }
                 if (r.code in 200..299) {
                     val obj = unwrapObject(r.body)
                     val albums = obj?.optJSONObject("albums")?.optJSONArray("results")
@@ -941,6 +949,8 @@ class YandexMusicApi(private val context: Context) {
                         }
                     }
                 }
+            } catch (ae: AuthException) {
+                throw ae
             } catch (t: Throwable) {
                 Log.w(TAG, "classic /search failed: ${t.message}")
             }
@@ -1312,10 +1322,14 @@ class YandexMusicApi(private val context: Context) {
     }
 
     fun loadCoverBitmap(coverUri: String, sizePx: Int = 300): Bitmap? {
-        val full = if (coverUri.startsWith("http")) coverUri else {
-            val norm = if (coverUri.startsWith("//")) "https:$coverUri" else "https://$coverUri"
-            norm.replace("%%", "${sizePx}x${sizePx}")
+        val raw = coverUri.trim()
+        if (raw.isEmpty()) return null
+        val withScheme = when {
+            raw.startsWith("http://") || raw.startsWith("https://") -> raw
+            raw.startsWith("//") -> "https:$raw"
+            else -> "https://$raw"
         }
+        val full = withScheme.replace("%%", "${sizePx}x${sizePx}")
         if (full.isBlank() || !full.contains("/")) return null
         coverCache.get(full)?.takeIf { !it.isRecycled }?.let { return it }
         return try {
@@ -1326,7 +1340,19 @@ class YandexMusicApi(private val context: Context) {
             }
             val maxDim = sizePx.coerceIn(128, 512)
             val bmp = try {
-                val rawBytes = conn.inputStream.use { it.readBytes() }
+                val rawBytes = conn.inputStream.use { ins ->
+                    val baos = java.io.ByteArrayOutputStream()
+                    val buf = ByteArray(8192)
+                    var total = 0
+                    while (true) {
+                        val n = ins.read(buf)
+                        if (n <= 0) break
+                        total += n
+                        if (total > 2 * 1024 * 1024) return null
+                        baos.write(buf, 0, n)
+                    }
+                    baos.toByteArray()
+                }
                 val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
                 BitmapFactory.decodeByteArray(rawBytes, 0, rawBytes.size, bounds)
                 var sample = 1

@@ -92,6 +92,11 @@ bool DictationManager::finish(const std::string& session, std::string& final_tex
     std::unique_lock<std::mutex> lk(mu_);
     if (pending_session_ == session) {
         pending_session_.clear();
+        done_session_ = session;
+        done_text_.clear();
+        lk.unlock();
+        emit(session, "final", "", "user");
+        done_cv_.notify_all();
         return true;
     }
     if (active_session_ != session) {
@@ -128,7 +133,11 @@ void DictationManager::cancel(const std::string& session) {
 
 void DictationManager::feed(const int16_t* pcm, size_t count, float rms, float noise_rms) {
     if (!pcm || count == 0 || !capturing_.load(std::memory_order_relaxed)) return;
-    if (dictation_voice_frame(rms, noise_rms)) last_voice_ms_.store(mono_ms(), std::memory_order_relaxed);
+    const int64_t now_ms = mono_ms();
+    if (now_ms > chime_end_ms_.load(std::memory_order_relaxed) &&
+        dictation_voice_frame(rms, noise_rms)) {
+        last_voice_ms_.store(now_ms, std::memory_order_relaxed);
+    }
     const float target = dictation_level(rms, noise_rms);
     const float cur = level_.load(std::memory_order_relaxed);
     level_.store(target > cur ? target : cur * 0.82f + target * 0.18f, std::memory_order_relaxed);
@@ -224,6 +233,9 @@ void DictationManager::emit(const std::string& session, const char* state, const
                             const char* reason, float level, const std::string& error) {
     {
         std::lock_guard<std::mutex> lk(mu_);
+        if (live_session_ != session || (active_session_ == session && (!running_ || cancel_requested_))) {
+            return;
+        }
         live_session_ = session;
         live_state_ = state ? state : "";
         if (!text.empty() || (state && (std::strcmp(state, "final") == 0 || std::strcmp(state, "listening") == 0))) {
@@ -279,6 +291,7 @@ void DictationManager::run_session(const std::string& session) {
     if (cb_.play_start_chime) cb_.play_start_chime();
     const int64_t t0 = mono_ms();
     const int64_t chime_end_ms = t0 + static_cast<int64_t>((kChimeSkipSamples * 1000) / 16000);
+    chime_end_ms_.store(chime_end_ms, std::memory_order_relaxed);
     last_voice_ms_.store(0);
     level_.store(0.0f);
     capturing_.store(true);
@@ -362,9 +375,16 @@ void DictationManager::run_session(const std::string& session) {
     if (recorded.size() >= kMinSpeechSamples && (last_voice_ms_.load(std::memory_order_relaxed) > 0 || finished)) {
         std::string raw_text;
         if (!cb_.transcribe_audio(recorded, raw_text, err)) {
+            bool was_cancelled = false;
             {
                 std::lock_guard<std::mutex> lk(mu_);
-                last_error_ = err;
+                was_cancelled = !running_ || cancel_requested_;
+                if (!was_cancelled) last_error_ = err;
+            }
+            if (was_cancelled) {
+                LOGI("Dictation", "Session %s cancelled during transcription", session.c_str());
+                publish_done(session, "");
+                return;
             }
             emit(session, "error", "", nullptr, -1.0f, err);
             if (cb_.play_error_chime) cb_.play_error_chime();

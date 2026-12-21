@@ -869,3 +869,89 @@ test("setup wizard and system tab expose timezone selectors with auto/manual API
   assert.equal(wizSel.value, "Asia/Tokyo");
   assert.equal(sysSel.value, "Asia/Tokyo");
 });
+
+test("left mini-player displays Spotify, external players, and preferred provider and routes transport cleanly", async () => {
+  const miniTitle = { textContent: "" };
+  const miniArtist = { textContent: "" };
+  const miniLike = { disabled: false, classList: { toggle() {} } };
+  const miniShuffle = { disabled: false, classList: { toggle() {} }, setAttribute(k, v) { this[k] = v; } };
+  const document = {
+    body: { classList: { toggle() {} } },
+    getElementById() { return null; },
+    querySelectorAll(sel) {
+      if (sel === '[data-mini="title"]') return [miniTitle];
+      if (sel === '[data-mini="artist"]') return [miniArtist];
+      if (sel === '[data-mini="like"]') return [miniLike];
+      if (sel === '[data-mini="shuffle"]') return [miniShuffle];
+      return [];
+    }
+  };
+  const apply = vm.runInNewContext(
+    fragment("app.js", "const $ =", "const isPostOtaValid") +
+    fragment("app.js", "function applyMusicState(", "function applyBootanimState(") +
+    "\napplyMusicState", { document });
+
+  // 1. Idle preferred provider = Spotify shows Spotify in mini-player
+  apply({ sourceType: "idle", preferredProvider: "spotify" });
+  assert.equal(miniTitle.textContent, "Spotify");
+  assert.equal(miniArtist.textContent, "Spotify");
+  assert.equal(miniShuffle.disabled, true);
+
+  // 2. Playing external player shows its title/artist and disables like/shuffle
+  apply({
+    playing: true,
+    sourceType: "external",
+    sourceLabel: "SmartTube",
+    externalPackage: "org.smarttube.stable",
+    title: "Lofi Beats",
+    artist: "Lofi Girl"
+  });
+  assert.equal(miniTitle.textContent, "Lofi Beats");
+  assert.equal(miniArtist.textContent, "Lofi Girl");
+  assert.equal(miniLike.disabled, true);
+  assert.equal(miniShuffle.disabled, true);
+
+  // 3. dispatchActiveMusicAction routes Spotify, external, and idle preferred provider properly
+  const apiCalls = [];
+  const ymCalls = [];
+  const dispatchCtx = {
+    state: { music: {} },
+    voiceMusicProvider: "spotify",
+    $: () => null,
+    api: (url, method, body) => { apiCalls.push({ url, method, body }); return Promise.resolve({ ok: true }); },
+    sendRadioCommand: (act) => apiCalls.push({ url: "radio:" + act }),
+    sendMusicCmd: (payload) => ymCalls.push(payload),
+    showToast: () => {}
+  };
+  const dispatch = vm.runInNewContext(
+    fragment("app.js", "  function dispatchActiveMusicAction(", '  if ($("btnMusicPrev"))') +
+    "\ndispatchActiveMusicAction", dispatchCtx);
+
+  dispatchCtx.state.music = { playing: true, sourceType: "spotify", title: "Track" };
+  dispatch("NEXT");
+  assert.deepEqual(JSON.parse(JSON.stringify(apiCalls.pop())), { url: "/api/music/control", method: "POST", body: { action: "next", service: "spotify", fromUi: true } });
+
+  dispatchCtx.state.music = { playing: true, sourceType: "external", externalPackage: "org.smarttube.stable", title: "Video" };
+  dispatch("NEXT");
+  assert.deepEqual(JSON.parse(JSON.stringify(apiCalls.pop())), { url: "/api/music/external/command", method: "POST", body: { action: "next", package: "org.smarttube.stable" } });
+
+  dispatchCtx.state.music = { playing: false, paused: false, sourceType: "idle", preferredProvider: "soundcloud" };
+  dispatch("PLAY_PAUSE");
+  assert.deepEqual(JSON.parse(JSON.stringify(apiCalls.pop())), { url: "/api/music/soundcloud/command", method: "POST", body: { action: "play_wave" } });
+  assert.equal(ymCalls.length, 0);
+});
+
+test("voice volume step control is wired in Web UI HTML and config sync", () => {
+  const html = fs.readFileSync(path.join(__dirname, "../web_ui", "index.html"), "utf8");
+  assert.match(html, /id="astVoiceVolStep"/);
+  assert.match(html, /id="lblAstVoiceVolStep"/);
+  assert.match(html, /«Тише»/);
+  assert.match(html, /«Громче»/);
+  const app = fs.readFileSync(path.join(__dirname, "../web_ui", "app.js"), "utf8");
+  assert.match(app, /voiceVolumeStep:\s*Math\.max\(1,\s*Math\.min\(30,\s*parseInt\(\$\("astVoiceVolStep"\)/);
+  assert.match(app, /cfgAst\.voiceVolumeStep/);
+  assert.match(html, /id="alarmVolume"/);
+  assert.match(html, /id="timerVolume"/);
+  assert.match(app, /alarmVolume:/);
+  assert.match(app, /timerVolume:/);
+});

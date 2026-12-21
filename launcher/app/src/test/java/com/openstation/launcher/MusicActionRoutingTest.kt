@@ -33,4 +33,29 @@ class MusicActionRoutingTest {
             assertFalse(action, MusicActionRouting.shouldForwardToRadio(action, "", true))
         }
     }
+
+    @Test fun idleStartActionWhitelistBlocksStopAndDislike() {
+        for (action in listOf("PLAY", "PLAY_PAUSE", "TOGGLE", "RESUME", "PLAY_ONLY")) {
+            assertTrue(action, MusicActionRouting.isIdleStartAction(action))
+        }
+        for (action in listOf("STOP", "PAUSE", "DISLIKE", "LIKE", "UNLIKE", "TOGGLE_LIKE", "SEEK_TO", "SEEK_BY", "NEXT", "PREV")) {
+            assertFalse(action, MusicActionRouting.isIdleStartAction(action))
+        }
+    }
+
+    @Test fun explicitSoundCloudAndRadioRouteWhenIdleAndSupportSeekUnlike() {
+        assertTrue(MusicActionRouting.shouldForwardToSoundCloud("PLAY", "soundcloud", false))
+        assertTrue(MusicActionRouting.shouldForwardToSoundCloud("PLAY_PAUSE", "soundcloud", false))
+        assertTrue(MusicActionRouting.shouldForwardToRadio("PLAY", "radio", false))
+        assertTrue(MusicActionRouting.shouldForwardToRadio("PLAY_PAUSE", "radio", false))
+        assertTrue(MusicActionRouting.shouldForwardToSoundCloud("STOP", "soundcloud", false))
+        assertTrue(MusicActionRouting.shouldForwardToRadio("STOP", "radio", false))
+        assertFalse(MusicActionRouting.shouldForwardToSoundCloud("STOP", "", false))
+        assertFalse(MusicActionRouting.shouldForwardToRadio("STOP", "", false))
+        for (action in listOf("SEEK_TO", "SEEK_BY", "UNLIKE", "TOGGLE_LIKE")) {
+            assertTrue(action, MusicActionRouting.shouldForwardToSoundCloud(action, "", true))
+            assertTrue(action, MusicActionRouting.shouldForwardToSoundCloud(action, "soundcloud", true))
+            assertFalse(action, MusicActionRouting.shouldForwardToSoundCloud(action, "", false))
+        }
+    }
 }

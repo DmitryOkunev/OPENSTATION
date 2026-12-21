@@ -42,13 +42,47 @@ bool constant_time_equals(const std::string& a, const std::string& b) {
     return diff == 0;
 }
 
+std::string url_decode_param(const std::string& in) {
+    std::string out;
+    out.reserve(in.size());
+    auto hex = [](char c) -> int {
+        if (c >= '0' && c <= '9') return c - '0';
+        if (c >= 'a' && c <= 'f') return 10 + (c - 'a');
+        if (c >= 'A' && c <= 'F') return 10 + (c - 'A');
+        return -1;
+    };
+    for (size_t i = 0; i < in.size(); ++i) {
+        if (in[i] == '+') {
+            out.push_back(' ');
+        } else if (in[i] == '%' && i + 2 < in.size()) {
+            const int hi = hex(in[i + 1]);
+            const int lo = hex(in[i + 2]);
+            if (hi >= 0 && lo >= 0) {
+                out.push_back(static_cast<char>((hi << 4) | lo));
+                i += 2;
+                continue;
+            }
+            out.push_back(in[i]);
+        } else {
+            out.push_back(in[i]);
+        }
+    }
+    return out;
+}
+
 std::string query_value(const std::string& query, const std::string& key) {
     const std::string pat = key + "=";
-    size_t pos = query.find(pat);
-    if (pos == std::string::npos) return "";
-    pos += pat.size();
-    size_t end = query.find('&', pos);
-    return query.substr(pos, end == std::string::npos ? std::string::npos : end - pos);
+    size_t pos = 0;
+    while (pos < query.size()) {
+        size_t amp = query.find('&', pos);
+        const size_t seg_end = (amp == std::string::npos) ? query.size() : amp;
+        if (seg_end - pos >= pat.size() && query.compare(pos, pat.size(), pat) == 0) {
+            return url_decode_param(query.substr(pos + pat.size(), seg_end - (pos + pat.size())));
+        }
+        if (amp == std::string::npos) break;
+        pos = amp + 1;
+    }
+    return "";
 }
 
 } // namespace
@@ -193,6 +227,7 @@ bool AlertsPlugin::on_init(const std::map<std::string, json::Value>& settings, b
 }
 
 void AlertsPlugin::start_worker() {
+    std::lock_guard<std::mutex> wlk(worker_mu_);
     if (worker_.joinable()) return;
     stop_.store(false);
     // Give the daemon ~3s to finish starting the assistant before the first poll.
@@ -209,6 +244,7 @@ void AlertsPlugin::start_worker() {
 }
 
 void AlertsPlugin::stop_worker() {
+    std::lock_guard<std::mutex> wlk(worker_mu_);
     stop_.store(true);
     if (worker_.joinable()) worker_.join();
 }
@@ -295,11 +331,15 @@ void AlertsPlugin::poll_once() {
     {
         std::lock_guard<std::mutex> lk(mu_);
         // A failing geocoder must not be hammered on every poll: retry at most every 30 min.
-        if (s.lat == 0.0 && s.lon == 0.0 && !s.city.empty() && now_s() - last_geocode_s_ >= 30 * 60) {
-            last_geocode_s_ = now_s();
+        // last_geocode_s_ < 0 means never attempted yet (avoids 30-min boot lockout when uptime < 1800s!).
+        const int64_t cur_s = now_s();
+        if (s.lat == 0.0 && s.lon == 0.0 && !s.city.empty() &&
+            (last_geocode_s_ < 0 || cur_s - last_geocode_s_ >= 30 * 60)) {
+            last_geocode_s_ = cur_s;
             geocode_due = true;
         }
     }
+    if (stop_.load()) return;
     if (geocode_due) {
         json::Value geo;
         std::string status;
@@ -321,6 +361,7 @@ void AlertsPlugin::poll_once() {
         }
     }
 
+    if (stop_.load()) return;
     alerts::Eval radar_eval;
     json::Value radar_state;
     std::string radar_status;
@@ -352,6 +393,7 @@ void AlertsPlugin::poll_once() {
         radar_status_ = radar_status;
     }
 
+    if (stop_.load()) return;
     alerts::Eval wind_eval;
     bool weather_ok = false;
     std::string weather_status = "-";
@@ -368,6 +410,7 @@ void AlertsPlugin::poll_once() {
         weather_status_ = weather_status;
     }
 
+    if (stop_.load()) return;
     alerts::Eval sea_eval;
     bool marine_ok = false;
     std::string marine_status = "-";
@@ -383,6 +426,7 @@ void AlertsPlugin::poll_once() {
         marine_status_ = marine_status;
     }
 
+    if (stop_.load()) return;
     alerts::Eval best;
     std::string best_source;
     if (radar_eval.priority > best.priority) {
@@ -399,30 +443,38 @@ void AlertsPlugin::poll_once() {
     }
 
     if (!best.kind.empty()) {
+        if (stop_.load()) return;
         apply_alarm(best.kind, best.place.empty() ? s.city : best.place, best.detail, false, best_source);
         return;
     }
 
     std::string current;
     std::string current_source;
+    int64_t activated_epoch = 0;
     {
         std::lock_guard<std::mutex> lk(mu_);
         current = active_kind_;
         current_source = active_source_;
+        activated_epoch = alarm_activated_epoch_s_;
     }
     if (current.empty()) return;
 
     // An explicit all-clear for an air-raid alarm: radar-map message or the MCHS RSS feed.
+    // radar-map timestamps are Unix epoch seconds (NOT steady_clock uptime!).
     if (current == "bpla" || current == "rocket") {
-        bool otboy = alerts::has_recent_otboy(radar_state, s.scope == "region" ? s.region : s.city, now_s());
+        const std::string target_place = (s.scope == "region" && !s.region.empty()) ? s.region : s.city;
+        const int64_t wall_now_s = static_cast<int64_t>(std::time(nullptr));
+        bool otboy = alerts::has_recent_otboy(radar_state, target_place, wall_now_s, 30 * 60, activated_epoch);
         if (!otboy && !s.mchs_rss_url.empty() && host_.http) {
+            if (stop_.load()) return;
             HttpClientRequest req;
             req.url = s.mchs_rss_url;
             req.timeout_ms = 7000;
             req.max_body_bytes = 128 * 1024;
             HttpClientResponse r = host_.http(req);
-            if (r.ok) otboy = alerts::rss_has_otboy(r.body, s.city);
+            if (r.ok) otboy = alerts::rss_has_otboy(r.body, target_place);
         }
+        if (stop_.load()) return;
         if (otboy) {
             clear_alarm(true, "отбой по данным источника");
             return;
@@ -440,8 +492,11 @@ void AlertsPlugin::poll_once() {
     int clean = 0;
     {
         std::lock_guard<std::mutex> lk(mu_);
+        // Re-verify active_source_ under lock so a concurrent webhook alarm isn't cleared by a stale poll.
+        if (active_source_ != current_source || active_kind_ != current) return;
         clean = ++clean_polls_;
     }
+    if (stop_.load()) return;
     if (clean >= needed) clear_alarm(true, "угроза снята по данным источника");
 }
 
@@ -470,7 +525,10 @@ void AlertsPlugin::apply_alarm(const std::string& kind, const std::string& place
     }
     {
         std::lock_guard<std::mutex> lk(mu_);
-        if (kind != active_kind_) acked_kind_.clear();
+        if (kind != active_kind_) {
+            acked_kind_.clear();
+            alarm_activated_epoch_s_ = static_cast<int64_t>(std::time(nullptr));
+        }
         active_kind_ = kind;
         active_source_ = source;
         clean_polls_ = 0;
@@ -502,6 +560,7 @@ void AlertsPlugin::clear_alarm(bool announce, const std::string& reason) {
         active_source_.clear();
         clean_polls_ = 0;
         last_announce_s_ = 0;
+        alarm_activated_epoch_s_ = 0;
         last_event_ = "Отбой: " + reason;
     }
     LOGI("Alerts", "Alarm cleared: %s", reason.c_str());
@@ -596,11 +655,25 @@ bool AlertsPlugin::on_set_enabled(bool enabled, std::string& out_error) {
 }
 
 bool AlertsPlugin::on_settings_changed(std::map<std::string, json::Value>& io_settings, std::string& out_error) {
+    (void)out_error;
     {
         std::lock_guard<std::mutex> lk(mu_);
+        const std::string prev_city = s_.city;
+        const double prev_lat = s_.lat;
+        const double prev_lon = s_.lon;
         Value obj = Value::make_obj();
         for (const auto& kv : io_settings) obj[kv.first] = kv.second;
         s_ = alerts::settings_from_json(obj, s_);
+        if (s_.city != prev_city) {
+            const bool explicit_coords =
+                (s_.lat != prev_lat || s_.lon != prev_lon) &&
+                (s_.lat != 0.0 || s_.lon != 0.0);
+            if (!explicit_coords) {
+                s_.lat = 0.0;
+                s_.lon = 0.0;
+                last_geocode_s_ = -1;
+            }
+        }
         Value norm = alerts::settings_to_json(s_);
         for (const auto& kv : norm.obj_val) io_settings[kv.first] = kv.second;
     }
@@ -673,6 +746,8 @@ json::Value AlertsPlugin::on_action(const std::string& action_id, const json::Va
                 s_.lat = lat;
                 s_.lon = lon;
             }
+            settings["lat"] = Value::make_num(lat);
+            settings["lon"] = Value::make_num(lon);
             out["lat"] = Value::make_num(lat);
             out["lon"] = Value::make_num(lon);
         }

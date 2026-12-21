@@ -39,6 +39,7 @@ import java.net.URL
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import java.util.TimeZone
 import kotlin.concurrent.thread
 import kotlin.math.PI
 import kotlin.math.cos
@@ -115,8 +116,8 @@ class SpatialScreensaverOverlay(
     private val loadedBitmaps = HashMap<Int, Bitmap>()
     private var lastLoadedResId = 0
     private var albumAccentColor: Int = Color.parseColor("#38BDF8")
-    private var customClockOverride: String? = null
-    private var customDateOverride: String? = null
+    private var lastAccentCoverBitmap: Bitmap? = null
+    private var curtainFallbackRunnable: Runnable? = null
     private var customWeatherOverride: String? = null
     private var musicVisible = false
     private var burnInStep = 0
@@ -249,7 +250,9 @@ class SpatialScreensaverOverlay(
         root.addView(fadeCurtain)
 
         videoBackground.onFirstFrameReady = {
-            if (isOpen && fadeCurtain.visibility == View.VISIBLE) {
+            cancelCurtainFallback()
+            if (isOpen && videoResForScene(currentScene.id) != null && fadeCurtain.visibility == View.VISIBLE) {
+                fadeCurtain.animate().cancel()
                 fadeCurtain.animate()
                     .alpha(0f)
                     .setDuration(MotionPrefs.dur(context, 380L))
@@ -258,6 +261,16 @@ class SpatialScreensaverOverlay(
                         if (isOpen) fadeCurtain.visibility = View.GONE
                     }
                     .start()
+            }
+        }
+        videoBackground.onPlaybackError = {
+            if (isOpen && videoResForScene(currentScene.id) != null) {
+                val fallbackRes = if (currentScene.id == ScreensaverScenes.SCENE_FIREPLACE) {
+                    R.drawable.saver_dolomites
+                } else {
+                    R.drawable.saver_aurora
+                }
+                showStaticScenicPhoto(fallbackRes, immediate = false)
             }
         }
 
@@ -712,7 +725,11 @@ class SpatialScreensaverOverlay(
         isOpen = true
 
         AnimatedSpriteHelper.setExclusiveVisibleRoot(rootOverlay)
+        cancelCurtainFallback()
         rootOverlay.animate().cancel()
+        solidBackdrop.animate().cancel()
+        ivPhotoA.animate().cancel()
+        ivPhotoB.animate().cancel()
         fadeCurtain.animate().cancel()
         fadeCurtain.visibility = View.GONE
         fadeCurtain.alpha = 1f
@@ -778,7 +795,11 @@ class SpatialScreensaverOverlay(
         hudContainer.animate().cancel()
         hudContainer.translationX = 0f
         hudContainer.translationY = 0f
+        cancelCurtainFallback()
         rootOverlay.animate().cancel()
+        solidBackdrop.animate().cancel()
+        ivPhotoA.animate().cancel()
+        ivPhotoB.animate().cancel()
         fadeCurtain.animate().cancel()
         fadeCurtain.visibility = View.GONE
         videoBackground.setRunning(false)
@@ -791,6 +812,7 @@ class SpatialScreensaverOverlay(
             ivPhotoB.setImageDrawable(null)
             ivPhotoA.visibility = View.GONE
             ivPhotoB.visibility = View.GONE
+            lastAccentCoverBitmap = null
             loadedBitmaps.clear()
             lastLoadedResId = 0
         }
@@ -833,6 +855,65 @@ class SpatialScreensaverOverlay(
         bumpSceneChromeReveal()
     }
 
+    private fun videoResForScene(sceneId: String): Int? = when (sceneId) {
+        ScreensaverScenes.SCENE_PLANET_EARTH -> R.raw.saver_earth
+        ScreensaverScenes.SCENE_FIREPLACE -> R.raw.saver_fireplace
+        else -> null
+    }
+
+    private fun cancelCurtainFallback() {
+        curtainFallbackRunnable?.let { fadeCurtain.removeCallbacks(it) }
+        curtainFallbackRunnable = null
+    }
+
+    private fun raiseVideoCurtain() {
+        cancelCurtainFallback()
+        fadeCurtain.animate().cancel()
+        fadeCurtain.alpha = 1f
+        fadeCurtain.visibility = View.VISIBLE
+        val r = Runnable {
+            curtainFallbackRunnable = null
+            if (isOpen && videoResForScene(currentScene.id) != null && fadeCurtain.visibility == View.VISIBLE) {
+                videoBackground.onFirstFrameReady?.invoke()
+            }
+        }
+        curtainFallbackRunnable = r
+        fadeCurtain.postDelayed(r, 520L)
+    }
+
+    private fun showStaticScenicPhoto(resId: Int, immediate: Boolean) {
+        cancelCurtainFallback()
+        solidBackdrop.animate().cancel()
+        ivPhotoA.animate().cancel()
+        ivPhotoB.animate().cancel()
+        fadeCurtain.animate().cancel()
+        videoBackground.setRunning(false)
+        fadeCurtain.visibility = View.GONE
+        fadeCurtain.alpha = 1f
+        rootOverlay.setBackgroundColor(Color.parseColor("#02040A"))
+        solidBackdrop.visibility = View.VISIBLE
+        solidBackdrop.alpha = 1f
+
+        val bmp = obtainScenicBitmap(resId)
+        val showView = if (activePhotoSlotA) ivPhotoA else ivPhotoB
+        val hideView = if (activePhotoSlotA) ivPhotoB else ivPhotoA
+        activePhotoSlotA = !activePhotoSlotA
+
+        showView.setImageBitmap(bmp)
+        showView.visibility = View.VISIBLE
+        if (immediate) {
+            showView.alpha = 1f
+            hideView.alpha = 0f
+            hideView.visibility = View.GONE
+        } else {
+            showView.alpha = 0f
+            showView.animate().alpha(1f).setDuration(850L).setInterpolator(MotionPrefs.easeInOutCurve).start()
+            hideView.animate().alpha(0f).setDuration(850L).withEndAction {
+                if (hideView.alpha <= 0.02f) hideView.visibility = View.GONE
+            }.start()
+        }
+    }
+
     private fun applySceneVisuals(scene: ScreensaverScenes.SceneSpec, immediate: Boolean) {
         currentScene = scene
         val pref = getScenePreference()
@@ -857,54 +938,31 @@ class SpatialScreensaverOverlay(
             else -> R.drawable.saver_aurora
         }
 
-        if (scene.id == ScreensaverScenes.SCENE_PLANET_EARTH) {
+        val videoRes = videoResForScene(scene.id)
+        if (videoRes != null) {
+            cancelCurtainFallback()
+            solidBackdrop.animate().cancel()
+            ivPhotoA.animate().cancel()
+            ivPhotoB.animate().cancel()
             rootOverlay.setBackgroundColor(Color.TRANSPARENT)
             solidBackdrop.animate().alpha(0f).setDuration(if (immediate) 0L else 600L).withEndAction {
-                if (isOpen && currentScene.id == ScreensaverScenes.SCENE_PLANET_EARTH) solidBackdrop.visibility = View.GONE
+                if (isOpen && videoResForScene(currentScene.id) != null) solidBackdrop.visibility = View.GONE
             }.start()
             ivPhotoA.animate().alpha(0f).setDuration(if (immediate) 0L else 650L).withEndAction {
-                if (currentScene.id == ScreensaverScenes.SCENE_PLANET_EARTH) ivPhotoA.visibility = View.GONE
+                if (videoResForScene(currentScene.id) != null) ivPhotoA.visibility = View.GONE
             }.start()
             ivPhotoB.animate().alpha(0f).setDuration(if (immediate) 0L else 650L).withEndAction {
-                if (currentScene.id == ScreensaverScenes.SCENE_PLANET_EARTH) ivPhotoB.visibility = View.GONE
+                if (videoResForScene(currentScene.id) != null) ivPhotoB.visibility = View.GONE
             }.start()
 
-            fadeCurtain.alpha = 1f
-            fadeCurtain.visibility = View.VISIBLE
+            raiseVideoCurtain()
+            videoBackground.setVideoRes(videoRes)
             videoBackground.setRunning(true)
-            fadeCurtain.postDelayed({
-                if (isOpen && currentScene.id == ScreensaverScenes.SCENE_PLANET_EARTH && fadeCurtain.visibility == View.VISIBLE) {
-                    videoBackground.onFirstFrameReady?.invoke()
-                }
-            }, 420L)
             return
         }
 
         // Non-video scene: release hardware video decoder so GPU memory stays clean
-        videoBackground.setRunning(false)
-        fadeCurtain.visibility = View.GONE
-        rootOverlay.setBackgroundColor(Color.parseColor("#02040A"))
-        solidBackdrop.visibility = View.VISIBLE
-        solidBackdrop.alpha = 1f
-
-        val bmp = obtainScenicBitmap(resId)
-        val showView = if (activePhotoSlotA) ivPhotoA else ivPhotoB
-        val hideView = if (activePhotoSlotA) ivPhotoB else ivPhotoA
-        activePhotoSlotA = !activePhotoSlotA
-
-        showView.setImageBitmap(bmp)
-        showView.visibility = View.VISIBLE
-        if (immediate) {
-            showView.alpha = 1f
-            hideView.alpha = 0f
-            hideView.visibility = View.GONE
-        } else {
-            showView.alpha = 0f
-            showView.animate().alpha(1f).setDuration(850L).setInterpolator(MotionPrefs.easeInOutCurve).start()
-            hideView.animate().alpha(0f).setDuration(850L).withEndAction {
-                if (hideView.alpha <= 0.02f) hideView.visibility = View.GONE
-            }.start()
-        }
+        showStaticScenicPhoto(resId, immediate)
     }
 
     private fun obtainScenicBitmap(resId: Int): Bitmap? {
@@ -1003,9 +1061,12 @@ class SpatialScreensaverOverlay(
         return true
     }
 
-    fun updateClockAndWeather(timeText: String, dateText: String, weatherSummary: String?) {
-        customClockOverride = timeText.ifBlank { null }
-        customDateOverride = dateText.ifBlank { null }
+    fun updateClockAndWeather(
+        @Suppress("UNUSED_PARAMETER") timeText: String,
+        @Suppress("UNUSED_PARAMETER") dateText: String,
+        weatherSummary: String?
+    ) {
+        // Always format HH:mm, :ss and date atomically from live Date() to prevent 10s HH:mm/:ss desync.
         customWeatherOverride = weatherSummary?.ifBlank { null }
         refreshLiveClockTelemetry()
     }
@@ -1024,10 +1085,10 @@ class SpatialScreensaverOverlay(
                     val txt = conn.inputStream.bufferedReader().use { it.readText() }
                     val j = org.json.JSONObject(txt)
                     val cur = j.optJSONObject("current") ?: j
-                    val temp = cur.optInt("tempC", Int.MIN_VALUE)
+                    val temp = if (cur.has("tempNum")) cur.optInt("tempNum", Int.MIN_VALUE) else cur.optInt("tempC", Int.MIN_VALUE)
                     if (temp != Int.MIN_VALUE) {
-                        val cond = cur.optString("condition", "clear")
-                        val desc = cur.optString("conditionText", "")
+                        val cond = cur.optString("conditionCode", "").ifBlank { cur.optString("condition", "clear") }
+                        val desc = cur.optString("condition", "").ifBlank { cur.optString("conditionText", "") }
                         val city = j.optString("city", cur.optString("city", ""))
                         LiveOrbState.updateWeather(true, temp, cond, desc, city)
                     }
@@ -1038,13 +1099,19 @@ class SpatialScreensaverOverlay(
     }
 
     private fun refreshLiveClockTelemetry() {
+        val tz = TimeZone.getDefault()
+        if (hmFmt.timeZone != tz) {
+            hmFmt.timeZone = tz
+            secFmt.timeZone = tz
+            fullDateFmt.timeZone = tz
+        }
         val now = Date()
-        val hm = customClockOverride ?: hmFmt.format(now)
+        val hm = hmFmt.format(now)
         if (tvBigClock.text?.toString() != hm) tvBigClock.text = hm
         val ss = secFmt.format(now)
         if (tvClockSec.text?.toString() != ss) tvClockSec.text = ss
 
-        val dateFormatted = (customDateOverride ?: fullDateFmt.format(now)).uppercase(Locale("ru", "RU"))
+        val dateFormatted = fullDateFmt.format(now).uppercase(Locale("ru", "RU"))
         if (tvDateBadge.text?.toString() != dateFormatted) tvDateBadge.text = dateFormatted
 
         val weatherTxt = customWeatherOverride ?: ScreensaverScenes.formatWeatherPill(
@@ -1114,15 +1181,19 @@ class SpatialScreensaverOverlay(
         tvMusicTime.text = "${formatMs(pos)} / ${formatMs(dur)}"
 
         if (coverBmp != null && !coverBmp.isRecycled) {
-            ivMusicCover.setImageBitmap(coverBmp)
-            val sampled = extractDominantAccent(coverBmp)
-            if (sampled != albumAccentColor) {
-                albumAccentColor = sampled
-                styleMusicCard(albumAccentColor)
-                atmosphereView.setAlbumAccent(albumAccentColor)
-                spectrumView.accentColor = albumAccentColor
+            if (coverBmp !== lastAccentCoverBitmap) {
+                lastAccentCoverBitmap = coverBmp
+                ivMusicCover.setImageBitmap(coverBmp)
+                val sampled = extractDominantAccent(coverBmp)
+                if (sampled != albumAccentColor) {
+                    albumAccentColor = sampled
+                    styleMusicCard(albumAccentColor)
+                    atmosphereView.setAlbumAccent(albumAccentColor)
+                    spectrumView.accentColor = albumAccentColor
+                }
             }
-        } else {
+        } else if (lastAccentCoverBitmap != null || albumAccentColor != Color.parseColor("#38BDF8")) {
+            lastAccentCoverBitmap = null
             ivMusicCover.setSpriteDrawable(R.drawable.sprite_ym_emblem)
             albumAccentColor = Color.parseColor("#38BDF8")
             styleMusicCard(albumAccentColor)
@@ -1161,20 +1232,24 @@ class SpatialScreensaverOverlay(
 
     fun onHostResume() {
         if (isOpen) {
-            if (currentScene.id == ScreensaverScenes.SCENE_PLANET_EARTH) {
+            videoResForScene(currentScene.id)?.let { resId ->
+                raiseVideoCurtain()
+                videoBackground.setVideoRes(resId)
                 videoBackground.setRunning(true)
             }
             atmosphereView.setRunning(true)
             handler.removeCallbacks(oneSecondTick)
             handler.post(oneSecondTick)
             handler.removeCallbacks(autoCycleRunnable)
-            handler.postDelayed(autoCycleRunnable, 90_000L)
+            handler.postDelayed(autoCycleRunnable, AUTO_CYCLE_MS)
             handler.removeCallbacks(burnInDriftRunnable)
             handler.postDelayed(burnInDriftRunnable, 60_000L)
         }
     }
 
     fun onHostPause() {
+        cancelCurtainFallback()
+        fadeCurtain.animate().cancel()
         videoBackground.setRunning(false)
         atmosphereView.setRunning(false)
         handler.removeCallbacks(oneSecondTick)
@@ -1185,12 +1260,21 @@ class SpatialScreensaverOverlay(
     }
 
     fun release() {
+        cancelCurtainFallback()
         handler.removeCallbacksAndMessages(null)
         LiveOrbState.removeListener(orbStateListener)
         videoBackground.setRunning(false)
         atmosphereView.setRunning(false)
         isOpen = false
         rootOverlay.animate().cancel()
+        solidBackdrop.animate().cancel()
+        fadeCurtain.animate().cancel()
+        ivPhotoA.animate().cancel()
+        ivPhotoB.animate().cancel()
+        ivPhotoA.setImageDrawable(null)
+        ivPhotoB.setImageDrawable(null)
+        ivMusicCover.setImageDrawable(null)
+        lastAccentCoverBitmap = null
         loadedBitmaps.values.forEach { if (!it.isRecycled) it.recycle() }
         loadedBitmaps.clear()
     }
@@ -1395,7 +1479,8 @@ class SpatialScreensaverOverlay(
         override fun doFrame(frameTimeNanos: Long) {
             if (!running) return
             val nowMs = SystemClock.uptimeMillis()
-            if (lastFrameMs == 0L || (nowMs - lastFrameMs) >= 32L) {
+            val minStepMs = if (scene.id == ScreensaverScenes.SCENE_FIREPLACE && !LiveOrbState.musicPlaying) 250L else 32L
+            if (lastFrameMs == 0L || (nowMs - lastFrameMs) >= minStepMs) {
                 lastFrameMs = nowMs
                 val tSec = (nowMs - startMs) * 0.001f
                 val dp = resources.displayMetrics.density
@@ -1471,6 +1556,9 @@ class SpatialScreensaverOverlay(
                     glowPaint.shader = null
                 }
             }
+
+            // Fireplace 4K60 video already renders native embers & firelight — skip redundant bokeh overlay
+            if (scene.id == ScreensaverScenes.SCENE_FIREPLACE) return
 
             // Living floating dust / bioluminescent sparks / forest mist wisps
             val pColor = when (scene.id) {

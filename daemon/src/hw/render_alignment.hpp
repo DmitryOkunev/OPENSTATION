@@ -104,6 +104,7 @@ private:
             y[i] = decimate(render_, pos_ - window + 4*(i - distance), mask);
         float best = 0, other = 0;
         int lag = -1;
+        std::array<float, max_lag / 4 + 1> scores{};
         // Each candidate shares all but one sample with the preceding
         // window. Accumulate in double to avoid drift across loud-to-quiet
         // transitions. This leaves only the dot product in the inner loop.
@@ -116,12 +117,19 @@ private:
             float xy = 0;
             for (int j = 0; j < bins; ++j) xy += x[j]*v[j];
             const float score = (xy*xy)/(xx*static_cast<float>(yy));
+            scores[static_cast<size_t>(d)] = score;
             if (score > best) {
-                if (4*d-lag > 32) other = best;
                 best = score;
                 lag = 4*d;
-            } else if (4*d-lag > 32) {
-                other = std::max(other, score);
+            }
+        }
+        // Two-pass runner-up scan guarantees earlier peaks outside +-32 samples
+        // of the final winning lag are never missed when lag shifts forward.
+        if (lag >= 0) {
+            for (int d = 0; d <= distance; ++d) {
+                if (std::abs(4 * d - lag) > 32) {
+                    other = std::max(other, scores[static_cast<size_t>(d)]);
+                }
             }
         }
         // Reject unrelated voices, silence and ambiguous periodic sounds.

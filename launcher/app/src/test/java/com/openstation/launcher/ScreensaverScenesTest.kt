@@ -16,7 +16,9 @@ class ScreensaverScenesTest {
     @Test fun preferenceCyclesThroughAutoAndAllScenes() {
         assertEquals(ScreensaverScenes.SCENE_AUTO, ScreensaverScenes.normalizePreference("unknown"))
         assertEquals(ScreensaverScenes.SCENE_AURORA, ScreensaverScenes.nextPreference(ScreensaverScenes.SCENE_AUTO))
-        assertEquals(ScreensaverScenes.SCENE_AUTO, ScreensaverScenes.nextPreference(ScreensaverScenes.SCENE_PLANET_EARTH))
+        assertEquals(ScreensaverScenes.SCENE_FIREPLACE, ScreensaverScenes.nextPreference(ScreensaverScenes.SCENE_PLANET_EARTH))
+        assertEquals(ScreensaverScenes.SCENE_AUTO, ScreensaverScenes.nextPreference(ScreensaverScenes.SCENE_FIREPLACE))
+        assertEquals("Камин 4K", ScreensaverScenes.preferenceLabel(ScreensaverScenes.SCENE_FIREPLACE))
     }
 
     @Test fun weatherFormattingHandlesSignIconsAndNullWhenInvalid() {

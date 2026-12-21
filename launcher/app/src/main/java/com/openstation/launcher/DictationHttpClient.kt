@@ -29,7 +29,7 @@ object DictationHttpClient {
 
     fun stop(sessionId: String): StopResult {
         val body = JSONObject().put("session", sessionId).toString()
-        val (code, resp) = postJson("/api/dictation/stop", body, timeoutMs = 3500)
+        val (code, resp) = postJson("/api/dictation/stop", body, timeoutMs = 8000)
         if (code in 200..299 && resp != null && resp.optBoolean("ok", false)) {
             return StopResult(ok = true, text = resp.optString("text", ""))
         }

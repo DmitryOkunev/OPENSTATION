@@ -21,10 +21,13 @@ inline void write_framebuffer_pixel(std::vector<uint8_t>& buf, uint32_t width, u
     const size_t off = row + static_cast<size_t>(x) * bytes;
     if (off + bytes > buf.size()) return;
     uint32_t ri = red_off / 8, gi = green_off / 8, bi = blue_off / 8;
-    if (ri >= bytes || gi >= bytes || bi >= bytes || (ri == gi && gi == bi)) {
+    if (ri >= bytes || gi >= bytes || bi >= bytes || ri == gi || gi == bi || ri == bi) {
         ri = 0; gi = 1; bi = 2;
     }
     buf[off + ri] = r; buf[off + gi] = g; buf[off + bi] = b;
-    if (bytes == 4) buf[off + 3] = 0xff;
+    if (bytes == 4) {
+        const uint32_t ai = 6u - ri - gi - bi;
+        buf[off + (ai < 4u ? ai : 3u)] = 0xff;
+    }
 }
 }

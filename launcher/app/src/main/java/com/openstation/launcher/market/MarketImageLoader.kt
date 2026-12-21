@@ -14,8 +14,10 @@ import android.os.Handler
 import android.os.Looper
 import android.util.LruCache
 import android.widget.ImageView
+import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileOutputStream
+import java.lang.ref.WeakReference
 import java.net.HttpURLConnection
 import java.net.URL
 import java.security.MessageDigest
@@ -23,8 +25,11 @@ import java.util.Locale
 import java.util.concurrent.Executors
 
 object MarketImageLoader {
+    private const val MAX_IMAGE_BYTES = 1_048_576
     private val mainHandler = Handler(Looper.getMainLooper())
     private val executor = Executors.newFixedThreadPool(4)
+    private val inFlightLock = Any()
+    private val inFlight = HashMap<String, MutableList<WeakReference<ImageView>>>()
     private val memCache = object : LruCache<String, Bitmap>(6 * 1024) {
         override fun sizeOf(key: String, value: Bitmap): Int = (value.allocationByteCount / 1024).coerceAtLeast(1)
     }
@@ -97,13 +102,42 @@ object MarketImageLoader {
         iv.setImageDrawable(fallback)
 
         val appCtx = context.applicationContext
+        val ref = WeakReference(iv)
+        val shouldFetch = synchronized(inFlightLock) {
+            memCache.get(trimmed)?.let { cached ->
+                iv.setImageBitmap(cached)
+                return
+            }
+            val existing = inFlight[trimmed]
+            if (existing != null) {
+                existing.add(ref)
+                false
+            } else {
+                inFlight[trimmed] = mutableListOf(ref)
+                true
+            }
+        }
+        if (!shouldFetch) return
+
         executor.execute {
-            val bmp = fetchOrReadDisk(appCtx, trimmed)
+            val bmp = try {
+                fetchOrReadDisk(appCtx, trimmed)
+            } catch (_: Throwable) {
+                null
+            }
             if (bmp != null) {
                 memCache.put(trimmed, bmp)
+            }
+            val targets = synchronized(inFlightLock) {
+                inFlight.remove(trimmed)
+            } ?: return@execute
+            if (bmp != null) {
                 mainHandler.post {
-                    if (iv.tag == trimmed) {
-                        iv.setImageBitmap(bmp)
+                    for (targetRef in targets) {
+                        val target = targetRef.get()
+                        if (target != null && target.tag == trimmed) {
+                            target.setImageBitmap(bmp)
+                        }
                     }
                 }
             }
@@ -130,8 +164,22 @@ object MarketImageLoader {
                 setRequestProperty("User-Agent", "OpenStationMarket/1.4")
             }
             if (conn.responseCode !in 200..299) return null
-            val bytes = conn.inputStream.use { it.readBytes() }
-            if (bytes.isEmpty() || bytes.size > 1_048_576) return null
+            val contentLen = conn.contentLengthLong
+            if (contentLen > MAX_IMAGE_BYTES.toLong()) return null
+            val bytes = conn.inputStream.use { input ->
+                val out = ByteArrayOutputStream(if (contentLen in 1..MAX_IMAGE_BYTES) contentLen.toInt() else 16_384)
+                val buf = ByteArray(8_192)
+                var total = 0
+                while (true) {
+                    val n = input.read(buf)
+                    if (n <= 0) break
+                    total += n
+                    if (total > MAX_IMAGE_BYTES) return null
+                    out.write(buf, 0, n)
+                }
+                out.toByteArray()
+            }
+            if (bytes.isEmpty() || bytes.size > MAX_IMAGE_BYTES) return null
             val opts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
             BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts)
             var sample = 1
@@ -140,11 +188,17 @@ object MarketImageLoader {
             }
             val decOpts = BitmapFactory.Options().apply { inSampleSize = sample }
             val bmp = BitmapFactory.decodeByteArray(bytes, 0, bytes.size, decOpts) ?: return null
+            val tmpFile = File(dir, "$key.${Thread.currentThread().id}.${System.nanoTime()}.tmp")
             try {
-                FileOutputStream(file).use { out ->
+                FileOutputStream(tmpFile).use { out ->
                     bmp.compress(Bitmap.CompressFormat.PNG, 92, out)
+                    out.flush()
+                }
+                if (!tmpFile.renameTo(file)) {
+                    tmpFile.delete()
                 }
             } catch (_: Throwable) {
+                try { tmpFile.delete() } catch (_: Throwable) {}
             }
             bmp
         } catch (_: Throwable) {

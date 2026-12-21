@@ -127,7 +127,7 @@ public:
     bool cancel_empty_remote_turn();
     void stop_session(const std::string& reason = "stop");
     bool send_text_prompt(const std::string& text, const std::string& display_text = "");
-    void local_speech_done(uint64_t id) { speech_done_.store(id); tx_cv_.notify_all(); }
+    void local_speech_done(uint64_t id) { { std::lock_guard<std::mutex> lk(tx_mu_); speech_done_.store(id); } tx_cv_.notify_all(); }
     void clear_dialog();
     bool announce_update(const std::string& text);
     void invalidate_warm_gemini(bool reset_backoff = false);
@@ -387,6 +387,8 @@ private:
     std::mutex warm_abort_mu_;
     TlsWsClient* warm_abort_target_ = nullptr;
     WarmGeminiState warm_;
+    bool warm_probing_ = false;
+    std::atomic<bool> warm_ready_flag_{false};
     int64_t warm_next_try_ms_ = 0;
     int warm_fail_count_ = 0;
     std::atomic<uint64_t> warm_hits_{0};

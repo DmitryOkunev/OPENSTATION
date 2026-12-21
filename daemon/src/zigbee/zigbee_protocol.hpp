@@ -141,8 +141,22 @@ inline std::vector<uint8_t> encode_mux_frame(uint8_t cmd,
 }
 
 inline std::vector<uint8_t> encode_mux_spinel(const std::vector<uint8_t>& hdlc_bytes) {
-    const uint16_t l16 = static_cast<uint16_t>(std::min<size_t>(hdlc_bytes.size(), 255));
-    return encode_mux_frame(0x90, static_cast<uint8_t>(l16 & 0xFF), static_cast<uint8_t>((l16 >> 8) & 0xFF), hdlc_bytes);
+    if (hdlc_bytes.size() <= 255) {
+        const uint16_t l16 = static_cast<uint16_t>(hdlc_bytes.size());
+        return encode_mux_frame(0x90, static_cast<uint8_t>(l16 & 0xFF), static_cast<uint8_t>((l16 >> 8) & 0xFF), hdlc_bytes);
+    }
+    // Chunk HDLC frames > 255 bytes across sequential <= 255-byte Mux 0x90 frames so UART framing is never truncated.
+    std::vector<uint8_t> out;
+    out.reserve(hdlc_bytes.size() + 14);
+    for (size_t off = 0; off < hdlc_bytes.size(); off += 255) {
+        const size_t chunk_len = std::min<size_t>(255, hdlc_bytes.size() - off);
+        std::vector<uint8_t> chunk(hdlc_bytes.begin() + static_cast<ptrdiff_t>(off),
+                                   hdlc_bytes.begin() + static_cast<ptrdiff_t>(off + chunk_len));
+        auto frame = encode_mux_frame(0x90, static_cast<uint8_t>(chunk_len & 0xFF),
+                                      static_cast<uint8_t>((chunk_len >> 8) & 0xFF), chunk);
+        out.insert(out.end(), frame.begin(), frame.end());
+    }
+    return out;
 }
 
 class MuxParser {
@@ -383,8 +397,23 @@ inline bool parse_spinel_raw_rx(const uint8_t* sp,
     psdu_out.assign(sp + off, sp + off + frame_len - 2); // strip 2-byte PHY FCS
     off += frame_len;
     rssi_out = (off < sp_len) ? static_cast<int8_t>(sp[off++]) : -60;
-    // OpenThread raw stream metadata: int8 rssi, int8 noise, uint8 flags, uint8 channel, uint8 lqi, uint64 ts ...
-    if (off + 4 <= sp_len) {
+    // OpenThread Spinel PROP_STREAM_RAW RX metadata:
+    //   Standard Spinel: int8 rssi, int8 noise, uint16 flags, struct{uint16 len, uint8 channel, uint8 lqi, ...}
+    //   Compact fallback: int8 rssi, int8 noise, uint8 flags, uint8 channel, uint8 lqi
+    const size_t rem = sp_len - off;
+    if (rem >= 7) {
+        const uint16_t phy_len = read_le16(sp + off + 3);
+        const uint8_t phy_ch = sp[off + 5];
+        if (phy_len >= 2 && off + 5 + phy_len <= sp_len && phy_ch >= 11 && phy_ch <= 26) {
+            lqi_out = sp[off + 6];
+            return true;
+        }
+    }
+    if (rem == 5 && sp[off + 3] >= 11 && sp[off + 3] <= 26) {
+        // Compact 2-byte flags: noise(1), flags(2), channel(1), lqi(1)
+        lqi_out = sp[off + 4];
+    } else if (rem == 4 || (rem >= 4 && sp[off + 2] >= 11 && sp[off + 2] <= 26)) {
+        // Compact 1-byte flags: noise(1), flags(1), channel(1), lqi(1)
         lqi_out = sp[off + 3];
     } else {
         const int norm = std::clamp((static_cast<int>(rssi_out) + 100) * 4, 0, 255);

@@ -6,8 +6,8 @@
 #>
 [CmdletBinding()]
 param(
-    [string]$Version = "2.0.18",
-    [string]$Changelog = "OpenStation Max 2.0.18 — улучшено распознавание «Макс» на фоне музыки и приглушение плеера во время разговора. SoundCloud точнее выбирает исполнителя и ограничивает повторные попытки запуска. В настройках DeepSeek можно отдельно включить распознавание речи. Добавлен выбор часового пояса на ТВ и в веб-панели. Улучшена загрузка APK через веб-панель. Обновлены значки мастера настройки.",
+    [string]$Version = "2.0.19",
+    [string]$Changelog = "OpenStation Max 2.0.19 — студийный DSP-движок f64 (Clarity Vx Pro, Pro-C 2, True-Peak Pro-L 2) и 6-полосная калибровка комнаты на SY6045S с двойным ESS-свипом; живой 4K 60fps камин в заставке; единый плеер с поддержкой Spotify и сторонних приложений; настройка шага громкости «тише/громче»; полная очистка прошивки от записи misc; крупный пакет исправлений безопасности, сети, Zigbee, ассистента, ТВ-лаунчера и веб-панели.",
     [switch]$Clean,
     [switch]$RebuildIme
 )
@@ -132,9 +132,20 @@ if ($stripExe) {
 
 $env:JAVA_HOME = $javaHome
 $env:ANDROID_HOME = $sdkRoot
+$env:ANDROID_SDK_ROOT = $sdkRoot
 
 $fwImePrebuilt = "$RootDir\firmware\OpenStationIME.apk"
-if ($RebuildIme -or -not (Test-Path $fwImePrebuilt)) {
+$imeNeedsRebuild = $RebuildIme -or -not (Test-Path $fwImePrebuilt)
+if (-not $imeNeedsRebuild) {
+    $prebuiltUtc = (Get-Item $fwImePrebuilt).LastWriteTimeUtc
+    $newerIme = Get-ChildItem -Path "$RootDir\ime\app\src","$RootDir\ime\app\build.gradle.kts" -Recurse -File -ErrorAction SilentlyContinue |
+        Where-Object { $_.LastWriteTimeUtc -gt $prebuiltUtc } | Select-Object -First 1
+    if ($newerIme) {
+        Write-Host "[*] Обнаружены изменения в ime/ ($($newerIme.Name)) — включаем пересборку OpenStationIME.apk" -ForegroundColor Cyan
+        $imeNeedsRebuild = $true
+    }
+}
+if ($imeNeedsRebuild) {
     Write-Host "[3/4] Сборка OpenStationIME и OpenStationLauncher..." -ForegroundColor Yellow
     Push-Location "$RootDir\ime"
     try {

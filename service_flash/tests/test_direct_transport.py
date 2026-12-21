@@ -22,6 +22,7 @@ class TransportTests(unittest.TestCase):
         from pathlib import Path
         manifest = json.loads((Path(f.REPO_ROOT) / 'rom' / 'rom_manifest.json').read_text(encoding='utf-8-sig'))
         self.assertEqual(f.PINNED_ROM_VERSION, manifest['version'])
+        self.assertEqual(f.PINNED_ROM_TAG, manifest['archive']['tag'])
         self.assertEqual(f.PINNED_ROM_NAME, manifest['archive']['fileName'])
         self.assertEqual(f.PINNED_ROM_SIZE, manifest['archive']['size'])
         self.assertEqual(f.PINNED_ROM_SHA256, manifest['archive']['sha256'])
@@ -482,5 +483,63 @@ class TransportTests(unittest.TestCase):
             mwrite.assert_called_once_with('store', 'odm', path, 'normal')
         finally:
             os.unlink(path)
+
+    def test_verify_rom_and_download_handle_utf8_bom_manifest(self):
+        import hashlib
+        import json
+        with tempfile.TemporaryDirectory() as folder:
+            payloads = {
+                'vbmeta.img': b'vbm-bom',
+                'vendor.img': b'vnd-bom',
+                'system.img': b'sys-bom',
+            }
+            files_meta = {}
+            for key, fn in (('vbmeta', 'vbmeta.img'), ('vendor', 'vendor.img'), ('system', 'system.img')):
+                data = payloads[fn]
+                with open(os.path.join(folder, fn), 'wb') as out:
+                    out.write(data)
+                files_meta[key] = {
+                    'fileName': fn,
+                    'size': len(data),
+                    'sha256': hashlib.sha256(data).hexdigest(),
+                }
+            manifest_path = os.path.join(folder, 'rom_manifest.json')
+            with open(manifest_path, 'wb') as mf:
+                mf.write(b'\xef\xbb\xbf' + json.dumps({'version': '1.6.73', 'files': files_meta}).encode('utf-8'))
+            f.verify_rom(folder)
+
+    def test_download_latest_rom_cleans_part_and_is_atomic_on_error(self):
+        import io
+        with tempfile.TemporaryDirectory() as folder:
+            extract_dir = os.path.join(folder, f'rom_v{f.PINNED_ROM_VERSION}_verified')
+            os.makedirs(extract_dir, exist_ok=True)
+            marker = os.path.join(extract_dir, 'existing_marker.txt')
+            with open(marker, 'w', encoding='utf-8') as m:
+                m.write('keep')
+            with patch.object(f, '_resolve_latest_rom_release', side_effect=OSError('offline')), \
+                 patch.object(f, 'PINNED_ROM_SIZE', 10), \
+                 patch.object(f, 'PINNED_ROM_SHA256', '0' * 64), \
+                 patch.object(f.urllib.request, 'urlopen', side_effect=lambda *args, **kw: io.BytesIO(b'badarchive')):
+                with self.assertRaisesRegex(RuntimeError, 'Контрольная сумма'):
+                    f.download_latest_rom(folder, force_download=True)
+            self.assertFalse(os.path.exists(os.path.join(folder, f.PINNED_ROM_NAME + '.part')))
+            self.assertEqual([n for n in os.listdir(folder) if '_stage_' in n], [])
+            self.assertTrue(os.path.isfile(marker))
+
+    def test_ensure_burn_mode_retries_transient_none_identify(self):
+        bootrom = {'rom': (3, 2), 'stage': (0, 0), 'mode': 'bootrom'}
+        none_state = {'rom': (0, 0), 'stage': (0, 0), 'mode': 'none'}
+        with tempfile.TemporaryDirectory() as folder:
+            open(os.path.join(folder, 'aml_00053.img'), 'wb').close()
+            with patch.object(f, 'SCRIPT_DIR', folder), \
+                 patch.object(f, 'probe_burn_mode', side_effect=[False, True]), \
+                 patch.object(f, 'check_usb_device', return_value={'usb_service': 'libusb0'}), \
+                 patch.object(f, 'probe_usb_identify', side_effect=[none_state, bootrom, none_state, bootrom]), \
+                 patch.object(f, 'warn_conflicting_usb_tools'), \
+                 patch.object(f.subprocess, 'run', return_value=argparse.Namespace(returncode=0)) as worker, \
+                 patch.object(f.time, 'sleep'):
+                self.assertTrue(f.ensure_burn_mode())
+                worker.assert_called_once()
+                self.assertIn('--usb-boot-step', worker.call_args.args[0])
 
 if __name__ == '__main__': unittest.main()

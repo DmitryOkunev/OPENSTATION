@@ -24,6 +24,17 @@ public:
                                std::string& out_error) = 0;
 };
 
+struct DspSettings;
+
+struct PrecisionRoomBand {
+    std::string bus;     // "woofer" or "tweeters"
+    int reg = 0;         // 0x3E..0x40 (woofer) or 0x39..0x3B (tweeters)
+    double freq_hz = 100.0;
+    double gain_db = 0.0;
+    double q = 2.0;
+    std::string q4_26_hex;
+};
+
 struct DspHostCallbacks {
     std::function<bool()> playback_active;
     std::function<bool()> use_ti;
@@ -32,6 +43,8 @@ struct DspHostCallbacks {
     std::function<bool(const char* ctrl_name, bool& out_val)> mixer_get_bool;
     std::function<bool(const char* ctrl_name, bool val)> mixer_set_bool;
     std::function<void(bool woofer_eq, bool tweeters_eq, bool woofer_drc, bool tweeters_drc)> on_hw_switches_changed;
+    std::function<void(const DspSettings& effective, bool enabled)> on_studio_dsp_changed;
+    std::function<json::Value()> get_studio_dsp_telemetry;
 };
 
 struct DspSettings {
@@ -54,6 +67,17 @@ struct DspSettings {
     bool hw_dsp = true;
     bool hw_eq_switch = true;
     bool hw_limiter = true;
+    // Pure f64 Studio Engine settings (SW-only; never trigger SY6045S I2C or ALSA switch writes)
+    bool pro_c2_enabled = true;
+    std::string pro_c2_style = "clean";       // clean, vocal, mastering, punch, bus, opto
+    bool pro_l2_enabled = true;
+    std::string pro_l2_style = "transparent"; // transparent, punchy, dynamic, modern
+    bool pro_l2_true_peak = true;
+    int pro_l2_oversampling = 4;              // 4 or 8
+    bool clarity_vx_enabled = true;
+    int clarity_vx_strength = 55;             // 0 .. 100
+    int clarity_vx_dereverb = 30;             // 0 .. 100
+    std::vector<PrecisionRoomBand> room_bands;
 
     void clamp();
     static bool is_valid_preset(const std::string& p);

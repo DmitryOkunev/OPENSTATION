@@ -1,4 +1,5 @@
 #include "plugins/dsp_plugin.hpp"
+#include "hw/room_calibration_f64.hpp"
 #include "utils/logger.hpp"
 
 #include <algorithm>
@@ -215,6 +216,53 @@ std::string lower_ascii(std::string s) {
     return s;
 }
 
+bool is_valid_proc2_style(const std::string& s) {
+    return s == "clean" || s == "vocal" || s == "mastering" ||
+           s == "punch" || s == "bus" || s == "opto";
+}
+
+bool is_valid_prol2_style(const std::string& s) {
+    return s == "transparent" || s == "punchy" || s == "dynamic" || s == "modern";
+}
+
+void sanitize_precision_room_bands(std::vector<PrecisionRoomBand>& bands) {
+    std::vector<PrecisionRoomBand> clean;
+    std::map<std::pair<int, int>, size_t> seen;
+    for (auto b : bands) {
+        b.bus = lower_ascii(b.bus);
+        int amp = 0;
+        if (b.bus == "woofer" && b.reg >= 0x3e && b.reg <= 0x40) {
+            amp = kAmpWoofer;
+        } else if (b.bus == "tweeters" && b.reg >= 0x39 && b.reg <= 0x3b) {
+            amp = kAmpTweeters;
+        } else {
+            continue;
+        }
+        if (!std::isfinite(b.freq_hz)) b.freq_hz = (amp == kAmpWoofer) ? 100.0 : 1000.0;
+        if (!std::isfinite(b.gain_db)) b.gain_db = 0.0;
+        if (!std::isfinite(b.q)) b.q = 2.0;
+        b.freq_hz = std::round(std::clamp(b.freq_hz, 30.0, 18000.0) * 10.0) / 10.0;
+        b.gain_db = std::round(std::clamp(b.gain_db, -12.0, 3.0) * 100.0) / 100.0;
+        b.q = std::round(std::clamp(b.q, 0.5, 10.0) * 100.0) / 100.0;
+        if (std::abs(b.gain_db) < 0.15) b.gain_db = 0.0;
+        auto c = dsp_f64::design_peaking_biquad_f64(b.freq_hz, b.gain_db, b.q, kFs);
+        while (!dsp_f64::verify_sy6045s_q4_26_stable(c) && b.q > 0.7) {
+            b.q = std::max(0.7, b.q * 0.8);
+            c = dsp_f64::design_peaking_biquad_f64(b.freq_hz, b.gain_db, b.q, kFs);
+        }
+        b.q4_26_hex = (std::abs(b.gain_db) < 0.15) ? std::string(kIdentityHex)
+                                                  : dsp_f64::encode_sy6045s_q4_26_f64(c);
+        const auto key = std::make_pair(amp, b.reg);
+        if (auto it = seen.find(key); it != seen.end()) {
+            clean[it->second] = std::move(b);
+        } else {
+            seen[key] = clean.size();
+            clean.push_back(std::move(b));
+        }
+    }
+    bands = std::move(clean);
+}
+
 double biquad_response_db(double b0, double b1, double b2,
                           double a0, double a1, double a2,
                           double hz) {
@@ -263,9 +311,13 @@ std::array<double, 6> compute_post_eq_gains(const DspSettings& s, bool enabled) 
                                      ? -std::clamp((s.subsonic_hz - 52) * 0.14, 0.0, 5.5)
                                      : 0.0;
 
+    const bool hw_precision_room = s.hw_dsp && !s.room_bands.empty();
+    const double sw_room_low = hw_precision_room ? 0.0 : s.room_low_db;
+    const double sw_room_mid = hw_precision_room ? 0.0 : s.room_mid_db;
+
     const double g40 = std::clamp(s.sub_bass_db * sw_bass_share + loud * 2.8 + subsonic_trim, -12.0, 12.0);
-    const double g110 = std::clamp(s.sub_bass_db * 0.25 + s.warmth_db * 0.85 + loud * 1.6 + s.room_low_db, -12.0, 12.0);
-    const double g320 = std::clamp(s.warmth_db * 0.65 - loud * 0.6 + s.room_mid_db, -12.0, 12.0);
+    const double g110 = std::clamp(s.sub_bass_db * 0.25 + s.warmth_db * 0.85 + loud * 1.6 + sw_room_low, -12.0, 12.0);
+    const double g320 = std::clamp(s.warmth_db * 0.65 - loud * 0.6 + sw_room_mid, -12.0, 12.0);
     const double g1800 = std::clamp(s.presence_db * 0.95, -12.0, 12.0);
     const double g6500 = std::clamp(s.presence_db * 0.45 + s.treble_air_db * (sw_air_share * 0.55) + loud * 1.4, -12.0, 12.0);
     const double g13500 = std::clamp(s.treble_air_db * sw_air_share + loud * 2.4, -12.0, 12.0);
@@ -294,6 +346,14 @@ void DspSettings::clamp() {
     loudness_pct = std::clamp(loudness_pct, 0, 100);
     comp_amount_pct = std::clamp(comp_amount_pct, 0, 100);
     limiter_ceiling_db = std::clamp(limiter_ceiling_db, -6.0, 0.0);
+    pro_c2_style = lower_ascii(pro_c2_style);
+    if (!is_valid_proc2_style(pro_c2_style)) pro_c2_style = "clean";
+    pro_l2_style = lower_ascii(pro_l2_style);
+    if (!is_valid_prol2_style(pro_l2_style)) pro_l2_style = "transparent";
+    pro_l2_oversampling = (pro_l2_oversampling >= 8) ? 8 : 4;
+    clarity_vx_strength = std::clamp(clarity_vx_strength, 0, 100);
+    clarity_vx_dereverb = std::clamp(clarity_vx_dereverb, 0, 100);
+    sanitize_precision_room_bands(room_bands);
 }
 
 bool DspSettings::is_valid_preset(const std::string& p) {
@@ -450,12 +510,49 @@ DspSettings DspSettings::from_map(const std::map<std::string, json::Value>& m) {
     get_bool("hwDsp", s.hw_dsp);
     get_bool("hwEqSwitch", s.hw_eq_switch);
     get_bool("hwLimiter", s.hw_limiter);
+    get_bool("proC2Enabled", s.pro_c2_enabled);
+    if (auto it = m.find("proC2Style"); it != m.end() && it->second.is_str()) {
+        s.pro_c2_style = lower_ascii(it->second.as_str());
+    }
+    get_bool("proL2Enabled", s.pro_l2_enabled);
+    if (auto it = m.find("proL2Style"); it != m.end() && it->second.is_str()) {
+        s.pro_l2_style = lower_ascii(it->second.as_str());
+    }
+    get_bool("proL2TruePeak", s.pro_l2_true_peak);
+    get_int("proL2Oversampling", s.pro_l2_oversampling);
+    get_bool("clarityVxEnabled", s.clarity_vx_enabled);
+    get_int("clarityVxStrength", s.clarity_vx_strength);
+    get_int("clarityVxDereverb", s.clarity_vx_dereverb);
+    if (auto it = m.find("roomBands"); it != m.end() && it->second.is_arr()) {
+        s.room_bands.clear();
+        for (const auto& item : it->second.arr_val) {
+            if (!item.is_obj()) continue;
+            PrecisionRoomBand b;
+            if (const auto* v = item.get("bus"); v && v->is_str()) b.bus = v->as_str();
+            if (const auto* v = item.get("reg"); v && v->is_num()) b.reg = v->as_int(0);
+            if (const auto* v = item.get("freqHz"); v && v->is_num()) b.freq_hz = v->as_double(100.0);
+            if (const auto* v = item.get("gainDb"); v && v->is_num()) b.gain_db = v->as_double(0.0);
+            if (const auto* v = item.get("q"); v && v->is_num()) b.q = v->as_double(2.0);
+            s.room_bands.push_back(std::move(b));
+        }
+    }
     s.clamp();
     return s;
 }
 
 std::map<std::string, json::Value> DspSettings::to_map() const {
     using json::Value;
+    Value rb = Value::make_arr();
+    for (const auto& b : room_bands) {
+        Value bo = Value::make_obj();
+        bo["bus"] = Value::make_str(b.bus);
+        bo["reg"] = Value::make_int(b.reg);
+        bo["freqHz"] = Value::make_num(b.freq_hz);
+        bo["gainDb"] = Value::make_num(b.gain_db);
+        bo["q"] = Value::make_num(b.q);
+        bo["q426Hex"] = Value::make_str(b.q4_26_hex);
+        rb.push(std::move(bo));
+    }
     return {
         {"preset", Value::make_str(preset)},
         {"preGainDb", Value::make_num(pre_gain_db)},
@@ -476,6 +573,16 @@ std::map<std::string, json::Value> DspSettings::to_map() const {
         {"hwDsp", Value::make_bool(hw_dsp)},
         {"hwEqSwitch", Value::make_bool(hw_eq_switch)},
         {"hwLimiter", Value::make_bool(hw_limiter)},
+        {"proC2Enabled", Value::make_bool(pro_c2_enabled)},
+        {"proC2Style", Value::make_str(pro_c2_style)},
+        {"proL2Enabled", Value::make_bool(pro_l2_enabled)},
+        {"proL2Style", Value::make_str(pro_l2_style)},
+        {"proL2TruePeak", Value::make_bool(pro_l2_true_peak)},
+        {"proL2Oversampling", Value::make_int(pro_l2_oversampling)},
+        {"clarityVxEnabled", Value::make_bool(clarity_vx_enabled)},
+        {"clarityVxStrength", Value::make_int(clarity_vx_strength)},
+        {"clarityVxDereverb", Value::make_int(clarity_vx_dereverb)},
+        {"roomBands", std::move(rb)},
     };
 }
 
@@ -516,15 +623,15 @@ json::Value DspPlugin::manifest_json() const {
     m["schemaVersion"] = Value::make_int(2);
     m["id"] = Value::make_str("dsp");
     m["name"] = Value::make_str("DSP Audio Studio");
-    m["version"] = Value::make_str("2.0.0");
+    m["version"] = Value::make_str("2.1.0");
     m["author"] = Value::make_str("OpenStation");
     m["category"] = Value::make_str("Аудио");
     m["icon"] = Value::make_str("/sprites/dsp.svg");
     m["uiMode"] = Value::make_str("dsp");
     m["builtin"] = Value::make_bool(true);
     m["description"] = Value::make_str(
-        "Многоступенчатый аудиопроцессор: глобальный DynamicsProcessing (3-полосный компрессор, "
-        "тонкомпенсация, пост-EQ, брикволл-лимитер) + аппаратный IIR-тракт SY6045S (сабсоник, 120 Гц режекция, фаза, воздух ВЧ).");
+        "Многоступенчатый аудиопроцессор: pure f64 Studio Engine (Clarity Vx Pro f64, Pro-C 2 f64, Pro-L 2 True-Peak f64), "
+        "глобальный DynamicsProcessing + аппаратный 64-битный IIR-тракт SY6045S с прецизионной 6-полосной калибровкой комнаты.");
     m["assistantHint"] = Value::make_str(
         "Когда пользователь просит настроить DSP, компрессор, ночной/клубный/студийный профиль, "
         "сабсоник-фильтр, бас или лимитер динамиков — вызывай plugin_dsp.");
@@ -570,6 +677,35 @@ json::Value DspPlugin::manifest_json() const {
     add_field("hwDsp", "Аппаратный SY6045S Biquad DSP", "bool", Value::make_bool(true));
     add_field("hwEqSwitch", "Аппаратный EQ усилителей", "bool", Value::make_bool(true));
     add_field("hwLimiter", "Защитный лимитер DRC", "bool", Value::make_bool(true));
+    add_field("proC2Enabled", "Pro-C 2 f64 компрессор", "bool", Value::make_bool(true));
+    {
+        Value f = Value::make_obj();
+        f["key"] = Value::make_str("proC2Style");
+        f["label"] = Value::make_str("Стиль Pro-C 2");
+        f["type"] = Value::make_str("select");
+        f["default"] = Value::make_str("clean");
+        Value opts = Value::make_arr();
+        for (const char* p : {"clean", "vocal", "mastering", "punch", "bus", "opto"}) opts.push(Value::make_str(p));
+        f["options"] = std::move(opts);
+        ss.push(std::move(f));
+    }
+    add_field("proL2Enabled", "Pro-L 2 f64 True-Peak лимитер", "bool", Value::make_bool(true));
+    {
+        Value f = Value::make_obj();
+        f["key"] = Value::make_str("proL2Style");
+        f["label"] = Value::make_str("Стиль Pro-L 2");
+        f["type"] = Value::make_str("select");
+        f["default"] = Value::make_str("transparent");
+        Value opts = Value::make_arr();
+        for (const char* p : {"transparent", "punchy", "dynamic", "modern"}) opts.push(Value::make_str(p));
+        f["options"] = std::move(opts);
+        ss.push(std::move(f));
+    }
+    add_field("proL2TruePeak", "True-Peak ISP защита", "bool", Value::make_bool(true));
+    add_field("proL2Oversampling", "Оверсемплинг True-Peak (4x/8x)", "number", Value::make_int(4));
+    add_field("clarityVxEnabled", "Clarity Vx Pro f64 (микрофон)", "bool", Value::make_bool(true));
+    add_field("clarityVxStrength", "Clarity Vx изоляция голоса (%)", "number", Value::make_int(55));
+    add_field("clarityVxDereverb", "Clarity Vx дереверберация (%)", "number", Value::make_int(30));
     m["settingsSchema"] = std::move(ss);
 
     Value actions = Value::make_arr();
@@ -585,6 +721,8 @@ json::Value DspPlugin::manifest_json() const {
     add_act("set_preset", "Применить профиль DSP");
     add_act("reset_studio", "Сбросить в Studio Hi-Fi");
     add_act("verify_hw", "Проверить регистры SY6045S");
+    add_act("apply_precision_room", "Применить 6-полосную калибровку комнаты");
+    add_act("clear_precision_room", "Сбросить калибровку комнаты");
     m["actions"] = std::move(actions);
 
     Value tools = Value::make_arr();
@@ -693,12 +831,28 @@ std::vector<std::tuple<int, int, std::string>> DspPlugin::build_sy6045s_register
                                                                                   bool enabled) {
     std::vector<std::tuple<int, int, std::string>> writes;
     const bool active = enabled && s.hw_dsp && s.preset != "stock";
+    auto room_hex_for = [&](int amp, int reg) -> std::string {
+        if (!active) return kIdentityHex;
+        const char* want_bus = (amp == kAmpWoofer) ? "woofer" : "tweeters";
+        for (const auto& b : s.room_bands) {
+            if (b.bus == want_bus && b.reg == reg && b.q4_26_hex.size() == 40) {
+                return b.q4_26_hex;
+            }
+        }
+        return kIdentityHex;
+    };
     if (!active) {
         writes.emplace_back(kAmpWoofer, 0x3a, kIdentityHex);
         writes.emplace_back(kAmpWoofer, 0x3b, kIdentityHex);
         writes.emplace_back(kAmpWoofer, 0x3c, kIdentityHex);
         writes.emplace_back(kAmpWoofer, 0x3d, kIdentityHex);
+        writes.emplace_back(kAmpWoofer, 0x3e, kIdentityHex);
+        writes.emplace_back(kAmpWoofer, 0x3f, kIdentityHex);
+        writes.emplace_back(kAmpWoofer, 0x40, kIdentityHex);
         writes.emplace_back(kAmpTweeters, 0x38, kIdentityHex);
+        writes.emplace_back(kAmpTweeters, 0x39, kIdentityHex);
+        writes.emplace_back(kAmpTweeters, 0x3a, kIdentityHex);
+        writes.emplace_back(kAmpTweeters, 0x3b, kIdentityHex);
         writes.emplace_back(kAmpTweeters, 0x3c, kIdentityHex);
         return writes;
     }
@@ -709,8 +863,14 @@ std::vector<std::tuple<int, int, std::string>> DspPlugin::build_sy6045s_register
     writes.emplace_back(kAmpWoofer, 0x3c, subsonic_active ? make_highpass_biquad(s.subsonic_hz, 1.3065) : kIdentityHex);
     const double hw_bass = std::clamp(s.sub_bass_db * 0.75, -6.0, 6.5);
     writes.emplace_back(kAmpWoofer, 0x3d, std::abs(hw_bass) > 0.1 ? make_shelf_biquad(60.0, 0.85, hw_bass, false) : kIdentityHex);
+    writes.emplace_back(kAmpWoofer, 0x3e, room_hex_for(kAmpWoofer, 0x3e));
+    writes.emplace_back(kAmpWoofer, 0x3f, room_hex_for(kAmpWoofer, 0x3f));
+    writes.emplace_back(kAmpWoofer, 0x40, room_hex_for(kAmpWoofer, 0x40));
 
     writes.emplace_back(kAmpTweeters, 0x38, s.phase_apf ? kTweetersPhaseApfHex : kIdentityHex);
+    writes.emplace_back(kAmpTweeters, 0x39, room_hex_for(kAmpTweeters, 0x39));
+    writes.emplace_back(kAmpTweeters, 0x3a, room_hex_for(kAmpTweeters, 0x3a));
+    writes.emplace_back(kAmpTweeters, 0x3b, room_hex_for(kAmpTweeters, 0x3b));
     const double hw_air = std::clamp(s.treble_air_db * 0.80, -6.0, 6.0);
     std::string air_hex = kIdentityHex;
     if (std::abs(hw_air) > 0.1) {
@@ -771,11 +931,13 @@ json::Value DspPlugin::build_android_dsp_payload(const DspSettings& s, bool enab
     cmd["preGainDb"] = Value::make_num(active ? s.pre_gain_db : 0.0);
 
     const auto post = compute_post_eq_gains(s, active);
-    static constexpr double kPostFreqs[6] = {40.0, 110.0, 320.0, 1800.0, 6500.0, 13500.0};
+    // Android DynamicsProcessing.EqBand takes upper cutoff edges, not center frequencies:
+    // geometric means between adjacent centers {40, 110, 320, 1800, 6500, 13500} Hz.
+    static constexpr double kPostCutoffs[6] = {66.0, 188.0, 760.0, 3420.0, 9370.0, 20000.0};
     Value peq = Value::make_arr();
     for (size_t i = 0; i < 6; ++i) {
         Value b = Value::make_obj();
-        b["cutoffHz"] = Value::make_num(kPostFreqs[i]);
+        b["cutoffHz"] = Value::make_num(kPostCutoffs[i]);
         b["gainDb"] = Value::make_num(post[i]);
         peq.push(std::move(b));
     }
@@ -860,7 +1022,7 @@ bool DspPlugin::on_settings_changed(std::map<std::string, json::Value>& io_setti
 
     if (preset_changed && next.preset != "custom" && audio_params_same_as_prev) {
         DspSettings::apply_preset_defaults(next.preset, next);
-    } else if (!preset_changed && !audio_params_same_as_prev && next.preset != "stock") {
+    } else if (!preset_changed && !audio_params_same_as_prev) {
         next.preset = "custom";
     }
     next.clamp();
@@ -887,14 +1049,25 @@ bool DspPlugin::apply_all_locked(std::string& out_hw_status, std::string& out_er
 
     const bool ti = ti_locked();
     hw_supported_ = !ti && bus_ && bus_->supported();
-    // Never reprogram the SY6045S while audio is playing: its write protocol mutes the amp.
-    // Replace any earlier pending curve with the most recent request.
+    const bool want_hw_eq = enabled_ ? cfg_.hw_eq_switch : true;
+    const bool want_hw_drc = enabled_ ? cfg_.hw_limiter : true;
+    const bool sw_relay_changed = !ti && (
+        want_hw_eq != woofer_eq_actual_ || want_hw_eq != tweeters_eq_actual_ ||
+        want_hw_drc != woofer_drc_actual_ || want_hw_drc != tweeters_drc_actual_);
+    // Never reprogram the SY6045S or toggle amp EQ/DRC relays while audio is playing:
+    // its write protocol mutes the amp. Replace any earlier pending curve with the latest request.
+    const bool hw_regs_changed = !applied_known_ ||
+        build_sy6045s_registers(cfg_, enabled_) != build_sy6045s_registers(applied_hw_, true);
     pending_hw_ = hw_supported_ && host_.playback_active && host_.playback_active() &&
-        (!applied_known_ || build_sy6045s_registers(cfg_, enabled_) != build_sy6045s_registers(applied_hw_, true));
+                  (hw_regs_changed || sw_relay_changed);
+    const auto eff = effective_settings_locked();
     if (host_.send_launcher_dsp) {
-        launcher_synced_ = host_.send_launcher_dsp(build_android_dsp_payload(effective_settings_locked(), enabled_));
+        launcher_synced_ = host_.send_launcher_dsp(build_android_dsp_payload(eff, enabled_));
     } else {
         launcher_synced_ = false;
+    }
+    if (host_.on_studio_dsp_changed) {
+        host_.on_studio_dsp_changed(eff, enabled_);
     }
 
     if (ti) {
@@ -903,10 +1076,15 @@ bool DspPlugin::apply_all_locked(std::string& out_hw_status, std::string& out_er
         return true;
     }
 
-    // 2. ALSA hardware switches on SY6045S: write only when the switch state actually differs
+    // 2. Defer BOTH ALSA hardware relay switches and SY6045S I2C writes while audio is playing
+    if (pending_hw_) {
+        hw_verified_ = false;
+        out_hw_status = hw_status_ = "pending_idle";
+        return true;
+    }
+
+    // ALSA hardware switches on SY6045S: write only when the switch state actually differs
     // so dragging SW EQ/MBC sliders or clicking presets never toggles the amp filter relays/clicks.
-    const bool want_hw_eq = enabled_ ? cfg_.hw_eq_switch : true;
-    const bool want_hw_drc = enabled_ ? cfg_.hw_limiter : true;
     if (host_.mixer_set_bool) {
         auto set_switch_if_changed = [&](const char* ctrl, bool want) {
             bool cur = want;
@@ -926,11 +1104,6 @@ bool DspPlugin::apply_all_locked(std::string& out_hw_status, std::string& out_er
     read_mixer_state_locked();
 
     // 3. Hardware I2C biquads on SY6045S (2-002a Tweeters + 2-002b Woofer)
-    if (pending_hw_) {
-        hw_verified_ = false;
-        out_hw_status = hw_status_ = "pending_idle";
-        return true;
-    }
     if (!hw_supported_) {
         hw_verified_ = false;
         hw_active_ = false;
@@ -961,12 +1134,17 @@ bool DspPlugin::apply_all_locked(std::string& out_hw_status, std::string& out_er
                (it22->second == "00" || it22->second == "10");
     };
     if (!ready_ctrl(kAmpTweeters) || !ready_ctrl(kAmpWoofer)) {
-        hw_verified_ = false;
-        hw_status_ = "amp_busy";
-        hw_error_ = "Усилители SY6045S заняты другим процессом";
-        out_error = hw_error_;
-        out_hw_status = hw_status_;
-        return false;
+        // Retry once after 25 ms in case audio HAL just finished a transient mute/unmute ramp.
+        std::this_thread::sleep_for(std::chrono::milliseconds(25));
+        before.clear();
+        if (!bus_->probe(before) || !ready_ctrl(kAmpTweeters) || !ready_ctrl(kAmpWoofer)) {
+            hw_verified_ = false;
+            hw_status_ = "amp_busy";
+            hw_error_ = "Усилители SY6045S заняты другим процессом";
+            out_error = hw_error_;
+            out_hw_status = hw_status_;
+            return false;
+        }
     }
 
     const auto desired = build_sy6045s_registers(cfg_, enabled_);
@@ -1015,9 +1193,16 @@ DspSettings DspPlugin::effective_settings_locked() const {
     if (!hw_supported_ || pending_hw_) {
         s.hw_dsp = false;
         if (pending_hw_ && applied_known_ && applied_hw_.hw_dsp) {
-            // Approximate the difference against shelves still active in the amplifier.
-            s.sub_bass_db -= 0.75 * applied_hw_.sub_bass_db;
-            s.treble_air_db -= 0.80 * applied_hw_.treble_air_db;
+            // Approximate the residual delta against shelves still active in the amplifier,
+            // clamped to valid slider ranges so SW PostEq never clips on rapid preset hops.
+            s.sub_bass_db = std::clamp(s.sub_bass_db - 0.75 * applied_hw_.sub_bass_db, -6.0, 8.0);
+            s.treble_air_db = std::clamp(s.treble_air_db - 0.80 * applied_hw_.treble_air_db, -6.0, 6.0);
+            // Precision room biquads remain active in SY6045S while pending_hw_ waits for idle;
+            // avoid stacking SW room_low/room_mid on top of them.
+            if (!applied_hw_.room_bands.empty()) {
+                s.room_low_db = 0.0;
+                s.room_mid_db = 0.0;
+            }
         }
     }
     return s;
@@ -1032,8 +1217,12 @@ void DspPlugin::flush_when_idle() {
 
 void DspPlugin::sync_runtime() {
     std::lock_guard<std::mutex> lk(mu_);
+    const auto eff = effective_settings_locked();
     if (host_.send_launcher_dsp) {
-        launcher_synced_ = host_.send_launcher_dsp(build_android_dsp_payload(effective_settings_locked(), enabled_));
+        launcher_synced_ = host_.send_launcher_dsp(build_android_dsp_payload(eff, enabled_));
+    }
+    if (host_.on_studio_dsp_changed) {
+        host_.on_studio_dsp_changed(eff, enabled_);
     }
     if (!ti_locked()) read_mixer_state_locked();
 }
@@ -1125,6 +1314,49 @@ json::Value DspPlugin::on_action(const std::string& action_id,
         return res;
     }
 
+    if (action_id == "apply_precision_room") {
+        std::vector<PrecisionRoomBand> bands;
+        if (const auto* ba = args.get("bands"); ba && ba->is_arr()) {
+            for (const auto& item : ba->arr_val) {
+                if (!item.is_obj()) continue;
+                PrecisionRoomBand b;
+                if (const auto* v = item.get("bus"); v && v->is_str()) b.bus = v->as_str();
+                if (const auto* v = item.get("reg"); v && v->is_num()) b.reg = v->as_int(0);
+                if (const auto* v = item.get("freqHz"); v && v->is_num()) b.freq_hz = v->as_double(100.0);
+                if (const auto* v = item.get("gainDb"); v && v->is_num()) b.gain_db = v->as_double(0.0);
+                if (const auto* v = item.get("q"); v && v->is_num()) b.q = v->as_double(2.0);
+                bands.push_back(std::move(b));
+            }
+        }
+        sanitize_precision_room_bands(bands);
+        cfg_.room_bands = std::move(bands);
+        if (const auto* v = args.get("roomLowDb"); v && v->is_num()) cfg_.room_low_db = v->as_double(cfg_.room_low_db);
+        if (const auto* v = args.get("roomMidDb"); v && v->is_num()) cfg_.room_mid_db = v->as_double(cfg_.room_mid_db);
+        cfg_.clamp();
+        io_settings = cfg_.to_map();
+        std::string st, err;
+        apply_all_locked(st, err);
+        res["ok"] = Value::make_bool(true);
+        res["bandsApplied"] = Value::make_int(static_cast<int>(cfg_.room_bands.size()));
+        res["settings"] = cfg_.to_json();
+        res["runtime"] = build_runtime_json_locked();
+        return res;
+    }
+
+    if (action_id == "clear_precision_room") {
+        cfg_.room_bands.clear();
+        cfg_.room_low_db = 0.0;
+        cfg_.room_mid_db = 0.0;
+        cfg_.clamp();
+        io_settings = cfg_.to_map();
+        std::string st, err;
+        apply_all_locked(st, err);
+        res["ok"] = Value::make_bool(true);
+        res["settings"] = cfg_.to_json();
+        res["runtime"] = build_runtime_json_locked();
+        return res;
+    }
+
     res["ok"] = Value::make_bool(false);
     res["error"] = Value::make_str("Unknown DSP action: " + action_id);
     return res;
@@ -1180,7 +1412,7 @@ json::Value DspPlugin::on_tool(const std::string& tool_name,
         cfg_.hw_dsp = v->as_bool(cfg_.hw_dsp);
         custom_touched = true;
     }
-    if (custom_touched && !preset_given && cfg_.preset != "stock") {
+    if (custom_touched && !preset_given) {
         cfg_.preset = "custom";
     }
     cfg_.clamp();
@@ -1217,6 +1449,10 @@ json::Value DspPlugin::build_runtime_json_locked() const {
     rt["tweetersDrc"] = Value::make_bool(tweeters_drc_actual_);
     rt["wooferEq"] = Value::make_bool(woofer_eq_actual_);
     rt["tweetersEq"] = Value::make_bool(tweeters_eq_actual_);
+    rt["precisionRoomBandsCount"] = Value::make_int(static_cast<int>(cfg_.room_bands.size()));
+    if (host_.get_studio_dsp_telemetry) {
+        rt["studioDsp"] = host_.get_studio_dsp_telemetry();
+    }
     rt["androidPayload"] = build_android_dsp_payload(effective_settings_locked(), enabled_);
     rt["curve"] = compute_response_curve(effective_settings_locked(), enabled_).to_json();
     return rt;

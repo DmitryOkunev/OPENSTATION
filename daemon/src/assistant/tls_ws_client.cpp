@@ -112,7 +112,7 @@ bool sntp_query_host(const char* host, int timeout_ms) {
 
     bool ok = false;
     for (struct addrinfo* p = res; p != nullptr && !ok; p = p->ai_next) {
-        int fd = socket(p->ai_family, p->ai_socktype, p->ai_protocol);
+        int fd = socket(p->ai_family, p->ai_socktype | SOCK_CLOEXEC, p->ai_protocol);
         if (fd < 0) continue;
 
         uint8_t req[48] = {};
@@ -505,11 +505,12 @@ void TlsWsClient::request_abort() {
 void TlsWsClient::close() {
     connected_.store(false);
     request_abort();
-    // Acquire in fixed order (state_mu_ -> recv_mu_ -> send_mu_) so cleanup_tls()
+    // Acquire in fixed order (state_mu_ -> recv_mu_ -> send_mu_ -> io_mu_) so cleanup_tls()
     // never frees ssl_/ctr_drbg_ while recv_frame() or send_ws_frame() is active.
     std::lock_guard<std::mutex> lk(state_mu_);
     std::lock_guard<std::mutex> rlk(recv_mu_);
     std::lock_guard<std::mutex> slk(send_mu_);
+    std::lock_guard<std::mutex> ilk(io_mu_);
     cleanup_tls();
 }
 
@@ -806,7 +807,12 @@ bool TlsWsClient::tls_write_all(const uint8_t* data, size_t len, int timeout_ms)
     size_t off = 0;
     auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
     while (off < len && !abort_req_.load()) {
-        int rc = mbedtls_ssl_write(&ssl_, data + off, len - off);
+        int rc = 0;
+        {
+            std::lock_guard<std::mutex> ilk(io_mu_);
+            if (!tls_inited_) return false;
+            rc = mbedtls_ssl_write(&ssl_, data + off, len - off);
+        }
         if (rc > 0) {
             off += static_cast<size_t>(rc);
             continue;
@@ -842,7 +848,16 @@ int TlsWsClient::tls_read_some(uint8_t* dst, size_t cap, int timeout_ms, int& ou
     short wait_ev = POLLIN;
     while (!abort_req_.load()) {
         // Check if MbedTLS already has decrypted application bytes ready without touching the socket
-        if (wait_ev != POLLIN || mbedtls_ssl_get_bytes_avail(&ssl_) == 0) {
+        size_t avail = 0;
+        if (wait_ev == POLLIN) {
+            std::lock_guard<std::mutex> ilk(io_mu_);
+            if (!tls_inited_) {
+                out_err = MBEDTLS_ERR_NET_RECV_FAILED;
+                return -1;
+            }
+            avail = mbedtls_ssl_get_bytes_avail(&ssl_);
+        }
+        if (wait_ev != POLLIN || avail == 0) {
             int fd = sock_fd_.load();
             if (fd < 0) {
                 out_err = MBEDTLS_ERR_NET_RECV_FAILED;
@@ -863,7 +878,15 @@ int TlsWsClient::tls_read_some(uint8_t* dst, size_t cap, int timeout_ms, int& ou
             }
         }
 
-        int rc = mbedtls_ssl_read(&ssl_, dst, cap);
+        int rc = 0;
+        {
+            std::lock_guard<std::mutex> ilk(io_mu_);
+            if (!tls_inited_) {
+                out_err = MBEDTLS_ERR_NET_RECV_FAILED;
+                return -1;
+            }
+            rc = mbedtls_ssl_read(&ssl_, dst, cap);
+        }
         if (rc > 0) {
             return rc;
         }
@@ -890,7 +913,11 @@ bool TlsWsClient::send_ws_frame(uint8_t opcode, const uint8_t* data, size_t len)
     if (!connected_.load() || !tls_inited_ || abort_req_.load()) return false;
 
     uint8_t mask[4];
-    mbedtls_ctr_drbg_random(&ctr_drbg_, mask, sizeof(mask));
+    {
+        std::lock_guard<std::mutex> ilk(io_mu_);
+        if (!tls_inited_) return false;
+        mbedtls_ctr_drbg_random(&ctr_drbg_, mask, sizeof(mask));
+    }
 
     std::vector<uint8_t> pkt;
     pkt.reserve(14 + len);
@@ -993,8 +1020,13 @@ bool TlsWsClient::try_pop_ws_frame(bool& complete_msg, WsFrame& out, bool& proto
     }
     rx_buf_.erase(rx_buf_.begin(), rx_buf_.begin() + static_cast<ptrdiff_t>(hdr_len + plen));
 
-    // Control frames (0x08..0x0F) may be interleaved inside fragmented messages
+    // Control frames (0x08..0x0F) may be interleaved inside fragmented messages,
+    // but must NEVER be fragmented themselves or carry > 125 bytes (RFC 6455 §5.5).
     if (opcode >= 0x08) {
+        if (!fin || plen > 125) {
+            protocol_err = true;
+            return false;
+        }
         out.opcode = opcode;
         out.payload = std::move(body);
         if (opcode == 0x08 && out.payload.size() >= 2) {
@@ -1030,6 +1062,12 @@ bool TlsWsClient::try_pop_ws_frame(bool& complete_msg, WsFrame& out, bool& proto
             complete_msg = true;
         }
         return true;
+    }
+
+    // RFC 6455 §5.4: a new non-control data frame may not start while a fragmented message is open.
+    if (in_fragment_) {
+        protocol_err = true;
+        return false;
     }
 
     if (!fin) {

@@ -27,9 +27,42 @@ public:
     std::string active_provider() const;
     HttpResponse voice_command(const json::Value& args, const std::atomic<bool>* abort = nullptr);
     void set_provider(const std::string& provider);
+    bool handle_receiver_event(const std::string& raw_body, bool& out_started_playback, std::string& out_track_banner);
+    void on_receiver_stopped();
+    bool apply_tv_session(bool playing, bool paused, const std::string& title, const std::string& artist,
+                          const std::string& album, int64_t position_ms);
+    bool clear_tv_session();
+    bool is_live_playing() const;
+    bool is_live_tv_session() const;
+    bool is_linked() const;
+    bool is_tv_player() const;
+    bool poll_live_playback_if_due(const std::atomic<bool>* abort, bool receiver_running,
+                                   bool external_android_audio_active = false);
+    bool live_snapshot_json(json::Value& out, int64_t now_ms, int64_t& out_updated_ms, uint64_t& out_seq) const;
+    std::string live_track_banner() const;
 
 private:
+    struct LivePlayback {
+        bool active = false;
+        bool playing = false;
+        bool paused = false;
+        std::string track_id;
+        std::string title;
+        std::string artist;
+        std::string album;
+        std::string cover_url;
+        std::string permalink_url;
+        int64_t duration_ms = 0;
+        int64_t position_ms = 0;
+        bool liked = false;
+        int64_t pos_updated_ms = 0;
+        int64_t updated_ms = 0;
+        int64_t receiver_event_ms = 0;
+        int64_t receiver_event_uptime_ms = 0;
+        uint64_t seq = 0;
+    };
     using Clock = std::chrono::steady_clock;
+    void sync_live_from_playback_locked(const json::Value& item, int pstatus, int64_t now_ms);
     HttpResponse begin(const json::Value& input);
     HttpResponse finish(const std::string& state, const std::string& code);
     HttpResponse status();
@@ -59,7 +92,9 @@ private:
     Clock::time_point access_until_{};
     Clock::time_point retry_at_{};
     Clock::time_point status_until_{};
+    Clock::time_point tv_poll_until_{};
     json::Value playback_;
+    LivePlayback live_;
     std::string saved_track_;
     std::string checked_track_;
     int playback_status_ = 204;

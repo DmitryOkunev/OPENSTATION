@@ -82,6 +82,7 @@ private:
     std::atomic<bool> capturing_{false};
     std::atomic<bool> keyboard_shown_{false};
     std::atomic<int64_t> last_voice_ms_{0};
+    std::atomic<int64_t> chime_end_ms_{0};
     std::atomic<float> level_{0.0f};
     std::atomic<uint64_t> sessions_{0};
 };

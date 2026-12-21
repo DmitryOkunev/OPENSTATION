@@ -236,6 +236,25 @@ internal class LocalSpeech(private val context: Context) {
         try {
             mp.setAudioAttributes(assistantAudioAttrs)
             mp.setDataSource(file.absolutePath)
+            mp.setOnPreparedListener { readyMp ->
+                if (player !== readyMp || generation.get() != gen || current != id || closed) {
+                    if (player === readyMp) player = null
+                    runCatching { readyMp.release() }
+                    runCatching { file.delete() }
+                    return@setOnPreparedListener
+                }
+                try {
+                    readyMp.start()
+                } catch (e: Exception) {
+                    Log.w(TAG, "Online TTS start failed on chunk $index: ${e.message}")
+                    if (player === readyMp) player = null
+                    runCatching { readyMp.release() }
+                    runCatching { file.delete() }
+                    if (generation.get() == gen && current == id && !closed) {
+                        if (index == 0) fallbackClip(id) else playChunkIndex(id, gen, futures, index + 1)
+                    }
+                }
+            }
             mp.setOnCompletionListener {
                 if (player === mp) player = null
                 runCatching { mp.release() }
@@ -253,14 +272,8 @@ internal class LocalSpeech(private val context: Context) {
                 }
                 true
             }
-            mp.prepare()
-            if (generation.get() != gen || current != id || closed) {
-                runCatching { mp.release() }
-                runCatching { file.delete() }
-                return
-            }
             player = mp
-            mp.start()
+            mp.prepareAsync()
         } catch (e: Exception) {
             Log.w(TAG, "Online TTS playback failed on chunk $index: ${e.message}")
             if (player === mp) player = null
@@ -371,15 +384,40 @@ internal class LocalSpeech(private val context: Context) {
     }
 
     private fun playRawClip(id: Long, clip: Int) {
+        val gen = generation.get()
         releaseCurrentPlayer()
+        val afd = try {
+            context.resources.openRawResourceFd(clip)
+        } catch (_: Exception) {
+            return finish(id)
+        } ?: return finish(id)
+        val mp = MediaPlayer()
         try {
-            val mp = MediaPlayer.create(context, clip, assistantAudioAttrs, AudioManager.AUDIO_SESSION_ID_GENERATE)
-                ?: return finish(id)
-            player = mp
+            mp.setAudioAttributes(assistantAudioAttrs)
+            mp.setDataSource(afd.fileDescriptor, afd.startOffset, afd.length)
+            runCatching { afd.close() }
+            mp.setOnPreparedListener { readyMp ->
+                if (player !== readyMp || generation.get() != gen || current != id || closed) {
+                    if (player === readyMp) player = null
+                    runCatching { readyMp.release() }
+                    return@setOnPreparedListener
+                }
+                try {
+                    readyMp.start()
+                } catch (_: Exception) {
+                    finish(id)
+                }
+            }
             mp.setOnCompletionListener { finish(id) }
             mp.setOnErrorListener { _, _, _ -> finish(id); true }
-            mp.start()
-        } catch (_: Exception) { finish(id) }
+            player = mp
+            mp.prepareAsync()
+        } catch (_: Exception) {
+            runCatching { afd.close() }
+            if (player === mp) player = null
+            runCatching { mp.release() }
+            finish(id)
+        }
     }
 
     private fun cleanupTempFiles() {
@@ -422,6 +460,7 @@ internal class LocalSpeech(private val context: Context) {
 
     fun close() {
         closed = true
+        handler.removeCallbacksAndMessages(null)
         stop()
         engine?.shutdown()
         engine = null

@@ -1,46 +1,46 @@
 {
   "name": "OpenStation Max",
   "device": "yandexstation_2",
-  "version": "2.0.18",
+  "version": "2.0.19",
   "autonomous": true,
-  "changelog": "OpenStation Max 2.0.18 — улучшено распознавание «Макс» на фоне музыки и приглушение плеера во время разговора. SoundCloud точнее выбирает исполнителя и ограничивает повторные попытки запуска. В настройках DeepSeek можно отдельно включить распознавание речи. Добавлен выбор часового пояса на ТВ и в веб-панели. Улучшена загрузка APK через веб-панель. Обновлены значки мастера настройки.",
-  "buildTimeUtc": "2026-12-21T01:34:18Z",
+  "changelog": "OpenStation Max 2.0.19 — студийный DSP-движок f64 (Clarity Vx Pro, Pro-C 2, True-Peak Pro-L 2) и 6-полосная калибровка комнаты на SY6045S с двойным ESS-свипом; живой 4K 60fps камин в заставке; единый плеер с поддержкой Spotify и сторонних приложений; настройка шага громкости «тише/громче»; полная очистка прошивки от записи misc; крупный пакет исправлений безопасности, сети, Zigbee, ассистента, ТВ-лаунчера и веб-панели.",
+  "buildTimeUtc": "2026-12-21T10:36:48Z",
   "files": {
     "daemon": {
       "fileName": "openstationd",
-      "size": 13428112,
-      "sha256": "464581f3725a85f53779fabe248d6de1b4292c313ebced36af28cc941f860677",
-      "url": "https://github.com/Olegu621/OPENSTATION/releases/download/v2.0.18/openstationd"
+      "size": 13818696,
+      "sha256": "954d68126fa223aa531db6b67eacf28aa17dd69a3b91cc5ec27ee3bea3f5cb78",
+      "url": "https://github.com/Olegu621/OPENSTATION/releases/download/v2.0.19/openstationd"
     },
     "bootlogod": {
       "fileName": "bootlogod",
-      "size": 672064,
-      "sha256": "07a0f85e9a58655ecf08c037fca090200569f80adfca37fa9978818fbedb99ff",
-      "url": "https://github.com/Olegu621/OPENSTATION/releases/download/v2.0.18/bootlogod"
+      "size": 672128,
+      "sha256": "83cbb9b17ab7a6aec4adbe4a2924c7a90ca89be09748b2ae7ecd0516768d4073",
+      "url": "https://github.com/Olegu621/OPENSTATION/releases/download/v2.0.19/bootlogod"
     },
     "launcher": {
       "fileName": "OpenStationLauncher.apk",
-      "size": 31294260,
-      "sha256": "f7b9926a250efd345446287cdd76324c2ccf63111a4593a752611e5cee58be00",
-      "url": "https://github.com/Olegu621/OPENSTATION/releases/download/v2.0.18/OpenStationLauncher.apk"
+      "size": 30529012,
+      "sha256": "8ed9c8e034cfe1cb01b43dbbafcde87d5ab98c5455b0be0981dd521080b115be",
+      "url": "https://github.com/Olegu621/OPENSTATION/releases/download/v2.0.19/OpenStationLauncher.apk"
     },
     "ime": {
       "fileName": "OpenStationIME.apk",
-      "size": 875963,
-      "sha256": "1613abe6b89d068c7b124dd3d2742c509417845ee54cf56fd287e72a68a608b0",
-      "url": "https://github.com/Olegu621/OPENSTATION/releases/download/v2.0.18/OpenStationIME.apk"
+      "size": 875975,
+      "sha256": "2f4973d10704ebbddce6be8efffa18b14ee9b4b24385290db51af42e491249bd",
+      "url": "https://github.com/Olegu621/OPENSTATION/releases/download/v2.0.19/OpenStationIME.apk"
     },
     "bootanimation": {
       "fileName": "bootanimation.zip",
       "size": 6709382,
       "sha256": "8fa9b41c8cefc5597c87f4bec33eb7dfa6889fea0b9a327ae6c8a3b4aa8c0b86",
-      "url": "https://github.com/Olegu621/OPENSTATION/releases/download/v2.0.18/bootanimation.zip"
+      "url": "https://github.com/Olegu621/OPENSTATION/releases/download/v2.0.19/bootanimation.zip"
     },
     "bootlogo": {
       "fileName": "logo.img",
       "size": 2252608,
       "sha256": "349bfd8074c83e7ddc8ef51bc88b9d3d93a3118871e1442866f1e82f17ffc444",
-      "url": "https://github.com/Olegu621/OPENSTATION/releases/download/v2.0.18/logo.img"
+      "url": "https://github.com/Olegu621/OPENSTATION/releases/download/v2.0.19/logo.img"
     }
   }
 }

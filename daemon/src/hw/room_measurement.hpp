@@ -34,11 +34,12 @@ public:
     // The usual AAudio input cancels our speaker in the vendor DSP. Reserve
     // the measurement before switching inputs, but do not count any samples
     // (or start the test tone) until a live, unprocessed input is ready.
-    bool begin(int64_t now, std::function<bool()> output_allowed = {}) {
+    bool begin(int64_t now, std::function<bool()> output_allowed = {}, int capture_timeout_ms = 6500) {
         std::lock_guard<std::mutex> lk(mu_);
         if (active_locked(now) || (started_ >= 0 && now < started_ + 5000)) return false;
         if (output_allowed && !output_allowed()) return false;
         output_allowed_ = std::move(output_allowed);
+        capture_timeout_ms_ = std::max(3000, capture_timeout_ms);
         running_ = true;
         started_ = now;
         capture_started_ = -1;
@@ -83,6 +84,11 @@ public:
     void cancel() {
         std::lock_guard<std::mutex> lk(mu_);
         if (running_) finish("cancelled");
+    }
+
+    void complete_external(const char* final_state = "analyzing") {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (running_) finish(final_state ? final_state : "analyzing");
     }
 
     // True means keep these frames out of the voice and network paths.
@@ -131,7 +137,7 @@ private:
         if (output_allowed_ && !output_allowed_()) finish("cancelled");
         else if (capture_started_ < 0) {
             if (now - started_ >= 2000) finish("input_unavailable");
-        } else if (now - capture_started_ >= 6500) finish("timeout");
+        } else if (now - capture_started_ >= capture_timeout_ms_) finish("timeout");
         return running_;
     }
 
@@ -193,6 +199,7 @@ private:
     std::function<bool()> output_allowed_;
     bool running_ = false;
     int64_t started_ = -1, capture_started_ = -1;
+    int capture_timeout_ms_ = 6500;
     int count_ = 0, clipped_ = 0, weak_hz_ = 0;
     std::string state_ = "idle";
     Bands first_{}, second_{}, coeff_{}, cut_{};

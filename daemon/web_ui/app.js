@@ -30,6 +30,7 @@
     if (Number.isInteger(saved) && saved > 0 && saved <= 100) lastAudible = saved;
   } catch {}
   let ampVolTimer = null;
+  const ampVolTimers = {};
   let ampVolPendingUntil = 0;
   let toastTimer = null;
   let lastHistSig = "";
@@ -52,16 +53,16 @@
   const ISO_FREQS = [31, 62, 125, 250, 500, 1000, 2000, 4000, 8000, 16000];
   const ISO_LABELS = ["31", "62", "125", "250", "500", "1k", "2k", "4k", "8k", "16k"];
   const EQ_PRESETS = {
-    balanced: [1.0, 1.5, 1.0, 0.5, 0.0, 0.0, 0.5, 1.0, 1.5, 1.5],
+    balanced: [2.0, 1.5, 0.5, 0.0, 0.0, 0.5, 1.0, 1.5, 1.5, 1.0],
     flat: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
-    bass_boost: [4.5, 4.0, 3.0, 1.5, 0.0, -0.5, 0.0, 0.5, 1.0, 1.0],
-    vocal: [-2.0, -1.0, 0.0, 1.5, 3.0, 3.5, 2.0, 1.0, 0.5, -0.5],
-    night: [-3.0, -2.5, -1.5, 0.0, 1.0, 1.0, 0.5, -0.5, -2.0, -3.0],
-    rock: [3.5, 2.5, 1.0, -0.5, -1.0, 0.0, 1.5, 2.5, 3.5, 3.5],
-    electronic: [4.0, 3.5, 2.0, 0.5, -0.5, 0.0, 1.0, 2.0, 3.5, 4.0],
+    bass_boost: [7.5, 6.0, 4.0, 1.5, 0.0, 0.0, 0.5, 1.5, 2.0, 1.5],
+    vocal: [-3.0, -2.0, 0.0, 1.5, 3.0, 4.5, 4.0, 2.0, 0.5, -1.0],
+    night: [-6.0, -4.5, -1.5, 0.5, 1.5, 2.0, 1.5, 0.5, -1.0, -2.0],
+    rock: [4.5, 3.5, 1.5, -1.0, -1.5, 0.5, 2.5, 3.5, 4.0, 3.5],
+    electronic: [5.5, 4.5, 2.0, 0.0, -1.0, 1.0, 2.5, 4.0, 5.0, 4.5],
     custom: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
   };
-  let currentEqBands = [1.0, 1.5, 1.0, 0.5, 0.0, 0.0, 0.5, 1.0, 1.5, 1.5];
+  let currentEqBands = [2.0, 1.5, 0.5, 0.0, 0.0, 0.5, 1.0, 1.5, 1.5, 1.0];
   let currentMemoryNotes = [];
   let switchingListener = false;
   let stationClockMeta = { offsetMs: 0, utcOffsetSec: null, tz: "", autoTimeZone: true, synced: false, source: "" };
@@ -211,8 +212,14 @@
       $("cgOauthCode").textContent = info.userCode;
     }
     if (info.verificationUrl && $("cgOauthLink")) {
-      $("cgOauthLink").href = info.verificationUrl;
-      $("cgOauthLink").textContent = info.verificationUrl;
+      const vUrl = String(info.verificationUrl).trim();
+      if (/^https?:\/\//i.test(vUrl)) {
+        $("cgOauthLink").href = vUrl;
+        $("cgOauthLink").textContent = vUrl;
+      } else {
+        $("cgOauthLink").removeAttribute("href");
+        $("cgOauthLink").textContent = "";
+      }
     }
     if (btnIn) {
       btnIn.textContent = logged ? "Переподключить ChatGPT" : "Войти через ChatGPT";
@@ -512,7 +519,16 @@
     return data || {};
   }
 
-  function saveJson(prefix, data) {
+  function saveJson(prefix, data, directUrl) {
+    if (typeof window !== "undefined" && window.__OPENSTATION_MOBILE__ && directUrl) {
+      const a = document.createElement("a");
+      a.href = directUrl + (directUrl.includes("?") ? "&" : "?") + "download=1";
+      a.download = "OpenStation-Max-" + prefix + "-" + new Date().toISOString().slice(0, 10) + ".json";
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      return;
+    }
     const url = URL.createObjectURL(new Blob([JSON.stringify(data, null, 2)], {type: "application/json"}));
     const a = document.createElement("a");
     a.href = url;
@@ -581,7 +597,7 @@
       const report = await api("/api/system/health");
       if (report.format !== "openstation-max-health-v1") throw new Error("Нет данных диагностики");
       renderHealth(report);
-      if (download) saveJson("report", report);
+      if (download) saveJson("report", report, "/api/system/health");
     } catch (e) {
       $("healthSummary").textContent = "Проверка не удалась. Повторите позже.";
       $("healthSummary").classList.add("warn");
@@ -604,7 +620,7 @@
       if (action === "download") {
         const current = await api("/api/settings/backup");
         if (current.format !== "openstation-max-settings-v1") throw new Error("Копия недоступна");
-        saveJson("settings", current);
+        saveJson("settings", current, "/api/settings/backup");
         return;
       }
       let data = undoSettings;
@@ -644,12 +660,20 @@
     saveTimer = setTimeout(() => pushConfig(false), 120);
   }
 
+  let configPushPending = false;
+  let configPushPendingNotify = false;
+
   async function pushConfig(notify = false) {
     if (saveTimer) {
       clearTimeout(saveTimer);
       saveTimer = null;
     }
     if (!notify && dirtySections.size === 0) return;
+    if (configPushInFlight > 0) {
+      configPushPending = true;
+      configPushPendingNotify = configPushPendingNotify || notify;
+      return;
+    }
     const onlyDirty = !notify && dirtySections.size > 0;
     const activeDirty = onlyDirty ? new Set(dirtySections) : null;
     const want = (sec) => !onlyDirty || activeDirty.has(sec);
@@ -709,7 +733,9 @@
         pdmGain: (() => { const v = parseInt($("pdmGain")?.value ?? "3", 10); return Number.isFinite(v) ? Math.max(0, Math.min(6, v)) : 3; })(),
         pdmFilter: (() => { const v = parseInt($("pdmFilter")?.value ?? "1", 10); return Number.isFinite(v) ? Math.max(0, Math.min(4, v)) : 1; })(),
         startupVolume: Math.max(0, Math.min(100, parseInt($("startupVolume")?.value ?? "2", 10) || 0)),
-        startupMaxVolume: Math.max(1, Math.min(100, parseInt($("startupMaxVolume")?.value ?? "30", 10) || 30))
+        startupMaxVolume: Math.max(1, Math.min(100, parseInt($("startupMaxVolume")?.value ?? "30", 10) || 30)),
+        alarmVolume: Math.max(0, Math.min(100, parseInt($("alarmVolume")?.value ?? "0", 10) || 0)),
+        timerVolume: Math.max(0, Math.min(100, parseInt($("timerVolume")?.value ?? "0", 10) || 0))
       };
     }
 
@@ -769,6 +795,7 @@
         kwsIdleGuard: $("astWakeGuard") ? $("astWakeGuard").checked : true,
         wakeWordEnabled: $("astWakeEn") ? $("astWakeEn").checked : true,
         quickMusicCommands: $("astQuickMusic")?.checked ?? true,
+        voiceVolumeStep: Math.max(1, Math.min(30, parseInt($("astVoiceVolStep")?.value ?? "10", 10) || 10)),
         chimeEnabled: $("astChime") ? $("astChime").checked : true
       };
       if ($("astMode")) ast.mode = mode;
@@ -811,10 +838,11 @@
     }
 
     if (want("wyoming") && $("wyoEn")) {
+      const vadNum = parseInt($("wyoVad")?.value ?? "450", 10);
       payload.wyoming = {
         enabled: $("wyoEn").checked,
         deviceName: $("wyoName")?.value.trim() || "Station Max",
-        vadThreshold: parseInt($("wyoVad")?.value ?? "450", 10) || 450,
+        vadThreshold: Number.isFinite(vadNum) ? Math.max(0, Math.min(32767, vadNum)) : 450,
         alwaysStream: $("wyoAlways") ? $("wyoAlways").checked : false
       };
     }
@@ -866,6 +894,12 @@
       showToast("Ошибка сохранения: " + e.message, true);
     } finally {
       configPushInFlight--;
+      if (configPushInFlight === 0 && typeof configPushPending !== "undefined" && configPushPending && typeof pushConfig === "function") {
+        const nextNotify = typeof configPushPendingNotify !== "undefined" && configPushPendingNotify;
+        configPushPending = false;
+        if (typeof configPushPendingNotify !== "undefined") configPushPendingNotify = false;
+        pushConfig(nextNotify);
+      }
     }
   }
 
@@ -951,7 +985,30 @@
 
   function applyMusicState(m) {
     m = m || {};
-    const isRadio = m.sourceType === "radio";
+    const voicePref = typeof voiceMusicProvider !== "undefined" ? voiceMusicProvider : "yandex";
+    const servicesList = (typeof musicServices !== "undefined" && Array.isArray(musicServices)) ? musicServices : [];
+    const pref = m.preferredProvider || voicePref || "yandex";
+    const prefLabel = (id) => {
+      const svc = servicesList.find((s) => s.id === id);
+      if (svc && svc.name) return svc.name;
+      if (id === "spotify") return "Spotify";
+      if (id === "soundcloud") return "SoundCloud";
+      if (id === "radio") return "Интернет-радио";
+      return "Яндекс Музыка";
+    };
+    const prefTitle = (id) => {
+      if (id === "spotify") return "Spotify";
+      if (id === "soundcloud") return "SoundCloud";
+      if (id === "radio") return "Интернет-радио";
+      if (id === "yandex") return "Моя волна";
+      return prefLabel(id);
+    };
+    const src = m.sourceType || "idle";
+    const isRadio = src === "radio";
+    const isSpotify = src === "spotify";
+    const isSoundCloud = src === "soundcloud";
+    const isExternal = src === "external";
+    const hasActive = Boolean(m.playing || m.paused || m.buffering || m.title);
     const qb = $("btnQuickMusic");
     if (qb) {
       if (isRadio && (m.playing || m.buffering)) {
@@ -964,16 +1021,18 @@
         const shortT = lbl.length > 20 ? lbl.slice(0, 19) + "…" : lbl;
         setSpriteText(qb, "pause", shortT);
         qb.classList.remove("btn-accent");
-      } else if (m.playing && m.title) {
-        const shortT = m.title.length > 22 ? m.title.slice(0, 21) + "…" : m.title;
+      } else if (m.playing && (m.title || m.sourceLabel)) {
+        const rawT = m.title || m.sourceLabel;
+        const shortT = rawT.length > 22 ? rawT.slice(0, 21) + "…" : rawT;
         setSpriteText(qb, "note", shortT);
         qb.classList.add("btn-accent");
-      } else if (m.paused && m.title) {
-        const shortT = m.title.length > 20 ? m.title.slice(0, 19) + "…" : m.title;
+      } else if (m.paused && (m.title || m.sourceLabel)) {
+        const rawT = m.title || m.sourceLabel;
+        const shortT = rawT.length > 20 ? rawT.slice(0, 19) + "…" : rawT;
         setSpriteText(qb, "pause", shortT);
         qb.classList.remove("btn-accent");
       } else {
-        setSpriteText(qb, "wave", "Моя волна");
+        setSpriteText(qb, pref === "radio" ? "antenna" : "wave", prefTitle(pref));
         qb.classList.remove("btn-accent");
       }
     }
@@ -990,10 +1049,11 @@
         setSpriteText(ban, "hourglass", `Загрузка: ${trackStr}`);
         ban.className = "status-banner warn";
       } else if (m.playing) {
-        setSpriteText(ban, "play", `${m.sourceLabel || "Моя волна"} · ${acctStr}`);
+        const rightMeta = (isSpotify || isExternal) ? (m.title || "Играет") : acctStr;
+        setSpriteText(ban, "play", `${m.sourceLabel || "Моя волна"} · ${rightMeta}`);
         ban.className = "status-banner ok optional-playing-info";
       } else if (m.paused && m.title) {
-        setSpriteText(ban, "pause", `Пауза: ${trackStr} · ${acctStr}`);
+        setSpriteText(ban, "pause", `Пауза: ${trackStr} · ${(isSpotify || isExternal) ? (m.sourceLabel || "") : acctStr}`);
         ban.className = "status-banner";
       } else {
         ban.textContent = `Готово (${acctStr}) · Нажмите «Моя волна» или введите запрос`;
@@ -1005,18 +1065,20 @@
     const ta = $("playerTrackArtist");
     if (ta) ta.textContent = m.artist || (m.sourceLabel || "Яндекс Музыка");
     const cov = $("playerCoverImg");
-    const safeCov = safeMediaUrl(m.coverUrl) || (isRadio ? "/sprites/antenna.svg" : "/sprites/vinyl.png");
+    const safeCov = safeMediaUrl(m.coverUrl) || ((isRadio || (!hasActive && pref === "radio")) ? "/sprites/antenna.svg" : "/sprites/vinyl.png");
     if (cov && cov.getAttribute("src") !== safeCov) cov.src = safeCov;
     const playPath = m.playing ? "M6.5 5h4v14h-4zM13.5 5h4v14h-4z" : "M8 5.14v13.72L19 12z";
     const pi = $("playerPlayIcon");
     if (pi) {
       pi.innerHTML = `<path d="${playPath}"/>`;
     }
+    const noLike = isExternal;
     const lk = $("btnMusicLike");
     if (lk) {
-      lk.classList.toggle("liked", !!m.liked);
+      lk.disabled = noLike;
+      lk.classList.toggle("liked", !noLike && !!m.liked);
     }
-    const noShuffle = isRadio || m.sourceType === "soundcloud";
+    const noShuffle = isRadio || isSoundCloud || isSpotify || isExternal || (!hasActive && pref !== "yandex");
     const shOn = !noShuffle && !!m.shuffle;
     const shuf = $("btnMusicShuffle");
     if (shuf) {
@@ -1030,14 +1092,21 @@
       e.setAttribute("aria-pressed", shOn ? "true" : "false");
     });
     document.querySelectorAll('[data-mini="like"]').forEach((e) => {
-      e.classList.toggle("liked", !!m.liked);
+      e.disabled = noLike;
+      e.classList.toggle("liked", !noLike && !!m.liked);
     });
 
+    const miniTitle = hasActive
+      ? (m.title || m.sourceLabel || prefTitle(pref))
+      : prefTitle(pref);
+    const miniArtist = hasActive
+      ? (m.artist || m.sourceLabel || prefLabel(pref))
+      : prefLabel(pref);
     document.querySelectorAll('[data-mini="title"]').forEach((e) => {
-      e.textContent = m.title || (isRadio ? (m.sourceLabel || "Интернет-радио") : "Моя волна");
+      e.textContent = miniTitle;
     });
     document.querySelectorAll('[data-mini="artist"]').forEach((e) => {
-      e.textContent = m.artist || (m.sourceLabel || "Яндекс Музыка");
+      e.textContent = miniArtist;
     });
     document.querySelectorAll('[data-mini="cover"]').forEach((e) => {
       if (e.getAttribute("src") !== safeCov) e.src = safeCov;
@@ -1045,9 +1114,9 @@
     document.querySelectorAll('[data-mini="play"] path').forEach((e) => e.setAttribute("d", playPath));
     const pct = isRadio ? (m.playing ? 100 : 0) : (m.durationMs > 0 ? Math.min(100, (100 * (m.positionMs || 0)) / m.durationMs) : 0);
     document.querySelectorAll('[data-mini="progress"]').forEach((e) => { e.style.width = pct.toFixed(1) + "%"; });
-    document.body.classList.toggle("no-track", !m.title && !(isRadio && m.playing));
+    document.body.classList.toggle("no-track", !m.title && !(isRadio && m.playing) && !((isSpotify || isExternal) && (m.playing || m.paused)));
 
-    const isYandex = !isRadio && m.sourceType !== "soundcloud" && m.sourceType !== "spotify";
+    const isYandex = !isRadio && !isSoundCloud && !isSpotify && !isExternal;
     if (isYandex && "hasAuth" in m) {
       if ($("musicLoginCard")) $("musicLoginCard").hidden = !!m.hasAuth;
       if ($("musicMain")) $("musicMain").hidden = !m.hasAuth;
@@ -1982,7 +2051,7 @@
       if (d.ota?.state === "error") {
         showToast("Откат OTA: " + (d.ota.error || d.ota.lastError || "ошибка обновления"), true);
       } else {
-        showToast("Прошивка OpenStation Max v" + (d.firmwareVersion || "2.0.14") + " активна!");
+        showToast("Прошивка OpenStation Max v" + (d.firmwareVersion || "2.0.19") + " активна!");
         if (isPostOtaValid(d) && $("wizardModal")?.style.display !== "flex") {
           openWizard(1);
         }
@@ -2077,6 +2146,16 @@
       if ($("pdmFilter")) $("pdmFilter").value = String(cfg.audio?.pdmFilter ?? 1);
       if ($("startupVolume")) $("startupVolume").value = cfg.audio?.startupVolume ?? 2;
       if ($("startupMaxVolume")) $("startupMaxVolume").value = cfg.audio?.startupMaxVolume ?? 30;
+      if ($("alarmVolume")) {
+        const av = Math.max(0, Math.min(100, Number(cfg.audio?.alarmVolume ?? 0) || 0));
+        $("alarmVolume").value = String(av);
+        if ($("lblAlarmVolume")) $("lblAlarmVolume").textContent = av > 0 ? `${av}%` : "Общая";
+      }
+      if ($("timerVolume")) {
+        const tv = Math.max(0, Math.min(100, Number(cfg.audio?.timerVolume ?? 0) || 0));
+        $("timerVolume").value = String(tv);
+        if ($("lblTimerVolume")) $("lblTimerVolume").textContent = tv > 0 ? `${tv}%` : "Общая";
+      }
       if (Array.isArray(cfg.audio?.eqBands) && cfg.audio.eqBands.length >= 10) {
         currentEqBands = cfg.audio.eqBands.slice(0, 10);
         updateEqSliders();
@@ -2131,6 +2210,11 @@
         if ($("astWakeGuard")) $("astWakeGuard").checked = cfgAst.kwsIdleGuard !== false;
         if ($("astWakeEn")) $("astWakeEn").checked = cfgAst.wakeWordEnabled !== false;
         if ($("astQuickMusic")) $("astQuickMusic").checked = cfgAst.quickMusicCommands !== false;
+        if ($("astVoiceVolStep")) {
+          const vs = Math.max(1, Math.min(30, Number(cfgAst.voiceVolumeStep ?? 10) || 10));
+          $("astVoiceVolStep").value = String(vs);
+          if ($("lblAstVoiceVolStep")) $("lblAstVoiceVolStep").textContent = `${vs}%`;
+        }
         syncWakePhraseUI(cfgAst.wakePhrase || "alisa");
         if ($("astChime")) $("astChime").checked = cfgAst.chimeEnabled !== false;
         if ($("astSearch")) $("astSearch").checked = cfgAst.googleSearch === true;
@@ -2223,7 +2307,9 @@
           (!d.time.synced || Math.abs(stationClockMeta.offsetMs) > 300000)) {
         browserClockFallbackSent = true;
         let tz = "";
-        try { tz = Intl.DateTimeFormat().resolvedOptions().timeZone || ""; } catch {}
+        if (d.time.autoTimeZone !== false) {
+          try { tz = Intl.DateTimeFormat().resolvedOptions().timeZone || ""; } catch {}
+        }
         api("/api/system/time/sync", "POST", { epochMs: Date.now(), timeZone: tz, useBrowser: !d.time.synced })
           .then((res) => { if (res && res.time) applyStationTimeMeta(res.time); })
           .catch(() => {});
@@ -2242,7 +2328,7 @@
     if (id.startsWith("ring")) return "ledRing";
     if (id.startsWith("scr") || id === "clockStyle" || id === "visualizerStyle" || id === "autoMusicVisualizer") return "ledScreen";
     if (id.startsWith("night")) return "night";
-    if (id === "eqPreset" || id === "bassBoost" || id === "micSensitivity" || id === "captureMode" || id === "aecEnable" || id === "nsEnable" || id === "pdmGain" || id === "pdmFilter" || id === "startupVolume" || id === "startupMaxVolume") return "audio";
+    if (id === "eqPreset" || id === "bassBoost" || id === "micSensitivity" || id === "captureMode" || id === "aecEnable" || id === "nsEnable" || id === "pdmGain" || id === "pdmFilter" || id === "startupVolume" || id === "startupMaxVolume" || id === "alarmVolume" || id === "timerVolume") return "audio";
     if (id === "locCity") return "location";
     if (id.startsWith("act") || id.startsWith("remote") || id.startsWith("rotary")) return "input";
     if (id.startsWith("ast")) return "assistant";
@@ -2288,9 +2374,9 @@
   function pushAmpVolumePatch(field, value) {
     const seq = ++ampVolSeq;
     ampVolPendingUntil = Date.now() + 800;
-    clearTimeout(ampVolTimer);
-    ampVolTimer = setTimeout(async () => {
-      ampVolTimer = null;
+    clearTimeout(ampVolTimers[field]);
+    ampVolTimers[field] = setTimeout(async () => {
+      delete ampVolTimers[field];
       try {
         const next = await api("/api/config", "POST", { audio: { [field]: value } });
         if (seq === ampVolSeq) ampVolPendingUntil = 0;
@@ -2681,6 +2767,27 @@
         scheduleConfigPush("audio");
       });
     }
+    if ($("alarmVolume")) {
+      $("alarmVolume").addEventListener("input", () => {
+        const val = Math.max(0, Math.min(100, parseInt($("alarmVolume").value, 10) || 0));
+        if ($("lblAlarmVolume")) $("lblAlarmVolume").textContent = val > 0 ? `${val}%` : "Общая";
+        scheduleConfigPush("audio");
+      });
+    }
+    if ($("timerVolume")) {
+      $("timerVolume").addEventListener("input", () => {
+        const val = Math.max(0, Math.min(100, parseInt($("timerVolume").value, 10) || 0));
+        if ($("lblTimerVolume")) $("lblTimerVolume").textContent = val > 0 ? `${val}%` : "Общая";
+        scheduleConfigPush("audio");
+      });
+    }
+    if ($("astVoiceVolStep")) {
+      $("astVoiceVolStep").addEventListener("input", () => {
+        const val = Math.max(1, Math.min(30, parseInt($("astVoiceVolStep").value, 10) || 10));
+        if ($("lblAstVoiceVolStep")) $("lblAstVoiceVolStep").textContent = `${val}%`;
+        scheduleConfigPush("assistant");
+      });
+    }
   }
 
   [
@@ -2688,12 +2795,12 @@
     "scrFace", "scrBackground", "scrGlitches", "scrEmotions", "scrEffects",
     "scrMode", "scrText", "scrColor", "scrAutoBri", "scrSleepClock", "scrTimerCountdown", "clockStyle", "visualizerStyle", "autoMusicVisualizer",
     "nightEnabled", "nightStart", "nightEnd", "nightLight", "nightVolume",
-    "captureMode", "aecEnable", "nsEnable", "pdmGain", "pdmFilter", "startupVolume", "startupMaxVolume", "actShort", "actLong", "remoteShort", "remoteLong", "remoteDouble",
+    "captureMode", "aecEnable", "nsEnable", "pdmGain", "pdmFilter", "startupVolume", "startupMaxVolume", "alarmVolume", "timerVolume", "actShort", "actLong", "remoteShort", "remoteLong", "remoteDouble",
     "remoteLeftLong", "remoteRightLong", "remoteBackLong", "remotePlayDouble",
     "rotaryInvert", "rotaryStep", "locCity",
     "wyoEn", "wyoAlways", "astEnabled", "astMode", "astRouting", "astPcAddress", "astPcModel", "astOauthRealtimeModel", "astOauthVoice", "astOauthModel", "astOauthProxy", "astVoice", "astModel",
-    "astOpenAiModel", "astOpenAiTranscription", "astOpenAiProxyHost",
-    "astPrompt", "astWakeEn", "astQuickMusic", "astWakeGuard", "astChime", "astSearch", "astEchoGuard", "astQuietWhisper", "astSpeakerRecognition",
+    "astProxyHost", "astOpenAiModel", "astOpenAiTranscription", "astOpenAiProxyHost",
+    "astPrompt", "astWakeEn", "astQuickMusic", "astVoiceVolStep", "astWakeGuard", "astChime", "astSearch", "astEchoGuard", "astQuietWhisper", "astSpeakerRecognition",
     "astFollowUp", "astMaxSess", "otaAutoCheck", "otaSyncBootanim", "otaRepo", "otaBranch"
   ].forEach((id) => {
     if ($(id)) $(id).addEventListener("change", () => scheduleConfigPush(sectionForControlId(id)));
@@ -2751,6 +2858,7 @@
         : { timeZone: choice, manual: true };
       const res = await api("/api/system/time/sync", "POST", payload);
       if (res?.time) applyStationTimeMeta(res.time);
+      if (res?.ok === false) throw new Error(res.error || "Не удалось применить часовой пояс");
       if (choice === "auto") {
         const tzLabel = res?.time?.tz ? ` (${res.time.tz})` : "";
         showToast(`Часовой пояс: авто по IP${tzLabel}`);
@@ -2772,6 +2880,7 @@
       try { tz = Intl.DateTimeFormat().resolvedOptions().timeZone || ""; } catch {}
       const res = await api("/api/system/time/sync", "POST", { epochMs: Date.now(), timeZone: tz, useBrowser: true, manual: true });
       if (res?.time) applyStationTimeMeta(res.time);
+      if (res?.ok === false) throw new Error(res.error || "Не удалось синхронизировать время и часовой пояс");
       const tzOut = res?.time?.tz || tz;
       showToast(tzOut ? `Время и пояс взяты с устройства (${tzOut})` : "Время и часовой пояс взяты с вашего устройства");
     } catch (e) {
@@ -2785,7 +2894,8 @@
       api("/api/system/time/sync", "POST", { ntp: true })
         .then((res) => {
           if (res?.time) applyStationTimeMeta(res.time);
-          showToast(res?.time?.synced ? `Время синхронизировано (${res.time.localTime})` : "Не удалось связаться с NTP");
+          const ok = res?.ok !== false && !!res?.time?.synced;
+          showToast(ok ? `Время синхронизировано (${res.time.localTime})` : (res?.error || "Не удалось связаться с NTP"), !ok);
         })
         .catch((e) => showToast("Ошибка времени: " + e.message, true));
     });
@@ -3041,26 +3151,33 @@
   if ($("btnQuickMusic")) {
     $("btnQuickMusic").addEventListener("click", () => {
       const m = state?.music || {};
+      const pref = m.preferredProvider || voiceMusicProvider || "yandex";
       if (m.playing || m.paused || m.buffering) {
-        if (m.sourceType === "soundcloud") {
+        if (m.sourceType === "external") {
+          api("/api/music/external/command", "POST", { action: "play_pause", package: m.externalPackage || "" })
+            .catch((e) => showToast("Ошибка плеера: " + e.message, true));
+        } else if (m.sourceType === "radio") {
+          sendRadioCommand("toggle");
+        } else if (m.sourceType === "soundcloud") {
           api("/api/music/soundcloud/command", "POST", { action: "play_pause" })
             .catch((e) => showToast("Ошибка SoundCloud: " + e.message, true));
-        } else if (m.sourceType === "spotify" || (currentMusicProvider && currentMusicProvider.startsWith("plugin:"))) {
-          api("/api/music/control", "POST", { action: "play_pause", fromUi: true })
+        } else if (m.sourceType === "spotify" || (typeof m.sourceType === "string" && m.sourceType.startsWith("plugin:"))) {
+          api("/api/music/control", "POST", { action: "play_pause", service: m.sourceType, fromUi: true })
             .catch((e) => showToast("Ошибка музыки: " + e.message, true));
         } else {
           sendMusicCmd({ cmd: "music_action", action: "PLAY_PAUSE" });
         }
-      } else if (currentMusicProvider === "radio") {
+      } else if (pref === "radio") {
         api("/api/radio/command", "POST", { action: "play" })
           .then(() => showToast("Включаем радио..."))
           .catch((e) => showToast("Ошибка радио: " + e.message, true));
-      } else if (currentMusicProvider === "soundcloud") {
+      } else if (pref === "soundcloud") {
         api("/api/music/soundcloud/command", "POST", { action: "play_wave" })
           .then(() => showToast("Включаем SoundCloud..."))
           .catch((e) => showToast("Ошибка SoundCloud: " + e.message, true));
-      } else if (currentMusicProvider === "spotify" || (currentMusicProvider && currentMusicProvider.startsWith("plugin:"))) {
-        api("/api/music/control", "POST", { action: "play", service: currentMusicProvider, fromUi: true })
+      } else if (pref === "spotify" || (pref && pref.startsWith("plugin:"))) {
+        const startAct = pref.startsWith("plugin:") ? "play_my_wave" : "play";
+        api("/api/music/control", "POST", { action: startAct, service: pref, fromUi: true })
           .then(() => showToast("Включаем музыку..."))
           .catch((e) => showToast("Ошибка музыки: " + e.message, true));
       } else {
@@ -3081,27 +3198,49 @@
   function dispatchActiveMusicAction(action) {
     const m = state?.music || {};
     const src = typeof m.sourceType === "string" ? m.sourceType : "";
+    const pref = m.preferredProvider || voiceMusicProvider || "yandex";
     const active = Boolean(m.playing || m.paused || m.buffering);
-    if (active && src === "radio") {
+    if (active && src === "external") {
+      const extAct = { PLAY_PAUSE: "play_pause", NEXT: "next", PREV: "prev" }[action];
+      if (extAct) {
+        api("/api/music/external/command", "POST", { action: extAct, package: m.externalPackage || "" })
+          .catch((e) => showToast("Ошибка плеера: " + e.message, true));
+      }
+      return;
+    }
+    if ((active && src === "radio") || (!active && pref === "radio")) {
       if (action === "PLAY_PAUSE") sendRadioCommand("toggle");
       else if (action === "NEXT") sendRadioCommand("next");
       else if (action === "PREV") sendRadioCommand("prev");
       else if (action === "LIKE" && $("btnRadioFav")) $("btnRadioFav").click();
       return;
     }
-    if (active && src === "soundcloud") {
-      const scAct = { PLAY_PAUSE: "play_pause", NEXT: "next", PREV: "prev", LIKE: "like" }[action];
+    if ((active && src === "soundcloud") || (!active && pref === "soundcloud")) {
+      const scAct = {
+        PLAY_PAUSE: active ? "play_pause" : "play_wave",
+        NEXT: "next",
+        PREV: "prev",
+        LIKE: m.liked ? "unlike" : "like"
+      }[action];
       if (scAct) {
-        api("/api/music/soundcloud/command", "POST", { action: scAct })
+        const body = { action: scAct };
+        if (action === "LIKE" && m.trackId) body.trackId = m.trackId;
+        api("/api/music/soundcloud/command", "POST", body)
           .catch((e) => showToast("Ошибка SoundCloud: " + e.message, true));
       }
       return;
     }
     if ((active && (src === "spotify" || src.startsWith("plugin:"))) ||
-        (!active && (currentMusicProvider === "spotify" || (currentMusicProvider && currentMusicProvider.startsWith("plugin:"))))) {
-      const ctrlAct = { PLAY_PAUSE: "play_pause", NEXT: "next", PREV: "prev", LIKE: "like" }[action];
+        (!active && (pref === "spotify" || (pref && pref.startsWith("plugin:"))))) {
+      const targetSvc = active ? src : pref;
+      const ctrlAct = {
+        PLAY_PAUSE: active ? "play_pause" : (targetSvc.startsWith("plugin:") ? "play_my_wave" : "play"),
+        NEXT: "next",
+        PREV: "prev",
+        LIKE: (targetSvc === "spotify" && m.liked) ? "dislike" : "like"
+      }[action];
       if (ctrlAct) {
-        api("/api/music/control", "POST", { action: ctrlAct, service: active ? src : currentMusicProvider, fromUi: true })
+        api("/api/music/control", "POST", { action: ctrlAct, service: targetSvc, fromUi: true })
           .catch((e) => showToast("Ошибка музыки: " + e.message, true));
       }
       return;
@@ -3179,6 +3318,10 @@
       try {
         clearTimeout(ampVolTimer);
         ampVolTimer = null;
+        for (const k of Object.keys(ampVolTimers)) {
+          clearTimeout(ampVolTimers[k]);
+          delete ampVolTimers[k];
+        }
         ampVolSeq++;
         ampVolPendingUntil = 0;
         const next = await api("/api/config", "POST", {
@@ -3448,7 +3591,7 @@
         tile.addEventListener("click", () => {
           api("/api/apps/launch", "POST", { package: a.package })
             .then(() => showToast("Запуск: " + (a.label || a.package)))
-            .catch(() => {});
+            .catch((e) => showToast("Ошибка запуска: " + e.message, true));
         });
         grid.appendChild(tile);
       });
@@ -3907,7 +4050,7 @@
   if ($("btnStartupShow")) {
     $("btnStartupShow").addEventListener("click", async () => {
       try {
-        await api("/api/system/startup_show", "POST", {});
+        await api("/api/system/startup_show", "POST", { force: true });
         showToast("Запущено стартовое свето-звуковое шоу!");
       } catch (e) { showToast("Ошибка запуска шоу: " + e.message, true); }
     });
@@ -3994,6 +4137,8 @@
     }
   }
 
+  let wsHadDisconnect = false;
+
   function connectWs() {
     clearTimeout(wsReconnectTimer);
     wsReconnectTimer = null;
@@ -4021,6 +4166,7 @@
       try { ws?.close(); } catch {}
     };
     ws.onclose = () => {
+      wsHadDisconnect = true;
       setConn(false);
       startHttpFallbackPoll();
       clearInterval(wsWatchdogTimer);
@@ -4042,7 +4188,9 @@
           const msg = JSON.parse(ev.data);
           if (msg.type === "telemetry") {
             setConn(true);
-            applyTelemetry(msg.data, state === null);
+            const shouldPop = state === null || (wsHadDisconnect && !configPushInFlight && !saveTimer && dirtySections.size === 0);
+            wsHadDisconnect = false;
+            applyTelemetry(msg.data, shouldPop);
           } else if (msg.type === "alarm_fired" || msg.type === "timer_fired") {
             showToast(msg.type === "alarm_fired"
               ? `Будильник ${msg.time || ""} ${msg.label || ""}`
@@ -4052,7 +4200,7 @@
             applyOtaState(msg.data, state?.firmwareVersion);
             if (msg.data?.state === "up_to_date" && msg.data?.progressPct === 100 && !msg.data?.updateAvailable && otaPendingRestart) {
               otaPendingRestart = false;
-              showToast("Прошивка обновлена до v" + (msg.data.installedVersion || "2.0.14"));
+              showToast("Прошивка обновлена до v" + (msg.data.installedVersion || "2.0.19"));
               if (isPostOtaValid(state) && $("wizardModal")?.style.display !== "flex") {
                 openWizard(1);
               }
@@ -4077,11 +4225,18 @@
             }
           } else if (msg.type === "zigbee" && msg.zigbee) {
             applyZigbeeState(msg.zigbee);
+          } else if (msg.type === "plugin_event") {
+            window.osPlugins?.refresh?.(true);
           }
         } catch {}
       }
     };
   }
+  document.addEventListener("visibilitychange", () => {
+    if (!document.hidden && (!ws || ws.readyState > 1)) {
+      connectWs();
+    }
+  });
 
   function buildAssistantTestBody(pid, source) {
     if (pid === "chatgpt_oauth") {
@@ -4568,7 +4723,7 @@
     const ast = d.assistant || {};
     const ww = ast.wakeWord || {};
     const m = d.music || {};
-    const fw = d.firmwareVersion || "2.0.14";
+    const fw = d.firmwareVersion || "2.0.19";
 
     if ($("wizFwBadge")) {
       $("wizFwBadge").textContent = `v${fw}`;
@@ -4858,6 +5013,12 @@
       return null;
     } finally {
       configPushInFlight--;
+      if (configPushInFlight === 0 && typeof configPushPending !== "undefined" && configPushPending && typeof pushConfig === "function") {
+        const nextNotify = typeof configPushPendingNotify !== "undefined" && configPushPendingNotify;
+        configPushPending = false;
+        if (typeof configPushPendingNotify !== "undefined") configPushPendingNotify = false;
+        pushConfig(nextNotify);
+      }
     }
     if (next) {
       applyTelemetry(next, false);
@@ -5060,7 +5221,8 @@
   if ($("btnWizTestGemini")) {
     $("btnWizTestGemini").addEventListener("click", async () => {
       const astPatch = buildWizAssistantPatch();
-      const pid = providerOf({ mode: astPatch.mode });
+      const basePid = providerOf({ mode: astPatch.mode });
+      const pid = (basePid === "gemini" && state?.config?.assistant?.routing === "chatgpt_oauth") ? "chatgpt_oauth" : basePid;
       if (!await pushPartialConfig({ assistant: astPatch })) return;
       await runAssistantTest(pid, buildAssistantTestBody(pid, "wiz"), $("wizGeminiBanner"));
     });
@@ -5124,7 +5286,7 @@
   if ($("btnWizStartupShow")) {
     $("btnWizStartupShow").addEventListener("click", async () => {
       try {
-        await api("/api/system/startup_show", "POST", {});
+        await api("/api/system/startup_show", "POST", { force: true });
         showToast("Запущено стартовое свето-звуковое шоу!");
       } catch (e) { showToast("Ошибка запуска шоу: " + e.message, true); }
     });
@@ -5132,7 +5294,8 @@
   if ($("btnWizOtaCheck")) {
     $("btnWizOtaCheck").addEventListener("click", async () => {
       try {
-        await api("/api/ota/check", "POST", {});
+        const r = await api("/api/ota/check", "POST", {});
+        if (r && r.ok === false) throw new Error(r.error || "Проверка OTA отклонена");
         showToast("Проверяем обновления на GitHub...");
       } catch (e) { showToast("Ошибка проверки OTA: " + e.message, true); }
     });
@@ -5141,7 +5304,8 @@
     $("btnWizOtaInstall").addEventListener("click", async () => {
       try {
         otaPendingRestart = true;
-        await api("/api/ota/install", "POST", { force: false });
+        const r = await api("/api/ota/install", "POST", { force: false });
+        if (r && r.ok === false) throw new Error(r.message || r.error || "Установка OTA отклонена");
         showToast("Запущена установка обновления OTA...");
       } catch (e) { otaPendingRestart = false; showToast("Ошибка установки OTA: " + e.message, true); }
     });
@@ -5227,7 +5391,11 @@
       const next = await api("/api/system/wifi_adb", "POST", payload);
       wifiAdbBusy = false;
       applyTelemetry(next, false);
-      if (toastOk) showToast(toastOk, next.ok === false);
+      if (next && next.ok === false) {
+        showToast(next.error || "Не удалось применить настройки Wi-Fi ADB", true);
+      } else if (toastOk) {
+        showToast(toastOk, false);
+      }
     } catch (e) {
       wifiAdbBusy = false;
       applyWifiAdbState(state?.wifiAdb || {}, state || {});
@@ -5298,7 +5466,7 @@
     });
   }
   async function triggerOtaInstall(force) {
-    const ver = state?.ota?.latestVersion || state?.firmwareVersion || "2.0.14";
+    const ver = state?.ota?.latestVersion || state?.firmwareVersion || "2.0.19";
     const msg = force
       ? `Скачать и переустановить OpenStation Max v${ver}? Все ваши ключи и настройки сохранятся.`
       : `Установить обновление OpenStation Max v${ver}? Все ваши ключи и настройки сохранятся.`;
@@ -5354,10 +5522,22 @@
   document.querySelectorAll(".mini-player .mini-cover, .mini-player .mini-meta").forEach((el) => {
     el.addEventListener("click", () => {
       const m = state?.music || {};
-      if (m.sourceType === "radio") openRadioFromLink = true;
-      else if (m.sourceType === "soundcloud") openSoundCloudFromLink = true;
-      else if (m.sourceType === "spotify") openSpotifyFromLink = true;
-      else if (currentMusicProvider === "radio" || currentMusicProvider === "soundcloud") renderMusicProvider("yandex");
+      const active = Boolean(m.playing || m.paused || m.buffering);
+      const targetProv = active ? m.sourceType : (m.preferredProvider || voiceMusicProvider || "yandex");
+      if (targetProv === "external") {
+        if (m.externalPackage) {
+          api("/api/music/external/command", "POST", { action: "open", package: m.externalPackage })
+            .then(() => showToast(`Открываем ${m.sourceLabel || "плеер"} на ТВ`))
+            .catch(() => switchTab("remote"));
+        } else {
+          switchTab("remote");
+        }
+        return;
+      }
+      if (targetProv === "radio") openRadioFromLink = true;
+      else if (targetProv === "soundcloud") openSoundCloudFromLink = true;
+      else if (targetProv === "spotify") openSpotifyFromLink = true;
+      else if (currentMusicProvider !== targetProv) renderMusicProvider(targetProv || "yandex");
       switchTab("music");
       window.scrollTo({ top: 0, behavior: "smooth" });
     });
@@ -5461,16 +5641,22 @@
     return DAY_RU.filter((_, i) => d[i]).join(", ");
   }
 
-  async function saveAlarms(list, okMsg) {
-    try {
-      const r = await api("/api/alarms", "POST", { alarms: list });
-      alarmsCache = r.alarms || list;
-      lastTimersSig = "";
-      renderTimers(Object.assign({}, state || {}, { alarms: alarmsCache }));
-      if (okMsg) showToast(okMsg);
-    } catch (e) {
-      showToast("Будильники: " + e.message, true);
-    }
+  let alarmSaveChain = Promise.resolve();
+  function saveAlarms(list, okMsg) {
+    const task = alarmSaveChain.then(async () => {
+      try {
+        const r = await api("/api/alarms", "POST", { alarms: list });
+        if (r && r.ok === false) throw new Error(r.error || "Ошибка сохранения будильников");
+        alarmsCache = r.alarms || list;
+        lastTimersSig = "";
+        renderTimers(Object.assign({}, state || {}, { alarms: alarmsCache }));
+        if (okMsg) showToast(okMsg);
+      } catch (e) {
+        showToast("Будильники: " + e.message, true);
+      }
+    });
+    alarmSaveChain = task.catch(() => {});
+    return task;
   }
 
   function renderTimers(d) {
@@ -5587,7 +5773,11 @@
     });
   }
   if ($("btnAlarmStop")) $("btnAlarmStop").addEventListener("click", () => api("/api/alarms/stop", "POST", {}).then(() => { $("alarmBanner").hidden = true; }).catch((e) => showToast(e.message, true)));
-  if ($("btnAlarmSnooze")) $("btnAlarmSnooze").addEventListener("click", () => api("/api/alarms/snooze", "POST", { minutes: 5 }).then(() => { $("alarmBanner").hidden = true; showToast("Отложено на 5 минут"); }).catch((e) => showToast(e.message, true)));
+  if ($("btnAlarmSnooze")) $("btnAlarmSnooze").addEventListener("click", () => api("/api/alarms/snooze", "POST", { minutes: 5 }).then((r) => {
+    if (r && r.ok === false) { showToast(r.error || "Не удалось отложить", true); return; }
+    $("alarmBanner").hidden = true;
+    showToast("Отложено на 5 минут");
+  }).catch((e) => showToast(e.message, true)));
 
   // ===================== Умный дом (Home Assistant) =====================
   const HA_ICONS = {
@@ -6540,6 +6730,8 @@
   let radioGenre = "all";
   let radioRevision = -1;
   let radioLoaded = false;
+  let lastRadioListSig = "";
+  let radioSearchSeq = 0;
 
   function renderRadioList() {
     const box = $("radioStationList");
@@ -6565,6 +6757,28 @@
         return true;
       });
     }
+
+    const listSig = JSON.stringify([radioGenre, filterQ, items.map((st) => [st.id, st.name, !!st.favorite, st.genre, st.codec, st.bitrate, st.country])]);
+    if (listSig === lastRadioListSig && box.querySelectorAll(".radio-item").length === items.length) {
+      const rows = box.querySelectorAll(".radio-item");
+      items.forEach((st, i) => {
+        const row = rows[i];
+        if (!row) return;
+        const isCurrent = Boolean(activeId && st.id === activeId);
+        row.classList.toggle("active", isCurrent);
+        const metaEl = row.querySelector(".radio-item-meta");
+        if (metaEl) {
+          const parts = [];
+          if (st.genre) parts.push(st.genre);
+          if (st.codec) parts.push(st.bitrate > 0 ? `${st.codec} ${st.bitrate}k` : st.codec);
+          if (st.country) parts.push(st.country);
+          if (isCurrent && m.playing) parts.push("в эфире");
+          metaEl.textContent = parts.join(" · ");
+        }
+      });
+      return;
+    }
+    lastRadioListSig = listSig;
 
     box.textContent = "";
     if (!items.length) {
@@ -6790,6 +7004,7 @@
   }
 
   async function searchRadioOnline() {
+    const seq = ++radioSearchSeq;
     const q = ($("radioSearchInput")?.value || "").trim();
     const onlineBtn = $("radioGenreFilter")?.querySelector('[data-genre="online"]');
     if (onlineBtn) {
@@ -6801,9 +7016,11 @@
     if ($("radioCatalogMeta")) $("radioCatalogMeta").textContent = "Поиск в Radio-Browser...";
     try {
       const data = await api(`/api/radio/search?q=${encodeURIComponent(q)}&limit=30`);
+      if (seq !== radioSearchSeq) return;
       radioOnlineStations = Array.isArray(data.stations) ? data.stations : [];
       renderRadioList();
     } catch (e) {
+      if (seq !== radioSearchSeq) return;
       showToast("Ошибка поиска Radio-Browser: " + e.message, true);
     }
   }
@@ -6842,7 +7059,8 @@
   if ($("btnRadioNext")) $("btnRadioNext").addEventListener("click", () => sendRadioCommand("next"));
   if ($("btnRadioTv")) $("btnRadioTv").addEventListener("click", () => sendRadioCommand("open"));
   if ($("btnRadioFav")) {
-    $("btnRadioFav").addEventListener("click", () => {
+    $("btnRadioFav").addEventListener("click", async () => {
+      if (!radioLoaded) await loadRadioState();
       const m = state?.music || {};
       const activeId = (m.sourceType === "radio" && typeof m.trackId === "string" && m.trackId.startsWith("radio:"))
         ? m.trackId.slice(6)
@@ -6969,8 +7187,12 @@
       const svc = musicServices.find((s) => s.id === voiceMusicProvider);
       const name = svc ? svc.name : voiceMusicProvider;
       hintEl.textContent = voiceMusicLocked
-        ? `Закреплено: все голосовые команды включения музыки идут только в «${name}». Вкладки выше не меняют этот выбор.`
-        : `По команде «включи трек» — «${name}» (другой сервис можно назвать вслух). Вкладки выше не меняют этот выбор.`;
+        ? `Закреплено: «${name}» на экране «Музыка» ТВ и для всех голосовых команд. Вкладки выше не меняют этот выбор.`
+        : `По команде «включи трек» и на экране «Музыка» ТВ — «${name}». Вкладки выше не меняют этот выбор.`;
+    }
+    if (state && state.music) {
+      state.music.preferredProvider = voiceMusicProvider;
+      applyMusicState(state.music);
     }
   }
 
@@ -7043,7 +7265,7 @@
     $("musicVoiceDefault").addEventListener("change", (event) => {
       const id = event.target.value;
       const svc = musicServices.find((s) => s.id === id);
-      saveVoiceMusicConfig({ provider: id }, `Голосовой сервис: ${svc ? svc.name : id}`);
+      saveVoiceMusicConfig({ provider: id }, `Предпочтительный сервис: ${svc ? svc.name : id}`);
     });
   }
   if ($("musicVoiceLock")) {

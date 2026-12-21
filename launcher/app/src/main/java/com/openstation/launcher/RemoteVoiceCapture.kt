@@ -25,6 +25,9 @@ class RemoteVoiceCapture(private val context: Context, private val getDevice: ()
     private val voiceId = UUID.fromString("9c98fa55-3de4-4361-8f26-ba1c62c8f222")
     private val cccdId = UUID.fromString("00002902-0000-1000-8000-00805f9b34fb")
     private var gatt: BluetoothGatt? = null
+    private var closingGatt: BluetoothGatt? = null
+    private var pendingCloseRunnable: Runnable? = null
+    private var sessionGen = 0
     private var held = false
     private var closed = false
     private var micStarted = false
@@ -39,8 +42,37 @@ class RemoteVoiceCapture(private val context: Context, private val getDevice: ()
     private val steps = intArrayOf(7,8,9,10,11,12,13,14,16,17,19,21,23,25,28,31,34,37,41,45,50,55,60,66,73,80,88,97,107,118,130,143,157,173,190,209,230,253,279,307,337,371,408,449,494,544,598,658,724,796,876,963,1060,1166,1282,1411,1552,1707,1878,2066,2272,2499,2749,3024,3327,3660,4026,4428,4871,5358,5894,6484,7132,7845,8630,9493,10442,11487,12635,13899,15289,16818,18500,20350,22385,24623,27086,29794,32767)
     private val indexDelta = intArrayOf(-1,-1,-1,-1,2,4,6,8,-1,-1,-1,-1,2,4,6,8)
 
+    private fun flushPendingClose() {
+        pendingCloseRunnable?.let { handler.removeCallbacks(it) }
+        pendingCloseRunnable = null
+        val oldClosing = closingGatt
+        closingGatt = null
+        if (oldClosing != null) closeGatt(oldClosing)
+        val oldActive = gatt
+        gatt = null
+        if (oldActive != null && oldActive !== oldClosing) closeGatt(oldActive)
+    }
+
+    private fun scheduleDeferredClose(conn: BluetoothGatt?, delayMs: Long = 500L) {
+        if (conn == null) return
+        pendingCloseRunnable?.let { handler.removeCallbacks(it) }
+        val prevClosing = closingGatt
+        if (prevClosing != null && prevClosing !== conn) closeGatt(prevClosing)
+        closingGatt = conn
+        val r = Runnable {
+            pendingCloseRunnable = null
+            if (closingGatt === conn) closingGatt = null
+            closeGatt(conn)
+        }
+        pendingCloseRunnable = r
+        handler.postDelayed(r, delayMs)
+    }
+
     fun start() = handler.post {
         if (closed || held) return@post
+        // Ensure any delayed GATT teardown from a rapid previous stop() completes before connecting anew.
+        flushPendingClose()
+        val gen = ++sessionGen
         send("STS:start".toByteArray())
         held = true
         predictor = 0
@@ -49,10 +81,12 @@ class RemoteVoiceCapture(private val context: Context, private val getDevice: ()
         if (!context.checkBluetoothPermission()) { fail("Нет доступа к Bluetooth"); return@post }
         val device = try { getDevice() } catch (_: Throwable) { null }
         if (device == null) { fail("Пульт не подключён"); return@post }
-        val guard = Runnable { if (held && !micStarted) fail("Микрофон пульта не ответил") }
+        timeout?.let { handler.removeCallbacks(it) }
+        maxHold?.let { handler.removeCallbacks(it) }
+        val guard = Runnable { if (sessionGen == gen && held && !micStarted) fail("Микрофон пульта не ответил") }
         timeout = guard
         handler.postDelayed(guard, 6000)
-        val maxGuard = Runnable { if (held) fail("Превышено время записи с пульта") }
+        val maxGuard = Runnable { if (sessionGen == gen && held) fail("Превышено время записи с пульта") }
         maxHold = maxGuard
         handler.postDelayed(maxGuard, 120000)
         try {
@@ -65,25 +99,46 @@ class RemoteVoiceCapture(private val context: Context, private val getDevice: ()
         send("STS:stop".toByteArray())
         if (!held) return@post
         held = false
+        sessionGen++
         timeout?.let { handler.removeCallbacks(it) }
+        timeout = null
         maxHold?.let { handler.removeCallbacks(it) }
+        maxHold = null
         val conn = gatt
+        gatt = null
         if (micStarted) stopMic(conn)
         val started = micStarted
         micStarted = false
         send((if (started) "END" else "ERR").toByteArray())
-        handler.postDelayed({ closeGatt(conn) }, 500)
+        if (started) {
+            scheduleDeferredClose(conn, 500L)
+        } else {
+            closeGatt(conn)
+        }
     }
 
     fun close() { handler.post {
         if (closed) return@post
         closed = true
+        sessionGen++
         if (held) { held = false; send("ERR".toByteArray()) }
-        timeout?.let { handler.removeCallbacks(it) }; maxHold?.let { handler.removeCallbacks(it) }
+        timeout?.let { handler.removeCallbacks(it) }; timeout = null
+        maxHold?.let { handler.removeCallbacks(it) }; maxHold = null
+        pendingCloseRunnable?.let { handler.removeCallbacks(it) }; pendingCloseRunnable = null
+        val prevClosing = closingGatt
+        closingGatt = null
         val conn = gatt
-        if (micStarted) stopMic(conn)
+        gatt = null
+        if (prevClosing != null && prevClosing !== conn) closeGatt(prevClosing)
+        val hadMic = micStarted
+        if (hadMic) stopMic(conn)
         micStarted = false
-        handler.postDelayed({ closeGatt(conn); worker.quitSafely() }, 500)
+        if (hadMic && conn != null) {
+            handler.postDelayed({ closeGatt(conn); worker.quitSafely() }, 500)
+        } else {
+            closeGatt(conn)
+            worker.quitSafely()
+        }
         sender.execute { socket?.close(); socket = null }; sender.shutdown()
     } }
 
@@ -97,18 +152,26 @@ class RemoteVoiceCapture(private val context: Context, private val getDevice: ()
     private fun closeGatt(conn: BluetoothGatt?) {
         if (conn == null) return
         if (gatt === conn) gatt = null
+        if (closingGatt === conn) closingGatt = null
         conn.disconnectAndClose()
     }
     private fun fail(message: String) {
         Log.w("RemoteVoice", message)
         send("STS:failure".toByteArray())
         if (held) { held = false; send("ERR".toByteArray()) }
-        timeout?.let { handler.removeCallbacks(it) }
-        maxHold?.let { handler.removeCallbacks(it) }
+        sessionGen++
+        timeout?.let { handler.removeCallbacks(it) }; timeout = null
+        maxHold?.let { handler.removeCallbacks(it) }; maxHold = null
         val conn = gatt
-        if (micStarted) stopMic(conn)
+        gatt = null
+        val hadMic = micStarted
+        if (hadMic) stopMic(conn)
         micStarted = false
-        handler.postDelayed({ closeGatt(conn) }, 500)
+        if (hadMic) {
+            scheduleDeferredClose(conn, 500L)
+        } else {
+            closeGatt(conn)
+        }
     }
     private fun send(bytes: ByteArray) {
         try {

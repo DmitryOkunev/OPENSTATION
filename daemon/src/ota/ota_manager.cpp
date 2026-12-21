@@ -47,7 +47,7 @@ constexpr const char* kBootAnimRomStockPath = "/system/openstation/bootanimation
 constexpr const char* kBootAnimOpenStationShaPath = "/data/local/openstation/bootanim_openstation.sha256";
 constexpr const char* kBootAnimCustomShaPath = "/data/local/openstation/bootanim_custom.sha256";
 constexpr const char* kBootAnimUploadTmpPath = "/data/local/openstation/bootanim_upload.zip";
-constexpr size_t kMaxArtifactBytes = 32ULL * 1024ULL * 1024ULL;
+constexpr size_t kMaxArtifactBytes = 64ULL * 1024ULL * 1024ULL;
 constexpr size_t kMaxBootAnimBytes = 24ULL * 1024ULL * 1024ULL;
 constexpr uint64_t kMinFreeDataBytes = 40ULL * 1024ULL * 1024ULL;
 
@@ -249,7 +249,7 @@ std::string bytes_to_hex(const unsigned char* digest, size_t n) {
 }
 
 bool read_file_bytes(const std::string& path, std::string& out, size_t max_bytes = 256 * 1024) {
-    FILE* f = fopen(path.c_str(), "rb");
+    FILE* f = fopen(path.c_str(), "rbe");
     if (!f) return false;
     out.clear();
     char buf[4096];
@@ -265,7 +265,7 @@ bool read_file_bytes(const std::string& path, std::string& out, size_t max_bytes
 
 bool write_file_atomic(const std::string& path, const void* data, size_t len, mode_t mode) {
     std::string tmp = path + ".tmp";
-    FILE* f = fopen(tmp.c_str(), "wb");
+    FILE* f = fopen(tmp.c_str(), "wbe");
     if (!f) return false;
     const uint8_t* ptr = static_cast<const uint8_t*>(data);
     size_t off = 0;
@@ -278,9 +278,17 @@ bool write_file_atomic(const std::string& path, const void* data, size_t len, mo
         }
         off += n;
     }
-    fflush(f);
-    fsync(fileno(f));
-    fclose(f);
+    bool io_ok = (fflush(f) == 0);
+    if (io_ok && fsync(fileno(f)) != 0) {
+        io_ok = false;
+    }
+    if (fclose(f) != 0) {
+        io_ok = false;
+    }
+    if (!io_ok) {
+        unlink(tmp.c_str());
+        return false;
+    }
     chmod(tmp.c_str(), mode);
     if (rename(tmp.c_str(), path.c_str()) != 0) {
         unlink(tmp.c_str());
@@ -341,7 +349,7 @@ bool validate_apk_file(const std::string& path, std::string& out_err) {
         out_err = "APK файл отсутствует или слишком мал";
         return false;
     }
-    FILE* f = fopen(path.c_str(), "rb");
+    FILE* f = fopen(path.c_str(), "rbe");
     if (!f) {
         out_err = "Не удалось открыть APK файл";
         return false;
@@ -380,8 +388,16 @@ bool validate_apk_file(const std::string& path, std::string& out_err) {
     return false;
 }
 
+int max_close_fd() {
+    long lim = sysconf(_SC_OPEN_MAX);
+    if (lim < 1024) lim = 1024;
+    if (lim > 65536) lim = 65536;
+    return static_cast<int>(lim);
+}
+
 bool run_shell_capture(const std::string& cmd, int timeout_sec, int& exit_code, std::string& output,
-                       const std::atomic<bool>* abort_req = nullptr) {
+                       const std::atomic<bool>* abort_req = nullptr,
+                       size_t max_output_bytes = 8192) {
     exit_code = -1;
     output.clear();
     int pfd[2];
@@ -403,7 +419,8 @@ bool run_shell_capture(const std::string& cmd, int timeout_sec, int& exit_code, 
         dup2(pfd[1], STDERR_FILENO);
         close(pfd[0]);
         close(pfd[1]);
-        for (int fd = 3; fd < 1024; ++fd) close(fd);
+        const int max_fd = max_close_fd();
+        for (int fd = 3; fd < max_fd; ++fd) close(fd);
         execl("/system/bin/sh", "sh", "-c", cmd.c_str(), static_cast<char*>(nullptr));
         _exit(127);
     }
@@ -433,8 +450,8 @@ bool run_shell_capture(const std::string& cmd, int timeout_sec, int& exit_code, 
         if (pr > 0) {
             ssize_t n = read(pfd[0], buf, sizeof(buf));
             if (n > 0) {
-                if (output.size() < 8192) {
-                    output.append(buf, std::min<size_t>(static_cast<size_t>(n), 8192 - output.size()));
+                if (output.size() < max_output_bytes) {
+                    output.append(buf, std::min<size_t>(static_cast<size_t>(n), max_output_bytes - output.size()));
                 }
             } else if (n == 0) {
                 break;
@@ -451,8 +468,8 @@ bool run_shell_capture(const std::string& cmd, int timeout_sec, int& exit_code, 
                 while (true) {
                     ssize_t n = read(pfd[0], buf, sizeof(buf));
                     if (n <= 0) break;
-                    if (output.size() < 8192) {
-                        output.append(buf, std::min<size_t>(static_cast<size_t>(n), 8192 - output.size()));
+                    if (output.size() < max_output_bytes) {
+                        output.append(buf, std::min<size_t>(static_cast<size_t>(n), max_output_bytes - output.size()));
                     }
                 }
                 if (WIFEXITED(st)) exit_code = WEXITSTATUS(st);
@@ -491,7 +508,8 @@ bool spawn_detached_script(const std::string& script_path) {
                 dup2(nfd, STDERR_FILENO);
                 if (nfd > 2) close(nfd);
             }
-            for (int fd = 3; fd < 1024; ++fd) close(fd);
+            const int max_fd = max_close_fd();
+            for (int fd = 3; fd < max_fd; ++fd) close(fd);
             execl("/system/bin/sh", "sh", script_path.c_str(), static_cast<char*>(nullptr));
             _exit(127);
         }
@@ -618,7 +636,7 @@ bool parse_dumpsys_package(const std::string& pkg_name,
     if (out_has_market) *out_has_market = false;
     int rc = -1;
     std::string out;
-    if (!run_shell_capture("dumpsys package " + escape_sh_single(pkg_name), 10, rc, out) || rc != 0) {
+    if (!run_shell_capture("dumpsys package " + escape_sh_single(pkg_name), 10, rc, out, nullptr, 262144) || rc != 0) {
         return false;
     }
     if (out.find("Package [" + pkg_name + "]") == std::string::npos) {
@@ -722,9 +740,6 @@ ApkInstallResult install_apk_with_sig_fallback(const std::string& apk_path,
             std::string prev_marker;
             read_file_bytes(kApkRepairRebootMarkerPath, prev_marker, 256);
             if (prev_marker.find(marker_key) == std::string::npos) {
-                std::string new_marker = prev_marker + marker_key + "\n";
-                write_file_atomic(kApkRepairRebootMarkerPath, new_marker.data(), new_marker.size(), 0644);
-
                 std::string pending_path = std::string(kPendingApksDir) + "/" + pkg_name + ".apk";
                 int src_rc = -1;
                 std::string src_out;
@@ -736,13 +751,26 @@ ApkInstallResult install_apk_with_sig_fallback(const std::string& apk_path,
                 if (run_shell_capture(prep_cmd, 20, src_rc, src_out) && src_rc == 0 &&
                     OtaManager::compute_file_sha256(pending_path) == OtaManager::compute_file_sha256(apk_path)) {
                     std::string rm_sys_cmd =
-                        "mount -o rw,remount / 2>/dev/null || mount -o remount,rw /; "
-                        "rm -rf " + escape_sh_single(sys_dir) + " /data/app/*" + pkg_name + "* /data/system/package_cache/* 2>/dev/null || true; "
+                        "(mount -o rw,remount / 2>/dev/null || mount -o remount,rw / 2>/dev/null || "
+                        "mount -o rw,remount /system 2>/dev/null || mount -o remount,rw /system 2>/dev/null) && "
+                        "rm -rf " + escape_sh_single(sys_dir) + " 2>/dev/null && "
+                        "[ ! -d " + escape_sh_single(sys_dir) + " ] && "
+                        "rm -rf /data/app/*" + pkg_name + "* /data/system/package_cache/* 2>/dev/null; "
                         "sync; "
-                        "mount -o ro,remount / 2>/dev/null || mount -o remount,ro / || true";
+                        "mount -o ro,remount / 2>/dev/null || mount -o remount,ro / 2>/dev/null || "
+                        "mount -o ro,remount /system 2>/dev/null || mount -o remount,ro /system 2>/dev/null || true";
                     run_shell_capture(rm_sys_cmd, 20, src_rc, src_out);
-                    LOGW("OTA", "Staged %s for post-reboot clean install after removing %s", pkg_name.c_str(), sys_dir.c_str());
-                    return ApkInstallResult::NeedsRebootForSystemApp;
+                    struct stat after_st {};
+                    if (stat(sys_dir.c_str(), &after_st) != 0) {
+                        std::string new_marker = prev_marker + marker_key + "\n";
+                        write_file_atomic(kApkRepairRebootMarkerPath, new_marker.data(), new_marker.size(), 0644);
+                        LOGW("OTA", "Staged %s for post-reboot clean install after removing %s", pkg_name.c_str(), sys_dir.c_str());
+                        return ApkInstallResult::NeedsRebootForSystemApp;
+                    }
+                    unlink(pending_path.c_str());
+                    LOGE("OTA", "Failed to remove system dir %s; aborting post-reboot APK staging", sys_dir.c_str());
+                } else {
+                    unlink(pending_path.c_str());
                 }
             }
         }
@@ -773,7 +801,7 @@ std::string OtaManager::compute_bytes_sha256(const void* data, size_t len) {
 }
 
 std::string OtaManager::compute_file_sha256(const std::string& path, int64_t* out_size) {
-    FILE* f = fopen(path.c_str(), "rb");
+    FILE* f = fopen(path.c_str(), "rbe");
     if (!f) return "";
     mbedtls_sha256_context ctx;
     mbedtls_sha256_init(&ctx);
@@ -804,35 +832,99 @@ std::string OtaManager::compute_file_sha256(const std::string& path, int64_t* ou
 }
 
 int OtaManager::compare_semver(const std::string& a, const std::string& b) {
+    struct ParsedSemver {
+        std::vector<uint64_t> core;
+        std::vector<std::string> prerelease;
+    };
     auto parse_ver = [](const std::string& s) {
-        std::vector<int> parts;
+        ParsedSemver out;
         size_t i = 0;
         while (i < s.size() && (s[i] == 'v' || s[i] == 'V')) ++i;
         while (i < s.size()) {
             if (std::isdigit(static_cast<unsigned char>(s[i]))) {
-                int v = 0;
+                uint64_t v = 0;
                 while (i < s.size() && std::isdigit(static_cast<unsigned char>(s[i]))) {
-                    v = v * 10 + (s[i] - '0');
+                    uint64_t d = static_cast<uint64_t>(s[i] - '0');
+                    if (v > (UINT64_MAX - d) / 10ULL) {
+                        v = UINT64_MAX;
+                    } else {
+                        v = v * 10ULL + d;
+                    }
                     ++i;
                 }
-                parts.push_back(v);
+                out.core.push_back(v);
             } else if (s[i] == '.') {
                 ++i;
             } else {
                 break;
             }
         }
-        while (parts.size() < 3) parts.push_back(0);
-        return parts;
+        while (out.core.size() < 3) out.core.push_back(0);
+        if (i < s.size() && s[i] == '-') {
+            ++i;
+            size_t end = s.find('+', i);
+            std::string pre = (end == std::string::npos) ? s.substr(i) : s.substr(i, end - i);
+            size_t p = 0;
+            while (p <= pre.size()) {
+                size_t dot = pre.find('.', p);
+                std::string tok = (dot == std::string::npos) ? pre.substr(p) : pre.substr(p, dot - p);
+                if (!tok.empty()) out.prerelease.push_back(std::move(tok));
+                if (dot == std::string::npos) break;
+                p = dot + 1;
+            }
+        }
+        return out;
     };
-    auto pa = parse_ver(a);
-    auto pb = parse_ver(b);
-    size_t n = std::max(pa.size(), pb.size());
+    auto is_all_digits = [](const std::string& tok) {
+        if (tok.empty()) return false;
+        for (unsigned char c : tok) {
+            if (!std::isdigit(c)) return false;
+        }
+        return true;
+    };
+    auto parse_u64_sat = [](const std::string& tok) {
+        uint64_t v = 0;
+        for (char c : tok) {
+            uint64_t d = static_cast<uint64_t>(c - '0');
+            if (v > (UINT64_MAX - d) / 10ULL) return UINT64_MAX;
+            v = v * 10ULL + d;
+        }
+        return v;
+    };
+
+    const auto pa = parse_ver(a);
+    const auto pb = parse_ver(b);
+    const size_t n = std::max(pa.core.size(), pb.core.size());
     for (size_t i = 0; i < n; ++i) {
-        int va = i < pa.size() ? pa[i] : 0;
-        int vb = i < pb.size() ? pb[i] : 0;
+        uint64_t va = i < pa.core.size() ? pa.core[i] : 0;
+        uint64_t vb = i < pb.core.size() ? pb.core[i] : 0;
         if (va < vb) return -1;
         if (va > vb) return 1;
+    }
+    const bool a_pre = !pa.prerelease.empty();
+    const bool b_pre = !pb.prerelease.empty();
+    if (!a_pre && !b_pre) return 0;
+    if (!a_pre && b_pre) return 1;
+    if (a_pre && !b_pre) return -1;
+    const size_t pn = std::min(pa.prerelease.size(), pb.prerelease.size());
+    for (size_t i = 0; i < pn; ++i) {
+        const auto& ta = pa.prerelease[i];
+        const auto& tb = pb.prerelease[i];
+        if (ta == tb) continue;
+        const bool na = is_all_digits(ta);
+        const bool nb = is_all_digits(tb);
+        if (na && nb) {
+            const uint64_t va = parse_u64_sat(ta);
+            const uint64_t vb = parse_u64_sat(tb);
+            if (va != vb) return va < vb ? -1 : 1;
+        } else if (na != nb) {
+            return na ? -1 : 1;
+        } else {
+            return ta < tb ? -1 : 1;
+        }
+    }
+    if (pa.prerelease.size() != pb.prerelease.size()) {
+        return pa.prerelease.size() < pb.prerelease.size() ? -1 : 1;
     }
     return 0;
 }
@@ -985,8 +1077,11 @@ void OtaManager::start(const std::string& current_version,
             LOGI("OTA", "Skipping boot APK check (%s)", apply_running ? "OTA apply in progress" :
                  (shutting_down ? "shutdown requested" : "Android startup incomplete"));
         } else if (!op_active_.exchange(true)) {
+            struct Guard {
+                std::atomic<bool>& f;
+                ~Guard() { f.store(false); }
+            } g{op_active_};
             repair_mismatched_apks_on_boot();
-            op_active_.store(false);
         }
         if (!boot_done || apply_running || shutting_down) return;
 
@@ -1003,17 +1098,22 @@ void OtaManager::start(const std::string& current_version,
         }
         if (!do_auto) return;
         if (op_active_.exchange(true)) return;
-        run_check_sync(/*auto_startup=*/true);
-        op_active_.store(false);
+        {
+            struct Guard {
+                std::atomic<bool>& f;
+                ~Guard() { f.store(false); }
+            } g{op_active_};
+            run_check_sync(/*auto_startup=*/true);
+        }
     });
 }
 
 void OtaManager::stop() {
-    stop_req_.store(true);
     std::thread a;
     std::thread o;
     {
         std::lock_guard<std::mutex> tlk(thread_mu_);
+        stop_req_.store(true);
         if (auto_thread_.joinable()) a = std::move(auto_thread_);
         if (op_thread_.joinable()) o = std::move(op_thread_);
     }
@@ -1495,16 +1595,25 @@ void OtaManager::run_check_sync(bool auto_startup) {
 
 bool OtaManager::check_now() {
     if (apply_launched_.load() || access(kOtaApplyScriptPath, F_OK) == 0) return false;
-    if (op_active_.exchange(true)) return false;
 
     std::thread prev;
     {
         std::lock_guard<std::mutex> tlk(thread_mu_);
+        if (stop_req_.load() || op_active_.exchange(true)) return false;
         if (op_thread_.joinable()) prev = std::move(op_thread_);
-        op_thread_ = std::thread([this]() {
-            run_check_sync();
+        try {
+            op_thread_ = std::thread([this]() {
+                struct Guard {
+                    std::atomic<bool>& f;
+                    ~Guard() { f.store(false); }
+                } g{op_active_};
+                run_check_sync();
+            });
+        } catch (...) {
             op_active_.store(false);
-        });
+            if (prev.joinable()) op_thread_ = std::move(prev);
+            return false;
+        }
     }
     if (prev.joinable()) prev.join();
     return true;
@@ -1513,6 +1622,11 @@ bool OtaManager::check_now() {
 void OtaManager::repair_mismatched_apks_on_boot() {
     int dummy_rc = 0;
     std::string dummy_out;
+    std::string cur_installed_ver;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        cur_installed_ver = installed_version_;
+    }
 
     // 1. Install any pending APKs left after a one-time /system/app removal reboot
     bool had_pending = false;
@@ -1531,7 +1645,7 @@ void OtaManager::repair_mismatched_apks_on_boot() {
         had_pending = true;
         std::string err;
         ApkInstallResult r = install_apk_with_sig_fallback(
-            ps.path, ps.pkg, ps.sys_dir, installed_version_, false, 120, err);
+            ps.path, ps.pkg, ps.sys_dir, cur_installed_ver, false, 120, err);
         if (r == ApkInstallResult::Ok) {
             unlink(ps.path.c_str());
             LOGI("OTA", "Installed staged post-reboot APK %s", ps.pkg);
@@ -1678,18 +1792,30 @@ OtaInstallStartResult OtaManager::start_install(bool force) {
     if (access(kTrialPath, F_OK) == 0) {
         return {false, "Сначала перезагрузите станцию и дождитесь подтверждения предыдущего обновления"};
     }
-    if (op_active_.exchange(true)) {
-        return {false, "Обновление или проверка уже выполняются"};
-    }
 
     std::thread prev;
     {
         std::lock_guard<std::mutex> tlk(thread_mu_);
+        if (stop_req_.load()) {
+            return {false, "Служба OTA останавливается"};
+        }
+        if (op_active_.exchange(true)) {
+            return {false, "Обновление или проверка уже выполняются"};
+        }
         if (op_thread_.joinable()) prev = std::move(op_thread_);
-        op_thread_ = std::thread([this, force]() {
-            run_install_sync(force);
+        try {
+            op_thread_ = std::thread([this, force]() {
+                struct Guard {
+                    std::atomic<bool>& f;
+                    ~Guard() { f.store(false); }
+                } g{op_active_};
+                run_install_sync(force);
+            });
+        } catch (...) {
             op_active_.store(false);
-        });
+            if (prev.joinable()) op_thread_ = std::move(prev);
+            return {false, "Не удалось запустить поток установки обновления"};
+        }
     }
     if (prev.joinable()) prev.join();
     return {true, force ? "Запуск полной переустановки с GitHub..." : "Запуск OTA-обновления с GitHub..."};
@@ -1769,16 +1895,6 @@ void OtaManager::run_install_sync(bool force) {
         return;
     }
 
-    // Check free space on /data before downloading binaries
-    struct statvfs vfs {};
-    if (statvfs("/data", &vfs) == 0) {
-        uint64_t free_bytes = static_cast<uint64_t>(vfs.f_bavail) * static_cast<uint64_t>(vfs.f_frsize);
-        if (free_bytes < kMinFreeDataBytes) {
-            fail_ota("Недостаточно места на разделе /data (нужно 40 МБ)");
-            return;
-        }
-    }
-
     auto has_comp = [&](const char* k) {
         return std::find(to_update.begin(), to_update.end(), k) != to_update.end();
     };
@@ -1790,17 +1906,34 @@ void OtaManager::run_install_sync(bool force) {
     bool need_bootlogod = !rbl.sha256.empty() && stat("/sbin/bootlogod", &bld_st) == 0 &&
                           compute_file_sha256("/sbin/bootlogod") != rbl.sha256;
 
-    int dummy_rc = 0;
-    std::string dummy_out;
-    run_shell_capture("rm -rf /data/local/openstation/ota_tmp && mkdir -p /data/local/openstation/ota_tmp",
-                      5, dummy_rc, dummy_out);
-
     std::vector<OtaArtifactInfo> downloads;
     if (need_ime) downloads.push_back(ri);
     if (need_bootanim) downloads.push_back(rb);
     if (need_bootlogod) downloads.push_back(rbl);
     if (need_launcher) downloads.push_back(rl);
     if (need_daemon) downloads.push_back(rd);
+
+    // Check free space on /data before downloading binaries (cover total download + 16 MiB headroom)
+    uint64_t total_dl_bytes = 0;
+    for (const auto& art : downloads) {
+        if (art.size > 0) total_dl_bytes += static_cast<uint64_t>(art.size);
+    }
+    const uint64_t required_free_bytes = std::max<uint64_t>(
+        kMinFreeDataBytes, total_dl_bytes + 16ULL * 1024ULL * 1024ULL);
+    struct statvfs vfs {};
+    if (statvfs("/data", &vfs) == 0) {
+        uint64_t free_bytes = static_cast<uint64_t>(vfs.f_bavail) * static_cast<uint64_t>(vfs.f_frsize);
+        if (free_bytes < required_free_bytes) {
+            fail_ota("Недостаточно места на разделе /data (нужно " +
+                     std::to_string((required_free_bytes + 1024ULL * 1024ULL - 1) / (1024ULL * 1024ULL)) + " МБ)");
+            return;
+        }
+    }
+
+    int dummy_rc = 0;
+    std::string dummy_out;
+    run_shell_capture("rm -rf /data/local/openstation/ota_tmp && mkdir -p /data/local/openstation/ota_tmp",
+                      5, dummy_rc, dummy_out);
 
     for (size_t idx = 0; idx < downloads.size(); ++idx) {
         if (stop_req_.load()) {
@@ -1819,7 +1952,10 @@ void OtaManager::run_install_sync(bool force) {
         emit_status();
 
         auto urls = build_artifact_urls(art, c_snap.repo, c_snap.branch, target_ver);
-        std::string dst_path = std::string(kOtaTmpDir) + "/" + art.file_name;
+        // Daemon staging path is fixed to ota_tmp/openstationd to stay aligned with kTrialPrepare.
+        std::string dst_path = (art.key == "daemon")
+            ? (std::string(kOtaTmpDir) + "/openstationd")
+            : (std::string(kOtaTmpDir) + "/" + art.file_name);
         uint32_t mode = (art.key == "daemon") ? 0755u : 0644u;
         std::string dl_err;
         if (!download_verified_artifact(art, urls, dst_path, mode, dl_err, pct_start,
@@ -1867,13 +2003,13 @@ void OtaManager::run_install_sync(bool force) {
     }
     emit_status();
 
-    bool reboot_after_apply = true;
+    bool reboot_after_apply = need_daemon;
 
     // 1. Install IME synchronously if changed
     if (need_ime) {
         std::string ime_err;
         ApkInstallResult ime_res = install_apk_with_sig_fallback(
-            "/data/local/openstation/ota_tmp/OpenStationIME.apk",
+            std::string(kOtaTmpDir) + "/" + ri.file_name,
             "com.openstation.ime",
             "OpenStationIME",
             target_ver,
@@ -1955,7 +2091,7 @@ void OtaManager::run_install_sync(bool force) {
 
             std::string l_err;
             ApkInstallResult l_res = install_apk_with_sig_fallback(
-                "/data/local/openstation/ota_tmp/OpenStationLauncher.apk",
+                std::string(kOtaTmpDir) + "/" + rl.file_name,
                 "com.openstation.launcher",
                 "OpenStationLauncher",
                 target_ver,
@@ -2168,7 +2304,8 @@ fi
     script += "fi\n";
     if (need_launcher) {
         script += "if [ \"$LAUNCH_OK\" = 1 ]; then\n";
-        script += "  LAUNCHER_APK=/data/local/openstation/ota_tmp/OpenStationLauncher.apk\n";
+        script += "  LAUNCHER_APK=" + escape_sh_single(std::string(kOtaTmpDir) + "/" + rl.file_name) + "\n";
+        script += "  LAUNCHER_STAGED_PENDING=0\n";
         script += "  PM_OUT=$(/system/bin/pm install --user 0 -r -g -d \"$LAUNCHER_APK\" 2>&1) || true\n";
         script += "  echo \"$PM_OUT\"\n";
         script += "  case \"$PM_OUT\" in\n";
@@ -2182,6 +2319,30 @@ fi
         script += "        *)\n";
         script += "          PM_OUT=$(/system/bin/pm install --user 0 -d \"$LAUNCHER_APK\" 2>&1) || true\n";
         script += "          echo \"$PM_OUT\"\n";
+        script += "          ;;\n";
+        script += "      esac\n";
+        script += "      case \"$PM_OUT\" in\n";
+        script += "        *Success*) ;;\n";
+        script += "        *)\n";
+        script += "          if [ -d /system/app/OpenStationLauncher ]; then\n";
+        script += "            echo 'System-resident OpenStationLauncher signature mismatch; staging post-reboot clean install'\n";
+        script += "            mkdir -p /data/local/openstation/pending_apks && cp -f \"$LAUNCHER_APK\" /data/local/openstation/pending_apks/com.openstation.launcher.apk.tmp && chmod 644 /data/local/openstation/pending_apks/com.openstation.launcher.apk.tmp && mv -f /data/local/openstation/pending_apks/com.openstation.launcher.apk.tmp /data/local/openstation/pending_apks/com.openstation.launcher.apk && sync && {\n";
+        script += "              if (mount -o rw,remount / 2>/dev/null || mount -o remount,rw / 2>/dev/null || mount -o rw,remount /system 2>/dev/null || mount -o remount,rw /system 2>/dev/null); then\n";
+        script += "                rm -rf /system/app/OpenStationLauncher 2>/dev/null || true\n";
+        script += "                if [ ! -d /system/app/OpenStationLauncher ]; then\n";
+        script += "                  rm -rf /data/app/*com.openstation.launcher* /data/system/package_cache/* 2>/dev/null || true\n";
+        script += "                fi\n";
+        script += "                sync\n";
+        script += "                mount -o ro,remount / 2>/dev/null || mount -o remount,ro / 2>/dev/null || mount -o ro,remount /system 2>/dev/null || mount -o remount,ro /system 2>/dev/null || true\n";
+        script += "              fi\n";
+        script += "              if [ ! -d /system/app/OpenStationLauncher ]; then\n";
+        script += "                LAUNCHER_STAGED_PENDING=1\n";
+        script += "              else\n";
+        script += "                echo 'ERROR: failed to remove /system/app/OpenStationLauncher'\n";
+        script += "                rm -f /data/local/openstation/pending_apks/com.openstation.launcher.apk 2>/dev/null || true\n";
+        script += "              fi\n";
+        script += "            }\n";
+        script += "          fi\n";
         script += "          ;;\n";
         script += "      esac\n";
         script += "      ;;\n";
@@ -2221,9 +2382,13 @@ fi
         script += "      cmd package set-home-activity com.openstation.launcher/.MainActivity 2>/dev/null || pm set-home-activity com.openstation.launcher/.MainActivity 2>/dev/null || true\n";
         script += "      ;;\n";
         script += "    *)\n";
-        script += "      LAUNCH_OK=0\n";
-        script += "      echo 'Launcher installation did not report success'\n";
-        script += "      rollback_daemon \"Ошибка установки OpenStationLauncher.apk; выполнен откат openstationd\"\n";
+        script += "      if [ \"$LAUNCHER_STAGED_PENDING\" = 1 ]; then\n";
+        script += "        echo 'Launcher staged for post-reboot install cleanly'\n";
+        script += "      else\n";
+        script += "        LAUNCH_OK=0\n";
+        script += "        echo 'Launcher installation did not report success'\n";
+        script += "        rollback_daemon \"Ошибка установки OpenStationLauncher.apk; выполнен откат openstationd\"\n";
+        script += "      fi\n";
         script += "      ;;\n";
         script += "  esac\n";
         script += "fi\n";

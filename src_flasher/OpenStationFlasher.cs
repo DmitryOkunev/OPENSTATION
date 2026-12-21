@@ -19,8 +19,8 @@ using System.Windows.Media;
 [assembly: AssemblyTitle("OpenStation Max Installer")]
 [assembly: AssemblyDescription("One-Click Installer powered by yasta_flasher engine")]
 [assembly: AssemblyProduct("OpenStation Max")]
-[assembly: AssemblyVersion("2.0.7.0")]
-[assembly: AssemblyFileVersion("2.0.7.0")]
+[assembly: AssemblyVersion("2.0.19.0")]
+[assembly: AssemblyFileVersion("2.0.19.0")]
 
 namespace OpenStationFlasher
 {
@@ -74,6 +74,7 @@ namespace OpenStationFlasher
     public class MainWindow : Window
     {
         private static readonly string FW_VERSION = ResolveFirmwareVersion();
+        private static readonly string ROM_VERSION = ResolveRomVersion();
         private const string INSTALLER_VERSION = "1.4.0";
 
         private static string ResolveFirmwareVersion()
@@ -94,13 +95,34 @@ namespace OpenStationFlasher
                 }
             }
             catch { }
-            return "v2.0.7";
+            return "v2.0.19";
+        }
+
+        private static string ResolveRomVersion()
+        {
+            try
+            {
+                string dir = AppDomain.CurrentDomain.BaseDirectory;
+                for (int i = 0; i < 4 && !string.IsNullOrEmpty(dir); i++)
+                {
+                    string mf = Path.Combine(dir, "rom", "rom_manifest.json");
+                    if (File.Exists(mf))
+                    {
+                        string txt = File.ReadAllText(mf, Encoding.UTF8);
+                        var m = Regex.Match(txt, "\"version\"\\s*:\\s*\"([^\"]+)\"");
+                        if (m.Success) return "v" + m.Groups[1].Value.Trim().TrimStart('v', 'V');
+                    }
+                    dir = Path.GetDirectoryName(dir);
+                }
+            }
+            catch { }
+            return "v1.6.73";
         }
         private const string GITHUB_LATEST_API = "https://api.github.com/repos/Olegu621/OPENSTATION/releases/latest";
 
-        private bool _isBusy = false;
+        private volatile bool _isBusy = false;
         private bool _logVisible = false;
-        private bool _closing = false;
+        private volatile bool _closing = false;
 
         // Paths resolved dynamically (supports both cloned repo & standalone .exe)
         private string _repoRoot = "";
@@ -258,12 +280,12 @@ namespace OpenStationFlasher
             try
             {
                 var exe = Process.GetCurrentProcess().MainModule.FileName;
-                Process.Start(new ProcessStartInfo
+                using (Process.Start(new ProcessStartInfo
                 {
                     FileName = exe,
                     Verb = "runas",
                     UseShellExecute = true
-                });
+                })) { }
                 Application.Current.Shutdown();
             }
             catch (Exception ex)
@@ -711,6 +733,40 @@ namespace OpenStationFlasher
             public string LocalRomDir = "";
         }
 
+        private static string RunProcessCapture(string fileName, string arguments, int timeoutMs, out int exitCode)
+        {
+            exitCode = -1;
+            var psi = new ProcessStartInfo
+            {
+                FileName = fileName,
+                Arguments = arguments,
+                UseShellExecute = false,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+                CreateNoWindow = true
+            };
+            using (var p = Process.Start(psi))
+            {
+                if (p == null) return "";
+                var stdout = new StringBuilder();
+                p.OutputDataReceived += (s, ev) =>
+                {
+                    if (ev.Data != null) stdout.AppendLine(ev.Data);
+                };
+                p.ErrorDataReceived += (s, ev) => { };
+                p.BeginOutputReadLine();
+                p.BeginErrorReadLine();
+                if (!p.WaitForExit(timeoutMs))
+                {
+                    try { p.Kill(); } catch { }
+                    return "";
+                }
+                p.WaitForExit();
+                exitCode = p.ExitCode;
+                return stdout.ToString();
+            }
+        }
+
         private DeviceSnapshot ProbeDeviceSnapshot()
         {
             var snap = new DeviceSnapshot();
@@ -728,17 +784,21 @@ namespace OpenStationFlasher
             {
                 using (var searcher = new ManagementObjectSearcher(
                     "SELECT Name, Status, Service, Present FROM Win32_PnPEntity WHERE DeviceID LIKE '%VID_1B8E&PID_C003%' AND Present = TRUE"))
+                using (var results = searcher.Get())
                 {
-                    foreach (ManagementObject obj in searcher.Get())
+                    foreach (ManagementObject obj in results)
                     {
-                        snap.UsbConnected = true;
-                        string name = Convert.ToString(obj["Name"] ?? "WorldCup Device");
-                        string st = Convert.ToString(obj["Status"] ?? "");
-                        string svc = Convert.ToString(obj["Service"] ?? "");
-                        snap.UsbDesc = (name + " " + st + (string.IsNullOrEmpty(svc) ? "" : " [" + svc + "]")).Trim();
-                        if (st.Equals("OK", StringComparison.OrdinalIgnoreCase))
-                            snap.DriverOk = true;
-                        break;
+                        using (obj)
+                        {
+                            snap.UsbConnected = true;
+                            string name = Convert.ToString(obj["Name"] ?? "WorldCup Device");
+                            string st = Convert.ToString(obj["Status"] ?? "");
+                            string svc = Convert.ToString(obj["Service"] ?? "");
+                            snap.UsbDesc = (name + " " + st + (string.IsNullOrEmpty(svc) ? "" : " [" + svc + "]")).Trim();
+                            if (st.Equals("OK", StringComparison.OrdinalIgnoreCase))
+                                snap.DriverOk = true;
+                            break;
+                        }
                     }
                 }
             }
@@ -749,21 +809,10 @@ namespace OpenStationFlasher
             {
                 try
                 {
-                    var p = Process.Start(new ProcessStartInfo
-                    {
-                        FileName = "pnputil",
-                        Arguments = "/enum-drivers",
-                        UseShellExecute = false,
-                        RedirectStandardOutput = true,
-                        CreateNoWindow = true
-                    });
-                    if (p != null)
-                    {
-                        string o = p.StandardOutput.ReadToEnd().ToLowerInvariant();
-                        p.WaitForExit(3000);
-                        if (o.Contains("worldcup") || o.Contains("libusb0") || o.Contains("amlogic"))
-                            snap.DriverOk = true;
-                    }
+                    int pnpRc;
+                    string o = RunProcessCapture("pnputil", "/enum-drivers", 3000, out pnpRc).ToLowerInvariant();
+                    if (o.Contains("worldcup") || o.Contains("libusb0") || o.Contains("amlogic"))
+                        snap.DriverOk = true;
                 }
                 catch { }
             }
@@ -776,29 +825,18 @@ namespace OpenStationFlasher
             {
                 try
                 {
-                    var p = Process.Start(new ProcessStartInfo
+                    int adbRc;
+                    string outStr = RunProcessCapture(adbPath, "devices", 2500, out adbRc);
+                    foreach (string raw in outStr.Split(new[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries))
                     {
-                        FileName = adbPath,
-                        Arguments = "devices",
-                        UseShellExecute = false,
-                        RedirectStandardOutput = true,
-                        CreateNoWindow = true
-                    });
-                    if (p != null)
-                    {
-                        string outStr = p.StandardOutput.ReadToEnd();
-                        p.WaitForExit(2500);
-                        foreach (string raw in outStr.Split(new[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries))
+                        string l = raw.Trim();
+                        if (l.StartsWith("List of devices")) continue;
+                        string[] parts = Regex.Split(l, @"\s+");
+                        if (parts.Length >= 2 && parts[1] == "device")
                         {
-                            string l = raw.Trim();
-                            if (l.StartsWith("List of devices")) continue;
-                            string[] parts = Regex.Split(l, @"\s+");
-                            if (parts.Length >= 2 && parts[1] == "device")
-                            {
-                                snap.AdbConnected = true;
-                                snap.AdbSerial = parts[0];
-                                break;
-                            }
+                            snap.AdbConnected = true;
+                            snap.AdbSerial = parts[0];
+                            break;
                         }
                     }
                 }
@@ -843,7 +881,7 @@ namespace OpenStationFlasher
                 {
                     string romVer = ReadRomManifestVersion(rd);
                     bool inRepo = rd.StartsWith(_repoRoot, StringComparison.OrdinalIgnoreCase);
-                    if (!inRepo && !string.IsNullOrEmpty(romVer) && !IsVersionAtLeast(romVer, FW_VERSION))
+                    if (!inRepo && !string.IsNullOrEmpty(romVer) && !IsVersionAtLeast(romVer, ROM_VERSION))
                         continue;
                     snap.LocalRomVer = string.IsNullOrEmpty(romVer) ? "Готов (локальный)" : ("Готов (v" + romVer.TrimStart('v', 'V') + ")");
                     if (inRepo)
@@ -885,9 +923,9 @@ namespace OpenStationFlasher
             }
         }
 
-        private void ApplySnapshotToUi(DeviceSnapshot s)
+        private void ApplySnapshotToUi(DeviceSnapshot s, bool force = false)
         {
-            if (_isBusy) return;
+            if (_isBusy && !force) return;
 
             _pillDriverVal.Text = s.DriverOk ? "Установлен" : "Нужна установка";
             _pillDriverBorder.BorderBrush = new SolidColorBrush(s.DriverOk
@@ -956,28 +994,31 @@ namespace OpenStationFlasher
         {
             if (_isBusy) return;
 
-            var snap = ProbeDeviceSnapshot();
-            ApplySnapshotToUi(snap);
-
-            if (!snap.DriverOk && !IsAdministrator())
-            {
-                var r = MessageBox.Show(
-                    "Для установки драйвера WorldCup требуются права Администратора. Перезапустить от имени Администратора?",
-                    "OpenStation Max",
-                    MessageBoxButton.YesNo,
-                    MessageBoxImage.Question
-                );
-                if (r == MessageBoxResult.Yes) RestartAsAdmin();
-                return;
-            }
-
             _isBusy = true;
             _btnMainAction.IsEnabled = false;
-            _btnMainText.Text = "Выполняется проверка и установка...";
+            _btnMainText.Text = "Проверка подключения...";
             _statusDot.Fill = new SolidColorBrush(Color.FromRgb(56, 189, 248));
 
             try
             {
+                var snap = await Task.Run(() => ProbeDeviceSnapshot());
+                ApplySnapshotToUi(snap, true);
+
+                if (!snap.DriverOk && !IsAdministrator())
+                {
+                    var r = MessageBox.Show(
+                        "Для установки драйвера WorldCup требуются права Администратора. Перезапустить от имени Администратора?",
+                        "OpenStation Max",
+                        MessageBoxButton.YesNo,
+                        MessageBoxImage.Question
+                    );
+                    if (r == MessageBoxResult.Yes) RestartAsAdmin();
+                    return;
+                }
+
+                _btnMainText.Text = "Выполняется проверка и установка...";
+                _statusDot.Fill = new SolidColorBrush(Color.FromRgb(56, 189, 248));
+
                 await Task.Run(() => RunFullInstallWorkflow(snap));
             }
             catch (Exception ex)
@@ -1121,20 +1162,9 @@ namespace OpenStationFlasher
                 try
                 {
                     string args = (c == "py") ? "-3 --version" : "--version";
-                    var p = Process.Start(new ProcessStartInfo
-                    {
-                        FileName = c,
-                        Arguments = args,
-                        UseShellExecute = false,
-                        RedirectStandardOutput = true,
-                        RedirectStandardError = true,
-                        CreateNoWindow = true
-                    });
-                    if (p != null)
-                    {
-                        p.WaitForExit(3000);
-                        if (p.ExitCode == 0) return c;
-                    }
+                    int pyRc;
+                    RunProcessCapture(c, args, 3000, out pyRc);
+                    if (pyRc == 0) return c;
                 }
                 catch { }
             }
@@ -1151,7 +1181,7 @@ namespace OpenStationFlasher
                 proceed = MessageBox.Show(
                     "Установка OpenStation Max\n\n" +
                     "Будут перезаписаны системные разделы (boot, dtbo, odm, product, vbmeta, vendor, system). " +
-                    "Раздел misc не изменяется. Подключайте только Станцию Макс; " +
+                    "Подключайте только Станцию Макс; " +
                     "убедитесь, что доступен проверенный способ восстановления. Продолжить?",
                     "Установка OpenStation", MessageBoxButton.YesNo,
                     MessageBoxImage.Warning) == MessageBoxResult.Yes;
@@ -1172,14 +1202,14 @@ namespace OpenStationFlasher
             if (!string.IsNullOrEmpty(snap.LocalRomDir) && Directory.Exists(snap.LocalRomDir))
             {
                 string mfVer = ReadRomManifestVersion(snap.LocalRomDir);
-                if (string.IsNullOrEmpty(mfVer) || IsVersionAtLeast(mfVer, FW_VERSION))
+                if (string.IsNullOrEmpty(mfVer) || IsVersionAtLeast(mfVer, ROM_VERSION))
                 {
                     AppendLog("Используется локальный образ ROM: " + snap.LocalRomDir);
                     engineArgs = "--flash --rom-dir \"" + snap.LocalRomDir.Replace("\"", "\\\"") + "\"";
                 }
                 else
                 {
-                    AppendLog("Локальный ROM (" + mfVer + ") старше " + FW_VERSION + " — загружаем актуальный с GitHub.");
+                    AppendLog("Локальный ROM (" + mfVer + ") старше " + ROM_VERSION + " — загружаем актуальный с GitHub.");
                 }
             }
             int rc = RunPythonStream(engine, engineArgs);

@@ -76,10 +76,14 @@ function render(){
   });
   if(!order.length&&current===null)q.append(node("p",files.length?"Очередь закончилась. Нажмите «Воспроизвести», чтобы повторить подборку.":"Добавьте до 40 аудиофайлов. Они останутся на этом устройстве."));
 }
+function normalizeHost(raw){
+  let h=String(raw||"").trim().replace(/^http:\/\//i,"").replace(/\/$/,"").toLowerCase();
+  if(h&&!h.includes(":"))h+=":8080";
+  return h;
+}
 function pair(host,code,name){
-  host=host.trim().replace(/^http:\/\//i,"").replace(/\/$/,"").toLowerCase();
+  host=normalizeHost(host);
   if(!/^[a-z0-9.-]+(:\d{1,5})?$/.test(host)||!name.trim()||!/^\d{8}$/.test(code))return alertUser("Проверьте адрес, имя и код");
-  if(!host.includes(":"))host+=":8080";
   if(rooms.length>=8||rooms.some(r=>r.host===host))return alertUser("Комната уже добавлена или достигнут предел в 8 комнат");
   const socket=new WebSocket("ws://"+host+"/connect-stream");
   const r={host,socket,ready:false,offset:0,measurements:[],dropped:0};
@@ -102,7 +106,9 @@ function pair(host,code,name){
   let timer;
   socket.onopen=()=>send(r,{op:"pair",code});
   socket.onmessage=event=>{
-    const data=JSON.parse(event.data),now=performance.now();
+    let data;
+    try{data=JSON.parse(event.data);}catch{return;}
+    const now=performance.now();
     if(data.paired){ping();timer=setInterval(ping,2500);}
     if(typeof data.clock!=="number")return;
     const rtt=now-data.ping;
@@ -265,9 +271,10 @@ async function openRoom(here){
   try{
     const status=await receiver("status");
     if(status.paired&&!confirm("Отключить действующего ведущего?"))return;
-    if(here&&rooms.some(r=>r.host===location.host))return tab("mix");
+    const localHost=normalizeHost(location.host);
+    if(here&&rooms.some(r=>r.host===localHost))return tab("mix");
     const s=await receiver("open");
-    if(here){tab("mix");pair(location.host,s.code,"Эта станция");}
+    if(here){tab("mix");pair(localHost,s.code,"Эта станция");}
   }catch(e){warn(e);}
 }
 $("self").onclick=()=>openRoom(true);
@@ -327,7 +334,7 @@ function draw(e){
 }
 $("pixels").onpointerdown=e=>{drawing=true;$("pixels").setPointerCapture(e.pointerId);draw(e);};
 $("pixels").onpointermove=draw;
-$("pixels").onlostpointercapture=()=>drawing=false;
+$("pixels").onpointerup=$("pixels").onpointercancel=$("pixels").onlostpointercapture=()=>drawing=false;
 $("saveFace").onclick=async()=>{
   if(!configLoaded)return alertUser("Сначала обновите страницу");
   const pixelFrames=frames.map(f=>f.join("")).join("");
@@ -344,8 +351,9 @@ api(null,"/api/status").then(({config})=>{
   if(!n)throw Error("Для настройки нужна версия 2.0.0");
   $("night").checked=n.enabled;$("from").value=time(n.start);$("to").value=time(n.end);
   $("volume").value=n.volume;$("light").value=n.light;
-  const raw=config.ledScreen.pixelFrames;
+  const raw=config.ledScreen?.pixelFrames;
   if(typeof raw==="string"&&/^[0123]{3200}$/.test(raw))for(let i=0;i<8;i++)frames[i]=raw.slice(i*400,i*400+400).split("").map(Number);
+  else if(Array.isArray(raw)&&raw.length===8&&raw.every(f=>Array.isArray(f)&&f.length===400))for(let i=0;i<8;i++)frames[i]=raw[i].map(v=>Math.max(0,Math.min(3,Number(v)||0)));
   configLoaded=true;redraw();
 }).catch(warn);
 })();
