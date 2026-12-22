@@ -6,8 +6,8 @@
 #>
 [CmdletBinding()]
 param(
-    [string]$Version = "2.0.22",
-    [string]$Changelog = "OpenStation Max 2.0.22 — авто-сервер Bluetooth (BLE GATT + Insecure RFCOMM) для мобильного приложения OpenStation Mobile 1.0.0 с авто-подключением без настроек сразу после прошивки; настройка Wi-Fi 2.4/5 ГГц со смартфона по Bluetooth (/api/wifi/...); обновление каталога моделей ChatGPT OAuth (gpt-6.2-sol, gpt-6.3-astra, gpt-6-luna, gpt-realtime-1.5, gpt-live-1.1-codex) с авто-переключением на актуальные модели при HTTP 400.",
+    [string]$Version = "2.0.23",
+    [string]$Changelog = "OpenStation Max 2.0.23 — исправлена регрессия автопереключения звука на HDMI из 2.0.20 (убрана коллизия CEC-кадров при опросе ТВ и AV-ресивера, baseline больше не блокирует авто-HDMI, исправлено залипание standby_latched после выхода из сна, добавлен лог переходов HDMI); обновлён установщик с телефона OpenStationInstaller-2.0.23.apk (прошивка 2.0.23, закрепление root и /odm/bin/su, локальный NTP в обоих режимах, резервные DNS при SERVFAIL/REFUSED, детектор уже установленной OpenStation, прогресс загрузки OTA и обновлённый дизайн).",
     [switch]$Clean,
     [switch]$RebuildIme
 )

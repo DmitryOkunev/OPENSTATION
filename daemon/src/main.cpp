@@ -102,7 +102,7 @@
 
 namespace {
 
-constexpr const char* kFirmwareVersion = "2.0.22";
+constexpr const char* kFirmwareVersion = "2.0.23";
 constexpr const char* kBtExplicitOffPath = "/data/local/openstation/.bt_explicit_off";
 constexpr const char* kPostOtaWizardPath = "/data/local/openstation/post_ota_wizard.ver";
 constexpr const char* kLastBootedFwPath = "/data/local/openstation/.last_booted_fw_ver";
@@ -11502,8 +11502,23 @@ fi
             enabled_rx = false;
         };
         int64_t poll_at = 0, stable_since = 0, seen_latch_seq = tv_standby_latch_seq.load();
+        int poll_count = 0;
+        bool avr_seen = false;
         auto history = [] {
             return run_argv_with_timeout({"/system/bin/dumpsys", "-t", "1", "hdmi_control"}, 2, 65536).output;
+        };
+        auto read_behind_avr = [] {
+            const std::string pa_str = read_first_line("/sys/class/cec/physical_addr");
+            unsigned int pa = 0x1000;
+            if (!pa_str.empty() && sscanf(pa_str.c_str(), "%x", &pa) == 1 && pa != 0xFFFF) {
+                return (pa & 0x0F00) != 0;
+            }
+            return false;
+        };
+        auto dump_has_avr = [](const std::string& dump) {
+            return dump.find("src: 5,") != std::string::npos ||
+                   dump.find("logical_address: 5") != std::string::npos ||
+                   dump.find("logical_address: 0x05") != std::string::npos;
         };
         while (!g_stop.load()) {
             const int64_t cur_latch_seq = tv_standby_latch_seq.load();
@@ -11527,7 +11542,9 @@ fi
                 if (!monitoring) {
                     if (read_first_line(rx_policy) == "0" && ::access(rx_state, R_OK) == 0)
                         enabled_rx = set_rx('1');
-                    policy.observe(history(), steady_ms_now(), true);
+                    const std::string base_dump = history();
+                    if (dump_has_avr(base_dump)) avr_seen = true;
+                    policy.observe(base_dump, steady_ms_now(), true);
                     if (tv_standby_requested.load()) policy.latch_standby(steady_ms_now());
                     monitoring = true;
                     poll_at = 0;
@@ -11538,9 +11555,24 @@ fi
                     poll_at = 0;
                 }
                 if (steady_ms_now() >= poll_at) {
+                    const std::string prev_report_before = policy.previous_report;
                     exec_hdmi_cec_action("query_power");
-                    std::this_thread::sleep_for(std::chrono::milliseconds(380));
-                    policy.observe(history(), steady_ms_now());
+                    std::this_thread::sleep_for(std::chrono::milliseconds(450));
+                    const std::string tv_dump = history();
+                    if (dump_has_avr(tv_dump)) avr_seen = true;
+                    policy.observe(tv_dump, steady_ms_now());
+                    const bool tv_replied = (policy.previous_report != prev_report_before);
+                    const bool behind_avr = read_behind_avr();
+                    const bool probe_avr = behind_avr || (avr_seen && !tv_replied) ||
+                                           (!tv_replied && (poll_count % 4 == 0));
+                    if (probe_avr && !g_stop.load()) {
+                        exec_hdmi_cec_action("query_power_avr");
+                        std::this_thread::sleep_for(std::chrono::milliseconds(300));
+                        const std::string avr_dump = history();
+                        if (dump_has_avr(avr_dump)) avr_seen = true;
+                        policy.observe(avr_dump, steady_ms_now());
+                    }
+                    ++poll_count;
                     if (!policy.standby_latched && tv_standby_requested.load()) {
                         tv_standby_requested.store(false);
                     }
@@ -11559,12 +11591,20 @@ fi
                     policy.on_hpd_lost();
                 }
                 monitoring = false;
-                if (!automatic) policy = {};
+                if (!automatic) {
+                    policy = {};
+                    avr_seen = false;
+                    poll_count = 0;
+                }
             }
             const auto now = steady_ms_now();
             if (next != candidate) { candidate = next; stable_since = now; }
             if ((!next || now - stable_since >= 650) && AudioConfig::tv_on.exchange(next) != next &&
                 automatic && !AudioConfig::jack_inserted.load() && !g_stop.load()) {
+                const long long rep_age = policy.last_report_ms >= 0 ? (long long)(now - policy.last_report_ms) : -1LL;
+                LOGI("HDMI", "Auto route -> %s (hpd=%d, standby_latched=%d, ever_cec=%d, rep_on=%d, rep_age_ms=%lld, avr_seen=%d)",
+                     next ? "hdmi" : "speakers", plugged ? 1 : 0, policy.standby_latched ? 1 : 0,
+                     policy.ever_saw_cec ? 1 : 0, policy.reported_on ? 1 : 0, rep_age, avr_seen ? 1 : 0);
                 std::lock_guard<std::mutex> lk(config_apply_mu);
                 reapply_current_volume_and_route(true, true);
             }

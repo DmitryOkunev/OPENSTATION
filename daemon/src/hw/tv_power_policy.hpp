@@ -48,10 +48,10 @@ struct TvPowerPolicy {
             if (line.find("[R]") == std::string::npos || !is_tv_or_avr_src(line)) continue;
 
             if (line.find("<Standby>") != std::string::npos) {
-                ever_saw_cec = true;
                 if (line == previous_report) return;
                 previous_report = line;
                 if (baseline) return;
+                ever_saw_cec = true;
                 last_report_ms = now;
                 reported_on = false;
                 standby_latched = true;
@@ -64,21 +64,29 @@ struct TvPowerPolicy {
             if (param == std::string::npos || param + 9 >= line.size()) continue;
             const char state = line[param + 9];
             if (state < '0' || state > '3') continue;
-            ever_saw_cec = true;
             if (line == previous_report) return;
+            if (baseline) {
+                previous_report = line;
+                return;
+            }
+            ever_saw_cec = true;
+            const bool is_on = (state == '0');
+            if (is_on && standby_latched && standby_latched_at_ms >= 0 &&
+                (now - standby_latched_at_ms) < 3500) {
+                // Suppress transient "on" reports during the 3.5s standby guard window,
+                // but do NOT cache `previous_report` so a steady "on" line unlatches
+                // on the next poll once the window has elapsed.
+                last_report_ms = now;
+                reported_on = false;
+                return;
+            }
             previous_report = line;
-            if (baseline) return;
             last_report_ms = now;
             // Do not open HDMI while the sink is still transitioning to on.
-            reported_on = (state == '0');
-            if (!reported_on) {
-                // If either TV (0) or AV Receiver (5) reports standby/off, keep HDMI audio off.
-            } else if (standby_latched && standby_latched_at_ms >= 0 &&
-                       (now - standby_latched_at_ms) >= 3500) {
+            reported_on = is_on;
+            if (is_on && standby_latched) {
                 // Sink genuinely powered back on after standby transition completed (e.g. external CEC remote).
                 clear_standby_latch();
-            } else if (standby_latched) {
-                reported_on = false;
             }
             return;
         }

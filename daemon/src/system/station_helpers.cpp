@@ -448,10 +448,13 @@ void exec_hdmi_cec_action(const std::string& raw_act) {
         if (!write_cec_hex(cmd)) ++failed;
     };
     if (act == "query_power") {
-        // Give Device Power Status is a query only. Query TV (0) and best-effort Audio System / AVR (5).
+        // Give Device Power Status is a query only. Send TV (0) cleanly without
+        // writing a second CEC frame 35 ms later on top of the TV's reply frame.
         snprintf(cmd, sizeof(cmd), "%X0 8F", la);
         send_frame();
-        usleep(35000);
+    } else if (act == "query_power_avr") {
+        // Separate Audio System / AV Receiver (logical address 5) poll invoked by
+        // tv_power_worker only after the TV query window has finished.
         snprintf(cmd, sizeof(cmd), "%X5 8F", la);
         (void)write_cec_hex(cmd);
     } else if (act == "wake") {

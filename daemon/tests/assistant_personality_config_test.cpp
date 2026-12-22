@@ -97,6 +97,23 @@ int main() {
         avr.observe("[R] time=13 <Standby> src: 5, dst: 15", 9000);
         assert(!avr.active(9100, true, true, 1, true));
     }
+    // Baseline pre-boot CEC history must NOT poison ever_saw_cec on TVs that don't answer 8F promptly,
+    // and an "on" report suppressed inside the 3.5s standby guard window must still unlatch afterwards.
+    {
+        TvPowerPolicy tv;
+        const std::string tv_rep = " <Report Power Status> src: 0, dst: 4, params: 0";
+        tv.observe("[R] time=1" + tv_rep + "0", 100, true);
+        assert(!tv.ever_saw_cec);
+        assert(tv.active(200, true, true, 1, false));
+        tv.observe("[R] time=2" + tv_rep + "0", 1000);
+        assert(tv.ever_saw_cec);
+        assert(tv.active(1200, true, true, 0, false));
+        tv.latch_standby(2000);
+        tv.observe("[R] time=3" + tv_rep + "0", 3000); // <3.5s after latch: stays suppressed
+        assert(!tv.active(3100, true, true, 1, true));
+        tv.observe("[R] time=3" + tv_rep + "0", 6000); // same line re-evaluated after >3.5s: unlatches!
+        assert(tv.active(6100, true, true, 1, false));
+    }
     assert(defaults.assistant.agent_mode == true);
     assert(defaults.assistant.voice_barge_in_mode == "commands");
     const auto parse_patch = [](const char* text) {
