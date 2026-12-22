@@ -16,8 +16,10 @@ data class YmTrack(
     val available: Boolean = true,
     val liked: Boolean = false,
     val permalinkUrl: String = "",
-    internal val localPath: String? = null // never serialized to the TV/web status
+    internal val localPath: String? = null, // never serialized to the TV/web status
+    val restored: Boolean = false
 ) {
+    val displayTitle: String get() = if (restored) "↺ $title" else title
     val stableId: String
         get() = realId.ifBlank { id }
 
@@ -46,6 +48,7 @@ data class YmTrack(
         .put("durationMs", durationMs)
         .put("batchId", batchId)
         .put("available", available)
+        .put("restored", restored)
         .put("liked", liked)
         .apply { if (permalinkUrl.isNotBlank()) put("permalinkUrl", permalinkUrl) }
 
@@ -120,6 +123,7 @@ data class YmTrack(
                 durationMs = obj.optLong("durationMs", 0L),
                 batchId = obj.optString("batchId", ""),
                 available = obj.optBoolean("available", true),
+                restored = obj.optBoolean("restored", false),
                 liked = obj.optBoolean("liked", false),
                 permalinkUrl = obj.optString("permalinkUrl", "")
             )

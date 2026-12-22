@@ -229,11 +229,13 @@
           <summary><strong>F_ckCensor</strong> <span id="fkLabel">Настройки замены треков</span></summary>
           <div class="fk-body">
             <label><input id="fkEnabled" type="checkbox" disabled> Замена треков со следующего запуска</label>
+            <label><input id="fkRestore" type="checkbox" disabled> ↺ Восстанавливать недоступные треки</label>
             <label><input id="fkAuto" type="checkbox" disabled> Автообновление каждые 10 минут при включённой замене</label>
             <label><input id="fkBadge" type="checkbox" disabled> Показывать ★ рядом с заменённым треком</label>
             <div class="fk-stats">
               <div><strong id="fkCount">—</strong>В базе</div>
               <div><strong id="fkPlayed">—</strong>Запусков с заменой</div>
+              <div><strong id="fkRestored">—</strong>Из них восстановленных</div>
               <div><strong id="fkFallbacks">—</strong>Возвратов к обычной версии</div>
             </div>
             <div role="status" id="fkState">Загрузка…</div>

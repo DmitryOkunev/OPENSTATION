@@ -24,6 +24,16 @@ import javax.crypto.Mac
 import javax.crypto.spec.SecretKeySpec
 
 class YandexMusicApi(private val context: Context) {
+    @Volatile internal var fk: FkCensorManager? = null
+
+    private fun parseMusicTrack(obj: JSONObject, batchId: String = "", likedOverride: Boolean? = null): YmTrack? {
+        val tr = YmTrack.fromApiJson(obj, batchId, likedOverride) ?: return null
+        val library = fk?.library ?: return tr
+        library.remember(tr)
+        return library.recover(tr)
+    }
+
+    internal fun fetchMetadata(ids: List<String>): List<YmTrack> = rawMetadata(ids, null, false)
 
     companion object {
         private const val TAG = "YandexMusicApi"
@@ -493,7 +503,7 @@ class YandexMusicApi(private val context: Context) {
             val item = seq.optJSONObject(i) ?: continue
             val tObj = item.optJSONObject("track") ?: item
             val liked = if (item.has("liked")) item.optBoolean("liked", false) else tObj.optBoolean("liked", false)
-            val tr = YmTrack.fromApiJson(tObj, batchId = batchId, likedOverride = liked) ?: continue
+            val tr = parseMusicTrack(tObj, batchId = batchId, likedOverride = liked) ?: continue
             if (tr.title.equals("Промокод Upgrade", ignoreCase = true)) continue
             if (!tr.available) continue
             out.add(tr)
@@ -534,24 +544,6 @@ class YandexMusicApi(private val context: Context) {
         }
     }
 
-    private fun fetchAlbumTracks(albumId: String, addTrack: (JSONObject?) -> Unit) {
-        if (albumId.isBlank()) return
-        try {
-            val r = request("/albums/$albumId/with-tracks", "GET")
-            if (r.code !in 200..299) return
-            val obj = unwrapObject(r.body) ?: return
-            val volumes = obj.optJSONArray("volumes") ?: return
-            for (v in 0 until volumes.length()) {
-                val disc = volumes.optJSONArray(v) ?: continue
-                for (t in 0 until disc.length()) {
-                    addTrack(disc.optJSONObject(t))
-                }
-            }
-        } catch (t: Throwable) {
-            Log.w(TAG, "fetchAlbumTracks($albumId) failed: ${t.message}")
-        }
-    }
-
     private fun extractIdAny(obj: JSONObject?): String {
         if (obj == null) return ""
         val s = obj.optString("id", "")
@@ -584,7 +576,8 @@ class YandexMusicApi(private val context: Context) {
         if (r.code == 401 || r.code == 403) throw AuthException(r.code, "Требуется вход в Яндекс Музыку")
         if (r.code !in 200..299) return null to emptyList()
         val obj = unwrapObject(r.body) ?: return null to emptyList()
-        val volumes = obj.optJSONArray("volumes") ?: return obj to emptyList()
+        val volumes = obj.optJSONArray("volumes") ?: JSONArray()
+        val library = fk?.library
         val fallbackAlbumTitle = obj.optString("title", "").trim()
         val fallbackArtists = extractArtistsLine(obj)
         val out = ArrayList<Pair<YmTrack, String>>()
@@ -594,7 +587,7 @@ class YandexMusicApi(private val context: Context) {
             for (t in 0 until disc.length()) {
                 val raw = disc.optJSONObject(t) ?: continue
                 var tr = YmTrack.fromApiJson(raw) ?: continue
-                if (!tr.available || tr.title.equals("Промокод Upgrade", ignoreCase = true)) continue
+                if (tr.title.equals("Промокод Upgrade", ignoreCase = true)) continue
                 if (tr.album.isBlank() && fallbackAlbumTitle.isNotEmpty()) {
                     tr = tr.copy(album = fallbackAlbumTitle, albumId = tr.albumId.ifBlank { albumId })
                 }
@@ -606,7 +599,17 @@ class YandexMusicApi(private val context: Context) {
                 }
             }
         }
-        return obj to out
+        if (library == null) return obj to out.filter { it.first.available }
+        val absent = library.albums[albumId].orEmpty().filter {
+            it !in seen && library.needsMetadata(it)
+        }
+        val supplemental = absent.take(300).chunked(60).flatMap {
+            runCatching { fetchMetadata(it) }.getOrDefault(emptyList())
+        }
+        val dates = out.associate { it.first.id to it.second }
+        val tracks = library.merge(albumId, out.map { it.first } + supplemental, fallbackAlbumTitle,
+            fallbackArtists, obj.optString("coverUri"))
+        return obj to tracks.map { it to dates[it.id].orEmpty() }
     }
 
     private fun fetchPlaylistTracks(uid: String, kind: String, addTrack: (JSONObject?) -> Unit) {
@@ -722,7 +725,7 @@ class YandexMusicApi(private val context: Context) {
 
         fun addTrack(tObj: JSONObject?, isBestTrack: Boolean = false, isUgc: Boolean = false, forcedType: String = "") {
             if (tObj == null) return
-            val tr = YmTrack.fromApiJson(tObj) ?: return
+            val tr = parseMusicTrack(tObj) ?: return
             if (!tr.available || tr.title.equals("Промокод Upgrade", ignoreCase = true)) return
             val likesCount = tObj.optInt("likesCount", 0)
             val contentType = forcedType.ifBlank { tObj.optString("type", "") }
@@ -1086,13 +1089,10 @@ class YandexMusicApi(private val context: Context) {
         if ((wantsAlbum || (allowBestCollectionOverride && (bestEntityType == "album" || firstAlbumHit?.isBest == true))) &&
             firstAlbumId.isNotEmpty() && !explicitTrackHint
         ) {
-            val albumTracks = ArrayList<YmTrack>()
-            val albumSeen = HashSet<String>()
-            fetchAlbumTracks(firstAlbumId) { tObj ->
-                val tr = YmTrack.fromApiJson(tObj ?: return@fetchAlbumTracks) ?: return@fetchAlbumTracks
-                if (tr.available && albumSeen.add(tr.id)) albumTracks.add(tr)
-            }
+            val albumTracks = runCatching { fetchAlbumWithTracksFull(firstAlbumId).second.map { it.first } }
+                .getOrDefault(emptyList())
             if (albumTracks.isNotEmpty()) {
+                if (wantsAlbum) return albumTracks
                 val merged = ArrayList<YmTrack>(albumTracks.size + out.size)
                 val mergedIds = HashSet<String>()
                 for (tr in albumTracks) if (mergedIds.add(tr.id)) merged.add(tr)
@@ -1106,7 +1106,7 @@ class YandexMusicApi(private val context: Context) {
             val plTracks = ArrayList<YmTrack>()
             val plSeen = HashSet<String>()
             fetchPlaylistTracks(firstPlaylistUid, firstPlaylistKind) { tObj ->
-                val tr = YmTrack.fromApiJson(tObj ?: return@fetchPlaylistTracks) ?: return@fetchPlaylistTracks
+                val tr = parseMusicTrack(tObj ?: return@fetchPlaylistTracks) ?: return@fetchPlaylistTracks
                 if (tr.available && plSeen.add(tr.id)) plTracks.add(tr)
             }
             if (plTracks.isNotEmpty()) {
@@ -1125,7 +1125,7 @@ class YandexMusicApi(private val context: Context) {
             val artistTracks = ArrayList<YmTrack>()
             val artistSeen = HashSet<String>()
             fetchArtistTracks(firstArtistId, limit) { tObj ->
-                val tr = YmTrack.fromApiJson(tObj ?: return@fetchArtistTracks) ?: return@fetchArtistTracks
+                val tr = parseMusicTrack(tObj ?: return@fetchArtistTracks) ?: return@fetchArtistTracks
                 if (tr.available && artistSeen.add(tr.id)) artistTracks.add(tr)
             }
             val sameArtistFromSearch = if (normArtistName.isNotEmpty()) {
@@ -1145,6 +1145,10 @@ class YandexMusicApi(private val context: Context) {
             }
         }
 
+        if (!wantsAlbum && !wantsPlaylist && !wantsSpoken && !isPureArtistQuery) {
+            val restored = fk?.library?.search(cleanQ).orEmpty()
+            for (tr in restored) if (seenIds.add(tr.id)) out.add(tr)
+        }
         if (!wantsAlbum && !wantsPlaylist && !isPureArtistQuery && out.size > 1) {
             val byId = candidates.associateBy { it.track.id }
             val toRank = out.mapIndexed { idx, tr ->
@@ -1158,7 +1162,8 @@ class YandexMusicApi(private val context: Context) {
                 hintArtist = artist
             )
             out.clear()
-            out.addAll(ranked)
+            val lib = fk?.library
+            out.addAll(ranked.sortedByDescending { it.restored && lib?.exact(it, cleanQ) == true })
         }
 
         return out
@@ -1215,14 +1220,15 @@ class YandexMusicApi(private val context: Context) {
         }
 
         fun summarizeTrack(tObj: JSONObject, isUgc: Boolean = false, forcedType: String = ""): JSONObject? {
-            val tr = YmTrack.fromApiJson(tObj) ?: return null
+            val tr = parseMusicTrack(tObj) ?: return null
             if (!tr.available || tr.title.equals("Промокод Upgrade", ignoreCase = true)) return null
             val firstAlb = tObj.optJSONArray("albums")?.optJSONObject(0)
             val (albType, albMeta, genre) = albumMetaTuple(firstAlb)
             val tType = forcedType.ifBlank { tObj.optString("type", "") }
             val o = JSONObject()
                 .put("id", tr.id)
-                .put("title", tr.title.take(120))
+                .put("title", tr.displayTitle.take(120))
+                .put("restored", tr.restored)
                 .put("artist", tr.artists.take(90))
                 .put("durationSec", (tr.durationMs / 1000L).coerceAtLeast(0L))
             if (tr.album.isNotEmpty()) o.put("album", tr.album.take(90))
@@ -1421,6 +1427,23 @@ class YandexMusicApi(private val context: Context) {
             }
         }
 
+        if (normType == "track" || normType == "all") {
+            val matches = fk?.library?.search(cleanQ).orEmpty()
+            if (matches.isNotEmpty()) {
+                val summaries = matches.map { tr ->
+                    JSONObject().put("id", tr.id).put("title", tr.displayTitle).put("restored", true)
+                        .put("artist", tr.artists).put("albumId", tr.albumId).put("album", tr.album)
+                        .put("durationSec", tr.durationMs / 1000).put("type", "track")
+                }
+                val exact = matches.indexOfFirst { fk?.library?.exact(it, cleanQ) == true }
+                if (exact >= 0) bestOut = summaries[exact].put("kind", "track")
+                val rows = tracksOut.values.toList()
+                tracksOut.clear()
+                for (item in (if (exact >= 0) summaries + rows else rows + summaries)) {
+                    if (tracksOut.size < cappedLimit) tracksOut.putIfAbsent(item.getString("id"), item)
+                }
+            }
+        }
         val out = JSONObject()
             .put("ok", true)
             .put("query", cleanQ)
@@ -1456,7 +1479,8 @@ class YandexMusicApi(private val context: Context) {
                     val it = JSONObject()
                         .put("index", idx)
                         .put("id", tr.id)
-                        .put("title", tr.title.take(120))
+                        .put("title", tr.displayTitle.take(120))
+                        .put("restored", tr.restored)
                         .put("artist", tr.artists.take(80))
                         .put("durationSec", (tr.durationMs / 1000L).coerceAtLeast(0L))
                     if (pubDate.isNotEmpty()) it.put("pubDate", pubDate.take(19))
@@ -1490,7 +1514,8 @@ class YandexMusicApi(private val context: Context) {
                         JSONObject()
                             .put("index", idx)
                             .put("id", tr.id)
-                            .put("title", tr.title.take(120))
+                            .put("title", tr.displayTitle.take(120))
+                            .put("restored", tr.restored)
                             .put("artist", tr.artists.take(80))
                             .put("durationSec", (tr.durationMs / 1000L).coerceAtLeast(0L))
                     )
@@ -1508,7 +1533,7 @@ class YandexMusicApi(private val context: Context) {
                 val tracks = ArrayList<YmTrack>()
                 val seen = HashSet<String>()
                 fetchArtistTracks(id.trim(), capped) { tObj ->
-                    val tr = YmTrack.fromApiJson(tObj ?: return@fetchArtistTracks) ?: return@fetchArtistTracks
+                    val tr = parseMusicTrack(tObj ?: return@fetchArtistTracks) ?: return@fetchArtistTracks
                     if (tr.available && seen.add(tr.id)) tracks.add(tr)
                 }
                 val arr = JSONArray()
@@ -1517,7 +1542,8 @@ class YandexMusicApi(private val context: Context) {
                         JSONObject()
                             .put("index", idx)
                             .put("id", tr.id)
-                            .put("title", tr.title.take(120))
+                            .put("title", tr.displayTitle.take(120))
+                            .put("restored", tr.restored)
                             .put("artist", tr.artists.take(80))
                             .put("album", tr.album.take(80))
                             .put("durationSec", (tr.durationMs / 1000L).coerceAtLeast(0L))
@@ -1561,7 +1587,8 @@ class YandexMusicApi(private val context: Context) {
                     val o = JSONObject()
                         .put("index", idx)
                         .put("id", tr.id)
-                        .put("title", tr.title.take(120))
+                        .put("title", tr.displayTitle.take(120))
+                        .put("restored", tr.restored)
                         .put("artist", tr.artists.take(80))
                         .put("durationSec", (tr.durationMs / 1000L).coerceAtLeast(0L))
                     val c = tr.coverUrl(200)
@@ -1730,7 +1757,7 @@ class YandexMusicApi(private val context: Context) {
                 val tracks = ArrayList<YmTrack>()
                 val seen = HashSet<String>()
                 fetchArtistTracks(id.trim(), 30) { tObj ->
-                    val tr = YmTrack.fromApiJson(tObj ?: return@fetchArtistTracks) ?: return@fetchArtistTracks
+                    val tr = parseMusicTrack(tObj ?: return@fetchArtistTracks) ?: return@fetchArtistTracks
                     if (tr.available && seen.add(tr.id)) tracks.add(tr)
                 }
                 if (tracks.isEmpty()) throw Exception("У исполнителя id=$id нет доступных треков")
@@ -1752,7 +1779,7 @@ class YandexMusicApi(private val context: Context) {
             for (i in 0 until arr.length()) {
                 val item = arr.optJSONObject(i) ?: continue
                 val tObj = item.optJSONObject("track") ?: item
-                YmTrack.fromApiJson(tObj)?.let { if (it.available) out.add(it) }
+                parseMusicTrack(tObj)?.let { if (it.available) out.add(it) }
             }
         }
         return title to out
@@ -1826,7 +1853,7 @@ class YandexMusicApi(private val context: Context) {
         val out = ArrayList<YmTrack>()
         val seen = HashSet<String>()
         fetchPlaylistTracks(uid, kind) { tObj ->
-            val tr = YmTrack.fromApiJson(tObj ?: return@fetchPlaylistTracks) ?: return@fetchPlaylistTracks
+            val tr = parseMusicTrack(tObj ?: return@fetchPlaylistTracks) ?: return@fetchPlaylistTracks
             if (tr.available && seen.add(tr.id)) out.add(tr)
         }
         return out
@@ -1880,7 +1907,7 @@ class YandexMusicApi(private val context: Context) {
                     for (i in 0 until arr.length()) {
                         val item = arr.optJSONObject(i) ?: continue
                         val tObj = item.optJSONObject("track") ?: item
-                        YmTrack.fromApiJson(tObj, likedOverride = true)?.let {
+                        parseMusicTrack(tObj, likedOverride = true)?.let {
                             if (it.available) out.add(it)
                         }
                     }
@@ -1907,7 +1934,7 @@ class YandexMusicApi(private val context: Context) {
                             if (id.isNotEmpty()) ids.add(id)
                         }
                         if (ids.isNotEmpty()) {
-                            return getTracksMeta(ids, likedOverride = true)
+                            return getTracksMeta(ids, likedOverride = true).filter { it.available }
                         }
                     }
                 }
@@ -1919,6 +1946,18 @@ class YandexMusicApi(private val context: Context) {
     }
 
     fun getTracksMeta(trackIds: List<String>, likedOverride: Boolean? = null, strict: Boolean = false): List<YmTrack> {
+        val library = fk?.library ?: return rawMetadata(trackIds, likedOverride, strict)
+        val ids = trackIds.map { it.substringBefore(':') }
+        val raw = rawMetadata(trackIds.filterNot { library.isSynthetic(it.substringBefore(':')) }, likedOverride, strict)
+        val found = raw.associateBy { it.id }
+        val result = ids.mapNotNull { id ->
+            found[id]?.let { library.remember(it); library.recover(it) }
+                ?: library.missing(id)?.copy(liked = likedOverride == true)
+        }
+        return result.ifEmpty { raw.map(library::recover) }
+    }
+
+    private fun rawMetadata(trackIds: List<String>, likedOverride: Boolean?, strict: Boolean): List<YmTrack> {
         if (trackIds.isEmpty()) return emptyList()
         val joined = URLEncoder.encode(trackIds.joinToString(","), "UTF-8")
         val r = request("/tracks?trackIds=$joined&removeDuplicates=false&withProgress=true", "GET")

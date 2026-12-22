@@ -3619,6 +3619,7 @@
     if (!panel) return;
     const toggles = [
       [$("fkEnabled"), "enabled", "enable", "disable"],
+      [$("fkRestore"), "restore", "restoreOn", "restoreOff"],
       [$("fkAuto"), "auto", "autoOn", "autoOff"],
       [$("fkBadge"), "badge", "show", "hide"]
     ];
@@ -3655,6 +3656,7 @@
         });
         $("fkCount").textContent = s.count.toLocaleString("ru-RU");
         $("fkPlayed").textContent = s.played.toLocaleString("ru-RU");
+        $("fkRestored").textContent = (s.restored || 0).toLocaleString("ru-RU");
         $("fkFallbacks").textContent = s.fallbacks.toLocaleString("ru-RU");
         $("fkState").textContent = labels[s.state] ||
           (s.count ? "Сбой обновления · используется кеш" : "База недоступна");

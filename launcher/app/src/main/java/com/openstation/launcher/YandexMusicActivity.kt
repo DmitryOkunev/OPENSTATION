@@ -153,6 +153,7 @@ class YandexMusicActivity : Activity() {
     private lateinit var fkEnable: TextView
     private lateinit var fkAuto: TextView
     private lateinit var fkBadge: TextView
+    private lateinit var fkRestore: TextView
     private lateinit var fkUpdate: TextView
     private lateinit var fkClear: TextView
     private val fkTicker = object : Runnable {
@@ -1174,6 +1175,7 @@ class YandexMusicActivity : Activity() {
         }
         label("F_ckCensor", 18f, "#E8C686")
         fkEnable = button { renderFk(if (fkEnable.isSelected) "disable" else "enable") }
+        fkRestore = button { renderFk(if (fkRestore.isSelected) "restoreOff" else "restoreOn") }
         fkAuto = button { renderFk(if (fkAuto.isSelected) "autoOff" else "autoOn") }
         fkBadge = button { renderFk(if (fkBadge.isSelected) "hide" else "show") }
         fkSummary = label("Загрузка…", 13f, "#F1F5F9")
@@ -1199,6 +1201,7 @@ class YandexMusicActivity : Activity() {
             button.text = title + if (button.isSelected) " · вкл" else " · выкл"
         }
         toggle(fkEnable, "Замена треков", "enabled")
+        toggle(fkRestore, "↺ Восстанавливать недоступные треки", "restore")
         toggle(fkAuto, "Автообновление каждые 10 минут", "auto")
         toggle(fkBadge, "★ рядом с заменённым треком", "badge")
         val count = s.optInt("count")
@@ -1216,7 +1219,8 @@ class YandexMusicActivity : Activity() {
         fkUpdate.isEnabled = s.optString("state") != "busy"
         fkClear.isEnabled = fkUpdate.isEnabled && count > 0
         fkSummary.text = "$state · в базе $count\nПоследнее обновление: $time\n" +
-            "Запусков с заменой: ${s.optLong("played")} · Возвратов к обычной версии: ${s.optLong("fallbacks")}"
+            "Запусков с заменой: ${s.optLong("played")} · Восстановлено: ${s.optLong("restored")}\n" +
+            "Возвратов к обычной версии: ${s.optLong("fallbacks")}"
     }
 
     private fun buildAuthTab(): ScrollView {
@@ -1504,7 +1508,7 @@ class YandexMusicActivity : Activity() {
                                 })
                             }
                             val track = tracks[position]
-                            (row.getChildAt(0) as TextView).text = "${position + 1}. ${track.title}"
+                            (row.getChildAt(0) as TextView).text = "${position + 1}. ${track.displayTitle}"
                             (row.getChildAt(1) as TextView).text = if (track.album.isBlank()) track.artists else "${track.artists} · ${track.album}"
                             row.isSelected = track.id == lastSnapshot.currentTrack?.id
                             return row
@@ -1637,7 +1641,7 @@ class YandexMusicActivity : Activity() {
 
         val tr = s.currentTrack
         if (tr != null) {
-            tvTrackTitle.text = if (s.codecLabel == "F_ckCensor") "★ ${tr.title}" else tr.title
+            tvTrackTitle.text = if (s.codecLabel == "F_ckCensor" && !tr.restored) "★ ${tr.title}" else tr.displayTitle
             tvTrackArtist.text = if (tr.album.isNotBlank()) "${tr.artists} · ${tr.album}" else tr.artists
             val cUrl = tr.coverUrl(400)
             if (cUrl != lastRenderedCoverUrl) {

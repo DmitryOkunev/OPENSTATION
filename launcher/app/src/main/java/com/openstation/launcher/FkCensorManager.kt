@@ -12,11 +12,26 @@ import java.nio.file.StandardCopyOption
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 
-internal class FkCensorManager(context: Context) {
+internal class FkCensorManager(context: Context, private val fetch: (List<String>) -> List<YmTrack>) {
     private val prefs = context.getSharedPreferences("fk_censor", Context.MODE_PRIVATE)
     private val cache = File(context.filesDir, "fk-censor-v2.json")
     private val executor = Executors.newSingleThreadScheduledExecutor()
-    @Volatile private var catalog = emptyMap<String, FkAudio>()
+    @Volatile private var catalog = FkLibrary()
+    @Volatile private var restore = prefs.getBoolean("restore", true)
+    val library: FkLibrary? get() = if (enabled && restore) catalog else null
+    private val indexer = Executors.newSingleThreadExecutor()
+    private fun index() {
+        val snapshot = library ?: return
+        if (closed) return
+        indexer.execute {
+            for (ids in snapshot.unresolved().take(2000).chunked(60)) {
+                if (library !== snapshot || Thread.currentThread().isInterrupted) break
+                try {
+                    fetch(ids).forEach(snapshot::remember)
+                } catch (_: Exception) { break }
+            }
+        }
+    }
     @Volatile var enabled = prefs.getBoolean("enabled", false)
         private set
     @Volatile var showBadge = prefs.getBoolean("badge", true)
@@ -30,7 +45,7 @@ internal class FkCensorManager(context: Context) {
         executor.execute {
             try {
                 if (cache.isFile) {
-                    val parsed = FkCensorCatalog.parse(cache.readText())
+                    val parsed = FkCensorCatalog.library(cache.readText())
                     val timestamp = cache.lastModified()
                     synchronized(this) {
                         catalog = parsed
@@ -44,7 +59,7 @@ internal class FkCensorManager(context: Context) {
             }
             synchronized(this) {
                 busy = false
-                if (enabled) refresh()
+                if (enabled) { index(); refresh() }
             }
         }
         executor.scheduleWithFixedDelay({
@@ -61,7 +76,12 @@ internal class FkCensorManager(context: Context) {
             "enable", "disable" -> {
                 enabled = op == "enable"
                 prefs.edit().putBoolean("enabled", enabled).apply()
-                if (enabled) refresh()
+                if (enabled) { index(); refresh() }
+            }
+            "restoreOn", "restoreOff" -> {
+                restore = op == "restoreOn"
+                prefs.edit().putBoolean("restore", restore).apply()
+                if (restore) index()
             }
             "show", "hide" -> {
                 showBadge = op == "show"
@@ -76,7 +96,7 @@ internal class FkCensorManager(context: Context) {
                     val cleared = runCatching { !cache.exists() || cache.delete() }.getOrDefault(false)
                     synchronized(this) {
                         if (cleared) {
-                            catalog = emptyMap()
+                            catalog = FkLibrary()
                             updatedAt = 0
                         }
                         state = if (cleared) "empty" else "clearError"
@@ -88,18 +108,21 @@ internal class FkCensorManager(context: Context) {
         }
         return JSONObject().put("ok", true).put("enabled", enabled).put("badge", showBadge)
             .put("auto", prefs.getBoolean("auto", true)).put("state", if (busy) "busy" else state)
-            .put("updatedAt", updatedAt).put("count", catalog.size)
+            .put("updatedAt", updatedAt).put("count", catalog.audio.size)
+            .put("restore", restore).put("restored", prefs.getLong("restored", 0))
             .put("played", prefs.getLong("played", 0)).put("fallbacks", prefs.getLong("fallbacks", 0))
     }
 
-    @Synchronized fun recordPlayback(fallback: Boolean) {
+    @Synchronized fun recordPlayback(fallback: Boolean, restored: Boolean = false) {
         val key = if (fallback) "fallbacks" else "played"
-        prefs.edit().putLong(key, prefs.getLong(key, 0) + 1).apply()
+        val edit = prefs.edit().putLong(key, prefs.getLong(key, 0) + 1)
+        if (restored && !fallback) edit.putLong("restored", prefs.getLong("restored", 0) + 1)
+        edit.apply()
     }
 
     fun lookup(track: YmTrack): FkAudio? {
-        if (!enabled || track.localPath != null) return null
-        val snapshot = catalog
+        if (!enabled || track.localPath != null || (track.restored && !restore)) return null
+        val snapshot = catalog.audio
         return snapshot[track.id.substringBefore(':')] ?: snapshot[track.stableId.substringBefore(':')]
     }
 
@@ -107,6 +130,7 @@ internal class FkCensorManager(context: Context) {
         closed = true
         enabled = false
         executor.shutdownNow()
+        indexer.shutdownNow()
     }
 
     // Only the single catalog worker touches files. Never hold a UI lock during I/O.
@@ -116,7 +140,7 @@ internal class FkCensorManager(context: Context) {
         executor.execute {
             try {
                 val json = download()
-                val parsed = FkCensorCatalog.parse(json)
+                val parsed = FkCensorCatalog.library(json)
                 val temp = File.createTempFile("fkc", ".tmp", cache.parentFile)
                 try {
                     temp.writeText(json)
@@ -126,8 +150,10 @@ internal class FkCensorManager(context: Context) {
                     temp.delete()
                 }
                 val timestamp = cache.lastModified()
+                parsed.inherit(catalog)
                 synchronized(this) {
                     catalog = parsed
+                    index()
                     updatedAt = timestamp
                     state = "ready"
                 }

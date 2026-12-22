@@ -76,7 +76,8 @@ class YandexMusicPlayer(private val context: Context) {
     private val proxyServer = AesCtrProxyServer()
     private val audioManager = context.getSystemService(AudioManager::class.java)
     private val mainHandler = Handler(Looper.getMainLooper())
-    private val fkCensor = FkCensorManager(context)
+    private val fkCensor = FkCensorManager(context, api::fetchMetadata).also { api.fk = it }
+    private val fkPlugin = FkCensorPlugin(::fkCommand)
     internal fun fkCommand(op: String): JSONObject {
         val result = fkCensor.command(op)
         if (op == "show" || op == "hide") emitSnapshot(forceDaemon = true)
@@ -206,6 +207,7 @@ class YandexMusicPlayer(private val context: Context) {
 
     init {
         setupMediaSession()
+        fkPlugin.start()
         submitNet {
             if (api.hasToken()) {
                 try {
@@ -221,6 +223,7 @@ class YandexMusicPlayer(private val context: Context) {
 
     fun release() {
         released = true
+        fkPlugin.close()
         fkCensor.close()
         playTokenGen.incrementAndGet()
         mainHandler.removeCallbacks(progressTicker)
@@ -1280,12 +1283,40 @@ class YandexMusicPlayer(private val context: Context) {
         }
 
         val replacement = if (skipReplacement || forceNormalQuality) null else fkCensor.lookup(track)
+        fun skipRestored() {
+            submitWorker {
+                val nextToken = synchronized(lock) {
+                    if (released || yieldedToExternal || tok != playTokenGen.get() || isPaused) return@submitWorker
+                    val invalidated = playTokenGen.incrementAndGet()
+                    releaseMediaPlayerLocked()
+                    isBuffering = false
+                    isPlaying = false
+                    if (++consecutivePlaybackErrors >= queue.size) {
+                        abandonFocusLocked()
+                        lastError = "Нет доступных треков для восстановления"
+                        updateMediaSessionLocked()
+                        emitSnapshot(forceDaemon = true)
+                        return@submitWorker
+                    }
+                    invalidated
+                }
+                advanceQueue(nextToken, skipped = false)
+            }
+        }
+        if (track.restored && replacement == null) {
+            skipRestored()
+            return
+        }
         fun fallback(timeout: Runnable? = null) {
             submitWorker {
                 synchronized(lock) {
                     if (released || yieldedToExternal || tok != playTokenGen.get() || isPaused ||
                         (timeout != null && timeout !== replacementTimeout) ||
                         queue.getOrNull(currentIndex)?.id != track.id) return@submitWorker
+                    if (track.restored) {
+                        skipRestored()
+                        return@submitWorker
+                    }
                     fkCensor.recordPlayback(fallback = true)
                     startTrackAtLocked(currentIndex, resumeSeekMs = lastPlaybackPosition,
                         skipReplacement = true, alreadyStarted = isPlaying)
@@ -1377,7 +1408,7 @@ class YandexMusicPlayer(private val context: Context) {
                             }
                             if (replacement != null) {
                                 currentCodecLabel = "F_ckCensor"
-                                if (resumeSeekMs == 0L) fkCensor.recordPlayback(fallback = false)
+                                if (resumeSeekMs == 0L) fkCensor.recordPlayback(fallback = false, restored = track.restored)
                             }
                             consecutivePlaybackErrors = 0
                             updateMediaSessionLocked()
@@ -1633,7 +1664,11 @@ class YandexMusicPlayer(private val context: Context) {
         val now = SystemClock.elapsedRealtime()
         if (forceDaemon || (now - lastDaemonPushMs) >= 3000L) {
             lastDaemonPushMs = now
-            submitNet { postJsonToDaemon("http://127.0.0.1:8080/api/music/state", jsonStr) }
+            val state = if (snap.currentTrack?.restored == true)
+                snap.toJson().put("title", snap.currentTrack.displayTitle).toString()
+            else if (snap.codecLabel == "F_ckCensor" && snap.currentTrack != null)
+                snap.toJson().put("title", "★ " + snap.currentTrack.title).toString() else jsonStr
+            submitNet { postJsonToDaemon("http://127.0.0.1:8080/api/music/state", state) }
         }
     }
 

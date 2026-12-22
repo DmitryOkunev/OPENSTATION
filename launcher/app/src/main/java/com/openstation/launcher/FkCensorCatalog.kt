@@ -33,9 +33,38 @@ internal object FkCensorCatalog {
         }
     }
 
-    fun parse(json: String): Map<String, FkAudio> {
+    fun parse(json: String) = library(json).audio
+
+    fun library(json: String): FkLibrary {
         val sources = JSONObject(json).getJSONArray("sources")
         val entries = mutableMapOf<String, FkAudio>()
+        val albums = mutableMapOf<String, List<String>>()
+        val titles = mutableMapOf<String, YmTrack>()
+        for (i in 0 until sources.length()) {
+            val source = sources.getJSONObject(i)
+            if (!supports(source.opt("supportedVersions"))) continue
+            source.optJSONObject("albums")?.let { map ->
+                for (id in map.keys()) {
+                    val discs = map.optJSONObject(id)?.optJSONArray("volumes") ?: continue
+                    val ids = linkedSetOf<String>()
+                    for (d in 0 until discs.length()) {
+                        val disc = discs.optJSONArray(d) ?: continue
+                        for (n in 0 until disc.length()) {
+                            val tid = disc.optJSONObject(n)?.optString("id") ?: disc.optString(n)
+                            if (tid.toLongOrNull() != null) ids.add(tid)
+                        }
+                    }
+                    if (ids.isNotEmpty()) albums.putIfAbsent(id, ids.toList())
+                }
+            }
+            source.optJSONObject("tracks")?.let { map ->
+                for (id in map.keys()) {
+                    val obj = map.optJSONObject(id) ?: continue
+                    if (obj.optString("title").isBlank()) continue
+                    YmTrack.fromApiJson(obj.put("id", id))?.let { titles.putIfAbsent(id, it) }
+                }
+            }
+        }
         for (i in sources.length() - 1 downTo 0) {
             val source = sources.getJSONObject(i)
             if (!supports(source.opt("supportedVersions"))) continue
@@ -66,6 +95,6 @@ internal object FkCensorCatalog {
             }
         }
         require(entries.isNotEmpty()) { "No compatible audio entries" }
-        return entries
+        return FkLibrary(entries, albums, titles.filterKeys { it in entries })
     }
 }

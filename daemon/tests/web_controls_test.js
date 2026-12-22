@@ -22,7 +22,7 @@ test("F_ckCensor loads on demand, confirms cache removal and stops polling when 
   let timer, confirm = false;
   const api = async (path, method, body) => {
     calls.push([path, method, body.op]);
-    return {ok:true, state:"ready", count:42, enabled:true, badge:true, auto:false, played:3, fallbacks:1};
+    return {ok:true, state:"ready", count:42, enabled:true, badge:true, auto:false, played:3, restored:2, restore:true, fallbacks:1};
   };
   vm.runInNewContext(code, {
     $, document:{hidden:false}, api, window:{confirm: () => confirm},
@@ -35,6 +35,8 @@ test("F_ckCensor loads on demand, confirms cache removal and stops polling when 
   assert.deepEqual(calls[0], ["/api/music/fkcensor","POST","status"]);
   assert.equal($("fkCount").textContent, "42");
   assert.equal($("fkEnabled").checked, true);
+  assert.equal($("fkRestore").checked, true);
+  assert.equal($("fkRestored").textContent, "2");
   $("fkClear").click();
   assert.equal(calls.length, 1);
   confirm = true;

@@ -11033,7 +11033,8 @@ fi
                     return HttpResponse::json("{\"error\":\"invalid operation\"}", 400);
                 const auto op = v.get("op")->as_str();
                 if (op != "status" && op != "enable" && op != "disable" && op != "show" && op != "hide" &&
-                    op != "autoOn" && op != "autoOff" && op != "refresh" && op != "clear")
+                    op != "autoOn" && op != "autoOff" && op != "refresh" && op != "clear" &&
+                    op != "restoreOn" && op != "restoreOff")
                     return HttpResponse::json("{\"error\":\"invalid operation\"}", 400);
                 json::Value rpc = json::Value::make_obj();
                 rpc["action"] = json::Value::make_str("fkcensor");
