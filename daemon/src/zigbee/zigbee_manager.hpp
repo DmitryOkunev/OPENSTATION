@@ -3,6 +3,7 @@
 #include "config.hpp"
 #include "utils/json_min.hpp"
 #include "zigbee/zigbee_protocol.hpp"
+#include "zigbee/zigbee_zbhci.hpp"
 
 #include <array>
 #include <atomic>
@@ -240,6 +241,9 @@ private:
     bool send_mux_spinel_wait(const std::vector<uint8_t>& spinel,
                               std::vector<uint8_t>& reply_out,
                               int timeout_ms = 700);
+    bool send_zbhci_raw(const std::vector<uint8_t>& frame);
+    bool query_zbhci_local_info(zigbee::zbhci::LocalInfo& out, int timeout_ms = 800);
+    void handle_zbhci_frame(const zigbee::MuxFrame& mf);
     bool send_raw_mac_frame(const std::vector<uint8_t>& psdu,
                             bool csma = true,
                             uint8_t retries = 2,
@@ -314,6 +318,8 @@ private:
     std::atomic<bool> hw_present_{false};
     std::atomic<bool> expected_by_hw_{false};
     std::atomic<bool> ready_{false};
+    enum class TransportMode { Spinel, Zbhci };
+    std::atomic<TransportMode> transport_{TransportMode::Spinel};
     std::thread worker_;
     bool db_loaded_ = false;
     bool insmod_tried_ = false;
@@ -330,6 +336,10 @@ private:
     std::mutex pending_mu_;
     std::condition_variable pending_cv_;
     PendingSpinel pending_;
+    std::mutex zbhci_mu_;
+    std::condition_variable zbhci_cv_;
+    std::optional<zigbee::zbhci::LocalInfo> zbhci_local_info_;
+    bool zbhci_local_info_ready_ = false;
 
     mutable std::mutex state_mu_;
     std::string db_path_ = "/data/local/openstation/zigbee_network.json";

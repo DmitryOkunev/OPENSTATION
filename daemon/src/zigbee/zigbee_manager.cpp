@@ -524,6 +524,8 @@ void ZigbeeManager::worker_loop() {
         // Spawn reader loop locally in this function? Wait: send_mux_spinel_wait needs reader running!
         // Launch temporary reader or read directly via a dedicated rx thread so init commands use send_mux_spinel_wait cleanly!
         std::atomic<bool> session_alive{true};
+        std::atomic<size_t> rx_total{0};
+        std::atomic<bool> detected_zbhci{transport_.load() == TransportMode::Zbhci};
         std::thread rx_thread([&]() {
             struct pollfd pfd{fd, POLLIN, 0};
             uint8_t buf[1024];
@@ -537,7 +539,28 @@ void ZigbeeManager::worker_loop() {
                 if (pr > 0 && (pfd.revents & POLLIN)) {
                     ssize_t n = read(fd, buf, sizeof(buf));
                     if (n > 0) {
-                        handle_uart_bytes(buf, static_cast<size_t>(n));
+                        rx_total.fetch_add(static_cast<size_t>(n));
+                        std::vector<zigbee::MuxFrame> mframes;
+                        mux_parser_.feed(buf, static_cast<size_t>(n), mframes);
+                        for (const auto& mf : mframes) {
+                            if (mf.cmd == 0x90) {
+                                std::vector<std::vector<uint8_t>> spinels;
+                                hdlc_parser_.feed(mf.payload.data(), mf.payload.size(), spinels);
+                                for (const auto& sp : spinels) {
+                                    handle_spinel_frame(sp);
+                                }
+                                continue;
+                            }
+                            if (zigbee::zbhci::is_spinel_rejected_by_zbhci(mf)) {
+                                if (!detected_zbhci.exchange(true)) {
+                                    const auto ack = zigbee::zbhci::parse_ack(mf);
+                                    LOGI("Zigbee", "Detected Telink ZBHCI coprocessor (ACK 0x8000 status=0x02 for 0x%04X)",
+                                         ack ? ack->orig_cmd : 0);
+                                }
+                                continue;
+                            }
+                            handle_zbhci_frame(mf);
+                        }
                     } else if (n == 0) {
                         LOGW("Zigbee", "UART EOF");
                         session_alive.store(false);
@@ -557,19 +580,80 @@ void ZigbeeManager::worker_loop() {
         usleep(350000); // Wait for boot Spinel frame
 
         bool init_ok = true;
+        bool using_zbhci = (transport_.load() == TransportMode::Zbhci);
         std::vector<uint8_t> reply;
-        bool ncp_ok = send_mux_spinel_wait(zigbee::build_spinel_prop_get(alloc_tid(), kPropNcpVersion), reply, 800);
-        if (!ncp_ok && session_alive.load()) {
-            // Soft Spinel CMD_RESET (0x01) for adapters that ignored GPIO reset or were already running.
-            send_mux_spinel_wait(std::vector<uint8_t>{0x80, 0x01}, reply, 350);
-            usleep(180000);
-            ncp_ok = send_mux_spinel_wait(zigbee::build_spinel_prop_get(alloc_tid(), kPropNcpVersion), reply, 900);
+        bool ncp_ok = false;
+        if (!using_zbhci) {
+            ncp_ok = send_mux_spinel_wait(zigbee::build_spinel_prop_get(alloc_tid(), kPropNcpVersion), reply, 800);
+            if (!ncp_ok && !detected_zbhci.load() && session_alive.load()) {
+                // Soft Spinel CMD_RESET (0x01) for adapters that ignored GPIO reset or were already running.
+                send_mux_spinel_wait(std::vector<uint8_t>{0x80, 0x01}, reply, 350);
+                usleep(180000);
+                if (!detected_zbhci.load()) {
+                    ncp_ok = send_mux_spinel_wait(zigbee::build_spinel_prop_get(alloc_tid(), kPropNcpVersion), reply, 900);
+                }
+            }
+            if (!ncp_ok && detected_zbhci.load()) {
+                transport_.store(TransportMode::Zbhci);
+                using_zbhci = true;
+            }
         }
-        if (!ncp_ok) {
+        if (using_zbhci && session_alive.load()) {
+            zigbee::zbhci::LocalInfo info;
+            if (query_zbhci_local_info(info, 800)) {
+                spinel_timeouts = 0;
+                const int cfg_ch = std::clamp(cfg_snap.channel, 11, 26);
+                if (info.pan_id == 0xFFFF || info.channel == 0) {
+                    LOGI("Zigbee", "ZBHCI coordinator not formed yet (pan=0x%04X ch=%u); forming on ch=%d",
+                         info.pan_id, static_cast<unsigned>(info.channel), cfg_ch);
+                    send_zbhci_raw(zigbee::zbhci::build_channel_set(static_cast<uint8_t>(cfg_ch)));
+                    usleep(60000);
+                    send_zbhci_raw(zigbee::zbhci::build_dongle_mode_set(1));
+                    usleep(60000);
+                    send_zbhci_raw(zigbee::zbhci::encode(zigbee::zbhci::kCmdBdbCommissionFormation));
+                    usleep(400000);
+                    zigbee::zbhci::LocalInfo updated;
+                    if (query_zbhci_local_info(updated, 800)) info = updated;
+                }
+                {
+                    std::lock_guard<std::mutex> lk(state_mu_);
+                    diag_error_.clear();
+                    ncp_version_ = "Telink ZBHCI";
+                    if (info.ieee != 0) coord_ieee_ = info.ieee;
+                    if (info.pan_id != 0 && info.pan_id != 0xFFFF) {
+                        pan_id_ = info.pan_id;
+                    } else if (coord_ieee_ != 0 && (pan_id_ == 0 || pan_id_ == 0xFFFF)) {
+                        pan_id_ = static_cast<uint16_t>(0x1000u | (coord_ieee_ & 0x6FFFu));
+                    }
+                    if (info.ext_pan_id != 0) {
+                        ext_pan_id_ = info.ext_pan_id;
+                    } else if (ext_pan_id_ == 0 && coord_ieee_ != 0) {
+                        ext_pan_id_ = coord_ieee_;
+                    }
+                    channel_ = (info.channel >= 11 && info.channel <= 26) ? static_cast<int>(info.channel) : cfg_ch;
+                }
+                LOGI("Zigbee", "Telink ZBHCI synced on %s (%d baud, reset_mode=%d, IEEE=%s)",
+                     active_uart.c_str(), active_baud.rate, reset_mode,
+                     zigbee::ieee_to_hex(info.ieee).c_str());
+                init_ok = true;
+            } else {
+                ++spinel_timeouts;
+                ++reset_attempt;
+                LOGW("Zigbee", "ZBHCI local info query timed out on %s (baud=%d, reset_mode=%d, rx_bytes=%zu, attempt=%d)",
+                     active_uart.c_str(), active_baud.rate, reset_mode, rx_total.load(), spinel_timeouts);
+                {
+                    std::lock_guard<std::mutex> lk(state_mu_);
+                    diag_error_ = std::string("Нет ответа ZBHCI от ") + active_uart +
+                                  " (" + std::to_string(active_baud.rate) + " бод, попытка " +
+                                  std::to_string(spinel_timeouts) + ")";
+                }
+                init_ok = false;
+            }
+        } else if (!ncp_ok) {
             ++spinel_timeouts;
             ++reset_attempt;
-            LOGW("Zigbee", "Spinel NCP_VERSION query timed out on %s (baud=%d, reset_mode=%d, attempt=%d)",
-                 active_uart.c_str(), active_baud.rate, reset_mode, spinel_timeouts);
+            LOGW("Zigbee", "Spinel NCP_VERSION query timed out on %s (baud=%d, reset_mode=%d, rx_bytes=%zu, attempt=%d)",
+                 active_uart.c_str(), active_baud.rate, reset_mode, rx_total.load(), spinel_timeouts);
             {
                 std::lock_guard<std::mutex> lk(state_mu_);
                 diag_error_ = std::string("Нет ответа Spinel от ") + active_uart +
@@ -609,7 +693,7 @@ void ZigbeeManager::worker_loop() {
             }
         }
 
-        if (init_ok) {
+        if (init_ok && !using_zbhci) {
             uint64_t cie = 0;
             uint16_t pid = 0x1A62;
             int ch = std::clamp(cfg_snap.channel, 11, 26);
@@ -668,7 +752,7 @@ void ZigbeeManager::worker_loop() {
             }
             emit_zigbee_event("ready");
 
-            {
+            if (!using_zbhci) {
                 std::lock_guard<std::mutex> lk(state_mu_);
                 for (auto& kv : devices_) restore_reporting_locked(kv.second);
             }
@@ -734,12 +818,120 @@ void ZigbeeManager::handle_uart_bytes(const uint8_t* data, size_t len) {
     std::vector<zigbee::MuxFrame> mframes;
     mux_parser_.feed(data, len, mframes);
     for (const auto& mf : mframes) {
-        if (mf.cmd != 0x90) continue;
-        std::vector<std::vector<uint8_t>> spinels;
-        hdlc_parser_.feed(mf.payload.data(), mf.payload.size(), spinels);
-        for (const auto& sp : spinels) {
-            handle_spinel_frame(sp);
+        if (mf.cmd == 0x90) {
+            std::vector<std::vector<uint8_t>> spinels;
+            hdlc_parser_.feed(mf.payload.data(), mf.payload.size(), spinels);
+            for (const auto& sp : spinels) {
+                handle_spinel_frame(sp);
+            }
+        } else {
+            handle_zbhci_frame(mf);
         }
+    }
+}
+
+bool ZigbeeManager::send_zbhci_raw(const std::vector<uint8_t>& frame) {
+    if (frame.empty()) return false;
+    std::lock_guard<std::mutex> wlk(uart_write_mu_);
+    if (uart_fd_ < 0) return false;
+    size_t off = 0;
+    while (off < frame.size()) {
+        ssize_t w = write(uart_fd_, frame.data() + off, frame.size() - off);
+        if (w < 0) {
+            if (errno == EINTR) continue;
+            if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                usleep(1000);
+                continue;
+            }
+            return false;
+        }
+        if (w == 0) {
+            usleep(1000);
+            continue;
+        }
+        off += static_cast<size_t>(w);
+    }
+    return true;
+}
+
+bool ZigbeeManager::query_zbhci_local_info(zigbee::zbhci::LocalInfo& out, int timeout_ms) {
+    {
+        std::lock_guard<std::mutex> lk(zbhci_mu_);
+        zbhci_local_info_.reset();
+        zbhci_local_info_ready_ = false;
+    }
+    if (!send_zbhci_raw(zigbee::zbhci::encode(zigbee::zbhci::kCmdLocalInfoReq))) {
+        return false;
+    }
+    std::unique_lock<std::mutex> lk(zbhci_mu_);
+    if (!zbhci_cv_.wait_for(lk, std::chrono::milliseconds(timeout_ms), [&]() {
+            return zbhci_local_info_ready_ || !running_.load();
+        })) {
+        return false;
+    }
+    if (!zbhci_local_info_ready_ || !zbhci_local_info_) return false;
+    out = *zbhci_local_info_;
+    return true;
+}
+
+void ZigbeeManager::handle_zbhci_frame(const zigbee::MuxFrame& mf) {
+    const uint16_t cmd = zigbee::zbhci::cmd_id(mf);
+    if (cmd == zigbee::zbhci::kRspLocalInfo) {
+        if (auto info = zigbee::zbhci::parse_local_info(mf)) {
+            std::lock_guard<std::mutex> lk(zbhci_mu_);
+            zbhci_local_info_ = *info;
+            zbhci_local_info_ready_ = true;
+            zbhci_cv_.notify_all();
+        }
+        return;
+    }
+    if (cmd == zigbee::zbhci::kIndDevAnnce) {
+        if (auto ann = zigbee::zbhci::parse_dev_annce(mf); ann && ann->ieee != 0) {
+            bool is_new = false;
+            {
+                std::lock_guard<std::mutex> lk(state_mu_);
+                auto it = devices_.find(ann->ieee);
+                if (it == devices_.end()) {
+                    ZigbeeDevice d;
+                    d.ieee = ann->ieee;
+                    d.short_addr = ann->short_addr;
+                    d.name = "Zigbee " + zigbee::ieee_to_hex(d.ieee).substr(12);
+                    d.rx_on_when_idle = (ann->capability & 0x08) != 0;
+                    d.is_ffd = (ann->capability & 0x02) != 0;
+                    d.online = true;
+                    d.last_seen_epoch = epoch_sec_now();
+                    d.endpoints = {1};
+                    devices_.emplace(d.ieee, std::move(d));
+                    is_new = true;
+                } else {
+                    it->second.short_addr = ann->short_addr;
+                    it->second.rx_on_when_idle = (ann->capability & 0x08) != 0;
+                    it->second.is_ffd = (ann->capability & 0x02) != 0;
+                    it->second.online = true;
+                    it->second.last_seen_epoch = epoch_sec_now();
+                }
+                db_dirty_ = true;
+            }
+            if (is_new) {
+                LOGI("Zigbee", "ZBHCI device joined: %s (short=0x%04X)",
+                     zigbee::ieee_to_hex(ann->ieee).c_str(), ann->short_addr);
+                emit_zigbee_event("device_joined");
+            }
+        }
+        return;
+    }
+    if (cmd == zigbee::zbhci::kIndNodeLeave && mf.payload.size() >= 10) {
+        const uint64_t ieee = zigbee::read_be64(mf.payload.data() + 2);
+        bool removed = false;
+        {
+            std::lock_guard<std::mutex> lk(state_mu_);
+            if (devices_.erase(ieee) > 0) {
+                db_dirty_ = true;
+                removed = true;
+            }
+        }
+        if (removed) emit_zigbee_event("device_removed");
+        return;
     }
 }
 
@@ -2071,6 +2263,12 @@ bool ZigbeeManager::set_permit_join(int seconds) {
         fc = nwk_frame_counter_++;
         nk = nwk_key_;
     }
+    if (transport_.load() == TransportMode::Zbhci) {
+        send_zbhci_raw(zigbee::zbhci::build_permit_join(static_cast<uint8_t>(clamped)));
+        LOGI("Zigbee", "ZBHCI Permit Join set to %ds", clamped);
+        emit_zigbee_event("permit_join_changed");
+        return true;
+    }
     // Broadcast Mgmt_Permit_Joining_req (ZDO 0x0036) to 0xFFFC
     std::vector<uint8_t> zdo{ztsn, static_cast<uint8_t>(clamped), 0x01};
     auto aps = zigbee::build_aps_data(0, 0x0036, 0x0000, 0, aseq, false, zdo);
@@ -2087,6 +2285,19 @@ bool ZigbeeManager::set_channel(int channel, const std::function<bool()>& persis
     if (channel < 11 || channel > 26 || !hw_present_.load() ||
         !ready_.load() || cfg_dirty_.load()) return false;
     const auto ch = static_cast<uint8_t>(channel);
+    if (transport_.load() == TransportMode::Zbhci) {
+        const bool ok = send_zbhci_raw(zigbee::zbhci::build_channel_set(ch));
+        if (!ok || (persist && !persist())) return false;
+        {
+            std::scoped_lock lk(cfg_mu_, state_mu_);
+            cfg_.channel = ch;
+            channel_ = ch;
+            db_dirty_ = true;
+        }
+        save_network_db(true);
+        emit_zigbee_event("channel_changed");
+        return true;
+    }
     std::vector<uint8_t> reply;
     // A matching transaction id alone also matches LAST_STATUS errors.
     // Some radios reply with a status only, so request the property back.
@@ -2138,7 +2349,67 @@ bool ZigbeeManager::control_device(const std::string& id_or_name,
             d->has_on = d->on_state = true;
         };
         const std::string cmd = normalize_ascii_lower(command);
-        if (cmd == "on" || cmd == "turn_on") {
+        if (transport_.load() == TransportMode::Zbhci) {
+            if (cmd == "on" || cmd == "turn_on") {
+                send_zbhci_raw(zigbee::zbhci::build_zcl_onoff(zigbee::zbhci::kCmdZclOnOffOn, d->short_addr, on_ep));
+                d->has_on = true;
+                d->on_state = true;
+            } else if (cmd == "off" || cmd == "turn_off") {
+                send_zbhci_raw(zigbee::zbhci::build_zcl_onoff(zigbee::zbhci::kCmdZclOnOffOff, d->short_addr, on_ep));
+                d->has_on = true;
+                d->on_state = false;
+            } else if (cmd == "toggle") {
+                send_zbhci_raw(zigbee::zbhci::build_zcl_onoff(zigbee::zbhci::kCmdZclOnOffToggle, d->short_addr, on_ep));
+                d->has_on = true;
+                d->on_state = !d->on_state;
+            } else if (cmd == "brightness") {
+                if (value < 0 || value > 100) {
+                    if (error_out) *error_out = "invalid_brightness";
+                    return false;
+                }
+                const uint8_t lvl = static_cast<uint8_t>(std::clamp(value * 254 / 100, 0, 254));
+                send_zbhci_raw(zigbee::zbhci::build_zcl_level(d->short_addr, d->light_endpoint(0x0008), lvl));
+                d->has_brightness = true;
+                d->brightness_pct = value;
+                d->has_on = true;
+                d->on_state = (value > 0);
+            } else if (cmd == "color") {
+                if (value < 0 || value > 0xFFFFFF) {
+                    if (error_out) *error_out = "invalid_color";
+                    return false;
+                }
+                if (!value) {
+                    send_zbhci_raw(zigbee::zbhci::build_zcl_onoff(zigbee::zbhci::kCmdZclOnOffOff, d->short_addr, on_ep));
+                    d->has_on = true;
+                    d->on_state = false;
+                } else {
+                    const auto [hue, sat] = zigbee::rgb_to_hs(value);
+                    send_zbhci_raw(zigbee::zbhci::build_zcl_onoff(zigbee::zbhci::kCmdZclOnOffOn, d->short_addr, on_ep));
+                    send_zbhci_raw(zigbee::zbhci::build_zcl_hue_sat(d->short_addr, ep, hue, sat));
+                    d->has_on = d->on_state = true;
+                    d->color_hue = hue;
+                    d->color_sat = sat;
+                    d->color_mode = 0;
+                    d->color_rgb = value;
+                }
+            } else if (cmd == "color_temp") {
+                if (value < 153 || value > 500) {
+                    if (error_out) *error_out = "invalid_color_temp";
+                    return false;
+                }
+                send_zbhci_raw(zigbee::zbhci::build_zcl_onoff(zigbee::zbhci::kCmdZclOnOffOn, d->short_addr, on_ep));
+                send_zbhci_raw(zigbee::zbhci::build_zcl_color_temp(d->short_addr, ep, static_cast<uint16_t>(value)));
+                d->has_on = d->on_state = true;
+                d->has_color_temp = true;
+                d->color_temp_mireds = value;
+                d->color_mode = 2;
+            } else {
+                if (error_out) *error_out = "unsupported_command";
+                return false;
+            }
+            db_dirty_ = true;
+            dev_copy = *d;
+        } else if (cmd == "on" || cmd == "turn_on") {
             send_zcl_frame(*d, on_ep, 0x0006, 0x01, 0x01, {});
             d->has_on = true;
             d->on_state = true;
@@ -2344,10 +2615,15 @@ bool ZigbeeManager::remove_device(const std::string& ieee_hex, bool send_leave) 
         const bool rem_rx_on = it->second.rx_on_when_idle;
         purge_indirect_for_locked(rem_ieee, false);
         if (send_leave && ready_.load()) {
-            std::vector<uint8_t> req;
-            zigbee::write_le64(req, rem_ieee);
-            req.push_back(0x00);
-            send_zdo_request(rem_ieee, 0x0034, req); // Mgmt_Leave_req
+            if (transport_.load() == TransportMode::Zbhci) {
+                send_zbhci_raw(zigbee::zbhci::build_mgmt_leave(rem_short, rem_ieee));
+                send_zbhci_raw(zigbee::zbhci::build_node_delete(rem_ieee));
+            } else {
+                std::vector<uint8_t> req;
+                zigbee::write_le64(req, rem_ieee);
+                req.push_back(0x00);
+                send_zdo_request(rem_ieee, 0x0034, req); // Mgmt_Leave_req
+            }
         }
         pending_transport_key_.erase(rem_ieee);
         tclk_pending_.erase(rem_ieee);
@@ -2383,9 +2659,13 @@ bool ZigbeeManager::reset_network() {
         db_dirty_ = true;
     }
     if (ready_.load()) {
-        std::vector<uint8_t> reply;
-        send_mux_spinel_wait(zigbee::build_spinel_prop_set(alloc_tid(), kPropSrcMatchShort, {}), reply, 300);
-        send_mux_spinel_wait(zigbee::build_spinel_prop_set(alloc_tid(), kPropSrcMatchExt, {}), reply, 300);
+        if (transport_.load() == TransportMode::Zbhci) {
+            send_zbhci_raw(zigbee::zbhci::build_permit_join(0));
+        } else {
+            std::vector<uint8_t> reply;
+            send_mux_spinel_wait(zigbee::build_spinel_prop_set(alloc_tid(), kPropSrcMatchShort, {}), reply, 300);
+            send_mux_spinel_wait(zigbee::build_spinel_prop_set(alloc_tid(), kPropSrcMatchExt, {}), reply, 300);
+        }
     }
     save_network_db(true);
     emit_zigbee_event("network_reset");
@@ -2409,6 +2689,7 @@ json::Value ZigbeeManager::get_status_json() const {
     root["hardwarePresent"] = Value::make_bool(hw_present_.load());
     root["expectedByHardware"] = Value::make_bool(expected_by_hw_.load());
     root["ready"] = Value::make_bool(ready_.load());
+    root["protocol"] = Value::make_str(transport_.load() == TransportMode::Zbhci ? "zbhci" : "spinel");
     const int pj_rem = permit_join_remaining_sec();
     root["permitJoin"] = Value::make_bool(pj_rem > 0);
     root["permitJoinRemainingSec"] = Value::make_int(pj_rem);

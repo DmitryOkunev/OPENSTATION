@@ -1,4 +1,5 @@
 #include "zigbee/zigbee_protocol.hpp"
+#include "zigbee/zigbee_zbhci.hpp"
 #include "zigbee/zigbee_manager.hpp"
 #include "net/zigbee_mqtt.hpp"
 
@@ -198,6 +199,54 @@ int main() {
         hp.feed(frames[0].payload.data(), frames[0].payload.size(), spinels);
         assert(spinels.size() == 1);
         assert(spinels[0] == sp);
+    }
+
+    // 1b. Verify Telink ZBHCI codec & auto-detection against real YNDX-00053 rev376f captures
+    {
+        MuxParser mp;
+        std::vector<MuxFrame> frames;
+        const std::vector<uint8_t> real_ack_9007{0x55, 0x80, 0x00, 0x00, 0x04, 0x11, 0x90, 0x07, 0x02, 0x00, 0xAA};
+        const std::vector<uint8_t> real_ack_9006{0x55, 0x80, 0x00, 0x00, 0x04, 0x10, 0x90, 0x06, 0x02, 0x00, 0xAA};
+        mp.feed(real_ack_9007.data(), real_ack_9007.size(), frames);
+        mp.feed(real_ack_9006.data(), real_ack_9006.size(), frames);
+        assert(frames.size() == 2);
+        assert(zbhci::is_spinel_rejected_by_zbhci(frames[0]));
+        assert(zbhci::is_spinel_rejected_by_zbhci(frames[1]));
+        const auto a0 = zbhci::parse_ack(frames[0]);
+        assert(a0 && a0->orig_cmd == 0x9007 && a0->status == zbhci::kStatusUnhandledCommand);
+        const auto a1 = zbhci::parse_ack(frames[1]);
+        assert(a1 && a1->orig_cmd == 0x9006 && a1->status == zbhci::kStatusUnhandledCommand);
+
+        MuxFrame ok_ack{0x80, 0x00, 0x00, {0x00, 0x45, 0x00, 0x00}};
+        assert(!zbhci::is_spinel_rejected_by_zbhci(ok_ack));
+
+        const std::vector<uint8_t> real_local_info_pay{
+            0x00, 0x8F, 0x00, 0xFF, 0xFF,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0xFF, 0xFE,
+            0x3C, 0x0B, 0x4F, 0xFF, 0xFE, 0x79, 0x4C, 0x2A
+        };
+        MuxFrame info_frame{0x80, 0x45, 0x00, real_local_info_pay};
+        const auto info = zbhci::parse_local_info(info_frame);
+        assert(info.has_value());
+        assert(info->pan_id == 0xFFFF);
+        assert(info->channel == 0);
+        assert(info->short_addr == 0xFFFE);
+        assert(info->ieee == 0x3C0B4FFFFE794C2AULL);
+
+        // Round-trip encoded ZBHCI control frames through MuxParser
+        mp.reset();
+        frames.clear();
+        const auto pj = zbhci::build_permit_join(60);
+        const auto on = zbhci::build_zcl_onoff(zbhci::kCmdZclOnOffOn, 0x1234, 1);
+        const auto lvl = zbhci::build_zcl_level(0x1234, 1, 128);
+        mp.feed(pj.data(), pj.size(), frames);
+        mp.feed(on.data(), on.size(), frames);
+        mp.feed(lvl.data(), lvl.size(), frames);
+        assert(frames.size() == 3);
+        assert(zbhci::cmd_id(frames[0]) == zbhci::kCmdMgmtPermitJoinReq && frames[0].payload[2] == 60);
+        assert(zbhci::cmd_id(frames[1]) == zbhci::kCmdZclOnOffOn && frames[1].payload.size() == 5);
+        assert(zbhci::cmd_id(frames[2]) == zbhci::kCmdZclLevelMoveToWithOnOff && frames[2].payload[5] == 128);
     }
 
     // 2. Verify HDLC escaping for reserved bytes (0x7E, 0x7D, 0x11, 0x13, 0xF8)

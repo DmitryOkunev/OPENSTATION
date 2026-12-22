@@ -1,46 +1,46 @@
 {
   "name": "OpenStation Max",
   "device": "yandexstation_2",
-  "version": "2.0.25",
+  "version": "2.0.26",
   "autonomous": true,
-  "changelog": "OpenStation Max 2.0.25 — оркестратор на Gemini 4 Live + 7 специализированных субагентов на Gemini 3.6 Flash (выделенный агент Яндекс Музыки с точным поиском сказок/аудиокниг/подкастов/треков, агент-ресерчер свежих новостей, экран ТВ, веб, умный дом, медиа, ADB); ротация API-ключей Gemini с автовозвратом на основной бесплатный ключ после восстановления квоты; тихий таймер сна («выключи музыку / выключись через час») с полной остановкой всех плееров; починена цветная «Радуга» кольца при активной персоне и яркость часов на LED-экране в режиме ожидания; добавлена опция «Отключить бегущую строку при ответах»; исправлен пустой список Wi-Fi при первичной настройке по Bluetooth (00053), распознавание Spotify Connect (yandexstation_2) + автозапуск после ребута и нижняя панель OpenStation Mobile 1.0.2.",
-  "buildTimeUtc": "2026-12-22T11:06:57Z",
+  "changelog": "OpenStation Max 2.0.26 — добавлена поддержка Zigbee-чипов Telink ZBHCI с автоматическим определением протокола (для ревизий YNDX-00053 rev376f, где чип отвечает ACK 0x8000 status=0x02 на Spinel 0x90xx): чтение локального статуса и IEEE-адреса (0x0045/0x8045), автоматическое формирование сети, разрешение сопряжения (permit join), управление светом (вкл/выкл/яркость/цвет/температура) и удаление устройств. Все станции на EFR32 Spinel продолжают работать без изменений.",
+  "buildTimeUtc": "2026-12-22T12:43:00Z",
   "files": {
     "daemon": {
       "fileName": "openstationd",
-      "size": 14477576,
-      "sha256": "45065bc62f4d77aded550b07ded94002a9c94441bb23ccd93102ec9ee81ea1e9",
-      "url": "https://github.com/Olegu621/OPENSTATION/releases/download/v2.0.25/openstationd"
+      "size": 14495976,
+      "sha256": "2c2f4ff3540ae9b705ddac9f567c09c8a06c9ce9446416334f4aa5b4c93ff80c",
+      "url": "https://github.com/Olegu621/OPENSTATION/releases/download/v2.0.26/openstationd"
     },
     "bootlogod": {
       "fileName": "bootlogod",
       "size": 672128,
       "sha256": "72340c7336b621b9d30aad82488745869b24f0c79fa384ffbf09f16b0970f1e2",
-      "url": "https://github.com/Olegu621/OPENSTATION/releases/download/v2.0.25/bootlogod"
+      "url": "https://github.com/Olegu621/OPENSTATION/releases/download/v2.0.26/bootlogod"
     },
     "launcher": {
       "fileName": "OpenStationLauncher.apk",
       "size": 30576200,
       "sha256": "e658420789f2c6854a17e879b872418f2cc4320e3e77b26eeca481ef840bc272",
-      "url": "https://github.com/Olegu621/OPENSTATION/releases/download/v2.0.25/OpenStationLauncher.apk"
+      "url": "https://github.com/Olegu621/OPENSTATION/releases/download/v2.0.26/OpenStationLauncher.apk"
     },
     "ime": {
       "fileName": "OpenStationIME.apk",
       "size": 875975,
       "sha256": "2f4973d10704ebbddce6be8efffa18b14ee9b4b24385290db51af42e491249bd",
-      "url": "https://github.com/Olegu621/OPENSTATION/releases/download/v2.0.25/OpenStationIME.apk"
+      "url": "https://github.com/Olegu621/OPENSTATION/releases/download/v2.0.26/OpenStationIME.apk"
     },
     "bootanimation": {
       "fileName": "bootanimation.zip",
       "size": 6709382,
       "sha256": "8fa9b41c8cefc5597c87f4bec33eb7dfa6889fea0b9a327ae6c8a3b4aa8c0b86",
-      "url": "https://github.com/Olegu621/OPENSTATION/releases/download/v2.0.25/bootanimation.zip"
+      "url": "https://github.com/Olegu621/OPENSTATION/releases/download/v2.0.26/bootanimation.zip"
     },
     "bootlogo": {
       "fileName": "logo.img",
       "size": 2252608,
       "sha256": "349bfd8074c83e7ddc8ef51bc88b9d3d93a3118871e1442866f1e82f17ffc444",
-      "url": "https://github.com/Olegu621/OPENSTATION/releases/download/v2.0.25/logo.img"
+      "url": "https://github.com/Olegu621/OPENSTATION/releases/download/v2.0.26/logo.img"
     }
   }
 }
