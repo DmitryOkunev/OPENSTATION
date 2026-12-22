@@ -2,6 +2,9 @@ import android.content.Context;
 import android.media.AudioAttributes;
 import android.media.AudioFocusRequest;
 import android.media.AudioManager;
+import android.media.session.MediaController;
+import android.media.session.MediaSessionManager;
+import android.media.session.PlaybackState;
 import android.net.DhcpInfo;
 import android.net.wifi.ScanResult;
 import android.net.wifi.SupplicantState;
@@ -54,6 +57,14 @@ public class FocusHelper {
             }
             return;
         }
+        if (args.length > 0 && "--media-cmd".equals(args[0])) {
+            try {
+                runMediaCommand(args);
+            } finally {
+                System.exit(0);
+            }
+            return;
+        }
         String flagPath = args.length > 0 ? args[0] : "/data/local/tmp/assistant_duck";
         try {
             if (Looper.myLooper() == null) Looper.prepareMainLooper();
@@ -92,8 +103,8 @@ public class FocusHelper {
             File flag = new File(flagPath);
             while (true) {
                 long now = System.currentTimeMillis();
-                if (now - lastCheck < 50) {
-                    Thread.sleep(50);
+                if (now - lastCheck < 25) {
+                    Thread.sleep(25);
                     continue;
                 }
                 lastCheck = now;
@@ -122,6 +133,95 @@ public class FocusHelper {
         Method getSystemContext = atClass.getDeclaredMethod("getSystemContext");
         getSystemContext.setAccessible(true);
         return (Context) getSystemContext.invoke(at);
+    }
+
+    private static void emitMediaJson(boolean ok, String pkg, String action, String err) {
+        try {
+            JSONObject out = new JSONObject();
+            out.put("ok", ok);
+            if (pkg != null && !pkg.isEmpty()) out.put("package", pkg);
+            if (action != null && !action.isEmpty()) out.put("action", action);
+            if (err != null && !err.isEmpty()) out.put("error", err);
+            System.out.println("MEDIA_JSON:" + out.toString());
+        } catch (Throwable ignored) {
+            System.out.println("MEDIA_JSON:{\"ok\":false,\"error\":\"json error\"}");
+        }
+    }
+
+    private static void runMediaCommand(String[] args) {
+        String targetPkg = args.length > 1 && args[1] != null ? args[1].trim() : "";
+        String action = args.length > 2 && args[2] != null ? args[2].trim().toLowerCase(Locale.US) : "";
+        if (action.isEmpty()) {
+            emitMediaJson(false, targetPkg, action, "missing action");
+            return;
+        }
+        try {
+            if (Looper.myLooper() == null) Looper.prepareMainLooper();
+            Context ctx = obtainSystemContext();
+            MediaSessionManager msm = (MediaSessionManager) ctx.getSystemService(Context.MEDIA_SESSION_SERVICE);
+            if (msm == null) {
+                emitMediaJson(false, targetPkg, action, "MediaSessionManager unavailable");
+                return;
+            }
+            List<MediaController> controllers = msm.getActiveSessions(null);
+            if (controllers == null || controllers.isEmpty()) {
+                emitMediaJson(false, targetPkg, action, "no active media sessions");
+                return;
+            }
+            MediaController best = null;
+            int bestScore = -1;
+            for (MediaController mc : controllers) {
+                if (mc == null) continue;
+                String pkg = mc.getPackageName();
+                if (pkg == null || pkg.isEmpty()) continue;
+                if (!targetPkg.isEmpty() && !"any".equals(targetPkg)) {
+                    if (!targetPkg.equals(pkg)) continue;
+                } else if ("com.openstation.launcher".equals(pkg)) {
+                    continue;
+                }
+                PlaybackState ps = mc.getPlaybackState();
+                int st = ps != null ? ps.getState() : PlaybackState.STATE_NONE;
+                int score = 1;
+                if (st == PlaybackState.STATE_PLAYING) score = 40;
+                else if (st == PlaybackState.STATE_BUFFERING || st == PlaybackState.STATE_CONNECTING) score = 30;
+                else if (st == PlaybackState.STATE_PAUSED) score = 20;
+                else if (st == PlaybackState.STATE_STOPPED) score = 5;
+                if (score > bestScore) {
+                    bestScore = score;
+                    best = mc;
+                }
+            }
+            if (best == null) {
+                emitMediaJson(false, targetPkg, action, "no matching media controller");
+                return;
+            }
+            MediaController.TransportControls tc = best.getTransportControls();
+            if ("next".equals(action)) {
+                tc.skipToNext();
+            } else if ("prev".equals(action) || "previous".equals(action)) {
+                tc.skipToPrevious();
+            } else if ("play".equals(action) || "resume".equals(action)) {
+                tc.play();
+            } else if ("pause".equals(action)) {
+                tc.pause();
+            } else if ("stop".equals(action)) {
+                tc.stop();
+            } else if ("play_pause".equals(action) || "play-pause".equals(action) || "toggle".equals(action)) {
+                PlaybackState ps = best.getPlaybackState();
+                int st = ps != null ? ps.getState() : PlaybackState.STATE_NONE;
+                if (st == PlaybackState.STATE_PLAYING || st == PlaybackState.STATE_BUFFERING) {
+                    tc.pause();
+                } else {
+                    tc.play();
+                }
+            } else {
+                emitMediaJson(false, best.getPackageName(), action, "unsupported action");
+                return;
+            }
+            emitMediaJson(true, best.getPackageName(), action, "");
+        } catch (Throwable t) {
+            emitMediaJson(false, targetPkg, action, t.getMessage() != null ? t.getMessage() : t.toString());
+        }
     }
 
     private static void runWifiCommand(String[] args) {

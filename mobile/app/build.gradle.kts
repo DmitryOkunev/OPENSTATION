@@ -19,12 +19,25 @@ android {
         applicationId = "com.openstation.mobile"
         minSdk = 23
         targetSdk = 34
-        versionCode = 20
-        versionName = "1.0.0"
+        versionCode = 21
+        versionName = "1.0.1"
+    }
+
+    dependenciesInfo {
+        includeInApk = false
+        includeInBundle = false
     }
 
     signingConfigs {
+        getByName("debug") {
+            enableV1Signing = true
+            enableV2Signing = true
+            enableV3Signing = true
+        }
         create("releaseOptional") {
+            enableV1Signing = true
+            enableV2Signing = true
+            enableV3Signing = true
             val ksPath = System.getenv("OPENSTATION_MOBILE_KEYSTORE_PATH")
                 ?: keystoreProps.getProperty("storeFile")
             val ksFile = if (!ksPath.isNullOrBlank()) rootProject.file(ksPath) else null
@@ -73,6 +86,12 @@ android {
 
     testOptions {
         unitTests.isReturnDefaultValues = true
+    }
+
+    packaging {
+        resources {
+            excludes += "META-INF/com/android/build/gradle/app-metadata.properties"
+        }
     }
 
     lint {

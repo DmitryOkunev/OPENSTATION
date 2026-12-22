@@ -241,5 +241,32 @@ int main() {
         assert(!hi_sens.isolated_music_word(false, 26));
     }
 
+    // 8. Normal-volume quick commands ("тише", "пауза", "дальше") over moderate music bed
+    //    (1.55x..1.80x above bed, below the old 1.95x cliff) and trailing-syllable hits
+    //    (begin < 3 at KWS emission time -> deferred confirmation once silence arrives).
+    {
+        WakeAddressHistory mod_music;
+        for (int i = 0; i < 30; ++i) mod_music.push(300.0f, 40.0f, false);
+        // "тише" at 510 RMS (~1.7x music bed) with 1 voiced vowel frame + 2 sibilant frames
+        mod_music.push(460.0f, 40.0f, false, true);
+        mod_music.push(510.0f, 40.0f, true, false);
+        mod_music.push(490.0f, 40.0f, false, true);
+        mod_music.push(430.0f, 40.0f, false, false);
+        // Right at KWS hit (only 1 quiet frame so far): not yet isolated, but trailing-silence eligible!
+        mod_music.push(300.0f, 40.0f, false);
+        assert(!mod_music.isolated_music_word(false, 26));
+        assert(mod_music.music_word_still_trailing(26));
+        // Two more quiet frames (96 ms total) -> confirmed isolated!
+        mod_music.push(300.0f, 40.0f, false);
+        mod_music.push(300.0f, 40.0f, false);
+        assert(mod_music.isolated_music_word(false, 26));
+
+        // Continuous song vocals at constant level must NOT pass trailing or isolated check.
+        WakeAddressHistory continuous;
+        for (int i = 0; i < 56; ++i) continuous.push(550.0f, 40.0f, true);
+        assert(!continuous.isolated_music_word(false, 26));
+        assert(!continuous.music_word_still_trailing(26));
+    }
+
     return 0;
 }

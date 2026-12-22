@@ -1,46 +1,46 @@
 {
   "name": "OpenStation Max",
   "device": "yandexstation_2",
-  "version": "2.0.23",
+  "version": "2.0.24",
   "autonomous": true,
-  "changelog": "OpenStation Max 2.0.23 — исправлена регрессия автопереключения звука на HDMI из 2.0.20 (убрана коллизия CEC-кадров при опросе ТВ и AV-ресивера, baseline больше не блокирует авто-HDMI, исправлено залипание standby_latched после выхода из сна, добавлен лог переходов HDMI); обновлён установщик с телефона OpenStationInstaller-2.0.23.apk (прошивка 2.0.23, закрепление root и /odm/bin/su, локальный NTP в обоих режимах, резервные DNS при SERVFAIL/REFUSED, детектор уже установленной OpenStation, прогресс загрузки OTA и обновлённый дизайн).",
-  "buildTimeUtc": "2026-12-22T03:12:01Z",
+  "changelog": "OpenStation Max 2.0.24 — исправлено приглушение музыки при вызове ассистента для всех источников (включая плавный PCM-duck для Spotify Connect и прямой UDP-дубль для Яндекс Музыки, радио и SoundCloud); починены быстрые команды во время музыки («тише», «дальше», «следующая», «предыдущая», «пауза», «стоп») с адаптивным порогом, отложенным подтверждением конца слова и звуковым откликом; исправлено переключение треков Spotify голосом и с вкладки «Музыка» (прямой MediaController для Spotify TV / Mobile, гибкий поиск Spotify Connect, мгновенные события librespot и подтверждение «назад»); обновлён OpenStation Mobile 1.0.1 (подпись v1+v2+v3) и OpenStationInstaller-2.0.24.apk.",
+  "buildTimeUtc": "2026-12-22T07:33:41Z",
   "files": {
     "daemon": {
       "fileName": "openstationd",
-      "size": 14134328,
-      "sha256": "b3a20c1965ab89b6d0ecca0731c110c2bb2d230bc786470f23eb3def945e622e",
-      "url": "https://github.com/Olegu621/OPENSTATION/releases/download/v2.0.23/openstationd"
+      "size": 14159944,
+      "sha256": "ead6f0f6977a7676d643c753c9658f8a07c47ec147604ac97caa174442d00e9c",
+      "url": "https://github.com/Olegu621/OPENSTATION/releases/download/v2.0.24/openstationd"
     },
     "bootlogod": {
       "fileName": "bootlogod",
       "size": 672128,
       "sha256": "83cbb9b17ab7a6aec4adbe4a2924c7a90ca89be09748b2ae7ecd0516768d4073",
-      "url": "https://github.com/Olegu621/OPENSTATION/releases/download/v2.0.23/bootlogod"
+      "url": "https://github.com/Olegu621/OPENSTATION/releases/download/v2.0.24/bootlogod"
     },
     "launcher": {
       "fileName": "OpenStationLauncher.apk",
-      "size": 30555060,
-      "sha256": "84f877483190097793941d58e7621f1ede913280cd3a1f1ed0d668b7c0851b6b",
-      "url": "https://github.com/Olegu621/OPENSTATION/releases/download/v2.0.23/OpenStationLauncher.apk"
+      "size": 30555056,
+      "sha256": "9919e799378e5185f0ba474e1c6028885643290207f1083952701cf2f68ddcfd",
+      "url": "https://github.com/Olegu621/OPENSTATION/releases/download/v2.0.24/OpenStationLauncher.apk"
     },
     "ime": {
       "fileName": "OpenStationIME.apk",
       "size": 875975,
       "sha256": "2f4973d10704ebbddce6be8efffa18b14ee9b4b24385290db51af42e491249bd",
-      "url": "https://github.com/Olegu621/OPENSTATION/releases/download/v2.0.23/OpenStationIME.apk"
+      "url": "https://github.com/Olegu621/OPENSTATION/releases/download/v2.0.24/OpenStationIME.apk"
     },
     "bootanimation": {
       "fileName": "bootanimation.zip",
       "size": 6709382,
       "sha256": "8fa9b41c8cefc5597c87f4bec33eb7dfa6889fea0b9a327ae6c8a3b4aa8c0b86",
-      "url": "https://github.com/Olegu621/OPENSTATION/releases/download/v2.0.23/bootanimation.zip"
+      "url": "https://github.com/Olegu621/OPENSTATION/releases/download/v2.0.24/bootanimation.zip"
     },
     "bootlogo": {
       "fileName": "logo.img",
       "size": 2252608,
       "sha256": "349bfd8074c83e7ddc8ef51bc88b9d3d93a3118871e1442866f1e82f17ffc444",
-      "url": "https://github.com/Olegu621/OPENSTATION/releases/download/v2.0.23/logo.img"
+      "url": "https://github.com/Olegu621/OPENSTATION/releases/download/v2.0.24/logo.img"
     }
   }
 }

@@ -152,6 +152,14 @@ void prepare_spotify_runtime(const MediaReceiverSpec& receiver, bool restart_if_
         write_file_mode_atomic(ev_path, want_ev, 0700);
     }
 
+    const std::string duck_path = root + "/audiosink_duck.sh";
+    const std::string want_duck = spotify_receiver_audiosink_wrapper_script();
+    std::string cur_duck;
+    bool duck_updated = false;
+    if (!read_file_exact(duck_path, cur_duck, 32768) || cur_duck != want_duck) {
+        duck_updated = write_file_mode_atomic(duck_path, want_duck, 0700);
+    }
+
     const std::string ctl_path = root + "/control.sh";
     const std::string want_ctl = spotify_receiver_control_script();
     std::string cur_ctl;
@@ -182,7 +190,7 @@ void prepare_spotify_runtime(const MediaReceiverSpec& receiver, bool restart_if_
         }
     }
 
-    if (restart_if_patched_running && (binary_patched || ctl_updated)) {
+    if (restart_if_patched_running && (binary_patched || ctl_updated || duck_updated)) {
         bool need_start = was_running;
         if (!need_start) {
             const auto st = receiver_command(receiver, "status");

@@ -18,6 +18,7 @@
 #include "hw/alsa_card_discovery.hpp"
 #include "hw/alsa_mixer.hpp"
 #include "hw/audio_engine.hpp"
+#include "hw/pcm_duck_proxy.hpp"
 #include "hw/hdmi_route_worker.hpp"
 #include "assistant/native_wake_dispatcher.hpp"
 #include "hw/tv_power_policy.hpp"
@@ -102,7 +103,7 @@
 
 namespace {
 
-constexpr const char* kFirmwareVersion = "2.0.23";
+constexpr const char* kFirmwareVersion = "2.0.24";
 constexpr const char* kBtExplicitOffPath = "/data/local/openstation/.bt_explicit_off";
 constexpr const char* kPostOtaWizardPath = "/data/local/openstation/post_ota_wizard.ver";
 constexpr const char* kLastBootedFwPath = "/data/local/openstation/.last_booted_fw_ver";
@@ -310,6 +311,13 @@ openstation::json::Value probe_openai_realtime_json(const std::string& api_key_i
 } // namespace
 
 int main(int argc, char** argv) {
+    // Fast-path lightweight PCM ducking proxy for Spotify Connect (librespot -> audiosink).
+    // Runs before any daemon initialization so startup latency and memory stay tiny.
+    if (argc >= 4 && strcmp(argv[1], "--pcm-duck") == 0) {
+        signal(SIGCHLD, SIG_DFL);
+        return openstation::run_pcm_duck_proxy(argv[2], argc - 3, argv + 3);
+    }
+
     // Enable jemalloc 10s dirty-page decay on Android Bionic so periodic ONNX Runtime inference
     // reuses heap pages instead of churning madvise/minor page faults on every audio chunk.
     mallopt(M_DECAY_TIME, 1);
@@ -881,6 +889,38 @@ int main(int argc, char** argv) {
         return err.dump(-1);
     };
 
+    std::mutex media_helper_mu;
+    auto run_media_helper_cmd = [&](const std::string& package, const std::string& action) -> bool {
+        std::lock_guard<std::mutex> lk(media_helper_mu);
+        install_focus_dex();
+        if (access(kFocusDex, R_OK) != 0) return false;
+        const std::string target = package.empty() ? "any" : package;
+        std::vector<std::string> argv = {
+            "/system/bin/env",
+            "-u", "LD_LIBRARY_PATH",
+            "ANDROID_DATA=/data",
+            "ANDROID_ROOT=/system",
+            std::string("CLASSPATH=") + kFocusDex,
+            "/system/bin/app_process",
+            "/system/bin",
+            "FocusHelper",
+            "--media-cmd",
+            target,
+            action
+        };
+        const ShellResult sr = run_argv_with_timeout(argv, 4, 8192);
+        const std::string tag = "MEDIA_JSON:";
+        const size_t pos = sr.output.find(tag);
+        if (pos == std::string::npos) return false;
+        const size_t start = pos + tag.size();
+        const size_t end = sr.output.find('\n', start);
+        const std::string line = trim_ws_copy(
+            end == std::string::npos ? sr.output.substr(start) : sr.output.substr(start, end - start));
+        json::Value parsed;
+        return json::Parser::parse(line, parsed) && parsed.is_obj() &&
+               parsed.get("ok") && parsed.get("ok")->as_bool(false);
+    };
+
     // Live native Yandex Music state pushed by StationAudioService (/api/music/state)
     std::mutex music_mu;
     MusicPlaybackState music_state;
@@ -897,14 +937,18 @@ int main(int argc, char** argv) {
     auto set_music_duck = [&](bool duck) {
         std::lock_guard<std::mutex> lock(music_duck_udp_mu);
         music_duck_active.store(duck);
-        if (FILE* f = fopen(kFocusFlag, "we")) {
-            fputs(duck ? "1\n" : "0\n", f);
-            fclose(f);
+        const std::string flag_body = (duck ? "1 " : "0 ") + std::to_string(static_cast<long>(getpid())) + "\n";
+        if (!write_text_file_atomic(kFocusFlag, flag_body)) {
+            if (FILE* f = fopen(kFocusFlag, "we")) {
+                fwrite(flag_body.data(), 1, flag_body.size(), f);
+                fclose(f);
+            }
         }
-        const bool helper_ok = focus_helper_alive();
-        const bool want_udp = duck && !helper_ok;
-        if (music_duck_udp_active.exchange(want_udp) != want_udp) {
-            if (is_udp_port_bound(8086)) send_music_duck(want_udp);
+        // Always mirror explicit duck transitions directly to OpenStationLauncher via UDP 8086
+        // in addition to FocusHelper/PCM proxy so built-in Yandex/Radio/SoundCloud duck immediately
+        // even when Android 9 AudioService suppresses AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK callbacks.
+        if (music_duck_udp_active.exchange(duck) != duck) {
+            if (is_udp_port_bound(8086)) send_music_duck(duck);
         }
     };
     set_music_duck(false);
@@ -3754,10 +3798,10 @@ int main(int argc, char** argv) {
     acb.speaker_fifo_active = [&]() { return audio.is_playing(); };
     acb.is_music_playing = [&]() {
         // The capture thread must not poll services or run network commands.
-        if (spotify_music.is_live_playing() || ext_session_playing.load()) return true;
+        if (spotify_music.is_live_playing() || ext_session_playing.load() || ext_music_playing.load()) return true;
         std::lock_guard<std::mutex> lk(music_mu);
         return music_state.playing && !music_state.paused && !music_state.buffering &&
-               steady_ms_now() - music_state.updated_ms <= 5000;
+               steady_ms_now() - music_state.updated_ms <= 12000;
     };
     acb.is_playback_or_tail_active = [&]() -> bool {
         return audio.is_playback_or_tail_active();
@@ -3780,6 +3824,9 @@ int main(int argc, char** argv) {
         }
         if (ringing) audio.clear_playback_queue();
         audio.play_wake_chime();
+    };
+    acb.play_quick_chime = [&]() {
+        audio.play_quick_command_chime();
     };
     acb.play_error_chime = [&]() {
         audio.play_error_chime();
@@ -4095,7 +4142,7 @@ int main(int argc, char** argv) {
         if (cur_src != expected_source) return out;
         // Treat active buffering as playing (with buffering=true) so transport commands
         // like pause/stop/next remain responsive and choose() does not trip unknown.
-        const int64_t stale_ms = snap.buffering ? 15000 : 5000;
+        const int64_t stale_ms = 15000;
         if ((snap.playing || snap.paused || snap.buffering) &&
             (!is_udp_port_bound(8086) || ((snap.playing || snap.buffering) && steady_ms_now() - snap.updated_ms > stale_ms)))
             return music::error("player_state_stale", "Плеер не подтвердил текущее состояние");
@@ -4336,6 +4383,14 @@ int main(int argc, char** argv) {
         ext_session_playing.store(false);
         return changed;
     };
+    spotify_music.set_android_media_cmd_cb([&](const std::string& pkg, const std::string& act) {
+        return run_media_helper_cmd(pkg, act);
+    });
+    spotify_music.set_release_launcher_focus_cb([&]() {
+        if (is_udp_port_bound(8086)) {
+            send_udp_json(8086, "{\"cmd\":\"music_action\",\"action\":\"PAUSE_ALL\"}");
+        }
+    });
     is_spotify_playing_cb = [&]() { return spotify_music.is_live_playing(); };
     enrich_music_json_cb = [&](json::Value& j) {
         const std::string pref = music_router.selected();
@@ -4554,7 +4609,7 @@ int main(int argc, char** argv) {
             best.position_ms = live_pos_ms;
             if (best.source_type == "spotify") {
                 out_spotify_changed = spotify_music.apply_tv_session(
-                    best.playing || best.buffering, best.paused, best.title, best.artist, best.album, live_pos_ms);
+                    best.playing || best.buffering, best.paused, best.title, best.artist, best.album, live_pos_ms, best.package);
                 out_ext_changed = clear_external_media_state();
             } else {
                 out_spotify_changed = spotify_music.clear_tv_session();
@@ -4609,22 +4664,27 @@ int main(int argc, char** argv) {
         if (key.empty()) {
             return music::error("unsupported_action", "Этот плеер не поддерживает данную команду");
         }
-        auto sessions = run_argv_with_timeout({"/system/bin/dumpsys", "media_session"}, 3, 512 * 1024);
-        if (sessions.exit_code != 0) {
-            return music::error("media_session_failed", "Не удалось проверить активный плеер");
-        }
-        if (extract_media_button_package(sessions.output) == "com.openstation.launcher") {
-            // Release our launcher's MediaSession so Android targets the active external player.
-            send_udp_json(8086, "{\"cmd\":\"music_action\",\"action\":\"PAUSE_ALL\"}");
-            std::this_thread::sleep_for(std::chrono::milliseconds(140));
-            sessions = run_argv_with_timeout({"/system/bin/dumpsys", "media_session"}, 3, 512 * 1024);
-        }
-        if (!can_dispatch_media_key_to_external(sessions.output, target_pkg, "com.openstation.launcher")) {
-            return music::error("no_active_player", "Сторонний плеер сейчас не управляет воспроизведением");
-        }
-        const auto dispatch = run_argv_with_timeout({"/system/bin/media", "dispatch", key}, 3);
-        if (dispatch.exit_code != 0) {
-            return music::error("media_dispatch_failed", "Android не принял команду для плеера");
+        // Prefer direct MediaController.TransportControls via FocusHelper (uid=0) so commands
+        // reach the target player even when another app holds Android's Media button session.
+        bool dispatched = run_media_helper_cmd(target_pkg, key);
+        if (!dispatched) {
+            auto sessions = run_argv_with_timeout({"/system/bin/dumpsys", "media_session"}, 3, 512 * 1024);
+            if (sessions.exit_code != 0) {
+                return music::error("media_session_failed", "Не удалось проверить активный плеер");
+            }
+            if (extract_media_button_package(sessions.output) == "com.openstation.launcher") {
+                // Release our launcher's MediaSession so Android targets the active external player.
+                send_udp_json(8086, "{\"cmd\":\"music_action\",\"action\":\"PAUSE_ALL\"}");
+                std::this_thread::sleep_for(std::chrono::milliseconds(140));
+                sessions = run_argv_with_timeout({"/system/bin/dumpsys", "media_session"}, 3, 512 * 1024);
+            }
+            if (!can_dispatch_media_key_to_external(sessions.output, target_pkg, "com.openstation.launcher")) {
+                return music::error("no_active_player", "Сторонний плеер сейчас не управляет воспроизведением");
+            }
+            const auto dispatch = run_argv_with_timeout({"/system/bin/media", "dispatch", key}, 3);
+            if (dispatch.exit_code != 0) {
+                return music::error("media_dispatch_failed", "Android не принял команду для плеера");
+            }
         }
         std::this_thread::sleep_for(std::chrono::milliseconds(220));
         bool sp_chg = false, ext_chg = false;

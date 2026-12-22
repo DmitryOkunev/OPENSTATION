@@ -261,10 +261,11 @@ inline std::vector<ExternalMediaSession> parse_all_external_media_sessions(
         s.updated_uptime_ms = std::max<int64_t>(0, detail::parse_i64_field(pb, "updated=", 0));
         detail::split_media_description(desc, s.title, s.artist, s.album);
 
-        if (pkg == "com.spotify.tv.android") {
+        if (pkg == "com.spotify.tv.android" || pkg == "com.spotify.music") {
             s.source_type = "spotify";
             s.source_label = "Spotify";
-            s.track_id = s.title.empty() ? "spotify_tv:active" : ("spotify_tv:" + s.title);
+            const std::string prefix = (pkg == "com.spotify.tv.android") ? "spotify_tv:" : "spotify_app:";
+            s.track_id = s.title.empty() ? (prefix + "active") : (prefix + s.title);
         } else {
             s.source_type = "external";
             s.source_label = friendly_external_media_label(pkg, app_labels);

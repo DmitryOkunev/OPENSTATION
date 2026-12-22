@@ -6,8 +6,8 @@
 #>
 [CmdletBinding()]
 param(
-    [string]$Version = "2.0.23",
-    [string]$Changelog = "OpenStation Max 2.0.23 — исправлена регрессия автопереключения звука на HDMI из 2.0.20 (убрана коллизия CEC-кадров при опросе ТВ и AV-ресивера, baseline больше не блокирует авто-HDMI, исправлено залипание standby_latched после выхода из сна, добавлен лог переходов HDMI); обновлён установщик с телефона OpenStationInstaller-2.0.23.apk (прошивка 2.0.23, закрепление root и /odm/bin/su, локальный NTP в обоих режимах, резервные DNS при SERVFAIL/REFUSED, детектор уже установленной OpenStation, прогресс загрузки OTA и обновлённый дизайн).",
+    [string]$Version = "2.0.24",
+    [string]$Changelog = "OpenStation Max 2.0.24 — исправлено приглушение музыки при вызове ассистента для всех источников (включая плавный PCM-duck для Spotify Connect и прямой UDP-дубль для Яндекс Музыки, радио и SoundCloud); починены быстрые команды во время музыки («тише», «дальше», «следующая», «предыдущая», «пауза», «стоп») с адаптивным порогом, отложенным подтверждением конца слова и звуковым откликом; исправлено переключение треков Spotify голосом и с вкладки «Музыка» (прямой MediaController для Spotify TV / Mobile, гибкий поиск Spotify Connect, мгновенные события librespot и подтверждение «назад»); обновлён OpenStation Mobile 1.0.1 (подпись v1+v2+v3) и OpenStationInstaller-2.0.24.apk.",
     [switch]$Clean,
     [switch]$RebuildIme
 )

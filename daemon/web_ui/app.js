@@ -1324,7 +1324,11 @@
         setSpriteText(ban, "hourglass", `Загрузка: ${trackStr}`);
         ban.className = "status-banner warn";
       } else if (m.playing) {
-        const rightMeta = (isSpotify || isExternal) ? (m.title || "Играет") : acctStr;
+        const unlinkedSpotifyConnect = isSpotify && m.spotifyLinked === false &&
+          !(typeof m.trackId === "string" && (m.trackId.startsWith("spotify_tv:") || m.trackId.startsWith("spotify_app:")));
+        const rightMeta = unlinkedSpotifyConnect
+          ? `${m.title || "Играет"} · для переключения подключите Spotify во вкладке Spotify`
+          : ((isSpotify || isExternal) ? (m.title || "Играет") : acctStr);
         setSpriteText(ban, "play", `${m.sourceLabel || "Моя волна"} · ${rightMeta}`);
         ban.className = "status-banner ok optional-playing-info";
       } else if (m.paused && m.title) {

@@ -9,6 +9,7 @@ using namespace openstation::music;
 int main(){
  using C=ShortMusicCommand;using K=live::LiveEvent::Kind;
  for(const auto& text:{"дальше","Алиса, дальше!","алиса дальше","следующая","Алиса, следующее","Алиса, следующая песня","следующий трек"})assert(short_music_command(text,"алиса")==C::Next);
+ for(const auto& text:{"предыдущая","Алиса, предыдущий трек","включи предыдущую песню"})assert(short_music_command(text,"алиса")==C::Prev);
  assert(short_music_command("Джарвис пауза","джарвис")==C::Pause);
  assert(short_music_command("Макс продолжить","макс")==C::Resume);
  for(const auto& text:{"следующая серия","следующее слово","следующий вопрос","продолжи сказку","Алиса продолжи сказку","что значит дальше","не ставь на паузу","Алиса который час","дальше расскажи","включи музыку","Алиса стоп"})assert(short_music_command(text,"алиса")==C::None);

@@ -33,7 +33,7 @@
       <h3>📱 1. Прошить колонку с телефона (без ПК)</h3>
       <p><b>Самый простой способ — рекомендуется большинству.</b><br/>Позволяет установить прошивку прямо с Android-смартфона за несколько минут. Компьютер, провода и разборка колонки не нужны.</p>
       <p>
-        <a href="https://github.com/Olegu621/OPENSTATION/releases/latest/download/OpenStationInstaller-2.0.23.apk"><img src="docs/images/btn_download_phone_installer.svg" alt="Скачать установщик прошивки на телефон (APK)" height="58" /></a><br/>
+        <a href="https://github.com/Olegu621/OPENSTATION/releases/latest/download/OpenStationInstaller-2.0.24.apk"><img src="docs/images/btn_download_phone_installer.svg" alt="Скачать установщик прошивки на телефон (APK)" height="58" /></a><br/>
         <a href="https://telegra.ph/Ustanovka-OpenStation-Max-2010-s-telefona-12-19"><img src="docs/images/btn_open_phone_guide.svg" alt="Открыть пошаговую инструкцию с фото" height="58" /></a>
       </p>
     </td>
@@ -41,7 +41,7 @@
       <h3>📲 2. Пульт управления на телефон</h3>
       <p><b>Установите на Android-телефон после прошивки!</b><br/>Приложение <b>само находит колонку по Bluetooth</b> без ввода IP-адресов — работает даже сразу после прошивки без интернета. Через него вы подключите колонку к домашнему Wi-Fi и сможете управлять всеми функциями.</p>
       <p>
-        <a href="https://github.com/Olegu621/OPENSTATION/releases/latest/download/OpenStationMobile-1.0.0.apk"><img src="docs/images/btn_download_mobile_remote.svg" alt="Скачать мобильный пульт OpenStation Mobile (APK)" height="58" /></a>
+        <a href="https://github.com/Olegu621/OPENSTATION/releases/latest/download/OpenStationMobile-1.0.1.apk"><img src="docs/images/btn_download_mobile_remote.svg" alt="Скачать мобильный пульт OpenStation Mobile (APK)" height="58" /></a>
       </p>
       <p><sub>💡 <i>Если у вас iPhone или ПК: после подключения к Wi-Fi пульт также открывается в любом браузере по адресу <code>http://station-max.local:8080</code></i></sub></p>
     </td>
@@ -55,7 +55,7 @@
         &nbsp;
         <a href="https://github.com/Olegu621/OPENSTATION/archive/refs/heads/main.zip"><img src="docs/images/btn_download_adb_zip.svg" alt="Скачать ZIP-архив со скриптом FLASH_OPENSTATION.bat" height="58" /></a>
       </p>
-      <p><sub>Все версии прошивок и список изменений доступны на <a href="https://github.com/Olegu621/OPENSTATION/releases/latest"><b>странице релизов GitHub (v2.0.23)</b></a>.</sub></p>
+      <p><sub>Все версии прошивок и список изменений доступны на <a href="https://github.com/Olegu621/OPENSTATION/releases/latest"><b>странице релизов GitHub (v2.0.24)</b></a>.</sub></p>
     </td>
   </tr>
 </table>
@@ -65,11 +65,11 @@
 ## 🚀 Как начать пользоваться за 3 простых шага
 
 1. **Прошейте станцию удобным способом**
-   Откройте **[пошаговую инструкцию с фото](https://telegra.ph/Ustanovka-OpenStation-Max-2010-s-telefona-12-19)** и установите прошивку с телефона через **`OpenStationInstaller-2.0.23.apk`** *(нужен Android 11+ с root или Shizuku на Android 13+, arm64; либо ставьте с компьютера через **`OpenStationFlasher.exe`**)*.
+   Откройте **[пошаговую инструкцию с фото](https://telegra.ph/Ustanovka-OpenStation-Max-2010-s-telefona-12-19)** и установите прошивку с телефона через **`OpenStationInstaller-2.0.24.apk`** *(нужен Android 11+ с root или Shizuku на Android 13+, arm64; либо ставьте с компьютера через **`OpenStationFlasher.exe`**)*.
 2. **Подключитесь по Bluetooth и настройте домашний Wi-Fi**
-   Установите на смартфон пульт **`OpenStationMobile-1.0.0.apk`** и включите Bluetooth. Приложение само обнаружит станцию рядом и предложит выбрать вашу сеть Wi-Fi (2.4 или 5 ГГц) и ввести пароль.
+   Установите на смартфон пульт **`OpenStationMobile-1.0.1.apk`** и включите Bluetooth. Приложение само обнаружит станцию рядом и предложит выбрать вашу сеть Wi-Fi (2.4 или 5 ГГц) и ввести пароль.
 3. **Обновитесь по воздуху и выберите голосового помощника**
-   В мобильном пульте (или на экране ТВ) зайдите в раздел **«Система» → «Проверить обновления»**, чтобы в один клик обновиться до свежей версии **`v2.0.23`**. Затем выберите часовой пояс, подключите нейросеть (Gemini, вход в аккаунт ChatGPT или свой сервис) и войдите в музыку.
+   В мобильном пульте (или на экране ТВ) зайдите в раздел **«Система» → «Проверить обновления»**, чтобы в один клик обновиться до свежей версии **`v2.0.24`**. Затем выберите часовой пояс, подключите нейросеть (Gemini, вход в аккаунт ChatGPT или свой сервис) и войдите в музыку.
 
 <div align="center">
   <img src="docs/images/08_web_remote_leds.png" alt="Панель управления OpenStation Max" width="96%" />
@@ -178,9 +178,9 @@
 - **Подойдёт ли прошивка к моей Яндекс Станции Макс?**
   Да. Поддерживаются все существующие ревизии Яндекс Станции Макс (`0008`, `00052`, `00053`), звук и микрофоны настраиваются автоматически под вашу плату.
 - **Нужно ли разбирать колонку или паять провода?**
-  Нет! Если устанавливать прошивку с телефона по [фото-инструкции](https://telegra.ph/Ustanovka-OpenStation-Max-2010-s-telefona-12-19) через `OpenStationInstaller-2.0.23.apk`, разбирать колонку не требуется.
+  Нет! Если устанавливать прошивку с телефона по [фото-инструкции](https://telegra.ph/Ustanovka-OpenStation-Max-2010-s-telefona-12-19) через `OpenStationInstaller-2.0.24.apk`, разбирать колонку не требуется.
 - **Как подключить прошитую станцию к новому Wi-Fi (например, сразу после прошивки или после переезда)?**
-  Откройте приложение **`OpenStation Mobile`** (`OpenStationMobile-1.0.0.apk`) на Android-смартфоне рядом с колонкой. Оно само подключится к станции напрямую по Bluetooth без интернета и откроет список доступных Wi-Fi сетей.
+  Откройте приложение **`OpenStation Mobile`** (`OpenStationMobile-1.0.1.apk`) на Android-смартфоне рядом с колонкой. Оно само подключится к станции напрямую по Bluetooth без интернета и откроет список доступных Wi-Fi сетей.
 - **Нужно ли при выходе новых версий снова прошивать колонку вручную?**
   Нет. Все обновления приходят «по воздуху» (OTA): просто нажмите **«Система» → «Проверить обновления»** в мобильном пульте, браузере или на экране ТВ.
 - **Что делать, если я изменил много настроек и хочу вернуть стандартные?**

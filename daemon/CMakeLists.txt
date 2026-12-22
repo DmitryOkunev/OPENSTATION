@@ -432,9 +432,15 @@ if(OPENSTATION_BUILD_TESTS)
             tests/spotify_live_state_test.cpp
             src/net/spotify_music.cpp
             src/net/http_client.cpp
+            src/assistant/proxy_selector.cpp
+            src/assistant/tls_ws_client.cpp
             src/system/station_helpers.cpp
         )
         target_link_libraries(spotify_live_state_test PRIVATE mbedtls mbedx509 mbedcrypto Threads::Threads)
+
+        openstation_add_test(pcm_duck_proxy_test
+            tests/pcm_duck_proxy_test.cpp
+        )
 
         openstation_add_test(chatgpt_oauth_test
             tests/chatgpt_oauth_test.cpp

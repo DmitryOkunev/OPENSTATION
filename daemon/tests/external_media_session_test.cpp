@@ -124,6 +124,30 @@ int main() {
         assert(s.track_id == "spotify_tv:Blinding Lights");
     }
 
+    // 3b. Sideloaded Spotify Mobile (com.spotify.music) is also recognized as Spotify
+    {
+        const std::string dumpsys_mob = R"(
+MEDIA SESSION SERVICE (dumpsys media_session)
+User Records:
+Record for full_user=0
+  Media button session is com.spotify.music/SpotifySession (userId=0)
+  Sessions Stack - have 1 sessions:
+    SpotifySession com.spotify.music/SpotifySession (userId=0)
+      ownerPid=7711, ownerUid=10088, userId=0
+      package=com.spotify.music
+      active=true
+      state=PlaybackState {state=3, position=19000, buffered position=0, speed=1.0, updated=41000000}
+      metadata:size=3, description=Numb, Linkin Park, Meteora
+)";
+        ExternalMediaSession s;
+        assert(select_best_external_media_session(dumpsys_mob, s));
+        assert(s.playing);
+        assert(s.package == "com.spotify.music");
+        assert(s.source_type == "spotify");
+        assert(s.source_label == "Spotify");
+        assert(s.track_id == "spotify_app:Numb");
+    }
+
     // 4. Bluetooth AVRCP playing with Cyrillic metadata
     {
         ExternalMediaSession s;

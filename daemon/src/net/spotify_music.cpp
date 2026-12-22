@@ -38,9 +38,30 @@ int64_t spotify_boottime_ms() {
 
 using json::Value;
 constexpr char kSpotifyTv[] = "com.spotify.tv.android";
+constexpr char kSpotifyMobile[] = "com.spotify.music";
 constexpr char kAccountPath[] = "/data/local/openstation/.spotify-music.json";
 constexpr char kRedirect[] = "http://127.0.0.1:8080/api/music/spotify/callback";
 constexpr char kDeviceName[] = "OpenStation Max"; // Same name used by spotify_receiver.sh.
+
+bool is_spotify_android_package(std::string_view pkg) {
+    return pkg == kSpotifyTv || pkg == kSpotifyMobile;
+}
+
+bool is_spotify_tv_track_id(std::string_view tid) {
+    return tid.rfind("spotify_tv:", 0) == 0 || tid.rfind("spotify_app:", 0) == 0;
+}
+
+bool iequals_ascii(std::string_view a, std::string_view b) {
+    if (a.size() != b.size()) return false;
+    for (size_t i = 0; i < a.size(); ++i) {
+        if (std::tolower(static_cast<unsigned char>(a[i])) !=
+            std::tolower(static_cast<unsigned char>(b[i]))) {
+            return false;
+        }
+    }
+    return true;
+}
+
 constexpr char kScope[] = "user-read-playback-state user-modify-playback-state "
                           "playlist-read-private playlist-read-collaborative user-library-read user-library-modify";
 
@@ -52,6 +73,22 @@ const Value& field(const Value& object, const char* key) {
 
 std::string str(const Value& object, const char* key) {
     return field(object, key).as_str();
+}
+
+bool matches_station_device(const Value& device, const std::string& expected_id, bool allow_active_fallback) {
+    const std::string id = str(device, "id");
+    if (id.empty() || field(device, "is_restricted").as_bool()) return false;
+    if (!expected_id.empty() && id == expected_id) return true;
+    const std::string name = str(device, "name");
+    if (!name.empty() && iequals_ascii(name, kDeviceName)) return true;
+    if (allow_active_fallback && field(device, "is_active").as_bool()) {
+        const std::string dtype = str(device, "type");
+        if (dtype.empty() || iequals_ascii(dtype, "Speaker") || iequals_ascii(dtype, "AVR") ||
+            iequals_ascii(dtype, "TV") || iequals_ascii(dtype, "Computer")) {
+            return true;
+        }
+    }
+    return false;
 }
 
 HttpResponse reply(Value value, int status = 200) {
@@ -230,7 +267,7 @@ bool select_best_spotify_tv_session(const std::string& dumpsys_output, ExternalM
     const auto all = parse_all_external_media_sessions(dumpsys_output);
     const ExternalMediaSession* best = nullptr;
     for (const auto& s : all) {
-        if (s.package != kSpotifyTv) continue;
+        if (!is_spotify_android_package(s.package)) continue;
         if (!best) {
             best = &s;
             continue;
@@ -564,10 +601,15 @@ HttpResponse SpotifyMusic::status() {
     Value next_playback;
     const auto& device = field(playback, "device");
     const auto id = device_id();
+    bool live_connect_playing = false;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        live_connect_playing = live_.playing && !is_spotify_tv_track_id(live_.track_id);
+    }
     std::string next_checked_track;
     std::string next_saved_track;
     bool updated_saved = false;
-    if (pstatus == 200 && !id.empty() && str(device, "id") == id) {
+    if (pstatus == 200 && matches_station_device(device, id, live_connect_playing)) {
         next_playback = music_item(field(playback, "item"));
         if (!next_playback.is_null()) {
             next_playback["playing"] = Value::make_bool(field(playback, "is_playing").as_bool());
@@ -672,6 +714,17 @@ HttpResponse SpotifyMusic::browse(const Value& input, const SpotifyTrackRequest*
 HttpResponse SpotifyMusic::tv_command(const Value& input, const std::atomic<bool>* abort) {
     if (shutdown_.load() || (abort && abort->load())) return api_error(499);
     const auto action = str(input, "action");
+    std::string target_pkg = kSpotifyTv;
+    MediaCmdCallback media_cb;
+    std::function<void()> release_focus_cb;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (live_.active && is_spotify_tv_track_id(live_.track_id) && !live_.tv_package.empty()) {
+            target_pkg = live_.tv_package;
+        }
+        media_cb = android_media_cmd_cb_;
+        release_focus_cb = release_launcher_focus_cb_;
+    }
     if (action == "play") {
         const auto kind = str(input, "kind");
         const auto id = str(input, "id");
@@ -679,7 +732,7 @@ HttpResponse SpotifyMusic::tv_command(const Value& input, const std::atomic<bool
             return error("Некорректная ссылка Spotify.", 400);
         const auto launch = run_argv_with_timeout(
             {"/system/bin/am", "start", "-W", "-a", "android.intent.action.VIEW",
-             "-d", "spotify:" + kind + ":" + id, "-p", kSpotifyTv}, 6);
+             "-d", "spotify:" + kind + ":" + id, "-p", target_pkg}, 6);
         if (launch.exit_code != 0 || launch.output.find("Error:") != std::string::npos)
             return error("Не удалось открыть ссылку в Spotify TV.", 409);
         Value result = Value::make_obj();
@@ -687,32 +740,53 @@ HttpResponse SpotifyMusic::tv_command(const Value& input, const std::atomic<bool
         result["opened"] = Value::make_bool(true);
         return reply(std::move(result));
     }
-    const auto key = action == "resume" ? "play" : action == "toggle" ? "play-pause" : action;
+    const auto key = action == "resume" ? "play"
+        : (action == "toggle" ? "play-pause"
+        : (action == "prev" ? "previous" : action));
     if (key != "play" && key != "pause" && key != "play-pause" && key != "next" && key != "previous")
         return error("Эта команда доступна через Spotify Connect.", 409);
 
-    // Android 9 exposes media-key dispatch to the system session only.
-    // When another player grabbed media-button focus while Spotify TV is still playing,
-    // allow pause to stop the background Spotify TV session cleanly.
-    const auto sessions = run_argv_with_timeout({"/system/bin/dumpsys", "media_session"}, 3, 512 * 1024);
-    if (sessions.exit_code != 0 ||
-        sessions.output.find(std::string("Media button session is ") + kSpotifyTv + "/") == std::string::npos) {
-        if (sessions.exit_code == 0 && (key == "pause" || key == "play-pause")) {
-            ExternalMediaSession tv_sess;
-            if (select_best_spotify_tv_session(sessions.output, tv_sess) && (tv_sess.playing || tv_sess.buffering)) {
-                run_argv_with_timeout({"/system/bin/am", "force-stop", kSpotifyTv}, 3);
-                clear_tv_session();
-                Value res = Value::make_obj();
-                res["ok"] = Value::make_bool(true);
-                res["confirmed"] = Value::make_bool(true);
-                return reply(std::move(res));
-            }
+    // 1. Direct MediaController.TransportControls via FocusHelper (uid=0): targets the exact
+    //    Spotify Android session even if OpenStationLauncher or another app holds Media button focus.
+    if (media_cb && media_cb(target_pkg, key)) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        tv_poll_until_ = {};
+        return ok();
+    }
+
+    // 2. Fallback: Android 9 media-key dispatch. Release our launcher's MediaSession first if it
+    //    currently owns media buttons so the dispatch reaches Spotify TV / Spotify Mobile cleanly.
+    auto sessions = run_argv_with_timeout({"/system/bin/dumpsys", "media_session"}, 3, 512 * 1024);
+    if (sessions.exit_code == 0 && release_focus_cb &&
+        extract_media_button_package(sessions.output) == "com.openstation.launcher") {
+        release_focus_cb();
+        std::this_thread::sleep_for(std::chrono::milliseconds(140));
+        if (shutdown_.load() || (abort && abort->load())) return api_error(499);
+        sessions = run_argv_with_timeout({"/system/bin/dumpsys", "media_session"}, 3, 512 * 1024);
+    }
+    const std::string btn_pkg = (sessions.exit_code == 0) ? extract_media_button_package(sessions.output) : "";
+    ExternalMediaSession tv_sess;
+    const bool has_tv_sess = (sessions.exit_code == 0) && select_best_spotify_tv_session(sessions.output, tv_sess);
+    const bool spotify_owns_buttons = is_spotify_android_package(btn_pkg);
+    const bool can_dispatch = spotify_owns_buttons || (btn_pkg.empty() && has_tv_sess && tv_sess.active);
+    if (!can_dispatch) {
+        if (has_tv_sess && (key == "pause" || key == "play-pause") && (tv_sess.playing || tv_sess.buffering)) {
+            run_argv_with_timeout({"/system/bin/am", "force-stop", tv_sess.package}, 3);
+            clear_tv_session();
+            Value res = Value::make_obj();
+            res["ok"] = Value::make_bool(true);
+            res["confirmed"] = Value::make_bool(true);
+            return reply(std::move(res));
         }
         return error("Spotify TV ещё не управляет воспроизведением. Откройте трек в Spotify TV.", 409);
     }
     if (shutdown_.load() || (abort && abort->load())) return api_error(499);
     const auto dispatch = run_argv_with_timeout({"/system/bin/media", "dispatch", key}, 3);
     if (dispatch.exit_code != 0) return error("Android не принял команду Spotify TV.", 502);
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        tv_poll_until_ = {};
+    }
     return ok();
 }
 
@@ -726,9 +800,11 @@ HttpResponse SpotifyMusic::command(const Value& input, const std::atomic<bool>* 
     const bool track = kind == "track" || kind == "episode";
     const bool context = kind == "album" || kind == "playlist";
     bool tv = false;
+    bool live_connect_playing = false;
     {
         std::lock_guard<std::mutex> lock(mutex_);
-        tv = (player_ == "tv") || (live_.active && live_.track_id.rfind("spotify_tv:", 0) == 0);
+        tv = (player_ == "tv") || (live_.active && is_spotify_tv_track_id(live_.track_id));
+        live_connect_playing = live_.playing && !is_spotify_tv_track_id(live_.track_id);
     }
     if (tv && action != "save" && action != "unsave") return tv_command(input, abort);
     Value result;
@@ -789,18 +865,42 @@ HttpResponse SpotifyMusic::command(const Value& input, const std::atomic<bool>* 
     const int devices = api("/me/player/devices", result, "GET", "", abort);
     if (devices != 200) return api_error(devices);
     const auto& list = field(result, "devices").arr_val;
-    const auto receiver = std::find_if(list.begin(), list.end(), [&](const Value& item) {
-        return str(item, "id") == target && !field(item, "is_restricted").as_bool();
-    });
+    auto find_receiver = [&](int mode) {
+        return std::find_if(list.begin(), list.end(), [&](const Value& item) {
+            if (field(item, "is_restricted").as_bool() || str(item, "id").empty()) return false;
+            if (mode == 0) return str(item, "id") == target;
+            if (mode == 1) return iequals_ascii(str(item, "name"), kDeviceName);
+            return live_connect_playing && field(item, "is_active").as_bool() &&
+                   matches_station_device(item, target, true);
+        });
+    };
+    auto receiver = find_receiver(0);
+    if (receiver == list.end()) receiver = find_receiver(1);
+    if (receiver == list.end()) receiver = find_receiver(2);
     if (receiver == list.end()) return error(
         "Включите Spotify Connect на станции и выберите «OpenStation Max» в списке устройств Spotify на телефоне.", 409);
-    const int response = api("/me/player" + path + "device_id=" + target, result, method,
-                             action == "play" ? payload.dump() : "", abort);
+    const std::string resolved_id = str(*receiver, "id");
+    const bool matched_is_active = field(*receiver, "is_active").as_bool();
+    int response = api("/me/player" + path + "device_id=" + url_encode(resolved_id), result, method,
+                       action == "play" ? payload.dump() : "", abort);
+    // Some Spotify Web API endpoints reject an explicit device_id on an already-active
+    // Connect session with 404; retry once against the active session without device_id.
+    if (response == 404 && matched_is_active &&
+        (action == "next" || action == "previous" || action == "pause" || action == "resume")) {
+        std::string bare_path = path;
+        if (!bare_path.empty() && bare_path.back() == '?') bare_path.pop_back();
+        response = api("/me/player" + bare_path, result, method, "", abort);
+    }
     {
         std::lock_guard<std::mutex> lock(mutex_);
         status_until_ = {};
         if (response == 200 || response == 202 || response == 204) {
             const int64_t now_ms = steady_now_ms();
+            if (action == "next" || action == "previous") {
+                // Give librespot's local event.sh first crack at reporting the new track
+                // before hammering GET /me/player inside the router confirmation loop.
+                last_music_status_api_ = Clock::now();
+            }
             if (action == "pause" && live_.playing) {
                 if (live_.pos_updated_ms > 0 && now_ms > live_.pos_updated_ms) {
                     live_.position_ms += (now_ms - live_.pos_updated_ms);
@@ -873,7 +973,7 @@ void SpotifyMusic::pause_if_playing() {
     bool linked = false;
     {
         std::lock_guard<std::mutex> lock(mutex_);
-        const bool live_is_tv = live_.active && live_.track_id.rfind("spotify_tv:", 0) == 0;
+        const bool live_is_tv = live_.active && is_spotify_tv_track_id(live_.track_id);
         tv = (player_ == "tv") || live_is_tv;
         linked = !refresh_.empty();
         local_connect_live = live_.playing && !live_is_tv;
@@ -900,15 +1000,29 @@ void SpotifyMusic::pause_if_playing() {
         status_until_ = {};
     };
     if (tv) {
+        std::string tv_pkg = kSpotifyTv;
+        MediaCmdCallback media_cb;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            if (live_.active && is_spotify_tv_track_id(live_.track_id) && !live_.tv_package.empty()) {
+                tv_pkg = live_.tv_package;
+            }
+            media_cb = android_media_cmd_cb_;
+        }
+        if (media_cb && media_cb(tv_pkg, "pause")) {
+            mark_connect_paused();
+            return;
+        }
         const auto sessions = run_argv_with_timeout({"/system/bin/dumpsys", "media_session"}, 2, 512 * 1024);
         if (sessions.exit_code == 0) {
-            if (sessions.output.find(std::string("Media button session is ") + kSpotifyTv + "/") != std::string::npos) {
+            const std::string btn_pkg = extract_media_button_package(sessions.output);
+            if (is_spotify_android_package(btn_pkg)) {
                 run_argv_with_timeout({"/system/bin/media", "dispatch", "pause"}, 2);
                 mark_connect_paused();
             } else {
                 ExternalMediaSession tv_sess;
                 if (select_best_spotify_tv_session(sessions.output, tv_sess) && (tv_sess.playing || tv_sess.buffering)) {
-                    run_argv_with_timeout({"/system/bin/am", "force-stop", kSpotifyTv}, 3);
+                    run_argv_with_timeout({"/system/bin/am", "force-stop", tv_sess.package}, 3);
                     clear_tv_session();
                 }
             }
@@ -917,18 +1031,20 @@ void SpotifyMusic::pause_if_playing() {
     }
     if (linked && (connect_playing || linked_stale)) {
         const auto target = device_id();
+        std::string pause_target = target;
         bool should_pause_api = connect_playing;
-        if (!should_pause_api && !target.empty()) {
+        if (!target.empty()) {
             Value cur;
             if (api("/me/player?additional_types=track%2Cepisode", cur) == 200 &&
-                str(field(cur, "device"), "id") == target &&
-                field(cur, "is_playing").as_bool()) {
-                should_pause_api = true;
+                matches_station_device(field(cur, "device"), target, connect_playing)) {
+                const std::string matched_id = str(field(cur, "device"), "id");
+                if (!matched_id.empty()) pause_target = matched_id;
+                if (field(cur, "is_playing").as_bool()) should_pause_api = true;
             }
         }
-        if (should_pause_api && !target.empty()) {
+        if (should_pause_api && !pause_target.empty()) {
             Value response;
-            const int code = api("/me/player/pause?device_id=" + target, response, "PUT");
+            const int code = api("/me/player/pause?device_id=" + url_encode(pause_target), response, "PUT");
             if (code == 200 || code == 202 || code == 204) {
                 mark_connect_paused();
                 return;
@@ -1030,7 +1146,7 @@ HttpResponse SpotifyMusic::voice_command(const Value& args, const std::atomic<bo
     bool live_playing_now = false;
     {
         std::lock_guard<std::mutex> lock(mutex_);
-        tv = (player_ == "tv") || (live_.active && live_.track_id.rfind("spotify_tv:", 0) == 0);
+        tv = (player_ == "tv") || (live_.active && is_spotify_tv_track_id(live_.track_id));
         linked = !refresh_.empty();
         live_playing_now = live_.playing;
     }
@@ -1062,7 +1178,7 @@ HttpResponse SpotifyMusic::voice_command(const Value& args, const std::atomic<bo
         const int code = api("/me/player", state, "GET", "", abort);
         if (code != 200 && code != 204) return api_error(code);
         const auto target = device_id();
-        const bool station_active = !target.empty() && str(field(state, "device"), "id") == target;
+        const bool station_active = matches_station_device(field(state, "device"), target, live_playing_now);
         if (action == "play_pause") {
             const bool api_playing = station_active && field(state, "is_playing").as_bool();
             command_action = (api_playing || (!station_active && live_playing_now)) ? "pause" : "resume";
@@ -1118,18 +1234,35 @@ json::Value SpotifyMusic::music_status(const std::atomic<bool>* abort) {
     bool tv = false;
     uint64_t epoch = 0;
     LivePlayback live_copy;
+    Clock::time_point last_api{};
+    Value cached_playback;
     {
         std::lock_guard<std::mutex> lock(mutex_);
         linked = !refresh_.empty();
-        tv = (player_ == "tv") || (live_.active && live_.track_id.rfind("spotify_tv:", 0) == 0);
+        tv = (player_ == "tv") || (live_.active && is_spotify_tv_track_id(live_.track_id));
         epoch = auth_epoch_;
         live_copy = live_;
+        last_api = last_music_status_api_;
+        cached_playback = playback_;
     }
+    const int64_t now_ms = steady_now_ms();
+    auto fill_from_live = [&](Value& dst, const LivePlayback& lp) {
+        if (!lp.active && !lp.playing) return;
+        int64_t pos = lp.position_ms;
+        if (lp.playing && lp.pos_updated_ms > 0 && now_ms > lp.pos_updated_ms) {
+            pos += (now_ms - lp.pos_updated_ms);
+            if (lp.duration_ms > 0 && pos > lp.duration_ms) pos = lp.duration_ms;
+        }
+        dst["state"] = Value::make_str(lp.playing ? "playing" : "paused");
+        if (!lp.track_id.empty()) dst["itemId"] = Value::make_str(lp.track_id);
+        if (!lp.title.empty()) dst["title"] = Value::make_str(lp.title);
+        dst["positionMs"] = Value::make_int(std::max<int64_t>(0, pos));
+    };
     Value out = Value::make_obj();
     out["ok"] = Value::make_bool(true);
     out["state"] = Value::make_str("idle");
     out["available"] = Value::make_bool(tv || linked || live_copy.active);
-    out["playerId"] = Value::make_str(tv ? kSpotifyTv : device_id());
+    out["playerId"] = Value::make_str(tv ? (live_copy.tv_package.empty() ? std::string(kSpotifyTv) : live_copy.tv_package) : device_id());
     if (tv) {
         // Inspect Spotify's own Android sessions with multi-session scoring (playing > buffering > paused).
         const auto sessions = run_argv_with_timeout({"/system/bin/dumpsys", "media_session"}, 3, 512 * 1024);
@@ -1140,8 +1273,8 @@ json::Value SpotifyMusic::music_status(const std::atomic<bool>* abort) {
         if (tv_sess.playing) out["state"] = Value::make_str("playing");
         else if (tv_sess.paused) out["state"] = Value::make_str("paused");
         else return music::error("spotify_status_unknown", "Spotify TV ещё меняет состояние воспроизведения");
+        out["itemId"] = Value::make_str(tv_sess.track_id);
         if (!tv_sess.title.empty()) {
-            out["itemId"] = Value::make_str(tv_sess.track_id);
             out["title"] = Value::make_str(tv_sess.title);
         }
         const int64_t est_pos = extrapolate_external_media_position_ms(tv_sess, spotify_boottime_ms());
@@ -1149,21 +1282,54 @@ json::Value SpotifyMusic::music_status(const std::atomic<bool>* abort) {
         return out;
     }
     if (!linked) {
+        fill_from_live(out, live_copy);
+        return out;
+    }
+    // Prefer instant local librespot event.sh updates over cached/rate-limited Web API polls,
+    // and throttle rapid /me/player confirmation polling to >= 450 ms so we never hit HTTP 429.
+    const bool fresh_local_ev = live_copy.receiver_event_ms > 0 &&
+                                (now_ms - live_copy.receiver_event_ms) < 3000 &&
+                                (live_copy.active || live_copy.playing);
+    if (fresh_local_ev) {
+        fill_from_live(out, live_copy);
+        return out;
+    }
+    const auto now_tp = Clock::now();
+    if (last_api.time_since_epoch().count() != 0 &&
+        (now_tp - last_api) < std::chrono::milliseconds(450)) {
         if (live_copy.active || live_copy.playing) {
-            out["state"] = Value::make_str(live_copy.playing ? "playing" : "paused");
-            if (!live_copy.track_id.empty()) out["itemId"] = Value::make_str(live_copy.track_id);
-            if (!live_copy.title.empty()) out["title"] = Value::make_str(live_copy.title);
-            out["positionMs"] = Value::make_int(live_copy.position_ms);
+            fill_from_live(out, live_copy);
+        } else if (cached_playback.is_obj() && !str(cached_playback, "id").empty()) {
+            out["state"] = Value::make_str(field(cached_playback, "playing").as_bool() ? "playing" : "paused");
+            out["itemId"] = field(cached_playback, "id");
+            out["title"] = field(cached_playback, "title");
+            out["positionMs"] = field(cached_playback, "positionMs");
         }
         return out;
     }
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        last_music_status_api_ = now_tp;
+    }
+    const int64_t api_start_ms = steady_now_ms();
     Value playback;
     const int code = api("/me/player?additional_types=track%2Cepisode", playback, "GET", "", abort);
     if (shutdown_.load() || (abort && abort->load())) return music::error("cancelled", "Команда отменена");
-    if (code != 200 && code != 204) return music::error("spotify_status_failed", "Не удалось получить состояние Spotify");
+    if (code != 200 && code != 204) {
+        // Never let a blocked/expired/rate-limited Spotify Web API poison music_router for other
+        // active players (Yandex Music / Radio / SoundCloud). Fall back to local receiver state.
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (live_.active || live_.playing) {
+            fill_from_live(out, live_);
+        } else {
+            out["available"] = Value::make_bool(false);
+        }
+        return out;
+    }
     Value item;
     const auto target = device_id();
-    if (code == 200 && !target.empty() && str(field(playback, "device"), "id") == target) {
+    const bool matched_dev = (code == 200) && matches_station_device(field(playback, "device"), target, live_copy.playing);
+    if (matched_dev) {
         item = music_item(field(playback, "item"));
         if (!item.is_null()) {
             item["playing"] = field(playback, "is_playing");
@@ -1179,10 +1345,19 @@ json::Value SpotifyMusic::music_status(const std::atomic<bool>* abort) {
     {
         std::lock_guard<std::mutex> lock(mutex_);
         if (auth_epoch_ != epoch || player_ == "tv") return music::error("spotify_state_changed", "Настройки Spotify изменились");
+        // If librespot event.sh reported a newer track change while /me/player was in flight,
+        // keep the fresher local state instead of regressing to stale Web API cache.
+        if (live_.receiver_event_ms >= api_start_ms && (live_.active || live_.playing)) {
+            fill_from_live(out, live_);
+            return out;
+        }
         playback_status_ = code;
         playback_ = std::move(item);
         sync_live_from_playback_locked(playback_, code, steady_now_ms());
         status_until_ = {};
+        if (!matched_dev && (live_.active || live_.playing)) {
+            fill_from_live(out, live_);
+        }
     }
     return out;
 }
@@ -1242,7 +1417,7 @@ void SpotifyMusic::sync_live_from_playback_locked(const Value& item, int pstatus
     } else if (pstatus == 200 || pstatus == 204) {
         // Spotify Web API reports nothing playing on OpenStation Max Connect receiver.
         // Never wipe an active Spotify Android TV session or a fresh local librespot event (<4s ago).
-        const bool is_tv_live = live_.track_id.rfind("spotify_tv:", 0) == 0;
+        const bool is_tv_live = is_spotify_tv_track_id(live_.track_id);
         const bool recent_ev = live_.receiver_event_ms > 0 && (now_ms - live_.receiver_event_ms) < 4000;
         if (!is_tv_live && !recent_ev && (live_.playing || live_.active)) {
             live_.playing = false;
@@ -1407,18 +1582,22 @@ void SpotifyMusic::on_receiver_stopped() {
 }
 
 bool SpotifyMusic::apply_tv_session(bool playing, bool paused, const std::string& title,
-                                    const std::string& artist, const std::string& album, int64_t position_ms) {
+                                    const std::string& artist, const std::string& album, int64_t position_ms,
+                                    const std::string& package) {
     if (!playing && !paused) return clear_tv_session();
     const int64_t now_ms = steady_now_ms();
     std::lock_guard<std::mutex> lock(mutex_);
     // Don't clobber an active librespot receiver session if Spotify TV is merely paused.
-    if (!playing && live_.playing && live_.track_id.rfind("spotify_tv:", 0) != 0) {
+    if (!playing && live_.playing && !is_spotify_tv_track_id(live_.track_id)) {
         return false;
     }
-    const std::string tv_tid = title.empty() ? "spotify_tv:active" : ("spotify_tv:" + title);
+    const std::string eff_pkg = is_spotify_android_package(package) ? package : std::string(kSpotifyTv);
+    const std::string prefix = (eff_pkg == kSpotifyTv) ? "spotify_tv:" : "spotify_app:";
+    const std::string tv_tid = title.empty() ? (prefix + "active") : (prefix + title);
     const int64_t clean_pos = std::max<int64_t>(0, position_ms);
     const bool track_changed = (live_.track_id != tv_tid);
     const bool changed = !live_.active || live_.playing != playing || live_.paused != paused ||
+                         live_.tv_package != eff_pkg ||
                          track_changed || (!title.empty() && live_.title != title) ||
                          (!artist.empty() && live_.artist != artist) ||
                          (!album.empty() && live_.album != album) ||
@@ -1436,6 +1615,7 @@ bool SpotifyMusic::apply_tv_session(bool playing, bool paused, const std::string
     live_.active = true;
     live_.playing = playing;
     live_.paused = paused;
+    live_.tv_package = eff_pkg;
     live_.track_id = tv_tid;
     if (!title.empty()) live_.title = title;
     if (!artist.empty()) live_.artist = artist;
@@ -1451,15 +1631,26 @@ bool SpotifyMusic::apply_tv_session(bool playing, bool paused, const std::string
 
 bool SpotifyMusic::clear_tv_session() {
     std::lock_guard<std::mutex> lock(mutex_);
-    if (live_.track_id.rfind("spotify_tv:", 0) == 0 && (live_.playing || live_.active)) {
+    if (is_spotify_tv_track_id(live_.track_id) && (live_.playing || live_.active)) {
         live_.playing = false;
         live_.paused = false;
         live_.active = false;
+        live_.tv_package.clear();
         live_.updated_ms = steady_now_ms();
         ++live_.seq;
         return true;
     }
     return false;
+}
+
+void SpotifyMusic::set_android_media_cmd_cb(MediaCmdCallback cb) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    android_media_cmd_cb_ = std::move(cb);
+}
+
+void SpotifyMusic::set_release_launcher_focus_cb(std::function<void()> cb) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    release_launcher_focus_cb_ = std::move(cb);
 }
 
 bool SpotifyMusic::is_live_playing() const {
@@ -1469,7 +1660,7 @@ bool SpotifyMusic::is_live_playing() const {
 
 bool SpotifyMusic::is_live_tv_session() const {
     std::lock_guard<std::mutex> lock(const_cast<std::mutex&>(mutex_));
-    return live_.active && live_.track_id.rfind("spotify_tv:", 0) == 0;
+    return live_.active && is_spotify_tv_track_id(live_.track_id);
 }
 
 bool SpotifyMusic::is_linked() const {
@@ -1534,7 +1725,7 @@ bool SpotifyMusic::poll_live_playback_if_due(const std::atomic<bool>* abort, boo
         tv = (player_ == "tv");
         linked = !refresh_.empty();
         before_seq = live_.seq;
-        live_from_tv = live_.track_id.rfind("spotify_tv:", 0) == 0;
+        live_from_tv = is_spotify_tv_track_id(live_.track_id);
         const auto now = Clock::now();
         if (tv || live_from_tv || (external_android_audio_active && !live_.playing)) {
             should_poll_tv = (now >= tv_poll_until_);
@@ -1554,7 +1745,7 @@ bool SpotifyMusic::poll_live_playback_if_due(const std::atomic<bool>* abort, boo
             if (select_best_spotify_tv_session(sessions.output, tv_sess) && (tv_sess.playing || tv_sess.paused)) {
                 const int64_t est_pos = extrapolate_external_media_position_ms(tv_sess, spotify_boottime_ms());
                 if (apply_tv_session(tv_sess.playing, tv_sess.paused, tv_sess.title, tv_sess.artist,
-                                     tv_sess.album, est_pos)) {
+                                     tv_sess.album, est_pos, tv_sess.package)) {
                     return true;
                 }
             } else {

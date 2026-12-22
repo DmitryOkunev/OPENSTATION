@@ -81,6 +81,35 @@ int main() {
     uint64_t seq3 = 0;
     assert(!sp.live_snapshot_json(snap, 0, upd, seq3));
 
+    // 5. Test Spotify TV & Spotify Mobile Android sessions route direct MediaController commands
+    std::string last_pkg, last_act;
+    sp.set_android_media_cmd_cb([&](const std::string& pkg, const std::string& act) {
+        last_pkg = pkg;
+        last_act = act;
+        return true;
+    });
+    assert(sp.apply_tv_session(true, false, "Starboy", "The Weeknd", "Starboy", 12000, "com.spotify.music"));
+    assert(sp.is_live_tv_session());
+    assert(sp.is_live_playing());
+    {
+        openstation::json::Value args = openstation::json::Value::make_obj();
+        args["action"] = openstation::json::Value::make_str("next");
+        const auto resp = sp.voice_command(args);
+        assert(resp.status == 200);
+        assert(last_pkg == "com.spotify.music");
+        assert(last_act == "next");
+    }
+    {
+        openstation::json::Value args = openstation::json::Value::make_obj();
+        args["action"] = openstation::json::Value::make_str("prev");
+        const auto resp = sp.voice_command(args);
+        assert(resp.status == 200);
+        assert(last_pkg == "com.spotify.music");
+        assert(last_act == "previous");
+    }
+    assert(sp.clear_tv_session());
+    assert(!sp.is_live_tv_session());
+
     std::puts("spotify_live_state_test PASSED");
     return 0;
 }

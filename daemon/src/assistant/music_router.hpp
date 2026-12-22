@@ -127,7 +127,7 @@ public:
   return out+"Общие музыкальные команды выполняй через music_control (radio_control вызывай ТОЛЬКО если пользователь прямо сказал слово «радио» или назвал конкретную радиостанцию; жанры и подборки вроде «детская музыка» отправляй в music_control). Короткие команды «дальше», «пауза», «продолжить» обрабатываются отдельно по текущему состоянию проигрывателя. Если к тебе поступило «дальше» без играющего проигрывателя, продолжи тему только текущего открытого диалога; если темы нет, уточни «Что продолжить?». Явная просьба «продолжи сказку/рассказ» сохраняет смысл рассказа даже во время музыки. Наличие музыки не меняет смысл других запросов: на «который час» ответь временем, не вызывай музыкальные инструменты. Эти правила не меняют приоритет остановки ответа по «стоп». Явно названный сервис передавай в service (если сервис не закреплён). Иначе service не передавай: запуск пойдёт выбранному сервису, транспорт — текущему проигрывателю. Никогда не пробуй другой сервис после ошибки. Специальные инструменты плагинов сохраняются для функций вне music_control. Не произноси вступления перед музыкальной командой. Успех silent означает конец хода без речи; ошибку объясни кратко, при ambiguous_player уточни сервис.";
  }
  Value short_command(const std::string& action, bool dialogue_context, const std::atomic<bool>* abort) {
-  const auto command=action=="next"?ShortMusicCommand::Next:action=="stop"?ShortMusicCommand::Stop:action=="pause"?ShortMusicCommand::Pause:action=="play"?ShortMusicCommand::Resume:ShortMusicCommand::None;
+  const auto command=action=="next"?ShortMusicCommand::Next:action=="prev"?ShortMusicCommand::Prev:action=="stop"?ShortMusicCommand::Stop:action=="pause"?ShortMusicCommand::Pause:action=="play"?ShortMusicCommand::Resume:ShortMusicCommand::None;
   if(abort&&abort->load())return error("cancelled","Команда отменена");
   const auto decision=choose_short_music(command,catalog(true,abort,true),dialogue_context);
   Value result=Value::make_obj();
@@ -241,7 +241,17 @@ public:
     // Buffering counts as an active player for transport routing, but a
     // changed cover or track ID does not mean that audio has started.
     if(success(after) && !field(after,"buffering").as_bool()){
-     if(action=="next"||action=="prev"||action=="dislike")confirmed=st=="playing"&&!str(after,"itemId").empty()&&str(after,"itemId")!=str(before,"itemId");
+     if(action=="next"||action=="prev"||action=="dislike"){
+      const bool id_changed=st=="playing"&&!str(after,"itemId").empty()&&str(after,"itemId")!=str(before,"itemId");
+      // Spotify and several Android players treat "prev" past ~3 seconds as restarting
+      // the current track from 0:00 (same itemId, position jumps backwards).
+      const bool prev_restarted=action=="prev"&&st=="playing"&&!str(after,"itemId").empty()&&
+       str(after,"itemId")==str(before,"itemId")&&
+       field(before,"positionMs").is_num()&&field(after,"positionMs").is_num()&&
+       field(before,"positionMs").as_i64(0)>=2500&&
+       field(after,"positionMs").as_i64(0)+2000<field(before,"positionMs").as_i64(0);
+      confirmed=id_changed||prev_restarted;
+     }
      else if(action=="pause"||action=="stop")confirmed=st=="paused"||st=="idle";
      else if(action=="play_pause")confirmed=st!=(str(before,"state"))&&(st=="playing"||st=="paused");
      else if(action=="play")confirmed=st=="playing";

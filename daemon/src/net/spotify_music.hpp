@@ -5,6 +5,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <functional>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -30,8 +31,12 @@ public:
     bool handle_receiver_event(const std::string& raw_body, bool& out_started_playback, std::string& out_track_banner);
     void on_receiver_stopped();
     bool apply_tv_session(bool playing, bool paused, const std::string& title, const std::string& artist,
-                          const std::string& album, int64_t position_ms);
+                          const std::string& album, int64_t position_ms,
+                          const std::string& package = "com.spotify.tv.android");
     bool clear_tv_session();
+    using MediaCmdCallback = std::function<bool(const std::string& package, const std::string& action)>;
+    void set_android_media_cmd_cb(MediaCmdCallback cb);
+    void set_release_launcher_focus_cb(std::function<void()> cb);
     bool is_live_playing() const;
     bool is_live_tv_session() const;
     bool is_linked() const;
@@ -46,6 +51,7 @@ private:
         bool active = false;
         bool playing = false;
         bool paused = false;
+        std::string tv_package;
         std::string track_id;
         std::string title;
         std::string artist;
@@ -92,7 +98,10 @@ private:
     Clock::time_point access_until_{};
     Clock::time_point retry_at_{};
     Clock::time_point status_until_{};
+    Clock::time_point last_music_status_api_{};
     Clock::time_point tv_poll_until_{};
+    MediaCmdCallback android_media_cmd_cb_;
+    std::function<void()> release_launcher_focus_cb_;
     json::Value playback_;
     LivePlayback live_;
     std::string saved_track_;

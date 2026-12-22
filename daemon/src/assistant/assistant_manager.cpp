@@ -409,6 +409,7 @@ bool AssistantManager::start(const AssistantConfig& cfg, AssistantCallbacks cb) 
     }, {}, [this](const std::string& action) {
         QuickCommand cmd = QuickCommand::None;
         if (action == "next") cmd = QuickCommand::Next;
+        else if (action == "prev") cmd = QuickCommand::Previous;
         else if (action == "pause") cmd = QuickCommand::Pause;
         else if (action == "stop") cmd = QuickCommand::Stop;
         else if (action == "louder") cmd = QuickCommand::Louder;
@@ -509,8 +510,13 @@ void AssistantManager::start_voice_stop_worker() {
                         if (cb_.quick_command) cb_.quick_command({music, 0, {}});
                     } else if (cb_.short_music_command) {
                         const char* act = (music == QuickCommand::Next) ? "next"
-                            : ((music == QuickCommand::Pause) ? "pause" : "stop");
-                        cb_.short_music_command(act, false, nullptr);
+                            : ((music == QuickCommand::Previous) ? "prev"
+                            : ((music == QuickCommand::Pause) ? "pause" : "stop"));
+                        if (cb_.play_quick_chime) cb_.play_quick_chime();
+                        const auto res = cb_.short_music_command(act, false, nullptr);
+                        if ((!res.get("ok") || !res.get("ok")->as_bool(false)) && cb_.play_error_chime) {
+                            cb_.play_error_chime();
+                        }
                     }
                 }
             } else if (stop_music) {

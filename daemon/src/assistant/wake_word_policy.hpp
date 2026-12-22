@@ -152,17 +152,11 @@ struct WakeAddressHistory {
     // Transport & volume commands have no wake name. Require a short isolated speech
     // burst even over music. Each frame is 32 ms, and one encoder chunk can
     // defer the hit by ~640 ms. Do not treat continuous vocals as commands.
-    bool isolated_music_word(bool require_s_onset, int max_frames) const {
-        // The music bed can remain well above the room noise floor in a pause,
-        // and at high mic_sensitivity (90..100%) AGC compresses dynamic range so
-        // the post-AEC music residual can sit at 10..30% of the voice peak (> 0.07*peak).
-        // Estimate the 35th-percentile background bed across the recent 40-frame window
-        // so an isolated foreground command burst (+6..+15 dB above the music bed) is
-        // cleanly separated without treating continuous vocals/speech as isolated words.
-        const int win_n = std::min(count, 40);
-        if (win_n <= 0) return false;
+    float music_foreground_threshold() const {
+        const int win_n = std::min(count, 56);
+        if (win_n <= 0) return 0.0f;
         float peak = 0.0f;
-        std::array<float, 40> lvl{};
+        std::array<float, 56> lvl{};
         for (int i = 0; i < win_n; ++i) {
             const float v = ago(i).level;
             lvl[static_cast<size_t>(i)] = v;
@@ -170,13 +164,24 @@ struct WakeAddressHistory {
         }
         float fg_thr = 0.07f * peak;
         if (win_n >= 10) {
-            const int pct_idx = (win_n * 35) / 100;
+            // 25th percentile over ~1.8 s measures the background music bed even when a
+            // longer command ("следующая" / "предыдущая") spans ~25-30 frames.
+            const int pct_idx = (win_n * 25) / 100;
             std::nth_element(lvl.begin(), lvl.begin() + pct_idx, lvl.begin() + win_n);
             const float bed = lvl[static_cast<size_t>(pct_idx)];
-            if (peak >= bed * 1.95f) {
-                fg_thr = std::max(fg_thr, std::min(0.45f * peak, bed * 1.65f));
+            // Avoid a cliff at 1.95x where normal-volume commands ("тише", "пауза", "дальше")
+            // at 1.45x..1.9x over the music bed dropped fg_thr to 0.07*peak and failed 100%.
+            if (peak >= bed * 1.45f) {
+                const float adaptive = bed + (peak - bed) * 0.38f;
+                fg_thr = std::max(fg_thr, std::min(0.82f * peak, std::max(bed * 1.25f, adaptive)));
             }
         }
+        return fg_thr;
+    }
+
+    bool isolated_music_word(bool require_s_onset, int max_frames) const {
+        if (count <= 0) return false;
+        const float fg_thr = music_foreground_threshold();
         const auto foreground = [fg_thr](const Frame& f) {
             return f.audible && f.level >= fg_thr;
         };
@@ -188,10 +193,10 @@ struct WakeAddressHistory {
             const auto& f = ago(i);
             if (!foreground(f)) {
                 if (++gap < 5) continue;
-                // Over loud music + VQE at high mic_sensitivity, crisp sibilant commands
+                // Over loud music + VQE at high mic_sensitivity, crisp short commands
                 // ("тише", "стоп") may retain only 1-2 Silero-voiced vowel frames alongside
                 // strong sibilance, whereas pure unvoiced music thumps have voiced == 0.
-                if (voiced < 3 && !(voiced >= 1 && sibilant_fg >= 2)) return false;
+                if (voiced < 2 && !(voiced >= 1 && sibilant_fg >= 1)) return false;
                 // Both forms of "следующая" start with /s/. A vowel lasting
                 // >=96 ms before that consonant suggests a connected phrase.
                 // A band-limited microphone may miss /s/ altogether.
@@ -208,6 +213,30 @@ struct WakeAddressHistory {
                 gap = 0;
                 voiced += f.voiced;
                 sibilant_fg += f.sibilant;
+            }
+        }
+        return false;
+    }
+
+    // True when a KWS quick-command hit fired on the word's trailing syllable (begin < 3)
+    // while a valid isolated onset exists before it — caller should wait a few 32 ms frames
+    // to confirm trailing silence instead of immediately discarding the command.
+    bool music_word_still_trailing(int max_frames) const {
+        if (count <= 0) return false;
+        const float fg_thr = music_foreground_threshold();
+        const auto foreground = [fg_thr](const Frame& f) {
+            return f.audible && f.level >= fg_thr;
+        };
+        int begin = 0;
+        while (begin < count && !foreground(ago(begin))) ++begin;
+        if (begin >= 3 || begin == count) return false;
+        int gap = 0;
+        for (int i = begin; i < count; ++i) {
+            if (!foreground(ago(i))) {
+                if (++gap >= 5) return true;
+            } else {
+                if (i - begin >= max_frames) return false;
+                gap = 0;
             }
         }
         return false;

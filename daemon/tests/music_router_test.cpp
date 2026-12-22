@@ -137,6 +137,18 @@ int main(){
   auto rp=mr.execute(pause_cmd,nullptr);
   assert(success(rp)&&field(rp,"silent").as_bool()&&field(rp,"stopSession").as_bool()&&m_calls[0]==1&&m_calls[1]==1&&m_state[0]=="paused"&&m_state[1]=="paused");
  }
+ // Spotify / Android "prev" past 3s restarts the same track from 0:00 (same itemId, position jumps back).
+ {
+  int64_t pos_ms=42000;
+  Service sp;
+  sp.id="spotify"; sp.name="Spotify"; sp.actions={"prev"};
+  sp.status=[&](auto){auto v=state("playing","same_track_id");v["positionMs"]=Value::make_int(pos_ms);return v;};
+  sp.execute=[&](const std::string&,const Value&,auto){pos_ms=250;auto v=Value::make_obj();v["ok"]=Value::make_bool(true);v["confirmed"]=Value::make_bool(false);return v;};
+  Router pr(lock_path,"spotify",[&]{return std::vector<Service>{sp};});
+  Value prev_cmd=Value::make_obj(); prev_cmd["action"]=Value::make_str("prev"); prev_cmd["service"]=Value::make_str("spotify");
+  auto rprev=pr.execute(prev_cmd,nullptr);
+  assert(success(rprev)&&field(rprev,"silent").as_bool());
+ }
  std::remove(lock_path.c_str());
  std::cout<<"PASS routing, ambiguity, disabled service, cancellation, no fallback, confirmed silence, locked provider\n";
 }

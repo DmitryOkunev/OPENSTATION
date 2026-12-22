@@ -120,6 +120,15 @@ exit 0
 )SH";
 }
 
+inline const char* spotify_receiver_audiosink_wrapper_script() {
+    return R"SH(#!/system/bin/sh
+if [ -x /data/local/openstation/openstationd ]; then
+    exec /data/local/openstation/openstationd --pcm-duck /data/local/openstation/assistant_duck /data/local/openstation/receivers/spotify/audiosink "$@"
+fi
+exec /data/local/openstation/receivers/spotify/audiosink "$@"
+)SH";
+}
+
 inline const char* spotify_receiver_control_script() {
     return R"SH(#!/system/bin/sh
 set -eu
@@ -173,9 +182,13 @@ case "${1:-}" in
         if [ -x "$root/event.sh" ]; then
             event_args="--onevent $root/event.sh"
         fi
+        sink_bin="$root/audiosink"
+        if [ -x "$root/audiosink_duck.sh" ]; then
+            sink_bin="$root/audiosink_duck.sh"
+        fi
         # shellcheck disable=SC2086
         setsid "$root/librespot" --name 'OpenStation Max' --device-type speaker \
-            --backend subprocess --device "$root/audiosink" --format S16 \
+            --backend subprocess --device "$sink_bin" --format S16 \
             --cache "$root/cache" --disable-audio-cache $event_args \
             </dev/null >"$root/receiver.log" 2>&1 9>&- &
         pid=$!

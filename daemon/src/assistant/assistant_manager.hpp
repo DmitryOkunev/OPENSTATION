@@ -51,6 +51,7 @@ struct AssistantCallbacks {
     std::function<uint64_t()> total_hold_written_48k;
     std::function<bool()> is_alarm_ringing;
     std::function<void()> play_wake_chime;
+    std::function<void()> play_quick_chime;
     std::function<void()> play_error_chime;
     std::function<void(VoiceVisualState)> set_visual_state;
     std::function<void(const std::string& text, uint8_t r, uint8_t g, uint8_t b, int duration_ms)> show_screen_text;

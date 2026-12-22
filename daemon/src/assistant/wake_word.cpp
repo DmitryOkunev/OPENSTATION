@@ -416,6 +416,15 @@ void WakeWordEngine::worker_loop() {
     std::string idle_keywords, music_keywords;
     bool music_active = false;
     int64_t last_music_ms = -10000;
+    struct PendingMusicCmd {
+        std::string action;
+        bool require_s_onset = false;
+        int max_frames = 26;
+        int64_t cooldown_ms = 1500;
+        int frames_left = 0;
+        void clear() { action.clear(); frames_left = 0; }
+    };
+    PendingMusicCmd pending_music;
     bool mic_reply_graph = false;
     bool mic_music_graph = false;
     size_t submitted = 0;
@@ -541,15 +550,18 @@ void WakeWordEngine::worker_loop() {
                     const auto enc = tokenizer.encode_phrase_line(std::string(phrase) + " " + mod);
                     if (!enc.empty()) music_keywords += enc + "\n";
                 };
-                add_music_kw("дальше", ":0.8 #0.22 @music_next");
-                add_music_kw("следующая", ":0.8 #0.20 @music_next_s");
-                add_music_kw("следующее", ":0.8 #0.20 @music_next_s");
-                add_music_kw("следующий", ":0.8 #0.20 @music_next_s");
-                add_music_kw("пауза", ":0.8 #0.22 @music_pause");
-                add_music_kw("громче", ":0.8 #0.22 @music_louder");
-                add_music_kw("погромче", ":0.8 #0.20 @music_louder");
-                add_music_kw("тише", ":0.8 #0.22 @music_quieter");
-                add_music_kw("потише", ":0.8 #0.20 @music_quieter");
+                add_music_kw("дальше", ":1.10 #0.19 @music_next");
+                add_music_kw("следующая", ":1.05 #0.18 @music_next_s");
+                add_music_kw("следующее", ":1.05 #0.18 @music_next_s");
+                add_music_kw("следующий", ":1.05 #0.18 @music_next_s");
+                add_music_kw("предыдущая", ":1.05 #0.18 @music_prev");
+                add_music_kw("предыдущее", ":1.05 #0.18 @music_prev");
+                add_music_kw("предыдущий", ":1.05 #0.18 @music_prev");
+                add_music_kw("пауза", ":1.10 #0.19 @music_pause");
+                add_music_kw("громче", ":0.95 #0.20 @music_louder");
+                add_music_kw("погромче", ":0.95 #0.18 @music_louder");
+                add_music_kw("тише", ":1.15 #0.18 @music_quieter");
+                add_music_kw("потише", ":1.05 #0.17 @music_quieter");
             }
             SherpaOnnxKeywordSpotterConfig kws_cfg {};
             memset(&kws_cfg, 0, sizeof(kws_cfg));
@@ -869,6 +881,7 @@ void WakeWordEngine::worker_loop() {
             music_cont_wins = 0;
             idle_gate.reset();
             address.reset();
+            pending_music.clear();
             recent_head = recent_count = 0;
             create_engines(cur_cfg);
             reset_playback_state();
@@ -895,6 +908,7 @@ void WakeWordEngine::worker_loop() {
             // a fresh stream too, or earlier audio changes the next hit.
             if (kws) fresh_mic_stream(during_reply_.load());
             address.reset();
+            pending_music.clear();
             recent_head = recent_count = 0;
             reset_playback_state();
             vad_speech_active_.store(false);
@@ -1112,6 +1126,23 @@ void WakeWordEngine::worker_loop() {
 
             address.push(rms_i16, cur_noise_rms, voiced,
                          WakeAddressHistory::has_sibilance(win, kVadWin));
+            if (pending_music.frames_left > 0) {
+                if (!cur_cfg.quick_music_commands || !music_active || !music_cb_ ||
+                    mic_reply_graph || during_reply_ || stop_stream || lag >= 1000 ||
+                    worker_generation != queue_generation_.load() || paused_ || !running_) {
+                    pending_music.clear();
+                } else if (now_ms - keyword_cooldown.name_ms >= 2400 &&
+                           now_ms - last_music_ms >= pending_music.cooldown_ms &&
+                           address.isolated_music_word(pending_music.require_s_onset, pending_music.max_frames)) {
+                    last_music_ms = now_ms;
+                    const std::string act = pending_music.action;
+                    pending_music.clear();
+                    LOGI("WakeWord", "Quick music command (confirmed): %s", act.c_str());
+                    music_cb_(act);
+                } else if (--pending_music.frames_left == 0) {
+                    pending_music.clear();
+                }
+            }
             bool fed_current = false;
             bool expire_after_decode = false;
             if (kws && kws_stream) {
@@ -1172,27 +1203,39 @@ void WakeWordEngine::worker_loop() {
                             hit = res->keyword;
                             const bool is_next_s = (hit == "music_next_s");
                             const bool is_next = is_next_s || (hit == "music_next");
+                            const bool is_prev = (hit == "music_prev");
                             const bool is_pause = (hit == "music_pause");
                             const bool is_louder = (hit == "music_louder");
                             const bool is_quieter = (hit == "music_quieter");
                             const bool is_stop = (cur_cfg.quick_music_commands && music_active && is_voice_stop_keyword(hit));
-                            if (is_next || is_pause || is_louder || is_quieter || is_stop) {
+                            if (is_next || is_prev || is_pause || is_louder || is_quieter || is_stop) {
                                 const bool is_vol = is_louder || is_quieter;
                                 const int64_t cooldown_ms = is_vol ? 700 : 1500;
-                                const int max_frames = is_next_s ? 35 : (is_stop ? 17 : 26);
+                                const int max_frames = (is_next_s || is_prev) ? 35 : (is_stop ? 18 : 26);
                                 const std::string action = is_next ? "next"
+                                    : (is_prev ? "prev"
                                     : (is_pause ? "pause"
                                     : (is_louder ? "louder"
-                                    : (is_quieter ? "quieter" : "stop")));
+                                    : (is_quieter ? "quieter" : "stop"))));
                                 if (cur_cfg.quick_music_commands && music_active && music_cb_ &&
                                     !mic_reply_graph && !during_reply_ && !stop_stream && lag < 1000 &&
                                     now_ms - keyword_cooldown.name_ms >= 2400 &&
                                     now_ms - last_music_ms >= cooldown_ms &&
-                                    address.isolated_music_word(is_next_s, max_frames) &&
                                     worker_generation == queue_generation_.load() && !paused_ && running_) {
-                                    last_music_ms = now_ms;
-                                    LOGI("WakeWord", "Quick music command: %s", action.c_str());
-                                    music_cb_(action);
+                                    if (address.isolated_music_word(is_next_s, max_frames)) {
+                                        pending_music.clear();
+                                        last_music_ms = now_ms;
+                                        LOGI("WakeWord", "Quick music command: %s", action.c_str());
+                                        music_cb_(action);
+                                    } else if (address.music_word_still_trailing(max_frames)) {
+                                        // KWS emitted on the word's trailing syllable (begin < 3); wait up to
+                                        // ~224 ms to confirm post-word silence rather than silently dropping it.
+                                        pending_music.action = action;
+                                        pending_music.require_s_onset = is_next_s;
+                                        pending_music.max_frames = max_frames;
+                                        pending_music.cooldown_ms = cooldown_ms;
+                                        pending_music.frames_left = 7;
+                                    }
                                 }
                                 // This result must never open the assistant, even if filtered.
                                 hit.clear();
