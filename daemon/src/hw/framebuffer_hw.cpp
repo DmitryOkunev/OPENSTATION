@@ -370,10 +370,14 @@ void FramebufferHw::update_config(const LedRingConfig& ring_cfg, const LedScreen
 
 void FramebufferHw::set_spectrum(const std::array<float, 24>& bands) {
     std::lock_guard<std::mutex> lk(mu_);
-    last_spectrum_tp_ = std::chrono::steady_clock::now();
+    const auto now = std::chrono::steady_clock::now();
+    last_spectrum_tp_ = now;
+    float peak = 0.0f;
     for (size_t i = 0; i < 24; ++i) {
         spectrum_[i] = spectrum_[i] * 0.45f + bands[i] * 0.55f;
+        peak = std::max(peak, bands[i]);
     }
+    if (peak > 0.02f) last_nonzero_spec_tp_ = now;
 }
 
 void FramebufferHw::set_voice_state(VoiceVisualState st) {
@@ -415,6 +419,10 @@ void FramebufferHw::set_mic_muted(bool muted) {
         }
     }
     if (notify) cv_.notify_all();
+}
+
+void FramebufferHw::set_hdmi_output(bool active) {
+    hdmi_output_.store(active, std::memory_order_relaxed);
 }
 
 void FramebufferHw::set_music_playing(bool playing) {
@@ -491,6 +499,7 @@ void FramebufferHw::trigger_music_track_banner(const std::string& title, uint8_t
         scr_override_speed_ = 18.0;
         scr_override_start_ = now;
         scr_text_until_ = scr_override_start_ + std::chrono::milliseconds(dur_ms);
+        last_music_banner_tp_ = scr_text_until_;
         ++wake_seq_;
     }
     cv_.notify_all();
@@ -1424,6 +1433,42 @@ void FramebufferHw::render_screen(double t_sec, const LedScreenConfig& cfg) {
         if (track_scroll_start_tp_.time_since_epoch().count() > 0) {
             track_scroll_elapsed = std::max(0.0, std::chrono::duration<double>(now - track_scroll_start_tp_).count());
         }
+        // Re-scroll current track title every 20 s while music plays (especially useful on HDMI)
+        // when visualizer_style isn't already track_title and no higher-priority overlay is active.
+        if (music_playing_ && !sleep_mode_.load() && cfg.auto_music_visualizer && cfg.mode != "off" &&
+            cfg.visualizer_style != "track_title" && !music_track_title_.empty() &&
+            now >= scr_text_until_ && voice_state_ == VoiceVisualState::Idle &&
+            now >= osd_until_ && now >= startup_until_ && now >= bt_until_ &&
+            now >= task_icon_until_ && now >= weather_until_ && !ota_active_ &&
+            (last_music_banner_tp_.time_since_epoch().count() == 0 ||
+             std::chrono::duration_cast<std::chrono::seconds>(now - last_music_banner_tp_).count() >= 20)) {
+            const int rep_dur_ms = compute_full_scroll_duration_ms(music_track_title_, 18.0, 25);
+            scr_override_text_ = music_track_title_;
+            scr_override_color_ = Rgb{110, 231, 255};
+            scr_override_one_shot_ = true;
+            scr_override_speed_ = 18.0;
+            scr_override_start_ = now;
+            scr_text_until_ = now + std::chrono::milliseconds(rep_dur_ms);
+            last_music_banner_tp_ = scr_text_until_;
+        }
+        // HDMI audio on Amlogic bypasses Android Visualizer(0) PCM capture; if music is playing
+        // on HDMI and spectrum stayed silent >1.5s, synthesize gentle ambient EQ bars so visualizers react.
+        if (music_playing_ && hdmi_output_.load(std::memory_order_relaxed)) {
+            float max_s = 0.0f;
+            for (float b : spec) max_s = std::max(max_s, b);
+            const bool stale_spec = (last_nonzero_spec_tp_.time_since_epoch().count() == 0) ||
+                std::chrono::duration_cast<std::chrono::milliseconds>(now - last_nonzero_spec_tp_).count() > 1500;
+            if (max_s < 0.02f && stale_spec) {
+                for (size_t i = 0; i < 24; ++i) {
+                    const double fi = static_cast<double>(i);
+                    const double beat = 0.5 + 0.5 * std::sin(t_sec * 4.2 + fi * 0.48);
+                    const double wave = 0.5 + 0.5 * std::sin(t_sec * 7.6 - fi * 0.72);
+                    const double shimmer = 0.5 + 0.5 * std::cos(t_sec * 2.3 + fi * 0.91);
+                    const double bass_bias = (i < 6) ? 1.18 : ((i < 15) ? 0.95 : 0.76);
+                    spec[i] = static_cast<float>(std::clamp((0.20 + 0.36 * beat + 0.24 * wave + 0.14 * shimmer) * bass_bias, 0.08, 0.92));
+                }
+            }
+        }
         if (now < weather_until_) {
             weather_active = true;
             weather_temp = weather_temp_c_;
@@ -1459,10 +1504,13 @@ void FramebufferHw::render_screen(double t_sec, const LedScreenConfig& cfg) {
             bl = 0;
         } else {
             // Calibrated for the IS31FL3733 25x16 dot matrix behind Station Max acoustic cloth:
-            // indoor shaded readings next to a TV are often 1..15 lux, so keep a readable floor
-            // (28% in pitch dark -> ~54% at 5 lux -> 100% in bright daylight) scaled by bri_pct.
-            double t_lux = std::clamp(std::log10(cur_lux + 1.0) / 2.2, 0.0, 1.0);
-            double norm = 0.28 + 0.72 * t_lux;
+            // autoBrightnessSensitivity (25..300%, default 100%) scales perceived lux and floor so
+            // dim indoor rooms next to a TV stay readable without blinding in pitch dark.
+            const double sens = std::clamp(cfg.auto_brightness_sensitivity, 25, 300) / 100.0;
+            const double eff_lux = cur_lux * std::pow(sens, 1.8);
+            const double floor_norm = std::clamp(0.32 + (sens - 1.0) * 0.16, 0.14, 0.65);
+            double t_lux = std::clamp(std::log10(eff_lux + 1.0) / 2.2, 0.0, 1.0);
+            double norm = floor_norm + (1.0 - floor_norm) * t_lux;
             double scaled = norm * static_cast<double>(max_bl) * (static_cast<double>(bri_pct) / 100.0);
             bl = std::clamp(static_cast<int>(std::lround(scaled)), 1, max_bl);
         }

@@ -1,6 +1,7 @@
 #include "assistant/listening_deadline.hpp"
 #include "net/http_client.hpp"
 #include "assistant/assistant_manager.hpp"
+#include "assistant/agent_runner.hpp"
 #include "assistant/deepseek_voice.hpp"
 #include "assistant/short_music_command.hpp"
 #include "assistant/artist_request.hpp"
@@ -2013,28 +2014,169 @@ std::vector<int16_t> AssistantManager::capture_voice_for_chat(TriggerSource src,
 }
 
 std::string AssistantManager::chat_completion(const AssistantConfig& cfg, const std::string& text) {
+    using json::Value;
     const bool hosted = cfg.routing == "cloud";
-    HttpClientRequest request;
-    if (!local_voice::make_chat_request(cfg, text, request))
+    HttpClientRequest base_req;
+    if (!local_voice::make_chat_request(cfg, text, base_req))
         return hosted ? "Проверьте провайдера, модель и ключ API." : "Укажите адрес ПК с портом и название модели.";
-    request.abort_req = &session_abort_;
-    auto response = http_perform(request);
-    if (hosted) {
+
+    // Enable full OpenAI-compatible function calling for hosted cloud models (e.g. DeepSeek)
+    // so users can control music, weather, timers, volume, Zigbee, and smart home directly.
+    const bool use_tools = hosted && static_cast<bool>(cb_.execute_tool);
+    if (!use_tools) {
+        base_req.abort_req = &session_abort_;
+        auto response = http_perform(base_req);
+        if (hosted) {
+            if (response.status_code == 401 || response.status_code == 403)
+                return "Провайдер отклонил запрос. Проверьте ключ и доступ к модели.";
+            if (response.status_code == 429 || response.status_code == 402)
+                return "Проверьте лимиты и баланс у провайдера.";
+            if (response.status_code == 400 || response.status_code == 404)
+                return "Проверьте название модели и поддержку Chat Completions.";
+        }
+        if (!response.ok || response.status_code != 200 || response.truncated)
+            return hosted ? "Облачная модель недоступна." : "Модель на ПК недоступна. Проверьте адрес, порт и название модели.";
+        Value value;
+        if (json::Parser::parse(response.body, value)) {
+            auto answer = trim_str(local_voice::chat_answer(value));
+            if (!answer.empty()) return answer;
+        }
+        return "Модель не вернула текст ответа.";
+    }
+
+    Value all_decls = build_tool_decls(cfg, "openai",
+                                       cb_.get_plugin_tools ? cb_.get_plugin_tools() : Value::make_arr());
+    // Convert Gemini-style declarations (UPPERCASE schema types) -> OpenAI Chat Completions tools[]
+    std::vector<std::string> all_names;
+    if (all_decls.is_arr()) {
+        for (const auto& d : all_decls.arr_val) {
+            if (const auto* n = d.get("name"); n && n->is_str()) {
+                all_names.push_back(n->as_str());
+            }
+        }
+    }
+    Value tools = filter_agent_tool_decls_openai(all_decls, all_names);
+
+    Value body;
+    if (!json::Parser::parse(base_req.body, body) || !body.is_obj()) {
+        return "Не удалось подготовить запрос к облачной модели.";
+    }
+    Value messages = body.get("messages") && body.get("messages")->is_arr()
+        ? *body.get("messages")
+        : Value::make_arr();
+    // Inject richer Russian system prompt with station tools & runtime context
+    if (!messages.arr_val.empty() && messages.arr_val[0].is_obj() &&
+        messages.arr_val[0].get("role") && messages.arr_val[0].get("role")->as_str() == "system") {
+        std::string sp = "Ты — голосовой помощник " + cfg.name +
+            " умной колонки OpenStation Max. Отвечай по-русски кратко (1-3 предложения, без markdown). "
+            "Обязательно используй переданные инструменты (tools): music_control для музыки, get_weather для погоды, "
+            "web_search/fetch_url для новостей и фактов, set_volume, manage_timer, set_alarm, zigbee_list_devices, "
+            "zigbee_control, zigbee_rename_device, ha_get_states, ha_call_service, smart_home_scene, tv_hdmi_cec, "
+            "manage_apps, shell_exec. Никогда не говори, что у тебя нет доступа к интернету или устройствам.";
+        if (cb_.get_runtime_context) {
+            const std::string ctx = cb_.get_runtime_context();
+            if (!ctx.empty()) sp += "\n" + ctx;
+        }
+        messages.arr_val[0]["content"] = Value::make_str(std::move(sp));
+    }
+
+    bool tools_supported = tools.is_arr() && !tools.arr_val.empty();
+    std::map<std::string, int> seen_calls;
+    constexpr int kMaxCloudToolRounds = 6;
+    for (int round = 0; round < kMaxCloudToolRounds; ++round) {
+        if (session_abort_.load() || !running_.load()) return "";
+        const bool final_round = (round == kMaxCloudToolRounds - 1);
+        Value req_body = body;
+        req_body["messages"] = messages;
+        if (tools_supported && !final_round) {
+            req_body["tools"] = tools;
+            req_body["tool_choice"] = Value::make_str("auto");
+        } else {
+            req_body.obj_val.erase("tools");
+            req_body.obj_val.erase("tool_choice");
+        }
+
+        HttpClientRequest req = base_req;
+        req.body = req_body.dump(-1);
+        req.max_body_bytes = 256 * 1024;
+        req.abort_req = &session_abort_;
+        auto response = http_perform(req);
+
+        // If a custom/older cloud model rejects `tools`, retry transparently without tools once.
+        if (response.status_code == 400 && tools_supported && round == 0 &&
+            (response.body.find("tool") != std::string::npos || response.body.find("function") != std::string::npos)) {
+            LOGW("Assistant", "Cloud model rejected tools (HTTP 400); retrying text-only");
+            tools_supported = false;
+            --round;
+            continue;
+        }
         if (response.status_code == 401 || response.status_code == 403)
             return "Провайдер отклонил запрос. Проверьте ключ и доступ к модели.";
         if (response.status_code == 429 || response.status_code == 402)
             return "Проверьте лимиты и баланс у провайдера.";
         if (response.status_code == 400 || response.status_code == 404)
             return "Проверьте название модели и поддержку Chat Completions.";
+        if (!response.ok || response.status_code != 200 || response.truncated)
+            return "Облачная модель недоступна.";
+
+        Value value;
+        if (!json::Parser::parse(response.body, value) || !value.is_obj()) {
+            return "Модель не вернула текст ответа.";
+        }
+        const auto* choices = value.get("choices");
+        if (!choices || !choices->is_arr() || choices->arr_val.empty()) {
+            return "Модель не вернула текст ответа.";
+        }
+        const auto* msg = choices->arr_val.front().get("message");
+        if (!msg || !msg->is_obj()) return "Модель не вернула текст ответа.";
+
+        const auto* tcs = msg->get("tool_calls");
+        if (!tools_supported || final_round || !tcs || !tcs->is_arr() || tcs->arr_val.empty()) {
+            auto answer = trim_str(local_voice::chat_answer(value));
+            return answer.empty() ? "Готово." : answer;
+        }
+
+        messages.push(*msg);
+        for (const auto& tc : tcs->arr_val) {
+            if (session_abort_.load() || !running_.load()) return "";
+            const std::string call_id = tc.get("id") ? tc.get("id")->as_str() : "call_0";
+            const auto* fn = tc.get("function");
+            const std::string tool_name = (fn && fn->get("name")) ? fn->get("name")->as_str() : "";
+            const std::string raw_args = (fn && fn->get("arguments")) ? fn->get("arguments")->as_str() : "{}";
+            const std::string sig = tool_name + "|" + trim_str(raw_args);
+            Value tool_res = Value::make_obj();
+            if (++seen_calls[sig] >= 3) {
+                tool_res["ok"] = Value::make_bool(false);
+                tool_res["error"] = Value::make_str("duplicate_tool_call");
+            } else {
+                Value args_obj = Value::make_obj();
+                Value parsed_a;
+                if (!raw_args.empty() && json::Parser::parse(raw_args, parsed_a) && parsed_a.is_obj()) {
+                    args_obj = std::move(parsed_a);
+                }
+                LOGI("Assistant", "Cloud tool call [%s]: %s", call_id.c_str(), tool_name.c_str());
+                SessionToolCallScope scope;
+                tool_res = cb_.execute_tool(tool_name, args_obj, &session_abort_);
+                if (tool_res.is_obj()) {
+                    if (tool_name == "stop_assistant" ||
+                        (tool_name == "music_control" &&
+                         tool_res.get("stopSession") && tool_res.get("stopSession")->as_bool(false))) {
+                        return "";
+                    }
+                    tool_res.obj_val.erase("__liveImageB64");
+                    tool_res.obj_val.erase("__liveImageMime");
+                }
+            }
+            std::string out_str = tool_res.dump(-1);
+            utf8_truncate(out_str, 8000);
+            Value tr = Value::make_obj();
+            tr["role"] = Value::make_str("tool");
+            tr["tool_call_id"] = Value::make_str(call_id);
+            tr["content"] = Value::make_str(std::move(out_str));
+            messages.push(std::move(tr));
+        }
     }
-    if (!response.ok || response.status_code != 200 || response.truncated)
-        return hosted ? "Облачная модель недоступна." : "Модель на ПК недоступна. Проверьте адрес, порт и название модели.";
-    json::Value value;
-    if (json::Parser::parse(response.body, value)) {
-        auto answer = trim_str(local_voice::chat_answer(value));
-        if (!answer.empty()) return answer;
-    }
-    return "Модель не вернула текст ответа.";
+    return "Готово.";
 }
 
 // Return false when the turn should proceed directly into the Gemini Live WebSocket.

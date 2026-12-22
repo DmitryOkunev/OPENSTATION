@@ -106,7 +106,7 @@
 
 namespace {
 
-constexpr const char* kFirmwareVersion = "2.0.26";
+constexpr const char* kFirmwareVersion = "2.0.27";
 constexpr const char* kBtExplicitOffPath = "/data/local/openstation/.bt_explicit_off";
 constexpr const char* kPostOtaWizardPath = "/data/local/openstation/post_ota_wizard.ver";
 constexpr const char* kLastBootedFwPath = "/data/local/openstation/.last_booted_fw_ver";
@@ -1595,6 +1595,7 @@ int main(int argc, char** argv) {
 
     auto request_hdmi_route = [&](bool enabled) {
         const int desired = enabled ? 1 : 0;
+        leds.set_hdmi_output(enabled);
         if (hdmi_requested_state.exchange(desired) != desired) {
             hdmi_policy_failed.store(false);
         }
@@ -3881,12 +3882,39 @@ int main(int argc, char** argv) {
     acb.play_error_chime = [&]() {
         audio.play_error_chime();
     };
+    std::atomic<int> assistant_saved_vol_pct{-1};
+    std::atomic<int> assistant_applied_vol_pct{-1};
     acb.set_visual_state = [&](VoiceVisualState vst) {
         leds.set_voice_state(vst);
         bool should_duck = (vst == VoiceVisualState::Listening ||
                             vst == VoiceVisualState::Thinking ||
                             vst == VoiceVisualState::Speaking);
         set_music_duck(should_duck);
+        if (alarm_vol_override_active.load()) return;
+        if (vst == VoiceVisualState::Speaking) {
+            int target = 0;
+            {
+                std::lock_guard<std::mutex> lk(cfg_mu);
+                target = std::clamp(cfg.audio.assistant_volume, 0, 100);
+            }
+            if (target > 0 && assistant_saved_vol_pct.load() < 0) {
+                const int prev = volume_osd_pct.load();
+                if (prev != target) {
+                    assistant_saved_vol_pct.store(prev);
+                    set_android_volume_pct(target, false, nullptr, nullptr, nullptr, AndroidVolumeWrite::Internal);
+                    const int applied_actual = volume_osd_pct.load();
+                    assistant_applied_vol_pct.store(applied_actual);
+                    LOGI("Assistant", "Applied dedicated assistant volume: %d%% (req %d%%, saved %d%%)", applied_actual, target, prev);
+                }
+            }
+        } else {
+            const int prev = assistant_saved_vol_pct.exchange(-1);
+            const int applied = assistant_applied_vol_pct.exchange(-1);
+            if (prev >= 0 && (applied < 0 || volume_osd_pct.load() == applied)) {
+                set_android_volume_pct(prev, false, nullptr, nullptr, nullptr, AndroidVolumeWrite::Internal);
+                LOGI("Assistant", "Restored station volume after speech: %d%%", prev);
+            }
+        }
     };
     acb.show_screen_text = [&](const std::string& txt, uint8_t r, uint8_t g, uint8_t b, int dur) {
         leds.trigger_screen_text(txt, r, g, b, dur);
@@ -5361,9 +5389,15 @@ int main(int argc, char** argv) {
             if (bg) {
                 return agent_orchestrator->start_background(ag, goal, exec_cfg);
             }
-            const auto run_res = agent_orchestrator->run_sync(ag, goal, exec_cfg, abort);
+            const auto run_res = agent_orchestrator->run_sync(ag, goal, exec_cfg, abort, /*fallback_to_live_on_exhaust=*/true);
             Value out = run_res.to_json();
-            if (ag == "yandex_music" && run_res.ok) {
+            if (run_res.fallback_to_live) {
+                out["instruction"] = Value::make_str(
+                    "Исполнительный агент (gemini-3.6-flash) недоступен на всех ключах. "
+                    "Выполни задачу пользователя самостоятельно прямо сейчас своими инструментами "
+                    "(music_control, web_search, fetch_url, zigbee_control, zigbee_rename_device, ha_call_service, shell_exec, look_at_screen и т.д.) "
+                    "и кратко ответь по-русски. Не упоминай ошибку агента.");
+            } else if (ag == "yandex_music" && run_res.ok) {
                 out["stopSession"] = Value::make_bool(true);
             }
             return out;
@@ -7292,6 +7326,28 @@ int main(int argc, char** argv) {
 
         if (name == "zigbee_list_devices") {
             return zigbee.get_status_json();
+        }
+
+        if (name == "zigbee_rename_device") {
+            const std::string target = args.get("device") ? args.get("device")->as_str() : "";
+            const std::string new_name = args.get("name") ? args.get("name")->as_str() : "";
+            const bool has_room = args.get("room") && args.get("room")->is_str();
+            const std::string new_room = has_room ? args.get("room")->as_str() : "";
+            std::string target_ieee = zigbee.find_device_ieee(target);
+            if (target_ieee.empty()) {
+                res["ok"] = Value::make_bool(false);
+                res["error"] = Value::make_str("device_not_found_or_ambiguous");
+                return res;
+            }
+            const bool ok = zigbee.rename_device(target_ieee, new_name, has_room ? &new_room : nullptr);
+            res["ok"] = Value::make_bool(ok);
+            if (!ok) res["error"] = Value::make_str("rename_failed");
+            else {
+                res["ieee"] = Value::make_str(target_ieee);
+                if (!new_name.empty()) res["name"] = Value::make_str(new_name);
+                if (has_room) res["room"] = Value::make_str(new_room);
+            }
+            return res;
         }
 
         if (name == "zigbee_control") {
@@ -10971,6 +11027,59 @@ fi
                 }
                 return HttpResponse::json("{\"ok\":true}");
             }
+            if (req.method == "POST" && req.path == "/api/music/ym_search") {
+                json::Value v;
+                if (!json::Parser::parse(req.body, v)) {
+                    return HttpResponse::json("{\"error\":\"invalid json\"}", 400);
+                }
+                const std::string q = v.get("query") ? v.get("query")->as_str() : "";
+                if (q.find_first_not_of(" \t\r\n") == std::string::npos) {
+                    return HttpResponse::json("{\"error\":\"empty query\"}", 400);
+                }
+                json::Value rpc = json::Value::make_obj();
+                rpc["action"] = json::Value::make_str("search");
+                rpc["query"] = json::Value::make_str(q);
+                rpc["type"] = json::Value::make_str(v.get("type") ? v.get("type")->as_str("all") : "all");
+                rpc["limit"] = json::Value::make_int(v.get("limit") ? std::clamp(v.get("limit")->as_int(12), 3, 25) : 12);
+                const auto res = call_ym_rpc(std::move(rpc), 12000, nullptr);
+                const int code = (res.get("ok") && res.get("ok")->as_bool(false)) ? 200
+                                 : (res.get("authRequired") && res.get("authRequired")->as_bool(false)) ? 401 : 502;
+                return HttpResponse::json(res.dump(-1), code);
+            }
+            if (req.method == "POST" && req.path == "/api/music/ym_collection") {
+                json::Value v;
+                if (!json::Parser::parse(req.body, v)) {
+                    return HttpResponse::json("{\"error\":\"invalid json\"}", 400);
+                }
+                const std::string kind = v.get("kind") ? v.get("kind")->as_str() : "my_playlists";
+                json::Value rpc = json::Value::make_obj();
+                rpc["action"] = json::Value::make_str("collection");
+                rpc["kind"] = json::Value::make_str(kind);
+                if (const auto* x = v.get("id"); x && x->is_str()) rpc["id"] = json::Value::make_str(x->as_str());
+                if (const auto* x = v.get("uid"); x && x->is_str()) rpc["uid"] = json::Value::make_str(x->as_str());
+                rpc["limit"] = json::Value::make_int(v.get("limit") ? std::clamp(v.get("limit")->as_int(24), 1, 40) : 24);
+                const auto res = call_ym_rpc(std::move(rpc), 12000, nullptr);
+                const int code = (res.get("ok") && res.get("ok")->as_bool(false)) ? 200
+                                 : (res.get("authRequired") && res.get("authRequired")->as_bool(false)) ? 401 : 502;
+                return HttpResponse::json(res.dump(-1), code);
+            }
+            if (req.method == "POST" && req.path == "/api/music/ym_play_exact") {
+                json::Value v;
+                if (!json::Parser::parse(req.body, v)) {
+                    return HttpResponse::json("{\"error\":\"invalid json\"}", 400);
+                }
+                spotify_music.pause_if_playing_async();
+                json::Value rpc = json::Value::make_obj();
+                rpc["action"] = json::Value::make_str("play_exact");
+                rpc["kind"] = json::Value::make_str(v.get("kind") ? v.get("kind")->as_str("track") : "track");
+                if (const auto* x = v.get("id"); x && x->is_str()) rpc["id"] = json::Value::make_str(x->as_str());
+                if (const auto* x = v.get("uid"); x && x->is_str()) rpc["uid"] = json::Value::make_str(x->as_str());
+                if (const auto* x = v.get("label"); x && x->is_str()) rpc["label"] = json::Value::make_str(x->as_str());
+                if (const auto* x = v.get("newestFirst"); x && x->is_bool()) rpc["newestFirst"] = json::Value::make_bool(x->as_bool(false));
+                if (const auto* x = v.get("startIndex"); x && x->is_num()) rpc["startIndex"] = json::Value::make_int(std::max(0, x->as_int(0)));
+                const auto res = call_ym_rpc(std::move(rpc), 8000, nullptr);
+                return HttpResponse::json(res.dump(-1), res.get("ok") && res.get("ok")->as_bool(false) ? 200 : 502);
+            }
             if (req.method == "POST" && req.path == "/api/music/command") {
                 json::Value v;
                 if (!json::Parser::parse(req.body, v)) {
@@ -11706,10 +11815,13 @@ fi
             }
             if (req.method == "POST" && req.path == "/api/zigbee/device/rename") {
                 json::Value v;
-                if (!json::Parser::parse(req.body, v) || !v.get("ieee") || !v.get("name")) {
-                    return HttpResponse::json("{\"error\":\"missing ieee or name\"}", 400);
+                if (!json::Parser::parse(req.body, v) || !v.get("ieee") || (!v.get("name") && !v.get("room"))) {
+                    return HttpResponse::json("{\"error\":\"missing ieee or name/room\"}", 400);
                 }
-                bool ok = zigbee.rename_device(v.get("ieee")->as_str(), v.get("name")->as_str());
+                const std::string name_s = v.get("name") && v.get("name")->is_str() ? v.get("name")->as_str() : "";
+                const bool has_room = v.get("room") && v.get("room")->is_str();
+                const std::string room_s = has_room ? v.get("room")->as_str() : "";
+                bool ok = zigbee.rename_device(v.get("ieee")->as_str(), name_s, has_room ? &room_s : nullptr);
                 json::Value out = zigbee.get_status_json();
                 out["ok"] = json::Value::make_bool(ok);
                 return HttpResponse::json(out.dump(-1), ok ? 200 : 404);

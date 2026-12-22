@@ -165,7 +165,7 @@ object LiveOrbState {
         weatherValid = valid
         weatherTemp = temp
         weatherCondition = cond
-        weatherConditionText = text
+        weatherConditionText = ScreensaverScenes.localizeWeatherRu(cond, text)
         weatherCity = city
         weatherTimestampMs = android.os.SystemClock.elapsedRealtime()
         notifyListenersDebounced()

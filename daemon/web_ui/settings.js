@@ -79,7 +79,9 @@
     row("autoMusicVisualizer"), row("scrSleepClock"), row("scrTimerCountdown"));
   if ($("nightScheduleBox")) fold("Ночной режим (не беспокоить)", $("nightScheduleBox"));
   fold("Бегущая строка", row("scrText"), row("scrDisableReplyMarquee"));
-  $("scrMode").closest(".form-row").after($("scrBri").closest(".form-row"), $("scrAutoBri").closest(".form-row"));
+  const scrRows = [$("scrBri").closest(".form-row"), $("scrAutoBri").closest(".form-row")];
+  if ($("scrAutoBriSens")) scrRows.push($("scrAutoBriSens").closest(".form-row"));
+  $("scrMode").closest(".form-row").after(...scrRows);
   $("houseXiaomi").before(fold("Устройства Zigbee", $("zigbeeCard")));
   fold("Резервная копия", $("settingsDownload").closest(".settings-copy"));
   fold("Время и часовой пояс", $("stationTimeCard"));
@@ -189,6 +191,8 @@
     ["scrMode", "Экран станции", "индикатор дисплей матрица часы экранчик погасить"],
     ["nightScheduleBox", "Ночной режим (не беспокоить)", "ночной ночь не беспокоить выключить часы расписание экран тихие часы"],
     ["scrBri", "Яркость экрана", "дисплей матрица индикатор яркость часов"],
+    ["scrAutoBriSens", "Чувствительность автояркости", "датчик света автояркость темно экран"],
+    ["assistantVolume", "Громкость голоса ассистента", "громкость алисы голоса ответов ассистент chatgpt"],
     ["clockStyle", "Стиль часов", "цифры время формат часы матрица"],
     ["visualizerStyle", "Анимация под музыку", "спектр визуализация визуализатор музыка экран"],
     ["faceStudio", "Лицо на экране", "персонаж аватар предпросмотр эмоции матрица"],

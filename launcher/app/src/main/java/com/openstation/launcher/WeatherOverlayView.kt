@@ -136,7 +136,7 @@ class WeatherOverlayView @JvmOverloads constructor(
         val sign = if (temp > 0) "+" else ""
         tvTemp.text = "$sign$temp°"
         SpriteIcons.setBadge(tvCity, R.drawable.ic_sp_pin, city, 15, 6)
-        tvCondition.text = conditionText.ifEmpty { "Ясно" }
+        tvCondition.text = ScreensaverScenes.localizeWeatherRu(condition, conditionText).ifEmpty { "Ясно" }
         SpriteIcons.setStart(tvCondition, SpriteIcons.weatherDrawableRes(condition), 18, 6)
 
         particleCanvas.setCondition(condition)

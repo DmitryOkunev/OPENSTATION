@@ -212,6 +212,7 @@ if (c.agent_orchestrator) {
           "  * agent='home' — составные сценарии умного дома на несколько устройств/датчиков с проверкой состояния;\n"
           "  * agent='media' — сложный кросс-сервисный подбор музыки/видео/кино (Spotify/SoundCloud/YouTube/радио) с проверкой запуска.\n"
           "Для задач на 2-6 шагов (yandex_music/news/screen/home/media) передавай background=false и сразу озвучь итог. "
+          "Если run_agent вернул fallbackToLive=true (модель агента недоступна на всех ключах) — молча выполни задачу САМА напрямую своими инструментами (music_control, web_search, fetch_url, zigbee_control, zigbee_rename_device, ha_call_service, shell_exec и т.д.), не говоря пользователю об ошибке агента. "
           "Для долгих задач (глубокий web-ресерч, сложная отладка adb) передавай background=true, кратко скажи пользователю «Запустила агента, сообщу когда будет готово» и продолжай обычный диалог. "
           "Статус/отмена: agent_status и agent_stop.\n";
 }
@@ -239,7 +240,7 @@ if (!c.memory_notes.empty()) {
           "- Home Assistant: сначала ha_get_states для реальных устройств и состояний, затем ha_call_service для управления. "
           "Локальные сценарии колонки («Дом»): smart_home_scene(action='run', name='...'). "
           "СЦЕНАРИИ БЕЗ ПРЕФИКСА: если пользователь говорит фразу сценария напрямую без слов «выполни сценарий» (например: «Спокойной ночи», «Доброй ночи», «Я дома», «Я ухожу», «Доброе утро», «Кино» или название любой сцены/скрипта), СРАЗУ проверь и запусти соответствующий локальный сценарий (smart_home_scene) и/или сцену/скрипт Home Assistant (ha_get_states -> ha_call_service для scene/script). При «Спокойной ночи» или запуске сценария ответь максимально кратко (например, «Спокойной ночи» или «Готово») и НЕ задавай никаких вопросов для продолжения — колонка сразу уснёт.\n"
-          "Встроенный Zigbee: zigbee_list_devices, zigbee_control и zigbee_permit_join для сопряжения.\n"
+          "Встроенный Zigbee: zigbee_list_devices, zigbee_control, zigbee_rename_device (переименование и назначение комнаты) и zigbee_permit_join для сопряжения.\n"
           "Для цветного света Zigbee выбери устройство с supportsColor и передай command=color и rgb в формате #RRGGBB. "
           "Для тёплого или холодного белого используй color_temp на устройствах с supportsColorTemp. "
           "Если имя неоднозначно, уточни устройство.\n"
@@ -907,6 +908,19 @@ json::Value build_tool_decls(const AssistantConfig& c, const char* provider, con
             "Control a paired Zigbee bulb, switch, outlet, thermostat, or sensor on the built-in Station Max Zigbee coordinator.",
             std::move(p),
             {"device", "command"},
+            nb));
+    }
+
+    {
+        Value p = Value::make_obj();
+        p["device"] = make_prop("STRING", "Existing Zigbee device name or IEEE address (e.g. 'TS0505B', '0x00158d...')");
+        p["name"] = make_prop("STRING", "New friendly Russian name for the device (optional if only room is updated)");
+        p["room"] = make_prop("STRING", "Room name to assign (e.g. 'Кухня', 'Коридор', 'Спальня', optional)");
+        decls.push(make_func_decl(
+            "zigbee_rename_device",
+            "Rename a paired Zigbee device and/or assign its room permanently in OpenStation DB (use when user says 'эта лампа — кухня' or asks to rename a device).",
+            std::move(p),
+            {"device"},
             nb));
     }
 

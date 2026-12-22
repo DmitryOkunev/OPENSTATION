@@ -210,6 +210,7 @@ void DaemonConfig::sanitize_and_validate() {
     utf8_truncate(led_screen.text, 256);
     if (led_screen.color.empty()) led_screen.color = "#ffffff";
     led_screen.brightness = std::clamp(led_screen.brightness, 0, 100);
+    led_screen.auto_brightness_sensitivity = std::clamp(led_screen.auto_brightness_sensitivity, 25, 300);
     led_screen.scroll_speed = std::clamp(led_screen.scroll_speed, 1, 100);
 
     if (!is_one_of(audio.output_route, {"auto", "speakers", "headphones", "both", "hdmi"})) {
@@ -603,6 +604,7 @@ json::Value DaemonConfig::to_json() const {
     ls["color"] = Value::make_str(led_screen.color);
     ls["brightness"] = Value::make_int(led_screen.brightness);
     ls["autoBrightness"] = Value::make_bool(led_screen.auto_brightness);
+    ls["autoBrightnessSensitivity"] = Value::make_int(led_screen.auto_brightness_sensitivity);
     ls["scrollSpeed"] = Value::make_int(led_screen.scroll_speed);
     root["ledScreen"] = std::move(ls);
 
@@ -635,6 +637,7 @@ json::Value DaemonConfig::to_json() const {
     au["startupMaxVolume"] = Value::make_int(audio.startup_max_volume);
     au["alarmVolume"] = Value::make_int(audio.alarm_volume);
     au["timerVolume"] = Value::make_int(audio.timer_volume);
+    au["assistantVolume"] = Value::make_int(audio.assistant_volume);
     au["micMuted"] = Value::make_bool(audio.mic_muted);
     au["captureMode"] = Value::make_str(audio.capture_mode);
     au["nativeVqeEnabled"] = Value::make_bool(audio.native_vqe_enabled);
@@ -866,6 +869,7 @@ void DaemonConfig::from_json(const json::Value& v) {
         if (auto* x = ls->get("color"); x && x->is_str()) led_screen.color = x->as_str();
         if (auto* x = ls->get("brightness"); x && x->is_num()) led_screen.brightness = x->as_int();
         if (auto* x = ls->get("autoBrightness"); x && x->is_bool()) led_screen.auto_brightness = x->as_bool();
+        if (auto* x = ls->get("autoBrightnessSensitivity"); x && x->is_num()) led_screen.auto_brightness_sensitivity = x->as_int();
         if (auto* x = ls->get("scrollSpeed"); x && x->is_num()) led_screen.scroll_speed = x->as_int();
     }
 
@@ -919,6 +923,7 @@ void DaemonConfig::from_json(const json::Value& v) {
         if (auto* x = au->get("startupMaxVolume"); x && x->is_num()) audio.startup_max_volume = x->as_int();
         if (auto* x = au->get("alarmVolume"); x && x->is_num()) audio.alarm_volume = x->as_int();
         if (auto* x = au->get("timerVolume"); x && x->is_num()) audio.timer_volume = x->as_int();
+        if (auto* x = au->get("assistantVolume"); x && x->is_num()) audio.assistant_volume = x->as_int();
         if (auto* x = au->get("micMuted"); x && x->is_bool()) audio.mic_muted = x->as_bool();
         if (auto* x = au->get("captureMode"); x && x->is_str()) audio.capture_mode = x->as_str();
         // A pre-native UI cannot represent stock_vqe and sends its aaudio fallback

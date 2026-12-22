@@ -298,7 +298,9 @@ inline json::Value chat_body(const AssistantConfig& cfg, const std::string& text
         m["content"]=Value::make_str(content);
         messages.push(std::move(m));
     };
-    add("system","Тебя зовут "+cfg.name+". Ответь по-русски кратко. Ты не управляешь устройствами и не имеешь инструментов.");
+    add("system", hosted
+        ? ("Тебя зовут " + cfg.name + ". Ты — голосовой помощник умной колонки OpenStation Max. Отвечай по-русски кратко и по делу. Если переданы инструменты (tools) — обязательно вызывай их для музыки, погоды, таймеров, громкости, поиска, Zigbee и умного дома.")
+        : ("Тебя зовут " + cfg.name + ". Ответь по-русски кратко. Ты не управляешь устройствами и не имеешь инструментов."));
     add("user",text);
     body["messages"]=std::move(messages);
     return body;

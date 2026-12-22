@@ -252,20 +252,202 @@ std::vector<SearchItem> search_wikipedia(const std::string& query, const char* l
     return items;
 }
 
+bool contains_latin_alpha(const std::string& s) {
+    for (unsigned char ch : s) {
+        if ((ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z')) return true;
+    }
+    return false;
+}
+
 const char* translate_metno_symbol(const std::string& sym) {
     std::string s = to_lower_ascii(sym);
-    if (s.find("thunder") != std::string::npos) return "гроза";
-    if (s.find("heavysnow") != std::string::npos) return "сильный снег";
-    if (s.find("snow") != std::string::npos) return "снег";
-    if (s.find("sleet") != std::string::npos) return "дождь со снегом";
-    if (s.find("heavyrain") != std::string::npos) return "сильный дождь";
-    if (s.find("rain") != std::string::npos) return "дождь";
-    if (s.find("fog") != std::string::npos) return "туман";
-    if (s.find("partlycloudy") != std::string::npos) return "переменная облачность";
-    if (s.find("cloudy") != std::string::npos) return "облачно";
-    if (s.find("fair") != std::string::npos) return "малооблачно";
-    if (s.find("clearsky") != std::string::npos) return "ясно";
-    return sym.c_str();
+    if (s.find("thunder") != std::string::npos) return "Гроза";
+    if (s.find("heavysnow") != std::string::npos) return "Сильный снег";
+    if (s.find("lightsnow") != std::string::npos) return "Небольшой снег";
+    if (s.find("snowshowers") != std::string::npos) return "Снегопад";
+    if (s.find("snow") != std::string::npos) return "Снег";
+    if (s.find("heavysleet") != std::string::npos) return "Сильный мокрый снег";
+    if (s.find("lightsleet") != std::string::npos) return "Небольшой мокрый снег";
+    if (s.find("sleet") != std::string::npos) return "Дождь со снегом";
+    if (s.find("heavyrain") != std::string::npos) return "Сильный дождь";
+    if (s.find("lightrain") != std::string::npos) return "Небольшой дождь";
+    if (s.find("rainshowers") != std::string::npos) return "Ливень";
+    if (s.find("rain") != std::string::npos) return "Дождь";
+    if (s.find("fog") != std::string::npos) return "Туман";
+    if (s.find("partlycloudy") != std::string::npos) return "Переменная облачность";
+    if (s.find("cloudy") != std::string::npos) return "Облачно";
+    if (s.find("fair") != std::string::npos) return "Малооблачно";
+    if (s.find("clearsky") != std::string::npos) return "Ясно";
+    return "Ясно";
+}
+
+const char* translate_wmo_code_ru(int code) {
+    switch (code) {
+        case 0: return "Ясно";
+        case 1: return "Преимущественно ясно";
+        case 2: return "Переменная облачность";
+        case 3: return "Пасмурно";
+        case 45: return "Туман";
+        case 48: return "Изморозь и туман";
+        case 51: return "Лёгкая морось";
+        case 53: return "Морось";
+        case 55: return "Сильная морось";
+        case 56: return "Лёгкая ледяная морось";
+        case 57: return "Ледяная морось";
+        case 61: return "Небольшой дождь";
+        case 63: return "Умеренный дождь";
+        case 65: return "Сильный дождь";
+        case 66: return "Лёгкий ледяной дождь";
+        case 67: return "Сильный ледяной дождь";
+        case 71: return "Небольшой снег";
+        case 73: return "Умеренный снег";
+        case 75: return "Сильный снег";
+        case 77: return "Снежные зёрна";
+        case 80: return "Небольшой ливень";
+        case 81: return "Ливень";
+        case 82: return "Сильный ливень";
+        case 85: return "Небольшой снегопад";
+        case 86: return "Сильный снегопад";
+        case 95: return "Гроза";
+        case 96: return "Гроза с небольшим градом";
+        case 99: return "Гроза с сильным градом";
+        default: return "";
+    }
+}
+
+std::string classify_wmo_code(int code) {
+    switch (code) {
+        case 0: return "clear";
+        case 1:
+        case 2: return "partly_cloudy";
+        case 3: return "cloudy";
+        case 45:
+        case 48: return "fog";
+        case 95:
+        case 96:
+        case 99: return "storm";
+        case 71:
+        case 73:
+        case 75:
+        case 77:
+        case 85:
+        case 86: return "snow";
+        case 51:
+        case 53:
+        case 55:
+        case 56:
+        case 57:
+        case 61:
+        case 63:
+        case 65:
+        case 66:
+        case 67:
+        case 80:
+        case 81:
+        case 82: return "rain";
+        default: return "clear";
+    }
+}
+
+const char* translate_wwo_code_ru(int code) {
+    switch (code) {
+        case 113: return "Ясно";
+        case 116: return "Переменная облачность";
+        case 119: return "Облачно";
+        case 122: return "Пасмурно";
+        case 143: return "Дымка";
+        case 176: return "Местами дождь";
+        case 179: return "Местами снег";
+        case 182: return "Местами мокрый снег";
+        case 185: return "Местами ледяная морось";
+        case 200: return "Грозы поблизости";
+        case 227: return "Позёмка";
+        case 230: return "Метель";
+        case 248: return "Туман";
+        case 260: return "Ледяной туман";
+        case 263: return "Местами слабая морось";
+        case 266: return "Слабая морось";
+        case 281: return "Ледяная морось";
+        case 284: return "Сильная ледяная морось";
+        case 293: return "Местами небольшой дождь";
+        case 296: return "Небольшой дождь";
+        case 299: return "Временами умеренный дождь";
+        case 302: return "Умеренный дождь";
+        case 305: return "Временами сильный дождь";
+        case 308: return "Сильный дождь";
+        case 311: return "Лёгкий ледяной дождь";
+        case 314: return "Ледяной дождь";
+        case 317: return "Небольшой мокрый снег";
+        case 320: return "Мокрый снег";
+        case 323: return "Местами небольшой снег";
+        case 326: return "Небольшой снег";
+        case 329: return "Местами умеренный снег";
+        case 332: return "Умеренный снег";
+        case 335: return "Местами сильный снег";
+        case 338: return "Сильный снег";
+        case 350: return "Ледяной дождь";
+        case 353: return "Небольшой ливень";
+        case 356: return "Сильный ливень";
+        case 359: return "Очень сильный ливень";
+        case 362: return "Небольшой дождь со снегом";
+        case 365: return "Дождь со снегом";
+        case 368: return "Небольшой снегопад";
+        case 371: return "Сильный снегопад";
+        case 374: return "Небольшая ледяная крупа";
+        case 377: return "Ледяная крупа";
+        case 386: return "Местами дождь с грозой";
+        case 389: return "Дождь с грозой";
+        case 392: return "Местами снег с грозой";
+        case 395: return "Сильный снег с грозой";
+        default: return "";
+    }
+}
+
+std::string localize_weather_ru(const std::string& wwo_code, const std::string& raw_desc) {
+    std::string trimmed = trim_ws(raw_desc);
+    // wttr.in frequently returns English strings even inside lang_ru[].
+    if (!trimmed.empty() && !contains_latin_alpha(trimmed)) {
+        return trimmed;
+    }
+    if (!wwo_code.empty()) {
+        int code = std::atoi(wwo_code.c_str());
+        if (code > 0) {
+            const char* ru = translate_wwo_code_ru(code);
+            if (ru && ru[0] != '\0') return ru;
+        }
+    }
+    std::string s = to_lower_ascii(trimmed);
+    if (s.find("thunder") != std::string::npos) {
+        if (s.find("snow") != std::string::npos) return "Снег с грозой";
+        if (s.find("rain") != std::string::npos) return "Дождь с грозой";
+        return "Гроза";
+    }
+    if (s.find("blizzard") != std::string::npos) return "Метель";
+    if (s.find("blowing snow") != std::string::npos) return "Позёмка";
+    if (s.find("heavy snow") != std::string::npos) return "Сильный снег";
+    if (s.find("moderate snow") != std::string::npos) return "Умеренный снег";
+    if (s.find("light snow") != std::string::npos || s.find("patchy snow") != std::string::npos) return "Небольшой снег";
+    if (s.find("snow shower") != std::string::npos) return "Снегопад";
+    if (s.find("sleet") != std::string::npos) return "Мокрый снег";
+    if (s.find("ice pellet") != std::string::npos) return "Ледяная крупа";
+    if (s.find("snow") != std::string::npos) return "Снег";
+    if (s.find("freezing rain") != std::string::npos) return "Ледяной дождь";
+    if (s.find("freezing drizzle") != std::string::npos) return "Ледяная морось";
+    if (s.find("heavy rain") != std::string::npos || s.find("torrential rain") != std::string::npos) return "Сильный дождь";
+    if (s.find("moderate rain") != std::string::npos) return "Умеренный дождь";
+    if (s.find("patchy rain") != std::string::npos || s.find("light rain") != std::string::npos) return "Небольшой дождь";
+    if (s.find("rain shower") != std::string::npos || s.find("shower") != std::string::npos) return "Ливень";
+    if (s.find("drizzle") != std::string::npos) return "Морось";
+    if (s.find("rain") != std::string::npos) return "Дождь";
+    if (s.find("freezing fog") != std::string::npos) return "Ледяной туман";
+    if (s.find("fog") != std::string::npos) return "Туман";
+    if (s.find("mist") != std::string::npos || s.find("haze") != std::string::npos) return "Дымка";
+    if (s.find("partly cloudy") != std::string::npos || s.find("partly") != std::string::npos) return "Переменная облачность";
+    if (s.find("overcast") != std::string::npos) return "Пасмурно";
+    if (s.find("cloudy") != std::string::npos) return "Облачно";
+    if (s.find("sunny") != std::string::npos || s.find("clear") != std::string::npos) return "Ясно";
+    if (s.find("fair") != std::string::npos) return "Малооблачно";
+    return trimmed.empty() ? "Ясно" : trimmed;
 }
 
 std::string classify_wwo_code(int code) {
@@ -675,10 +857,122 @@ json::Value tool_get_weather(const std::string& city,
     }
     int n_days = std::clamp(days, 1, 3);
 
-    // Provider 1: wttr.in JSON (localized in Russian, works for Cyrillic & Latin cities).
-    // On some networks (DPI throttling of foreign hosting) its 26 KB answer stalls after the first
-    // ~16 KB: every request then waited out the whole timeout before met.no. After a failure the
-    // provider is skipped for 30 minutes, so only one request pays for it.
+    // Provider 1 (Primary): Open-Meteo (tiny JSON, WMO codes -> exact Russian labels, works reliably from RU networks).
+    double lat = use_lat;
+    double lon = use_lon;
+    std::string rname = !hint_city.empty() ? hint_city : c;
+    std::string rcountry;
+    bool have_coords = (lat != 0.0 || lon != 0.0);
+
+    auto resolve_coords_open_meteo = [&]() -> bool {
+        if (have_coords) return true;
+        HttpClientRequest geo_req;
+        geo_req.url = "https://geocoding-api.open-meteo.com/v1/search?name=" + url_encode(c) +
+                      "&count=1&language=ru&format=json";
+        geo_req.timeout_ms = 4500;
+        geo_req.abort_req = abort_req;
+        HttpClientResponse geo_r = http_perform(geo_req);
+        json::Value geo_doc;
+        if (!geo_r.ok || geo_r.status_code != 200 || !json::Parser::parse(geo_r.body, geo_doc)) {
+            return false;
+        }
+        const auto* g_arr = geo_doc.get("results");
+        if (!g_arr || !g_arr->is_arr() || g_arr->arr_val.empty()) {
+            return false;
+        }
+        const auto& g0 = g_arr->arr_val[0];
+        lat = g0.get("latitude") ? g0.get("latitude")->as_double(55.7558) : 55.7558;
+        lon = g0.get("longitude") ? g0.get("longitude")->as_double(37.6176) : 37.6176;
+        rname = g0.get("name") ? g0.get("name")->as_str(c) : c;
+        rcountry = g0.get("country") ? g0.get("country")->as_str() : "";
+        have_coords = true;
+        return true;
+    };
+
+    if (resolve_coords_open_meteo()) {
+        char om_url[384];
+        snprintf(om_url, sizeof(om_url),
+                 "https://api.open-meteo.com/v1/forecast?latitude=%.4f&longitude=%.4f"
+                 "&current=temperature_2m,relative_humidity_2m,apparent_temperature,weather_code,wind_speed_10m,pressure_msl"
+                 "&daily=weather_code,temperature_2m_max,temperature_2m_min"
+                 "&wind_speed_unit=ms&timezone=auto&forecast_days=%d",
+                 lat, lon, n_days);
+        HttpClientRequest om_req;
+        om_req.url = om_url;
+        om_req.timeout_ms = 4500;
+        om_req.abort_req = abort_req;
+        om_req.headers["Accept"] = "application/json";
+        HttpClientResponse om_r = http_perform(om_req);
+        json::Value om_doc;
+        if (om_r.ok && om_r.status_code == 200 && json::Parser::parse(om_r.body, om_doc)) {
+            const auto* cur = om_doc.get("current");
+            if (cur && cur->is_obj()) {
+                res["ok"] = Value::make_bool(true);
+                res["provider"] = Value::make_str("open-meteo");
+                res["city"] = Value::make_str(rname);
+                res["stationLocation"] = Value::make_bool(using_station_location);
+                if (!rcountry.empty()) res["country"] = Value::make_str(rcountry);
+
+                Value cur_out = Value::make_obj();
+                if (const auto* x = cur->get("temperature_2m")) {
+                    int ti = static_cast<int>(std::lround(x->as_double(0.0)));
+                    cur_out["tempC"] = Value::make_str(std::to_string(ti));
+                    cur_out["tempNum"] = Value::make_int(ti);
+                }
+                if (const auto* x = cur->get("apparent_temperature")) {
+                    int fi = static_cast<int>(std::lround(x->as_double(0.0)));
+                    cur_out["feelsLikeC"] = Value::make_str(std::to_string(fi));
+                    cur_out["feelsLikeNum"] = Value::make_int(fi);
+                }
+                if (const auto* x = cur->get("relative_humidity_2m")) {
+                    cur_out["humidityPct"] = Value::make_str(std::to_string(static_cast<int>(std::lround(x->as_double(0.0)))));
+                }
+                if (const auto* x = cur->get("pressure_msl")) cur_out["pressureHpa"] = *x;
+                if (const auto* x = cur->get("wind_speed_10m")) {
+                    double ms = std::round(x->as_double(0.0) * 10.0) / 10.0;
+                    cur_out["windMs"] = Value::make_num(ms);
+                }
+                int wmo = cur->get("weather_code") ? cur->get("weather_code")->as_int(0) : 0;
+                const char* ru_desc = translate_wmo_code_ru(wmo);
+                cur_out["condition"] = Value::make_str((ru_desc && ru_desc[0]) ? ru_desc : "Ясно");
+                cur_out["conditionCode"] = Value::make_str(classify_wmo_code(wmo));
+                res["current"] = std::move(cur_out);
+
+                Value fc = Value::make_arr();
+                if (const auto* daily = om_doc.get("daily"); daily && daily->is_obj()) {
+                    const auto* d_time = daily->get("time");
+                    const auto* d_min = daily->get("temperature_2m_min");
+                    const auto* d_max = daily->get("temperature_2m_max");
+                    const auto* d_wc = daily->get("weather_code");
+                    if (d_time && d_time->is_arr()) {
+                        size_t count = std::min<size_t>(d_time->arr_val.size(), static_cast<size_t>(n_days));
+                        for (size_t i = 0; i < count; ++i) {
+                            Value item = Value::make_obj();
+                            item["date"] = Value::make_str(d_time->arr_val[i].as_str());
+                            if (d_min && d_min->is_arr() && i < d_min->arr_val.size()) {
+                                item["minC"] = Value::make_str(std::to_string(static_cast<int>(std::lround(d_min->arr_val[i].as_double(0.0)))));
+                            }
+                            if (d_max && d_max->is_arr() && i < d_max->arr_val.size()) {
+                                item["maxC"] = Value::make_str(std::to_string(static_cast<int>(std::lround(d_max->arr_val[i].as_double(0.0)))));
+                            }
+                            int dw = (d_wc && d_wc->is_arr() && i < d_wc->arr_val.size()) ? d_wc->arr_val[i].as_int(0) : 0;
+                            const char* dru = translate_wmo_code_ru(dw);
+                            item["dayCondition"] = Value::make_str((dru && dru[0]) ? dru : "Ясно");
+                            item["conditionCode"] = Value::make_str(classify_wmo_code(dw));
+                            fc.push(std::move(item));
+                        }
+                    }
+                }
+                res["forecast"] = std::move(fc);
+                return res;
+            }
+        } else if (!(abort_req && abort_req->load())) {
+            LOGW("Weather", "open-meteo failed (%s, status %d); trying fallbacks",
+                 om_r.error.empty() ? "bad response" : om_r.error.c_str(), om_r.status_code);
+        }
+    }
+
+    // Provider 2 Fallback: wttr.in JSON (always normalized to Russian — lang_ru sometimes contains English!).
     static std::atomic<int64_t> s_wttr_skip_until_ms{0};
     const int64_t now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
                                std::chrono::steady_clock::now().time_since_epoch())
@@ -714,14 +1008,15 @@ json::Value tool_get_weather(const std::string& city,
                         if (const auto* v = cn->arr_val[0].get("value"); v && v->is_str()) country = v->as_str();
                     }
                 }
-                std::string desc;
+                std::string raw_desc;
                 if (const auto* lr = cur.get("lang_ru"); lr && lr->is_arr() && !lr->arr_val.empty()) {
-                    if (const auto* v = lr->arr_val[0].get("value"); v && v->is_str()) desc = v->as_str();
+                    if (const auto* v = lr->arr_val[0].get("value"); v && v->is_str()) raw_desc = v->as_str();
                 } else if (const auto* wd = cur.get("weatherDesc"); wd && wd->is_arr() && !wd->arr_val.empty()) {
-                    if (const auto* v = wd->arr_val[0].get("value"); v && v->is_str()) desc = v->as_str();
+                    if (const auto* v = wd->arr_val[0].get("value"); v && v->is_str()) raw_desc = v->as_str();
                 }
                 std::string wwo = cur.get("weatherCode") ? cur.get("weatherCode")->as_str() : "";
-                std::string cond_code = classify_weather_condition(wwo, desc);
+                std::string desc = localize_weather_ru(wwo, raw_desc);
+                std::string cond_code = classify_weather_condition(wwo, raw_desc);
 
                 res["ok"] = Value::make_bool(true);
                 res["provider"] = Value::make_str("wttr.in");
@@ -760,21 +1055,23 @@ json::Value tool_get_weather(const std::string& city,
                         if (const auto* dt = d.get("date")) item["date"] = Value::make_str(dt->as_str());
                         if (const auto* mn = d.get("mintempC")) item["minC"] = Value::make_str(mn->as_str());
                         if (const auto* mx = d.get("maxtempC")) item["maxC"] = Value::make_str(mx->as_str());
-                        std::string day_desc;
+                        std::string day_raw;
                         std::string day_wwo;
                         if (const auto* h_arr = d.get("hourly"); h_arr && h_arr->is_arr() && h_arr->arr_val.size() > 4) {
                             const auto& noon = h_arr->arr_val[4];
-                            if (const auto* lr = noon.get("lang_ru"); lr && lr->is_arr() && !lr->arr_val.empty()) {
-                                if (const auto* v = lr->arr_val[0].get("value"); v && v->is_str()) {
-                                    day_desc = v->as_str();
-                                    item["dayCondition"] = Value::make_str(day_desc);
-                                }
-                            }
                             if (const auto* wc = noon.get("weatherCode"); wc && wc->is_str()) {
                                 day_wwo = wc->as_str();
                             }
+                            if (const auto* lr = noon.get("lang_ru"); lr && lr->is_arr() && !lr->arr_val.empty()) {
+                                if (const auto* v = lr->arr_val[0].get("value"); v && v->is_str()) day_raw = v->as_str();
+                            } else if (const auto* wd = noon.get("weatherDesc"); wd && wd->is_arr() && !wd->arr_val.empty()) {
+                                if (const auto* v = wd->arr_val[0].get("value"); v && v->is_str()) day_raw = v->as_str();
+                            }
                         }
-                        item["conditionCode"] = Value::make_str(classify_weather_condition(day_wwo, day_desc));
+                        if (!day_raw.empty() || !day_wwo.empty()) {
+                            item["dayCondition"] = Value::make_str(localize_weather_ru(day_wwo, day_raw));
+                        }
+                        item["conditionCode"] = Value::make_str(classify_weather_condition(day_wwo, day_raw));
                         fc.push(std::move(item));
                     }
                 }
@@ -784,36 +1081,11 @@ json::Value tool_get_weather(const std::string& city,
         }
     }
 
-    // Provider 2 Fallback: direct coordinates (if known) or Open-Meteo Geocoding + Met.no Locationforecast 2.0
-    double lat = use_lat;
-    double lon = use_lon;
-    std::string rname = !hint_city.empty() ? hint_city : c;
-    std::string rcountry;
-
-    if (lat == 0.0 && lon == 0.0) {
-        HttpClientRequest geo_req;
-        geo_req.url = "https://geocoding-api.open-meteo.com/v1/search?name=" + url_encode(c) +
-                      "&count=1&language=ru&format=json";
-        geo_req.timeout_ms = 5500;
-        geo_req.abort_req = abort_req;
-        HttpClientResponse geo_r = http_perform(geo_req);
-        json::Value geo_doc;
-        if (!geo_r.ok || geo_r.status_code != 200 || !json::Parser::parse(geo_r.body, geo_doc)) {
-            res["ok"] = Value::make_bool(false);
-            res["error"] = Value::make_str("Weather providers unreachable: " + geo_r.error);
-            return res;
-        }
-        const auto* g_arr = geo_doc.get("results");
-        if (!g_arr || !g_arr->is_arr() || g_arr->arr_val.empty()) {
-            res["ok"] = Value::make_bool(false);
-            res["error"] = Value::make_str("City not found: " + c);
-            return res;
-        }
-        const auto& g0 = g_arr->arr_val[0];
-        lat = g0.get("latitude") ? g0.get("latitude")->as_double(55.7558) : 55.7558;
-        lon = g0.get("longitude") ? g0.get("longitude")->as_double(37.6176) : 37.6176;
-        rname = g0.get("name") ? g0.get("name")->as_str(c) : c;
-        rcountry = g0.get("country") ? g0.get("country")->as_str() : "";
+    // Provider 3 Fallback: Met.no Locationforecast 2.0
+    if (!have_coords && !resolve_coords_open_meteo()) {
+        res["ok"] = Value::make_bool(false);
+        res["error"] = Value::make_str("Weather providers unreachable");
+        return res;
     }
 
     char met_url[192];

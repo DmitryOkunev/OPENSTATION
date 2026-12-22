@@ -44,6 +44,7 @@ struct AgentRunResult {
     bool stopped = false;
     bool background = false;
     bool needs_user_action = false;
+    bool fallback_to_live = false;
     std::string task_id;
     std::string agent;
     std::string goal;
@@ -100,10 +101,14 @@ public:
     void set_background_done_callback(AgentDoneCallbackFn cb);
 
     // Executes a specialist agent synchronously (caller can pass a per-session abort flag).
+    // When fallback_to_live_on_exhaust is true (active Gemini 4 Live voice session),
+    // exhaustion of the configured executor model across all keys returns fallback_to_live=true
+    // instead of downgrading to flash-lite, letting Gemini 4 Live handle the request directly.
     AgentRunResult run_sync(const std::string& agent_id,
                             const std::string& goal,
                             const AgentExecConfig& exec_cfg,
-                            const std::atomic<bool>* external_abort = nullptr);
+                            const std::atomic<bool>* external_abort = nullptr,
+                            bool fallback_to_live_on_exhaust = false);
 
     // Starts a specialist agent asynchronously in the background. Returns immediately with taskId.
     json::Value start_background(const std::string& agent_id,
@@ -138,14 +143,16 @@ private:
                                 const std::string& goal,
                                 bool background,
                                 const AgentExecConfig& exec_cfg,
-                                const std::atomic<bool>* external_abort);
+                                const std::atomic<bool>* external_abort,
+                                bool fallback_to_live_on_exhaust = false);
 
     AgentRunResult run_gemini_rest(const AgentProfile& profile,
                                    const std::string& task_id,
                                    const std::string& goal,
                                    const AgentExecConfig& exec_cfg,
                                    const std::atomic<bool>* external_abort,
-                                   int64_t t0_ms);
+                                   int64_t t0_ms,
+                                   bool fallback_to_live_on_exhaust = false);
 
     AgentRunResult run_openai_compat(const AgentProfile& profile,
                                      const std::string& task_id,

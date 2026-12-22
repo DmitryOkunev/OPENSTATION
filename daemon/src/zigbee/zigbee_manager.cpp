@@ -2223,7 +2223,12 @@ ZigbeeDevice* ZigbeeManager::find_device_by_query_locked(const std::string& q) {
         ZigbeeDevice* match = nullptr;
         for (auto& kv : devices_) {
             const auto name = ascii_and_ru_lower(kv.second.name);
-            if (exact ? name != lq : name.find(lq) == std::string::npos) continue;
+            const auto room = ascii_and_ru_lower(kv.second.room);
+            const bool hit = exact
+                ? (name == lq || (!room.empty() && room == lq))
+                : (name.find(lq) != std::string::npos ||
+                   (!room.empty() && room.find(lq) != std::string::npos));
+            if (!hit) continue;
             if (match) return nullptr;
             match = &kv.second;
         }
@@ -2573,21 +2578,35 @@ bool ZigbeeManager::control_device(const std::string& id_or_name,
     return true;
 }
 
-bool ZigbeeManager::rename_device(const std::string& ieee_hex, const std::string& new_name) {
+std::string ZigbeeManager::find_device_ieee(const std::string& id_or_name) const {
+    std::lock_guard<std::mutex> lk(state_mu_);
+    auto* d = const_cast<ZigbeeManager*>(this)->find_device_by_query_locked(id_or_name);
+    return d ? zigbee::ieee_to_hex(d->ieee) : std::string();
+}
+
+bool ZigbeeManager::rename_device(const std::string& ieee_hex,
+                                  const std::string& new_name,
+                                  const std::string* new_room) {
     const auto parsed = zigbee::hex_to_ieee(ieee_hex);
     if (!parsed) return false;
-    const std::string clean = sanitize_device_text(new_name);
-    if (clean.empty()) return false;
+    const std::string clean_name = sanitize_device_text(new_name);
+    const std::string clean_room = new_room ? sanitize_device_text(*new_room) : std::string();
+    if (clean_name.empty() && !new_room) return false;
     {
         std::lock_guard<std::mutex> lk(state_mu_);
         auto it = devices_.find(*parsed);
         if (it == devices_.end()) return false;
-        it->second.name = clean;
+        if (!clean_name.empty()) it->second.name = clean_name;
+        if (new_room) it->second.room = clean_room;
         db_dirty_ = true;
     }
     save_network_db(true);
     emit_zigbee_event("device_updated");
     return true;
+}
+
+bool ZigbeeManager::set_device_room(const std::string& ieee_hex, const std::string& room) {
+    return rename_device(ieee_hex, "", &room);
 }
 
 bool ZigbeeManager::interview_device(const std::string& ieee_hex) {
@@ -2715,6 +2734,7 @@ json::Value ZigbeeManager::get_status_json() const {
         snprintf(sbuf, sizeof(sbuf), "0x%04X", d.short_addr);
         o["shortAddr"] = Value::make_str(sbuf);
         o["name"] = Value::make_str(d.name);
+        if (!d.room.empty()) o["room"] = Value::make_str(d.room);
         o["manufacturer"] = Value::make_str(d.manufacturer);
         o["model"] = Value::make_str(d.model);
         o["category"] = Value::make_str(d.category);
@@ -2772,7 +2792,8 @@ std::string ZigbeeManager::get_assistant_summary() const {
     out += ":\n";
     for (const auto& kv : devices_) {
         const auto& d = kv.second;
-        out += "  * " + d.name + " [" + zigbee::ieee_to_hex(d.ieee) + "] (" + d.category + ")";
+        out += "  * " + d.name + (d.room.empty() ? "" : (" [" + d.room + "]")) +
+               " [" + zigbee::ieee_to_hex(d.ieee) + "] (" + d.category + ")";
         if (d.has_on) out += d.on_state ? " ВКЛ" : " ВЫКЛ";
         if (d.supports_color()) {
             out += " RGB";
@@ -2850,6 +2871,7 @@ bool ZigbeeManager::load_network_db() {
             d.ieee = *parsed;
             if (auto* x = item.get("shortAddr"); x && x->is_num()) d.short_addr = static_cast<uint16_t>(x->as_int());
             if (auto* x = item.get("name"); x && x->is_str()) d.name = sanitize_device_text(x->as_str());
+            if (auto* x = item.get("room"); x && x->is_str()) d.room = sanitize_device_text(x->as_str());
             if (auto* x = item.get("manufacturer"); x && x->is_str()) d.manufacturer = sanitize_device_text(x->as_str());
             if (auto* x = item.get("model"); x && x->is_str()) d.model = sanitize_device_text(x->as_str());
             if (auto* x = item.get("category"); x && x->is_str()) d.category = x->as_str();
@@ -2916,6 +2938,7 @@ bool ZigbeeManager::save_network_db(bool force) {
             o["ieee"] = Value::make_str(zigbee::ieee_to_hex(d.ieee));
             o["shortAddr"] = Value::make_int(d.short_addr);
             o["name"] = Value::make_str(d.name);
+            if (!d.room.empty()) o["room"] = Value::make_str(d.room);
             o["manufacturer"] = Value::make_str(d.manufacturer);
             o["model"] = Value::make_str(d.model);
             o["category"] = Value::make_str(d.category);

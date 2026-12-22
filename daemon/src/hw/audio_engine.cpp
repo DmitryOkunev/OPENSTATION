@@ -415,6 +415,8 @@ StudioDspTelemetry AudioEngine::get_studio_dsp_telemetry() const {
 
 void AudioEngine::cancel_room_measurement() {
     room_.cancel();
+    prec_room_play_done_.store(false);
+    prec_room_play_done_ms_.store(0);
     prec_room_gen_.fetch_add(1);
     std::lock_guard<std::mutex> lk(prec_room_mu_);
     prec_room_samples_.clear();
@@ -684,13 +686,19 @@ void AudioEngine::process_frame(const int16_t* interleaved, size_t frames, int c
                         std::lock_guard<std::mutex> lk(prec_room_mu_);
                         if (prec_room_state_ == "measuring") {
                             if (prec_room_samples_.empty()) prec_room_rate_ = sample_rate;
-                            // 5.65 s captures 4.90 s dual-sweep + up to 600 ms hardware round-trip latency
-                            const size_t target = static_cast<size_t>(std::llround(5.65 * static_cast<double>(prec_room_rate_)));
+                            // Wait until BOTH sweeps finish playing + 900 ms acoustic decay tail
+                            // (never cut off Sweep 2 when AAudio open/AudioFlinger latency exceeds 0.75 s).
+                            const size_t min_target = static_cast<size_t>(std::llround(5.65 * static_cast<double>(prec_room_rate_)));
+                            const size_t max_target = static_cast<size_t>(std::llround(9.50 * static_cast<double>(prec_room_rate_)));
                             if (sample_rate == prec_room_rate_) {
                                 prec_room_samples_.insert(prec_room_samples_.end(), f48_buf_.begin(), f48_buf_.end());
                             }
-                            prec_room_progress_ = std::min(99, static_cast<int>((prec_room_samples_.size() * 100) / std::max<size_t>(1, target)));
-                            if (prec_room_samples_.size() >= target) {
+                            const bool play_done = prec_room_play_done_.load();
+                            const int64_t done_ms = prec_room_play_done_ms_.load();
+                            const bool tail_done = play_done && done_ms > 0 && (now_ms - done_ms >= 900);
+                            prec_room_progress_ = std::min(99, static_cast<int>((prec_room_samples_.size() * 100) / std::max<size_t>(1, min_target)));
+                            if ((prec_room_samples_.size() >= min_target && tail_done) ||
+                                prec_room_samples_.size() >= max_target) {
                                 finished_buf = std::move(prec_room_samples_);
                                 finished_rate = prec_room_rate_;
                                 prec_room_state_ = "analyzing";
@@ -2144,15 +2152,17 @@ bool AudioEngine::start_room_measurement(std::function<bool()> output_allowed, b
     if (room_.active(now) || prec_room_state_ == "analyzing") return false;
     const bool prev_mode = precision_room_mode_.load();
     precision_room_mode_.store(precision);
-    const bool ok = room_.begin(now, std::move(output_allowed), precision ? 9500 : 6500);
+    const bool ok = room_.begin(now, std::move(output_allowed), precision ? 13000 : 6500);
     if (!ok) {
         precision_room_mode_.store(prev_mode);
         return false;
     }
     if (precision) {
+        prec_room_play_done_.store(false);
+        prec_room_play_done_ms_.store(0);
         prec_room_gen_.fetch_add(1);
         prec_room_samples_.clear();
-        prec_room_samples_.reserve(48000 * 6);
+        prec_room_samples_.reserve(48000 * 10);
         prec_room_tone_48k_stereo_ = std::move(prebuilt_48k_stereo);
         prec_room_tone_16k_stereo_ = std::move(prebuilt_16k_stereo);
         prec_room_rate_ = 48000;
@@ -2221,6 +2231,11 @@ json::Value AudioEngine::room_status() {
     if (prec_room_state_ == "measuring" || prec_room_state_ == "analyzing") {
         out["progress"] = Value::make_int(prec_room_progress_);
         out["preparing"] = Value::make_bool(prec_room_state_ == "measuring" && base["preparing"].as_bool(false));
+    }
+    if (prec_room_state_ != "measuring" && prec_room_state_ != "analyzing" &&
+        (prec_room_state_ == "noisy" || prec_room_state_ == "weak")) {
+        out["snrDb"] = Value::make_num(std::round(prec_room_res_.snr_db * 10.0) / 10.0);
+        out["coherence"] = Value::make_num(std::round(prec_room_res_.dual_sweep_coherence * 1000.0) / 1000.0);
     }
     if (prec_room_state_ == "ready" && prec_room_res_.ok) {
         out["roomLowDb"] = Value::make_num(prec_room_res_.room_low_db);
@@ -2820,6 +2835,10 @@ bool AudioEngine::play_alsa_fallback(PlayChunk& chunk, bool& has_chunk, size_t& 
     PlaybackStreamClock keepalive;
     bool ok_stream = write_chunk_alsa(chunk.samples_48k_stereo, chunk_off, active_epoch, chunk.hold_id);
     if (ok_stream) {
+        if (chunk.room_session >= 0) {
+            prec_room_play_done_ms_.store(steady_now_ms());
+            prec_room_play_done_.store(true);
+        }
         has_chunk = false;
         chunk_off = 0;
         keepalive.on_real_audio(steady_now_ms(), chunk.hold);
@@ -2872,6 +2891,10 @@ bool AudioEngine::play_alsa_fallback(PlayChunk& chunk, bool& has_chunk, size_t& 
         playing_active_.store(true);
         ok_stream = write_chunk_alsa(chunk.samples_48k_stereo, chunk_off, active_epoch, chunk.hold_id);
         if (ok_stream) {
+            if (chunk.room_session >= 0) {
+                prec_room_play_done_ms_.store(steady_now_ms());
+                prec_room_play_done_.store(true);
+            }
             has_chunk = false;
             chunk_off = 0;
             keepalive.on_real_audio(steady_now_ms(), chunk.hold);
@@ -3064,6 +3087,10 @@ void AudioEngine::playback_loop() {
         }
         PlaybackStreamClock keepalive;
         if (ok_stream) {
+            if (chunk.room_session >= 0) {
+                prec_room_play_done_ms_.store(steady_now_ms());
+                prec_room_play_done_.store(true);
+            }
             has_chunk = false;
             chunk_off = 0;
             chunk_reopens = 0;
@@ -3113,6 +3140,10 @@ void AudioEngine::playback_loop() {
             playing_active_.store(true);
             ok_stream = write_chunk(chunk.samples_48k_stereo, chunk_off, active_epoch, disconnected, chunk.hold_id);
             if (ok_stream) {
+                if (chunk.room_session >= 0) {
+                    prec_room_play_done_ms_.store(steady_now_ms());
+                    prec_room_play_done_.store(true);
+                }
                 has_chunk = false;
                 chunk_off = 0;
                 keepalive.on_real_audio(steady_now_ms(), chunk.hold);

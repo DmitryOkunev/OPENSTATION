@@ -975,6 +975,7 @@
         disableReplyMarquee: $("scrDisableReplyMarquee") ? $("scrDisableReplyMarquee").checked : false
       };
       if ($("scrAutoBri")) ls.autoBrightness = $("scrAutoBri").checked;
+      if ($("scrAutoBriSens")) ls.autoBrightnessSensitivity = Math.max(25, Math.min(300, parseInt($("scrAutoBriSens").value, 10) || 100));
       if ($("scrSpeed")) ls.scrollSpeed = parseInt($("scrSpeed").value, 10);
       payload.ledScreen = ls;
     }
@@ -995,7 +996,8 @@
         startupVolume: Math.max(0, Math.min(100, parseInt($("startupVolume")?.value ?? "2", 10) || 0)),
         startupMaxVolume: Math.max(1, Math.min(100, parseInt($("startupMaxVolume")?.value ?? "30", 10) || 30)),
         alarmVolume: Math.max(0, Math.min(100, parseInt($("alarmVolume")?.value ?? "0", 10) || 0)),
-        timerVolume: Math.max(0, Math.min(100, parseInt($("timerVolume")?.value ?? "0", 10) || 0))
+        timerVolume: Math.max(0, Math.min(100, parseInt($("timerVolume")?.value ?? "0", 10) || 0)),
+        assistantVolume: Math.max(0, Math.min(100, parseInt($("assistantVolume")?.value ?? "0", 10) || 0))
       };
     }
 
@@ -1401,14 +1403,35 @@
       if (e.getAttribute("src") !== safeCov) e.src = safeCov;
     });
     document.querySelectorAll('[data-mini="play"] path').forEach((e) => e.setAttribute("d", playPath));
-    const pct = isRadio ? (m.playing ? 100 : 0) : (m.durationMs > 0 ? Math.min(100, (100 * (m.positionMs || 0)) / m.durationMs) : 0);
+    const fmtMs = (ms) => {
+      const sec = Math.max(0, Math.floor((Number(ms) || 0) / 1000));
+      const m = Math.floor(sec / 60);
+      const s = sec % 60;
+      return `${m}:${String(s).padStart(2, "0")}`;
+    };
+    const posMs = Math.max(0, Number(m.positionMs) || 0);
+    const durMs = Math.max(0, Number(m.durationMs) || 0);
+    const canSeek = !isRadio && !isExternal && durMs > 0;
+    const pct = isRadio ? (m.playing ? 100 : 0) : (durMs > 0 ? Math.min(100, (100 * posMs) / durMs) : 0);
     document.querySelectorAll('[data-mini="progress"]').forEach((e) => { e.style.width = pct.toFixed(1) + "%"; });
+    document.querySelectorAll('[data-mini="pos"]').forEach((e) => { e.textContent = isRadio ? "LIVE" : fmtMs(posMs); });
+    document.querySelectorAll('[data-mini="dur"]').forEach((e) => { e.textContent = isRadio ? "Радио" : (durMs > 0 ? fmtMs(durMs) : "0:00"); });
+    document.querySelectorAll('[data-mini="seek"]').forEach((e) => {
+      e.disabled = !canSeek;
+      if (document.activeElement !== e && e.dataset.dragging !== "1") {
+        e.value = canSeek ? String(Math.round((posMs / durMs) * 1000)) : "0";
+      }
+      e.dataset.durationMs = String(durMs);
+    });
     document.body.classList.toggle("no-track", !m.title && !(isRadio && m.playing) && !((isSpotify || isExternal) && (m.playing || m.paused)));
 
     const isYandex = !isRadio && !isSoundCloud && !isSpotify && !isExternal;
     if (isYandex && "hasAuth" in m) {
       if ($("musicLoginCard")) $("musicLoginCard").hidden = !!m.hasAuth;
       if ($("musicMain")) $("musicMain").hidden = !m.hasAuth;
+      if (m.hasAuth && typeof ensureYmLibraryLoaded === "function") {
+        ensureYmLibraryLoaded();
+      }
     }
     if (typeof applyRadioPlaybackState === "function") {
       applyRadioPlaybackState(m);
@@ -2432,6 +2455,11 @@
         if ($("lblScrBri")) $("lblScrBri").textContent = $("scrBri").value;
       }
       if ($("scrAutoBri")) $("scrAutoBri").checked = !!cfg.ledScreen?.autoBrightness;
+      if ($("scrAutoBriSens")) {
+        const sv = Math.max(25, Math.min(300, Number(cfg.ledScreen?.autoBrightnessSensitivity ?? 100) || 100));
+        $("scrAutoBriSens").value = String(sv);
+        if ($("lblScrAutoBriSens")) $("lblScrAutoBriSens").textContent = `${sv}%`;
+      }
       if ($("scrSpeed")) {
         $("scrSpeed").value = cfg.ledScreen?.scrollSpeed ?? 45;
         if ($("lblScrSpeed")) $("lblScrSpeed").textContent = $("scrSpeed").value;
@@ -2482,6 +2510,11 @@
         const tv = Math.max(0, Math.min(100, Number(cfg.audio?.timerVolume ?? 0) || 0));
         $("timerVolume").value = String(tv);
         if ($("lblTimerVolume")) $("lblTimerVolume").textContent = tv > 0 ? `${tv}%` : "Общая";
+      }
+      if ($("assistantVolume")) {
+        const asv = Math.max(0, Math.min(100, Number(cfg.audio?.assistantVolume ?? 0) || 0));
+        $("assistantVolume").value = String(asv);
+        if ($("lblAssistantVolume")) $("lblAssistantVolume").textContent = asv > 0 ? `${asv}%` : "Общая";
       }
       if (Array.isArray(cfg.audio?.eqBands) && cfg.audio.eqBands.length >= 10) {
         currentEqBands = cfg.audio.eqBands.slice(0, 10);
@@ -2681,7 +2714,7 @@
     if (id.startsWith("ring")) return "ledRing";
     if (id.startsWith("scr") || id === "clockStyle" || id === "visualizerStyle" || id === "autoMusicVisualizer") return "ledScreen";
     if (id.startsWith("night")) return "night";
-    if (id === "eqPreset" || id === "bassBoost" || id === "micSensitivity" || id === "captureMode" || id === "aecEnable" || id === "nsEnable" || id === "pdmGain" || id === "pdmFilter" || id === "startupVolume" || id === "startupMaxVolume" || id === "alarmVolume" || id === "timerVolume") return "audio";
+    if (id === "eqPreset" || id === "bassBoost" || id === "micSensitivity" || id === "captureMode" || id === "aecEnable" || id === "nsEnable" || id === "pdmGain" || id === "pdmFilter" || id === "startupVolume" || id === "startupMaxVolume" || id === "alarmVolume" || id === "timerVolume" || id === "assistantVolume") return "audio";
     if (id === "locCity") return "location";
     if (id.startsWith("act") || id.startsWith("remote") || id.startsWith("rotary")) return "input";
     if (id.startsWith("ast")) return "assistant";
@@ -3168,6 +3201,20 @@
         scheduleConfigPush("audio");
       });
     }
+    if ($("assistantVolume")) {
+      $("assistantVolume").addEventListener("input", () => {
+        const val = Math.max(0, Math.min(100, parseInt($("assistantVolume").value, 10) || 0));
+        if ($("lblAssistantVolume")) $("lblAssistantVolume").textContent = val > 0 ? `${val}%` : "Общая";
+        scheduleConfigPush("audio");
+      });
+    }
+    if ($("scrAutoBriSens")) {
+      $("scrAutoBriSens").addEventListener("input", () => {
+        const val = Math.max(25, Math.min(300, parseInt($("scrAutoBriSens").value, 10) || 100));
+        if ($("lblScrAutoBriSens")) $("lblScrAutoBriSens").textContent = `${val}%`;
+        scheduleConfigPush("ledScreen");
+      });
+    }
     if ($("astVoiceVolStep")) {
       $("astVoiceVolStep").addEventListener("input", () => {
         const val = Math.max(1, Math.min(30, parseInt($("astVoiceVolStep").value, 10) || 10));
@@ -3180,9 +3227,9 @@
   [
     "ringColor", "ringSecColor", "ringAutoBrightness",
     "scrFace", "scrBackground", "scrGlitches", "scrEmotions", "scrEffects",
-    "scrMode", "scrText", "scrColor", "scrAutoBri", "scrSleepClock", "scrTimerCountdown", "scrDisableReplyMarquee", "clockStyle", "visualizerStyle", "autoMusicVisualizer",
+    "scrMode", "scrText", "scrColor", "scrAutoBri", "scrAutoBriSens", "scrSleepClock", "scrTimerCountdown", "scrDisableReplyMarquee", "clockStyle", "visualizerStyle", "autoMusicVisualizer",
     "nightEnabled", "nightStart", "nightEnd", "nightLight", "nightVolume",
-    "captureMode", "aecEnable", "nsEnable", "pdmGain", "pdmFilter", "startupVolume", "startupMaxVolume", "alarmVolume", "timerVolume", "actShort", "actLong", "remoteShort", "remoteLong", "remoteDouble",
+    "captureMode", "aecEnable", "nsEnable", "pdmGain", "pdmFilter", "startupVolume", "startupMaxVolume", "alarmVolume", "timerVolume", "assistantVolume", "actShort", "actLong", "remoteShort", "remoteLong", "remoteDouble",
     "remoteLeftLong", "remoteRightLong", "remoteBackLong", "remotePlayDouble",
     "rotaryInvert", "rotaryStep", "locCity",
     "wyoEn", "wyoAlways", "astEnabled", "astMode", "astRouting", "astPcAddress", "astPcModel", "astOauthRealtimeModel", "astOauthVoice", "astOauthModel", "astOauthProxy", "astVoice", "astModel", "astAgentOrchestrator", "astAgentModel",
@@ -3682,15 +3729,139 @@
   if ($("btnMusicShuffle")) $("btnMusicShuffle").addEventListener("click", () => sendMusicCmd({ cmd: "music_action", action: "SHUFFLE" }));
   if ($("btnMusicLikedList")) $("btnMusicLikedList").addEventListener("click", () => sendMusicCmd({ cmd: "music_action", action: "PLAY_LIKED" }, "Включаем «Мне нравится»..."));
 
+  document.querySelectorAll('[data-mini="seek"]').forEach((el) => {
+    const startDrag = () => { el.dataset.dragging = "1"; };
+    const endDrag = () => { delete el.dataset.dragging; };
+    el.addEventListener("pointerdown", startDrag);
+    el.addEventListener("touchstart", startDrag, { passive: true });
+    el.addEventListener("pointerup", endDrag);
+    el.addEventListener("touchend", endDrag);
+    el.addEventListener("pointercancel", endDrag);
+    el.addEventListener("change", () => {
+      endDrag();
+      const dur = Number(el.dataset.durationMs || state?.music?.durationMs || 0);
+      if (dur <= 0) return;
+      const targetMs = Math.round((Number(el.value || 0) / 1000) * dur);
+      sendMusicCmd({ cmd: "music_action", action: "SEEK_TO", positionMs: targetMs });
+    });
+  });
+  document.querySelectorAll(".mini-player .mini-progress").forEach((bar) => {
+    bar.addEventListener("click", (ev) => {
+      const dur = Number(state?.music?.durationMs || 0);
+      if (dur <= 0) return;
+      const rect = bar.getBoundingClientRect();
+      if (rect.width <= 0) return;
+      const frac = Math.max(0, Math.min(1, (ev.clientX - rect.left) / rect.width));
+      sendMusicCmd({ cmd: "music_action", action: "SEEK_TO", positionMs: Math.round(frac * dur) });
+    });
+  });
+
+  function renderYmSearchResults(data) {
+    const box = $("ymSearchResults");
+    if (!box) return;
+    box.innerHTML = "";
+    const items = [];
+    const addList = (arr, kind, badge) => {
+      if (!Array.isArray(arr)) return;
+      arr.forEach((it) => {
+        if (!it) return;
+        const title = it.title || it.name || "Без названия";
+        const subParts = [badge];
+        if (it.artist || it.owner) subParts.push(it.artist || it.owner);
+        if (it.trackCount) subParts.push(`${it.trackCount} тр.`);
+        if (it.likes) subParts.push(`♥ ${it.likes}`);
+        items.push({
+          kind,
+          id: String(it.id ?? it.kind ?? ""),
+          uid: it.uid != null ? String(it.uid) : undefined,
+          title,
+          sub: subParts.filter(Boolean).join(" · "),
+          newestFirst: kind === "podcast" ? false : undefined
+        });
+      });
+    };
+    addList(data.playlists, "playlist", "Плейлист");
+    addList(data.albums, "album", "Альбом");
+    addList(data.podcasts, "podcast", "Подкаст / Сказка");
+    addList(data.tracks, "track", "Трек");
+    if (!items.length) {
+      box.hidden = false;
+      const empty = document.createElement("div");
+      empty.className = "hint";
+      empty.textContent = "Ничего не найдено. Попробуйте другой запрос.";
+      box.appendChild(empty);
+      return;
+    }
+    items.slice(0, 20).forEach((it) => {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "ym-search-item";
+      const meta = document.createElement("div");
+      meta.className = "ym-search-item-meta";
+      const t = document.createElement("span");
+      t.className = "ym-search-item-title";
+      t.textContent = it.title;
+      const s = document.createElement("span");
+      s.className = "ym-search-item-sub";
+      s.textContent = it.sub;
+      meta.append(t, s);
+      const go = document.createElement("span");
+      go.className = "btn btn-sm btn-accent";
+      go.textContent = "▶";
+      btn.append(meta, go);
+      btn.addEventListener("click", () => {
+        const body = { kind: it.kind, id: it.id, label: it.title };
+        if (it.uid) body.uid = it.uid;
+        if (typeof it.newestFirst === "boolean") body.newestFirst = it.newestFirst;
+        api("/api/music/ym_play_exact", "POST", body)
+          .then(() => {
+            showToast(`Включаем: ${it.title}`);
+            box.hidden = true;
+          })
+          .catch((e) => showToast("Ошибка запуска: " + e.message, true));
+      });
+      box.appendChild(btn);
+    });
+    box.hidden = false;
+  }
+
+  async function findMusicList() {
+    const inp = $("musicSearchInput");
+    const box = $("ymSearchResults");
+    if (!inp || !box) return;
+    const q = inp.value.trim();
+    if (!q) return;
+    box.hidden = false;
+    box.innerHTML = '<div class="hint">Ищем треки и плейлисты...</div>';
+    try {
+      const r = await api("/api/music/ym_search", "POST", { query: q, type: "all", limit: 10 });
+      renderYmSearchResults(r || {});
+    } catch (e) {
+      box.innerHTML = "";
+      const err = document.createElement("div");
+      err.className = "hint";
+      err.textContent = "Поиск недоступен: " + (e?.message || e);
+      box.appendChild(err);
+    }
+  }
+
   function searchAndPlayMusic() {
     const inp = $("musicSearchInput");
     if (!inp) return;
     const q = inp.value.trim();
     if (!q) return;
+    findMusicList();
+  }
+  if ($("btnMusicFindList")) $("btnMusicFindList").addEventListener("click", findMusicList);
+  if ($("btnMusicSearch")) $("btnMusicSearch").addEventListener("click", () => {
+    const inp = $("musicSearchInput");
+    if (!inp) return;
+    const q = inp.value.trim();
+    if (!q) return;
+    if ($("ymSearchResults")) $("ymSearchResults").hidden = true;
     inp.value = "";
     sendMusicCmd({ cmd: "play_query", query: q, openUi: false }, `Включаем: ${q}`);
-  }
-  if ($("btnMusicSearch")) $("btnMusicSearch").addEventListener("click", searchAndPlayMusic);
+  });
   if ($("musicSearchInput")) {
     $("musicSearchInput").addEventListener("keydown", (e) => {
       if (e.key === "Enter") searchAndPlayMusic();
@@ -3704,6 +3875,199 @@
       await sendMusicCmd({ cmd: "music_oauth", token: tok, autoPlay: true }, "Токен передан плееру");
       if (inp) inp.value = "";
     });
+  }
+
+  let ymLibraryTab = "my_playlists";
+  const ymLibraryCache = {};
+  const ymLibraryLoading = {};
+
+  function safeCoverUrl(raw) {
+    const s = String(raw || "").trim();
+    return (s.startsWith("https://") || s.startsWith("http://")) ? s : "";
+  }
+
+  function buildYmLibCard(opts) {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "ym-lib-card";
+    const cover = document.createElement("div");
+    cover.className = "ym-lib-cover" + (opts.variant ? " ym-lib-cover--" + opts.variant : "");
+    const cUrl = safeCoverUrl(opts.coverUrl);
+    if (cUrl) {
+      const img = document.createElement("img");
+      img.src = cUrl;
+      img.alt = opts.title || "";
+      img.loading = "lazy";
+      img.referrerPolicy = "no-referrer";
+      img.addEventListener("error", () => { img.remove(); cover.textContent = opts.fallback || "♪"; });
+      cover.appendChild(img);
+    } else {
+      cover.textContent = opts.fallback || "♪";
+    }
+    const t = document.createElement("span");
+    t.className = "ym-lib-title";
+    t.textContent = opts.title || "Без названия";
+    const s = document.createElement("span");
+    s.className = "ym-lib-sub";
+    s.textContent = opts.sub || "";
+    btn.append(cover, t, s);
+    btn.addEventListener("click", opts.onClick);
+    return btn;
+  }
+
+  function renderYmLibrary(kind, data) {
+    const grid = $("ymLibraryGrid");
+    if (!grid || ymLibraryTab !== kind) return;
+    grid.innerHTML = "";
+    const cards = [];
+    if (kind === "my_playlists") {
+      cards.push({
+        title: "Моя волна",
+        sub: "Плейлист",
+        variant: "wave",
+        fallback: "≈",
+        onClick: () => sendMusicCmd({ cmd: "play_my_wave", mood: "any", openUi: false }, "Запускаем Мою волну...")
+      });
+      cards.push({
+        title: "Мне нравится",
+        sub: "Плейлист",
+        variant: "liked",
+        fallback: "♥",
+        onClick: () => sendMusicCmd({ cmd: "music_action", action: "PLAY_LIKED" }, "Включаем «Мне нравится»...")
+      });
+      const pls = Array.isArray(data?.playlists) ? data.playlists : [];
+      pls.forEach((p) => {
+        if (!p) return;
+        cards.push({
+          title: p.title || "Плейлист",
+          sub: p.trackCount ? `${p.trackCount} тр.` : "Плейлист",
+          coverUrl: p.coverUrl,
+          fallback: "♫",
+          onClick: () => api("/api/music/ym_play_exact", "POST", {
+            kind: "playlist",
+            id: String(p.kind || ""),
+            uid: String(p.uid || ""),
+            label: p.title || "Плейлист"
+          }).then(() => showToast(`Включаем: ${p.title || "Плейлист"}`))
+            .catch((e) => showToast("Ошибка запуска: " + e.message, true))
+        });
+      });
+    } else if (kind === "liked") {
+      const items = Array.isArray(data?.items) ? data.items : [];
+      items.forEach((it) => {
+        if (!it) return;
+        cards.push({
+          title: it.title || "Трек",
+          sub: it.artist || "Трек",
+          coverUrl: it.coverUrl,
+          fallback: "♪",
+          onClick: () => api("/api/music/ym_play_exact", "POST", {
+            kind: "track",
+            id: String(it.id || ""),
+            label: it.title || "Трек"
+          }).then(() => showToast(`Включаем: ${it.title || "Трек"}`))
+            .catch((e) => showToast("Ошибка запуска: " + e.message, true))
+        });
+      });
+    } else if (kind === "my_artists") {
+      const artists = Array.isArray(data?.artists) ? data.artists : [];
+      artists.forEach((ar) => {
+        if (!ar) return;
+        cards.push({
+          title: ar.name || "Исполнитель",
+          sub: "Исполнитель",
+          coverUrl: ar.coverUrl,
+          fallback: "★",
+          onClick: () => api("/api/music/ym_play_exact", "POST", {
+            kind: "artist",
+            id: String(ar.id || ""),
+            label: ar.name || "Исполнитель"
+          }).then(() => showToast(`Включаем: ${ar.name || "Исполнитель"}`))
+            .catch((e) => showToast("Ошибка запуска: " + e.message, true))
+        });
+      });
+    } else if (kind === "my_albums") {
+      const albums = Array.isArray(data?.albums) ? data.albums : [];
+      albums.forEach((al) => {
+        if (!al) return;
+        const subParts = [];
+        if (al.artist) subParts.push(al.artist);
+        if (al.year) subParts.push(String(al.year));
+        cards.push({
+          title: al.title || "Альбом",
+          sub: subParts.join(" · ") || "Альбом",
+          coverUrl: al.coverUrl,
+          fallback: "◎",
+          onClick: () => api("/api/music/ym_play_exact", "POST", {
+            kind: "album",
+            id: String(al.id || ""),
+            label: al.title || "Альбом"
+          }).then(() => showToast(`Включаем: ${al.title || "Альбом"}`))
+            .catch((e) => showToast("Ошибка запуска: " + e.message, true))
+        });
+      });
+    }
+    if (!cards.length) {
+      const empty = document.createElement("div");
+      empty.className = "hint";
+      empty.textContent = "Пока пусто.";
+      grid.appendChild(empty);
+      return;
+    }
+    cards.forEach((c) => grid.appendChild(buildYmLibCard(c)));
+  }
+
+  async function loadYmLibraryTab(kind, force = false) {
+    const grid = $("ymLibraryGrid");
+    if (!grid) return;
+    if (!force && ymLibraryCache[kind]) {
+      renderYmLibrary(kind, ymLibraryCache[kind]);
+      return;
+    }
+    if (ymLibraryLoading[kind]) return;
+    ymLibraryLoading[kind] = true;
+    if (kind === "my_playlists" && !ymLibraryCache[kind]) {
+      renderYmLibrary(kind, { playlists: [] });
+    } else {
+      grid.innerHTML = '<div class="hint">Загрузка...</div>';
+    }
+    try {
+      const res = await api("/api/music/ym_collection", "POST", { kind, limit: 24 });
+      ymLibraryCache[kind] = res || {};
+      renderYmLibrary(kind, ymLibraryCache[kind]);
+    } catch (e) {
+      if (kind !== "my_playlists" && ymLibraryTab === kind) {
+        grid.innerHTML = "";
+        const err = document.createElement("div");
+        err.className = "hint";
+        err.textContent = "Не удалось загрузить: " + (e?.message || e);
+        grid.appendChild(err);
+      }
+    } finally {
+      ymLibraryLoading[kind] = false;
+    }
+  }
+
+  function ensureYmLibraryLoaded() {
+    if (!ymLibraryCache[ymLibraryTab] && !ymLibraryLoading[ymLibraryTab]) {
+      loadYmLibraryTab(ymLibraryTab, false);
+    }
+  }
+
+  document.querySelectorAll("#ymLibraryTabs [data-ym-tab]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const kind = btn.dataset.ymTab || "my_playlists";
+      ymLibraryTab = kind;
+      document.querySelectorAll("#ymLibraryTabs [data-ym-tab]").forEach((b) => {
+        const active = b === btn;
+        b.classList.toggle("active", active);
+        b.setAttribute("aria-selected", active ? "true" : "false");
+      });
+      loadYmLibraryTab(kind, false);
+    });
+  });
+  if ($("btnYmLibraryRefresh")) {
+    $("btnYmLibraryRefresh").addEventListener("click", () => loadYmLibraryTab(ymLibraryTab, true));
   }
 
   if ($("btnQuickMute")) {
@@ -6838,10 +7202,19 @@
       const nm = document.createElement("span");
       nm.className = "d-name";
       nm.textContent = d.name || d.ieee;
+      const rightBadges = document.createElement("span");
+      rightBadges.style.cssText = "display:flex;align-items:center;gap:6px;flex-wrap:wrap;justify-content:flex-end;";
+      if (d.room) {
+        const rm = document.createElement("span");
+        rm.className = "zb-room-badge";
+        rm.textContent = d.room;
+        rightBadges.appendChild(rm);
+      }
       const dot = document.createElement("span");
       dot.className = "badge " + (d.online ? "ok" : "");
       dot.textContent = d.online ? `LQI ${d.lqi || 0}` : "Офлайн";
-      top.append(nm, dot);
+      rightBadges.appendChild(dot);
+      top.append(nm, rightBadges);
 
       const sub = document.createElement("div");
       sub.className = "d-state";
@@ -6992,16 +7365,46 @@
         act.append(sl, pct);
       }
 
+      const editRow = document.createElement("div");
+      editRow.className = "zb-inline-edit";
+      editRow.hidden = true;
+      const nameInp = document.createElement("input");
+      nameInp.type = "text";
+      nameInp.placeholder = "Название устройства";
+      nameInp.value = d.name || "";
+      const roomInp = document.createElement("input");
+      roomInp.type = "text";
+      roomInp.placeholder = "Комната (напр. Кухня)";
+      roomInp.value = d.room || "";
+      const saveEdit = document.createElement("button");
+      saveEdit.type = "button";
+      saveEdit.className = "btn btn-sm btn-accent";
+      saveEdit.textContent = "Сохранить";
+      const cancelEdit = document.createElement("button");
+      cancelEdit.type = "button";
+      cancelEdit.className = "btn btn-sm";
+      cancelEdit.textContent = "Отмена";
+      cancelEdit.addEventListener("click", () => { editRow.hidden = true; });
+      saveEdit.addEventListener("click", () => {
+        const nextName = nameInp.value.trim() || d.name || "";
+        const nextRoom = roomInp.value.trim();
+        if (!nextName) {
+          showToast("Введите имя устройства", true);
+          return;
+        }
+        api("/api/zigbee/device/rename", "POST", { ieee: d.ieee, name: nextName, room: nextRoom })
+          .then((r) => { lastZigbeeSig = ""; applyZigbeeState(r); showToast("Сохранено"); })
+          .catch((e) => showToast("Zigbee: " + e.message, true));
+      });
+      editRow.append(nameInp, roomInp, saveEdit, cancelEdit);
+
       const ren = document.createElement("button");
       ren.type = "button";
       ren.className = "btn btn-sm";
-      ren.textContent = "Переименовать";
+      ren.textContent = "Изменить";
       ren.addEventListener("click", () => {
-        const nextName = prompt("Новое имя Zigbee-устройства:", d.name || "");
-        if (!nextName || !nextName.trim()) return;
-        api("/api/zigbee/device/rename", "POST", { ieee: d.ieee, name: nextName.trim() })
-          .then((r) => { lastZigbeeSig = ""; applyZigbeeState(r); })
-          .catch((e) => showToast("Zigbee: " + e.message, true));
+        editRow.hidden = !editRow.hidden;
+        if (!editRow.hidden) nameInp.focus();
       });
 
       const del = document.createElement("button");
@@ -7041,7 +7444,7 @@
       const manage = document.createElement("div");
       manage.className = "zb-manage";
       manage.append(ren, del);
-      box.append(manage);
+      box.append(manage, editRow);
       grid.appendChild(box);
     });
   }

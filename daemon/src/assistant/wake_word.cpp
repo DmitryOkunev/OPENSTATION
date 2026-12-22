@@ -489,9 +489,11 @@ void WakeWordEngine::worker_loop() {
         }
 
         const float sens_norm = std::clamp(cur.mic_sensitivity, 10, 100) / 100.0f;
-        const float vad_thr = std::clamp(0.32f - sens_norm * 0.20f, 0.10f, 0.35f);
+        const float vad_thr = std::clamp(0.30f - sens_norm * 0.20f, 0.08f, 0.32f);
         const bool calibrated = use_idle_calibration(cur.idle_guard, cur.threshold, cur.score);
-        const float eff_kws_thr = wake_threshold(calibrated ? .3065f : cur.threshold, cur.mic_sensitivity);
+        // Keep idle calibration responsive (old 0.3065 base raised threshold by +53%, making
+        // Jarvis / Pyatnitsa / Alisa take 4-5 attempts). Distinguish stock Alisa from custom names.
+        const float eff_kws_thr = wake_threshold(calibrated ? .23f : cur.threshold, cur.mic_sensitivity);
 
         SherpaOnnxVadModelConfig vad_cfg {};
         memset(&vad_cfg, 0, sizeof(vad_cfg));
@@ -529,11 +531,17 @@ void WakeWordEngine::worker_loop() {
             if (has_stop_graph && calibrated) {
                 std::istringstream input(normal_keywords);
                 std::string line;
-                char modifiers[64];
-                std::snprintf(modifiers,sizeof(modifiers)," :%.2f #%.4f",name_score,eff_kws_thr);
                 while (std::getline(input,line)) {
                     if (line.empty()) continue;
                     if (line.find_first_of(":#") == std::string::npos) {
+                        const bool is_stock_alisa = (line.find("@алиса") != std::string::npos) ||
+                                                    (line.find("▁а ли са") == 0);
+                        const float kw_score = is_stock_alisa ? std::max(name_score, 0.35f) : 1.25f;
+                        const float kw_thr = is_stock_alisa
+                            ? wake_threshold(0.24f, cur.mic_sensitivity)
+                            : wake_threshold(0.20f, cur.mic_sensitivity);
+                        char modifiers[64];
+                        std::snprintf(modifiers,sizeof(modifiers)," :%.2f #%.4f",kw_score,kw_thr);
                         auto label = line.find(" @");
                         line.insert(label == std::string::npos ? line.size() : label,modifiers);
                     }

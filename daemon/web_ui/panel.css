@@ -51,16 +51,20 @@
 .dash-meta strong {display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow-wrap:anywhere;overflow:hidden}
 .dash-meta span,.dash-four span {display:block;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .dash-meta span {color:var(--muted);font-size:.95rem}
-.dash-track {margin:20px 0 14px;background:#ffffff25;height:4px;border-radius:6px;overflow:hidden}
-.dash-track div {height:100%;background:var(--accent);width:0}
-.dash-controls {gap:14px;justify-content:center}
+.dash-track {margin:14px 0 10px;background:transparent;height:auto;border-radius:6px;overflow:visible}
+.dash-track .player-seek-row {margin-top:0}
+.dash-controls {gap:6px;justify-content:center;align-items:center}
 #dashGrid .dash-controls button,#dashGrid .dash-fader button {
-  border:none;background:none;width:46px;height:46px;border-radius:50%;display:grid;place-items:center;padding:0;flex:none
+  border:none;background:none;width:40px;height:40px;border-radius:50%;display:grid;place-items:center;padding:0;flex:none;color:var(--text)
 }
-.dash-controls svg {width:24px;height:24px;fill:currentColor;display:block}
+.dash-controls svg {width:20px;height:20px;fill:currentColor;display:block}
+.dash-controls [data-mini="like"] svg path {fill:transparent;stroke:currentColor;stroke-width:2}
+.dash-controls [data-mini="like"].liked svg path {fill:var(--lg-red);stroke:var(--lg-red)}
+.dash-controls [data-mini="shuffle"] svg {fill:none;stroke:currentColor}
+.dash-controls [data-mini="shuffle"].active {color:var(--accent);background:rgba(var(--accent-rgb),0.2)}
 #dashGrid .dash-fader button svg {width:20px;height:20px;display:block}
-#dashGrid .dash-controls [data-mini=play] {width:50px;height:50px;color:var(--primary-ink);background:var(--primary)}
-.dash-controls [data-mini=play] svg {width:26px;height:26px}
+#dashGrid .dash-controls [data-mini=play] {width:46px;height:46px;color:var(--primary-ink);background:var(--primary)}
+.dash-controls [data-mini=play] svg {width:23px;height:23px}
 /* Speaker controls are distinct from the microphone switch. */
 #dashGrid .dash-volume {display:flex;flex-direction:column;justify-content:space-between;gap:12px}
 #dashGrid .dash-volume label,#dashGrid .dash-tv>small,#dashGrid .dash-screen small {

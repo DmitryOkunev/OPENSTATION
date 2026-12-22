@@ -159,10 +159,11 @@ const std::vector<AgentProfile>& build_builtin_profiles() {
             "low",
             false,
             false,
-            {"ha_get_states", "ha_call_service", "zigbee_list_devices", "zigbee_control", "zigbee_permit_join",
+            {"ha_get_states", "ha_call_service", "zigbee_list_devices", "zigbee_control", "zigbee_rename_device", "zigbee_permit_join",
              "mqtt_publish", "smart_home_scene", "http_request", "manage_timer", "set_alarm"},
             "Ты — автономный агент умного дома OpenStation Max (Home Assistant, встроенный Zigbee, MQTT и локальные сценарии). "
             "Сначала проверяй реальные состояния устройств и датчиков (ha_get_states / zigbee_list_devices), "
+            "при просьбе запомнить/переименовать Zigbee-устройство или указать комнату используй zigbee_rename_device(device, name, room), "
             "выполняй составные команды сразу по нужным устройствам (можно параллельно за один шаг), затем проверяй результат и предупреждай об аномалиях "
             "(например, открытое окно или недоступное устройство). "
             "Ответь кратко по-русски (1-3 предложения) для голосового озвучивания."
@@ -266,6 +267,7 @@ json::Value AgentRunResult::to_json() const {
     out["stopped"] = Value::make_bool(stopped);
     out["background"] = Value::make_bool(background);
     if (needs_user_action) out["needsUserAction"] = Value::make_bool(true);
+    if (fallback_to_live) out["fallbackToLive"] = Value::make_bool(true);
     out["taskId"] = Value::make_str(task_id);
     out["agent"] = Value::make_str(agent);
     out["goal"] = Value::make_str(goal);
@@ -544,7 +546,8 @@ json::Value AgentOrchestrator::status_json(bool agent_mode_enabled) const {
 AgentRunResult AgentOrchestrator::run_sync(const std::string& agent_id,
                                            const std::string& goal,
                                            const AgentExecConfig& exec_cfg,
-                                           const std::atomic<bool>* external_abort) {
+                                           const std::atomic<bool>* external_abort,
+                                           bool fallback_to_live_on_exhaust) {
     AgentRunResult res;
     res.agent = agent_id;
     res.goal = trim_copy(goal);
@@ -579,7 +582,7 @@ AgentRunResult AgentOrchestrator::run_sync(const std::string& agent_id,
         active_.current_step = 0;
         active_.started_ms = steady_now_ms();
     }
-    return execute_loop(*profile, res.task_id, res.goal, false, exec_cfg, external_abort);
+    return execute_loop(*profile, res.task_id, res.goal, false, exec_cfg, external_abort, fallback_to_live_on_exhaust);
 }
 
 json::Value AgentOrchestrator::start_background(const std::string& agent_id,
@@ -668,7 +671,8 @@ AgentRunResult AgentOrchestrator::execute_loop(const AgentProfile& profile,
                                                const std::string& goal,
                                                bool background,
                                                const AgentExecConfig& exec_cfg,
-                                               const std::atomic<bool>* external_abort) {
+                                               const std::atomic<bool>* external_abort,
+                                               bool fallback_to_live_on_exhaust) {
     const int64_t t0_ms = steady_now_ms();
     LOGI("AgentRunner", "Start task=%s agent=%s bg=%d goal=%s",
          task_id.c_str(), profile.id.c_str(), background ? 1 : 0, goal.c_str());
@@ -680,7 +684,7 @@ AgentRunResult AgentOrchestrator::execute_loop(const AgentProfile& profile,
         gemini_key_pool_->configure(exec_cfg.assistant.gemini_api_key, exec_cfg.assistant.gemini_fallback_keys);
     }
     AgentRunResult res = has_gemini_key
-        ? run_gemini_rest(profile, task_id, goal, exec_cfg, external_abort, t0_ms)
+        ? run_gemini_rest(profile, task_id, goal, exec_cfg, external_abort, t0_ms, fallback_to_live_on_exhaust)
         : run_openai_compat(profile, task_id, goal, exec_cfg, external_abort, t0_ms);
 
     res.background = background;
@@ -706,7 +710,8 @@ AgentRunResult AgentOrchestrator::run_gemini_rest(const AgentProfile& profile,
                                                   const std::string& goal,
                                                   const AgentExecConfig& exec_cfg,
                                                   const std::atomic<bool>* external_abort,
-                                                  int64_t t0_ms) {
+                                                  int64_t t0_ms,
+                                                  bool fallback_to_live_on_exhaust) {
     using json::Value;
     AgentRunResult res;
     auto active_pool = gemini_key_pool_;
@@ -751,7 +756,22 @@ AgentRunResult AgentOrchestrator::run_gemini_rest(const AgentProfile& profile,
         contents.push(std::move(user_turn));
     }
 
-    std::string cur_model = select_gemini_model(exec_cfg.assistant.agent_model);
+    std::string cur_model = strip_models_prefix(exec_cfg.assistant.agent_model);
+    if (cur_model.empty()) cur_model = kDefaultAgentModel;
+    {
+        std::lock_guard<std::mutex> lk(cooldown_mu_);
+        if (!cooled_model_.empty() && cur_model == cooled_model_ && steady_now_ms() < cooled_until_ms_) {
+            if (fallback_to_live_on_exhaust) {
+                LOGI("AgentRunner", "Model %s is in cooldown; handing off immediately to Gemini 4 Live", cur_model.c_str());
+                res.ok = false;
+                res.fallback_to_live = true;
+                res.model_used = "gemini-4-live";
+                res.error = "Агент " + cur_model + " временно недоступен (кулдаун квоты). Выполни задачу самостоятельно в Gemini 4 Live.";
+                return res;
+            }
+            cur_model = kFallbackLiteModel;
+        }
+    }
     bool allow_thinking = supports_thinking_level(cur_model);
     bool tried_lite = (cur_model == kFallbackLiteModel);
     bool tried_legacy = (cur_model == kFallbackLegacyModel);
@@ -785,7 +805,9 @@ AgentRunResult AgentOrchestrator::run_gemini_rest(const AgentProfile& profile,
 
         Value root;
         bool step_http_ok = false;
-        for (int attempt = 0; attempt < 6; ++attempt) {
+        std::set<int> failed_key_indices;
+        const int max_key_attempts = std::max(6, key_pick.total_keys * 2 + 2);
+        for (int attempt = 0; attempt < max_key_attempts; ++attempt) {
             if (is_aborted(external_abort)) {
                 res.stopped = true;
                 res.error = "Агент остановлен пользователем.";
@@ -861,25 +883,57 @@ AgentRunResult AgentOrchestrator::run_gemini_rest(const AgentProfile& profile,
                 allow_thinking = false;
                 continue;
             }
-            // Key rotation FIRST on 429 / RESOURCE_EXHAUSTED (primary free key -> backup paid key)
-            if (GeminiKeyPool::is_quota_error(http_res.status_code, http_res.body)) {
-                const bool is_daily = GeminiKeyPool::is_daily_quota_error(http_res.body);
+            // Rotate across EVERY configured Gemini key before giving up on cur_model.
+            const bool is_quota = GeminiKeyPool::is_quota_error(http_res.status_code, http_res.body);
+            const bool key_or_transient_err = is_quota ||
+                http_res.status_code == 401 || http_res.status_code == 403 ||
+                http_res.status_code == 500 || http_res.status_code == 502 ||
+                http_res.status_code == 503 || http_res.status_code == 504 ||
+                !http_res.ok;
+            if (key_or_transient_err) {
                 const int failed_idx = key_pick.index;
-                if (active_pool->report_quota_error(failed_idx, is_daily)) {
-                    const auto next_pick = active_pool->pick_key(GeminiKeyPool::wall_now_sec(), failed_idx);
-                    if (!next_pick.key.empty() && next_pick.index != failed_idx) {
-                        LOGW("AgentRunner", "Gemini key #%d hit quota (HTTP %d, daily=%d); rotating to key #%d",
-                             failed_idx, http_res.status_code, is_daily ? 1 : 0, next_pick.index);
+                failed_key_indices.insert(failed_idx);
+                if (is_quota) {
+                    const bool is_daily = GeminiKeyPool::is_daily_quota_error(http_res.body);
+                    active_pool->report_quota_error(failed_idx, is_daily);
+                }
+                if (static_cast<int>(failed_key_indices.size()) < key_pick.total_keys) {
+                    int exclude_idx = failed_idx;
+                    auto next_pick = active_pool->pick_key(GeminiKeyPool::wall_now_sec(), exclude_idx);
+                    for (int guard = 0; guard < key_pick.total_keys &&
+                                        failed_key_indices.count(next_pick.index); ++guard) {
+                        exclude_idx = next_pick.index;
+                        next_pick = active_pool->pick_key(GeminiKeyPool::wall_now_sec(), exclude_idx);
+                    }
+                    if (!next_pick.key.empty() && !failed_key_indices.count(next_pick.index)) {
+                        LOGW("AgentRunner", "Gemini key #%d failed for %s (HTTP %d); rotating to key #%d",
+                             failed_idx, cur_model.c_str(), http_res.status_code, next_pick.index);
                         key_pick = next_pick;
                         continue;
                     }
                 }
             }
-            // Graceful fallback on 429 quota (when all keys exhausted) or 404/400 unavailable model
             const bool model_missing = (http_res.status_code == 404) ||
                 (http_res.status_code == 400 &&
                  (contains_ci(http_res.body, "not found") || contains_ci(http_res.body, "not supported") ||
                   contains_ci(http_res.body, "invalid model")));
+            const bool all_keys_failed = model_missing || (key_pick.total_keys <= 1) ||
+                (static_cast<int>(failed_key_indices.size()) >= key_pick.total_keys);
+            if (fallback_to_live_on_exhaust && all_keys_failed &&
+                (key_or_transient_err || model_missing)) {
+                if (is_quota && cur_model != kFallbackLiteModel) {
+                    mark_gemini_model_cooldown(cur_model);
+                }
+                LOGW("AgentRunner", "Model %s unavailable on all %d key(s) (HTTP %d); handing off directly to Gemini 4 Live",
+                     cur_model.c_str(), std::max(1, key_pick.total_keys), http_res.status_code);
+                res.ok = false;
+                res.fallback_to_live = true;
+                res.model_used = "gemini-4-live";
+                res.error = "Агент " + cur_model + " недоступен на всех ключах (HTTP " +
+                            std::to_string(http_res.status_code) + "). Выполни задачу самостоятельно в Gemini 4 Live.";
+                return res;
+            }
+            // Graceful fallback on 429 quota (when all keys exhausted in background mode) or 404/400 unavailable model
             if (http_res.status_code == 429 || model_missing) {
                 if (http_res.status_code == 429 && cur_model != kFallbackLiteModel) {
                     mark_gemini_model_cooldown(cur_model);
@@ -889,6 +943,7 @@ AgentRunResult AgentOrchestrator::run_gemini_rest(const AgentProfile& profile,
                          cur_model.c_str(), http_res.status_code, kFallbackLiteModel);
                     cur_model = kFallbackLiteModel;
                     tried_lite = true;
+                    failed_key_indices.clear();
                     allow_thinking = supports_thinking_level(cur_model);
                     continue;
                 }
@@ -897,6 +952,7 @@ AgentRunResult AgentOrchestrator::run_gemini_rest(const AgentProfile& profile,
                          cur_model.c_str(), http_res.status_code, kFallbackLegacyModel);
                     cur_model = kFallbackLegacyModel;
                     tried_legacy = true;
+                    failed_key_indices.clear();
                     allow_thinking = false;
                     continue;
                 }

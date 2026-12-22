@@ -63,6 +63,7 @@ struct LedScreenConfig {
     std::string text = "OPEN STATION MAX";
     std::string color = "#ffffff";
     int brightness = 100;                // 0..100 or max_brightness
+    int auto_brightness_sensitivity = 100; // 25..300% lux curve sensitivity (default 100)
     bool auto_brightness = true;
     int scroll_speed = 45;
 };
@@ -101,6 +102,7 @@ struct AudioConfig {
     int startup_max_volume = 30;       // 1..100% loudest volume the station may come up at after power-on
     int alarm_volume = 0;              // 0 = follow system volume, 1..100% dedicated alarm volume
     int timer_volume = 0;              // 0 = follow system volume, 1..100% dedicated timer volume
+    int assistant_volume = 0;          // 0 = follow system volume, 1..100% dedicated assistant speech volume
     bool mic_muted = false;
     std::string capture_mode = "aaudio"; // aaudio, alsa_16ch, alsa_pcm1, stock_vqe
     bool native_vqe_enabled = false; // Preserve native input across legacy UI settings saves.

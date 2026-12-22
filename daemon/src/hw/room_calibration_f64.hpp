@@ -339,9 +339,10 @@ public:
         }
         fft_conv.inverse(yr.data(), yi.data());
 
-        // Sweep 1 peak lies in [ns - 256, ns + 1.30*fs] (covers round-trip latency 0..1.10 s; strictly before Sweep 2!)
+        // Sweep 1 peak lies in [ns - 256, ns + 2.20*fs] (covers round-trip latency up to 2.0 s, strictly before Sweep 2!)
         const size_t min_p1 = (ns > 256) ? (ns - 256) : 0;
-        const size_t max_p1 = std::min(yr.size(), ns + static_cast<size_t>(std::llround(1.30 * fs)));
+        const size_t lat_cap = (rec.size() > step + ns) ? (rec.size() - step) : (ns + static_cast<size_t>(std::llround(1.30 * fs)));
+        const size_t max_p1 = std::min(yr.size(), std::min(ns + static_cast<size_t>(std::llround(2.20 * fs)), std::max(ns + static_cast<size_t>(std::llround(1.30 * fs)), lat_cap)));
         size_t peak1_idx = min_p1;
         double peak1_ir = 0.0;
         for (size_t i = min_p1; i < max_p1; ++i) {
@@ -502,7 +503,7 @@ public:
         for (size_t i = h1_lo; i < h1_hi; ++i) h1_e += yr[i] * yr[i];
         const double h1_mean = h1_e / static_cast<double>(std::max<size_t>(1, h1_hi - h1_lo));
         res.snr_db = 10.0 * std::log10(std::max(h1_mean, 1e-18) / std::max(nf_var, 1e-18));
-        if (res.snr_db < 14.0) {
+        if (res.snr_db < 10.5) {
             res.state = "noisy";
             return res;
         }

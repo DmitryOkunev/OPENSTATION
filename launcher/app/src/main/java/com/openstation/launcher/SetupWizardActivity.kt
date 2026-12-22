@@ -11,6 +11,8 @@ import android.graphics.Bitmap
 import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
 import android.net.wifi.WifiManager
 import android.os.Bundle
 import android.os.Handler
@@ -134,6 +136,7 @@ class SetupWizardActivity : Activity() {
     // Screen 2: Wi-Fi & Phone Link
     private lateinit var wifiHeroView: WizardHeroGlyphView
     private lateinit var tvWifiStatus: TextView
+    private lateinit var btnWifiOpenSettings: TextView
     private lateinit var btnWifiDnsToggle: TextView
     private lateinit var btnWifiTimezone: TextView
     private lateinit var tvWifiTimeNow: TextView
@@ -193,6 +196,8 @@ class SetupWizardActivity : Activity() {
     // Cached state from daemon
     private var curIp = ""
     private var curWifiSsid = ""
+    private var curEthernetActive = false
+    private var curWifiEnabled = false
     private var curFwVersion = BuildConfig.VERSION_NAME
     private var curAgentMode = true
     private var curDnsMode = ""
@@ -539,7 +544,7 @@ class SetupWizardActivity : Activity() {
         stepRail =
             WizardStepRailView(
                 this,
-                arrayOf("1. Пульт", "2. Wi-Fi", "3. OTA", "4. Алиса", "5. Музыка", "6. Свет", "7. Финал"),
+                arrayOf("1. Пульт", "2. Сеть", "3. OTA", "4. Алиса", "5. Музыка", "6. Свет", "7. Финал"),
             ) { targetStep ->
                 if (targetStep != currentStep) {
                     prevStep = currentStep
@@ -845,7 +850,7 @@ class SetupWizardActivity : Activity() {
             WizardHeroGlyphView(this, WizardHeroGlyphView.Mode.WIFI).apply {
                 layoutParams = LinearLayout.LayoutParams(dp(168), dp(168)).apply { bottomMargin = dp(12) }
             }
-        tvWifiStatus = makeStatusBadge("Проверка Wi-Fi сети...")
+        tvWifiStatus = makeStatusBadge("Проверка сети...")
         heroCol.addView(wifiHeroView)
         heroCol.addView(tvWifiStatus)
 
@@ -856,8 +861,8 @@ class SetupWizardActivity : Activity() {
                 clipChildren = false
                 layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
             }
-        rightCol.addView(makeScreenTitle("Шаг 2 · Wi-Fi, сеть и часовой пояс"))
-        rightCol.addView(makeScreenSub("Интернет нужен для Алисы, Яндекс Музыки и обновлений, а часовой пояс — для часов и будильников."))
+        rightCol.addView(makeScreenTitle("Шаг 2 · Сеть и часовой пояс"))
+        rightCol.addView(makeScreenSub("Подключение (Ethernet/LAN или Wi-Fi) нужно для Алисы, музыки и обновлений; часовой пояс — для часов и будильников."))
 
         val btnRow =
             LinearLayout(this).apply {
@@ -869,18 +874,19 @@ class SetupWizardActivity : Activity() {
                         bottomMargin = dp(8)
                     }
             }
-        btnRow.addView(
+        btnWifiOpenSettings =
             makeActionPill("Выбрать сеть Wi-Fi", goldHighlight = true) {
                 try {
-                    startActivity(Intent(Settings.ACTION_WIFI_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+                    val intentAction = if (curEthernetActive) Settings.ACTION_WIRELESS_SETTINGS else Settings.ACTION_WIFI_SETTINGS
+                    startActivity(Intent(intentAction).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
                 } catch (t: Throwable) {
-                    Toast.makeText(this, "Откройте настройки Wi-Fi вручную", Toast.LENGTH_SHORT).show()
+                    Toast.makeText(this, "Откройте настройки сети вручную", Toast.LENGTH_SHORT).show()
                 }
             }.apply {
                 SpriteIcons.setStart(this, R.drawable.ic_hw_wifi, 15, 6, Color.parseColor("#0B0F17"))
                 (layoutParams as LinearLayout.LayoutParams).marginEnd = dp(10)
-            },
-        )
+            }
+        btnRow.addView(btnWifiOpenSettings)
 
         btnWifiDnsToggle =
             makeActionPill("DNS: Авто") {
@@ -1097,7 +1103,7 @@ class SetupWizardActivity : Activity() {
         tvStep4ProviderLabel.visibility = View.GONE
         llStep4ProviderRow.visibility = View.GONE
 
-        rightCol.addView(makeSubLabel("Имя и слово активации · «Алиса»/«Яндекс» — для штатного споттера, остальные — OpenStation KWS"))
+        rightCol.addView(makeSubLabel("Имя и слово активации · Gemini 4 Live (с 7 агентами) · ChatGPT OAuth — в веб-панели"))
         val nameRow = makeChoiceRow()
         listOf("Алиса", "Джарвис", "Пятница", "Макс").forEach { n ->
             val p = makeChoicePill(n) { applyAssistantNameChoice(n) }
@@ -1247,8 +1253,8 @@ class SetupWizardActivity : Activity() {
                     }
             }
         leftCard.addView(musicHeroView)
-        leftCard.addView(makeScreenTitle("Шаг 5 · Яндекс Музыка"))
-        leftCard.addView(makeScreenSub("Музыка с «Моей волной» и Hi-Fi потоком."))
+        leftCard.addView(makeScreenTitle("Шаг 5 · Музыка и звук"))
+        leftCard.addView(makeScreenSub("Яндекс Музыка, Spotify, SoundCloud и радио (выбор сервиса — в веб-панели)."))
 
         tvMusicStatus =
             TextView(this).apply {
@@ -1624,7 +1630,7 @@ class SetupWizardActivity : Activity() {
         listOf(
             R.drawable.ic_hw_mic_on to "«Алиса, включи мою волну»",
             R.drawable.ic_refresh to "«Алиса, перезагрузи демон»",
-            R.drawable.ic_sp_robot to "Агент ADB активен по стоку",
+            R.drawable.ic_sp_robot to "Gemini 4 Live + 7 агентов",
         ).forEachIndexed { idx, (icoRes, txt) ->
             tipsRow.addView(
                 TextView(this).apply {
@@ -2409,6 +2415,29 @@ class SetupWizardActivity : Activity() {
             ""
         }
 
+    private fun detectEthernetConnected(): Boolean =
+        try {
+            val cm = applicationContext.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+            val hasCap = cm?.allNetworks?.any { net ->
+                val nc = cm.getNetworkCapabilities(net)
+                nc != null && nc.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)
+            } == true
+            if (hasCap) true
+            else java.io.File("/sys/class/net/eth0/operstate").let { f ->
+                f.exists() && f.readText().trim().equals("up", ignoreCase = true)
+            }
+        } catch (_: Throwable) {
+            false
+        }
+
+    private fun detectWifiEnabled(): Boolean =
+        try {
+            val wm = applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
+            wm?.isWifiEnabled == true
+        } catch (_: Throwable) {
+            false
+        }
+
     private fun pollDaemonStatus() {
         if (!pollInFlight.compareAndSet(false, true)) return
         thread(isDaemon = true) {
@@ -2416,6 +2445,8 @@ class SetupWizardActivity : Activity() {
             try {
                 val localIp = detectLocalIp()
                 val localSsid = detectWifiSsid()
+                val ethActive = detectEthernetConnected()
+                val wifiOn = detectWifiEnabled()
                 if (!SetupAddress.isUsableIpv4(localIp)) {
                     handler.post {
                         if (isFinishing || isDestroyed || !wizardResumed) return@post
@@ -2482,6 +2513,8 @@ class SetupWizardActivity : Activity() {
                             postOtaVersion = OtaUiGuard.normalizeVersion(postOtaVer)
                         }
                         curWifiSsid = localSsid
+                        curEthernetActive = ethActive
+                        curWifiEnabled = wifiOn
                         curIp = localIp
                         curFwVersion = fw
                         curDnsMode = dnsMode
@@ -2618,15 +2651,27 @@ class SetupWizardActivity : Activity() {
         remoteHeroView.connected = remoteSt?.connected == true
         refreshBleRemoteStatusText()
 
-        // Screen 2 Wi-Fi
+        // Screen 2 Network (Ethernet LAN / Wi-Fi)
         val netOk = SetupAddress.isUsableIpv4(curIp)
         wifiHeroView.connected = netOk
         when {
+            netOk && curEthernetActive -> {
+                val wifiNote = if (curWifiEnabled && curWifiSsid.isNotBlank()) " (Wi-Fi тоже вкл)" else ""
+                SpriteIcons.setBadge(tvWifiStatus, R.drawable.ic_sp_check, "Ethernet (LAN) · $curIp$wifiNote", 14, 6)
+            }
             netOk && curWifiSsid.isNotBlank() -> SpriteIcons.setBadge(tvWifiStatus, R.drawable.ic_sp_check, "$curWifiSsid · $curIp", 14, 6)
             netOk -> SpriteIcons.setBadge(tvWifiStatus, R.drawable.ic_sp_check, "В сети · $curIp", 14, 6)
-            else -> SpriteIcons.setBadge(tvWifiStatus, 0, "Нет подключения к Wi-Fi")
+            else -> SpriteIcons.setBadge(tvWifiStatus, 0, "Нет подключения к сети")
         }
         tvWifiStatus.setTextColor(Color.parseColor(if (netOk) "#6EE7B7" else "#FDE68A"))
+        SpriteIcons.setStart(
+            btnWifiOpenSettings,
+            R.drawable.ic_hw_wifi,
+            15,
+            6,
+            Color.parseColor("#0B0F17"),
+        )
+        btnWifiOpenSettings.text = if (curEthernetActive) "Настройки сети / Wi-Fi" else "Выбрать сеть Wi-Fi"
         val comssOn = curDnsMode == "hostname" && curDnsHost.equals("dns.comss.one", ignoreCase = true)
         SpriteIcons.setBadge(btnWifiDnsToggle, R.drawable.ic_sp_shield, if (comssOn) "DNS: comss.one" else "DNS: Авто", 15, 6)
         btnWifiDnsToggle.setTextColor(Color.parseColor(if (comssOn) "#6EE7B7" else "#E2E8F0"))
@@ -2674,7 +2719,7 @@ class SetupWizardActivity : Activity() {
 
                 otaBannerVer.isNotEmpty() -> {
                     R.drawable.ic_sp_rocket to
-                        "Установлена новая прошивка v$otaBannerVer!\nАгент ADB активен по стоку · Алиса перезагружает демон по голосу · Новый мастер настройки."
+                        "Установлена новая прошивка v$otaBannerVer!\nВсе новые функции уже активны — подробности доступны в веб-панели."
                 }
 
                 curOtaState == "up_to_date" -> {
@@ -2720,7 +2765,7 @@ class SetupWizardActivity : Activity() {
         updateSummaryTile(
             tvFinBadgeNet,
             ok = netOk,
-            title = "Wi-Fi и OTA",
+            title = if (curEthernetActive) "LAN и OTA" else "Wi-Fi и OTA",
             sub = (if (netOk) curIp else "Без сети") + " · v$curFwVersion",
             iconRes = R.drawable.ic_hw_wifi,
         )

@@ -1085,25 +1085,47 @@ void OtaManager::start(const std::string& current_version,
         }
         if (!boot_done || apply_running || shutting_down) return;
 
-        // Wait remaining brief delay so Wi-Fi & DNS stabilize cleanly before auto-check
-        for (int i = 0; i < 60 && !stop_req_.load(); ++i) {
-            std::this_thread::sleep_for(std::chrono::milliseconds(250));
-        }
-        if (stop_req_.load()) return;
+        // Initial brief delay so Wi-Fi & DNS stabilize cleanly before the first auto-check,
+        // then keep polling periodically (every 4h after success, faster retry after error).
+        int next_wait_sec = 15;
+        int error_streak = 0;
+        while (!stop_req_.load()) {
+            for (int i = 0; i < next_wait_sec * 4 && !stop_req_.load(); ++i) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(250));
+            }
+            if (stop_req_.load()) return;
 
-        bool do_auto = false;
-        {
-            std::lock_guard<std::mutex> lk(mu_);
-            do_auto = cfg_.auto_check;
-        }
-        if (!do_auto) return;
-        if (op_active_.exchange(true)) return;
-        {
-            struct Guard {
-                std::atomic<bool>& f;
-                ~Guard() { f.store(false); }
-            } g{op_active_};
-            run_check_sync(/*auto_startup=*/true);
+            bool do_auto = false;
+            {
+                std::lock_guard<std::mutex> lk(mu_);
+                do_auto = cfg_.auto_check;
+            }
+            if (!do_auto) {
+                next_wait_sec = 300; // re-check toggle every 5 min
+                continue;
+            }
+            if (op_active_.exchange(true)) {
+                next_wait_sec = 120;
+                continue;
+            }
+            bool check_ok = false;
+            {
+                struct Guard {
+                    std::atomic<bool>& f;
+                    ~Guard() { f.store(false); }
+                } g{op_active_};
+                run_check_sync(/*auto_startup=*/true);
+                std::lock_guard<std::mutex> lk(mu_);
+                check_ok = error_.empty();
+            }
+            if (check_ok) {
+                error_streak = 0;
+                next_wait_sec = 4 * 3600; // periodic check every 4 hours
+            } else {
+                error_streak = std::min(error_streak + 1, 5);
+                next_wait_sec = (error_streak == 1) ? 60 : (error_streak == 2 ? 300 : (error_streak == 3 ? 900 : 3600));
+                LOGI("OTA", "Auto-check failed; retrying in %ds (streak=%d)", next_wait_sec, error_streak);
+            }
         }
     });
 }

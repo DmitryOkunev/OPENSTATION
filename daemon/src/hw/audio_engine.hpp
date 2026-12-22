@@ -365,6 +365,8 @@ private:
     static constexpr size_t kMaxPlayQueueChunks = 1024;
     RoomMeasurement room_;
     std::atomic<bool> precision_room_mode_{false};
+    std::atomic<bool> prec_room_play_done_{false};
+    std::atomic<int64_t> prec_room_play_done_ms_{0};
     std::atomic<uint64_t> prec_room_gen_{0};
     mutable std::mutex prec_room_mu_;
     std::vector<float> prec_room_samples_;

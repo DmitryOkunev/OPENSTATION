@@ -24,6 +24,7 @@ struct ZigbeeDevice {
     uint64_t ieee = 0;
     uint16_t short_addr = 0;
     std::string name;
+    std::string room;
     std::string manufacturer;
     std::string model;
     std::string category = "unknown"; // light, switch, plug, thermostat, sensor, contact, motion, button, unknown
@@ -194,7 +195,10 @@ public:
                         const std::string& command,
                         int value = -1,
                         std::string* error_out = nullptr);
-    bool rename_device(const std::string& ieee_hex, const std::string& new_name);
+    std::string find_device_ieee(const std::string& id_or_name) const;
+    bool rename_device(const std::string& ieee_hex, const std::string& new_name,
+                       const std::string* new_room = nullptr);
+    bool set_device_room(const std::string& ieee_hex, const std::string& room);
     bool remove_device(const std::string& ieee_hex, bool send_leave = true);
     bool interview_device(const std::string& ieee_hex);
     bool reset_network();

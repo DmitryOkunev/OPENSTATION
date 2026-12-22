@@ -1432,16 +1432,24 @@ bool ChatGptOAuthManager::run_voice_turn(const std::string& model,
         }
     }
 
-    for (int round = 0; round < 5; ++round) {
+    // Prevent runaway tool loops while still allowing multi-device Zigbee/HA turns.
+    constexpr int kMaxCodexRounds = 10;
+    std::map<std::string, int> seen_tool_calls;
+    for (int round = 0; round < kMaxCodexRounds; ++round) {
         if (abort_req && abort_req->load()) {
             out_err = "Отменено";
             return false;
         }
+        const bool final_synth_round = (round == kMaxCodexRounds - 1);
 
         auto post_responses_for_model = [&](const std::string& candidate_model,
                                             int& out_st,
                                             std::string& out_resp) -> bool {
-            Value req_json = build_codex_responses_body(candidate_model, instructions, input, tools);
+            const Value active_tools = final_synth_round ? Value::make_arr() : tools;
+            const std::string active_instr = final_synth_round
+                ? (instructions + "\nДай краткий итоговый ответ пользователю по-русски на основе уже выполненных вызовов инструментов, больше ничего не вызывай.")
+                : instructions;
+            Value req_json = build_codex_responses_body(candidate_model, active_instr, input, active_tools);
             req_json["model"] = Value::make_str(candidate_model);
             const std::string req_str = req_json.dump(-1);
             for (int attempt = 0; attempt < 2; ++attempt) {
@@ -1529,15 +1537,7 @@ bool ChatGptOAuthManager::run_voice_turn(const std::string& model,
             return false;
         }
 
-        if (!parsed.tool_calls.empty() && execute_tool) {
-            if (round >= 4) {
-                if (!parsed.text.empty()) {
-                    out_answer = parsed.text;
-                    if (on_partial) on_partial(out_answer);
-                    return true;
-                }
-                break; // report tool-round limit error cleanly
-            }
+        if (!parsed.tool_calls.empty() && execute_tool && !final_synth_round) {
             for (const auto& tc : parsed.tool_calls) {
                 if (abort_req && abort_req->load()) return false;
                 Value call_item = Value::make_obj();
@@ -1547,13 +1547,23 @@ bool ChatGptOAuthManager::run_voice_turn(const std::string& model,
                 call_item["arguments"] = Value::make_str(tc.arguments);
                 input.push(std::move(call_item));
 
-                Value args_obj = Value::make_obj();
-                if (!tc.arguments.empty()) {
-                    json::Value p;
-                    if (json::Parser::parse(tc.arguments, p) && p.is_obj()) args_obj = std::move(p);
+                const std::string sig = tc.name + "|" + trim_copy(tc.arguments);
+                const int dup_count = ++seen_tool_calls[sig];
+                Value tool_res = Value::make_obj();
+                if (dup_count >= 3) {
+                    LOGW("ChatGptOAuth", "Blocked repeated tool call (%dx): %s", dup_count, tc.name.c_str());
+                    tool_res["ok"] = Value::make_bool(false);
+                    tool_res["error"] = Value::make_str("duplicate_tool_call");
+                    tool_res["hint"] = Value::make_str("Этот инструмент уже вызывался с такими же аргументами. Остановись и ответь пользователю кратко.");
+                } else {
+                    Value args_obj = Value::make_obj();
+                    if (!tc.arguments.empty()) {
+                        json::Value p;
+                        if (json::Parser::parse(tc.arguments, p) && p.is_obj()) args_obj = std::move(p);
+                    }
+                    LOGI("ChatGptOAuth", "Tool call [%s] (r%d): %s", tc.call_id.c_str(), round + 1, tc.name.c_str());
+                    tool_res = execute_tool(tc.name, args_obj, abort_req);
                 }
-                LOGI("ChatGptOAuth", "Tool call [%s]: %s", tc.call_id.c_str(), tc.name.c_str());
-                Value tool_res = execute_tool(tc.name, args_obj, abort_req);
                 // Extract live screen image (e.g. look_at_screen) and attach as input_image
                 std::string img_b64, img_mime;
                 if (tool_res.is_obj()) {

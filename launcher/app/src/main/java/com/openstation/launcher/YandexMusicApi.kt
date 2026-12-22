@@ -1537,13 +1537,13 @@ class YandexMusicApi(private val context: Context) {
                 val mine = getUserPlaylists(acct.uid)
                 val arr = JSONArray()
                 for (p in mine.take(capped)) {
-                    arr.put(
-                        JSONObject()
-                            .put("uid", p.uid)
-                            .put("kind", p.kind)
-                            .put("title", p.title.take(120))
-                            .put("trackCount", p.trackCount)
-                    )
+                    val o = JSONObject()
+                        .put("uid", p.uid)
+                        .put("kind", p.kind)
+                        .put("title", p.title.take(120))
+                        .put("trackCount", p.trackCount)
+                    if (p.coverUrl.isNotEmpty()) o.put("coverUrl", p.coverUrl)
+                    arr.put(o)
                 }
                 JSONObject()
                     .put("ok", true)
@@ -1558,20 +1558,119 @@ class YandexMusicApi(private val context: Context) {
                 val tracks = getLikedTracks(acct.uid, capped)
                 val arr = JSONArray()
                 for ((idx, tr) in tracks.withIndex()) {
-                    arr.put(
-                        JSONObject()
-                            .put("index", idx)
-                            .put("id", tr.id)
-                            .put("title", tr.title.take(120))
-                            .put("artist", tr.artists.take(80))
-                            .put("durationSec", (tr.durationMs / 1000L).coerceAtLeast(0L))
-                    )
+                    val o = JSONObject()
+                        .put("index", idx)
+                        .put("id", tr.id)
+                        .put("title", tr.title.take(120))
+                        .put("artist", tr.artists.take(80))
+                        .put("durationSec", (tr.durationMs / 1000L).coerceAtLeast(0L))
+                    val c = tr.coverUrl(200)
+                    if (c.isNotEmpty()) o.put("coverUrl", c)
+                    arr.put(o)
                 }
                 JSONObject()
                     .put("ok", true)
                     .put("kind", "liked")
                     .put("totalCount", tracks.size)
                     .put("items", arr)
+            }
+            "my_artists" -> {
+                if (!hasToken()) throw AuthException(401, "Требуется вход в Яндекс Музыку")
+                var acct = getCachedAccount()
+                if (!acct.loggedIn) acct = refreshAccount()
+                val r = request("/users/${acct.uid}/likes/artists", "GET")
+                if (r.code == 401 || r.code == 403) throw AuthException(r.code, "Требуется вход в Яндекс Музыку")
+                if (r.code !in 200..299) throw Exception("Яндекс Музыка ответила HTTP ${r.code}")
+                val rawArr = unwrapArray(r.body) ?: JSONArray()
+                val arr = JSONArray()
+                for (i in 0 until minOf(rawArr.length(), capped)) {
+                    val item = rawArr.optJSONObject(i) ?: continue
+                    val arObj = item.optJSONObject("artist") ?: item
+                    val aid = extractIdAny(arObj)
+                    val name = arObj.optString("name", "").trim()
+                    if (aid.isEmpty() || name.isEmpty()) continue
+                    val o = JSONObject()
+                        .put("id", aid)
+                        .put("name", name.take(90))
+                    val cover = extractAnyCoverUrl(arObj, 200)
+                    if (cover.isNotEmpty()) o.put("coverUrl", cover)
+                    arr.put(o)
+                }
+                JSONObject()
+                    .put("ok", true)
+                    .put("kind", "my_artists")
+                    .put("totalCount", rawArr.length())
+                    .put("artists", arr)
+            }
+            "my_albums" -> {
+                if (!hasToken()) throw AuthException(401, "Требуется вход в Яндекс Музыку")
+                var acct = getCachedAccount()
+                if (!acct.loggedIn) acct = refreshAccount()
+                val r = request("/users/${acct.uid}/likes/albums", "GET")
+                if (r.code == 401 || r.code == 403) throw AuthException(r.code, "Требуется вход в Яндекс Музыку")
+                if (r.code !in 200..299) throw Exception("Яндекс Музыка ответила HTTP ${r.code}")
+                val rawArr = unwrapArray(r.body) ?: JSONArray()
+                val ids = ArrayList<String>()
+                val inlineObjs = LinkedHashMap<String, JSONObject>()
+                for (i in 0 until minOf(rawArr.length(), capped)) {
+                    val item = rawArr.optJSONObject(i)
+                    if (item != null) {
+                        val alb = item.optJSONObject("album")
+                        val aid = extractIdAny(alb ?: item)
+                        if (aid.isNotEmpty()) {
+                            ids.add(aid)
+                            if (alb != null && alb.optString("title", "").isNotBlank()) {
+                                inlineObjs[aid] = alb
+                            } else if (item.optString("title", "").isNotBlank()) {
+                                inlineObjs[aid] = item
+                            }
+                        }
+                    } else {
+                        val aid = rawArr.optString(i, "").trim()
+                        if (aid.isNotEmpty()) ids.add(aid)
+                    }
+                }
+                val fetchedById = LinkedHashMap<String, JSONObject>()
+                val missing = ids.filter { !inlineObjs.containsKey(it) }
+                if (missing.isNotEmpty()) {
+                    try {
+                        val joined = URLEncoder.encode(missing.joinToString(","), "UTF-8")
+                        val ra = request("/albums?albumIds=$joined", "GET")
+                        if (ra.code in 200..299) {
+                            val aa = unwrapArray(ra.body)
+                            if (aa != null) {
+                                for (i in 0 until aa.length()) {
+                                    val ao = aa.optJSONObject(i) ?: continue
+                                    val aid = extractIdAny(ao)
+                                    if (aid.isNotEmpty()) fetchedById[aid] = ao
+                                }
+                            }
+                        }
+                    } catch (t: Throwable) {
+                        Log.w(TAG, "likes/albums meta fetch failed: ${t.message}")
+                    }
+                }
+                val arr = JSONArray()
+                for (aid in ids) {
+                    val ao = inlineObjs[aid] ?: fetchedById[aid] ?: continue
+                    val title = ao.optString("title", "").trim()
+                    if (title.isEmpty()) continue
+                    val o = JSONObject()
+                        .put("id", aid)
+                        .put("title", title.take(120))
+                        .put("artist", extractArtistsLine(ao).take(90))
+                        .put("trackCount", ao.optInt("trackCount", 0))
+                    val year = ao.optInt("year", 0)
+                    if (year > 0) o.put("year", year)
+                    val cover = extractAnyCoverUrl(ao, 200)
+                    if (cover.isNotEmpty()) o.put("coverUrl", cover)
+                    arr.put(o)
+                }
+                JSONObject()
+                    .put("ok", true)
+                    .put("kind", "my_albums")
+                    .put("totalCount", rawArr.length())
+                    .put("albums", arr)
             }
             else -> JSONObject().put("ok", false).put("error", "Неизвестный kind: $kind")
         }
@@ -1661,7 +1760,42 @@ class YandexMusicApi(private val context: Context) {
 
     data class LikedCollection(val tracks: List<YmTrack>, val total: Int?)
 
-    data class YmPlaylistInfo(val uid: String, val kind: String, val title: String, val trackCount: Int)
+    private fun formatCoverUrl(raw: String?, sizePx: Int = 200): String {
+        val s = raw?.trim().orEmpty()
+        if (s.isEmpty()) return ""
+        val withScheme = when {
+            s.startsWith("http://") || s.startsWith("https://") -> s
+            s.startsWith("//") -> "https:$s"
+            else -> "https://$s"
+        }
+        return withScheme.replace("%%", "${sizePx}x${sizePx}")
+    }
+
+    private fun extractAnyCoverUrl(obj: JSONObject, sizePx: Int = 200): String {
+        val direct = obj.optString("coverUri", "").trim()
+        if (direct.isNotEmpty()) return formatCoverUrl(direct, sizePx)
+        val cover = obj.optJSONObject("cover")
+        if (cover != null) {
+            val u = cover.optString("uri", "").trim()
+            if (u.isNotEmpty()) return formatCoverUrl(u, sizePx)
+            val items = cover.optJSONArray("itemsUri")
+            if (items != null && items.length() > 0) {
+                val first = items.optString(0, "").trim()
+                if (first.isNotEmpty()) return formatCoverUrl(first, sizePx)
+            }
+        }
+        val og = obj.optString("ogImage", "").trim()
+        if (og.isNotEmpty()) return formatCoverUrl(og, sizePx)
+        return ""
+    }
+
+    data class YmPlaylistInfo(
+        val uid: String,
+        val kind: String,
+        val title: String,
+        val trackCount: Int,
+        val coverUrl: String = ""
+    )
 
     /** The account's own playlists (newest first, as the service returns them). */
     fun getUserPlaylists(uid: String): List<YmPlaylistInfo> {
@@ -1682,7 +1816,7 @@ class YandexMusicApi(private val context: Context) {
             }
             val title = p.optString("title", "").trim()
             if (kind.isNotEmpty() && title.isNotEmpty()) {
-                out.add(YmPlaylistInfo(pUid, kind, title, p.optInt("trackCount", 0)))
+                out.add(YmPlaylistInfo(pUid, kind, title, p.optInt("trackCount", 0), extractAnyCoverUrl(p, 200)))
             }
         }
         return out

@@ -117,16 +117,63 @@ object ScreensaverScenes {
         else -> "$tempC°"
     }
 
+    fun localizeWeatherRu(condition: String?, conditionText: String?): String {
+        val raw = conditionText?.trim().orEmpty()
+        if (raw.isNotEmpty() && raw.none { it in 'A'..'Z' || it in 'a'..'z' }) return raw
+        val s = raw.lowercase(java.util.Locale.ROOT)
+        return when {
+            s.contains("thunder") && s.contains("snow") -> "Снег с грозой"
+            s.contains("thunder") && s.contains("rain") -> "Дождь с грозой"
+            s.contains("thunder") -> "Гроза"
+            s.contains("blizzard") -> "Метель"
+            s.contains("blowing snow") -> "Позёмка"
+            s.contains("heavy snow") -> "Сильный снег"
+            s.contains("moderate snow") -> "Умеренный снег"
+            s.contains("light snow") || s.contains("patchy snow") -> "Небольшой снег"
+            s.contains("snow shower") -> "Снегопад"
+            s.contains("sleet") -> "Мокрый снег"
+            s.contains("ice pellet") -> "Ледяная крупа"
+            s.contains("snow") -> "Снег"
+            s.contains("freezing rain") -> "Ледяной дождь"
+            s.contains("freezing drizzle") -> "Ледяная морось"
+            s.contains("heavy rain") || s.contains("torrential") -> "Сильный дождь"
+            s.contains("moderate rain") -> "Умеренный дождь"
+            s.contains("patchy rain") || s.contains("light rain") -> "Небольшой дождь"
+            s.contains("rain shower") || s.contains("shower") -> "Ливень"
+            s.contains("drizzle") -> "Морось"
+            s.contains("rain") -> "Дождь"
+            s.contains("freezing fog") -> "Ледяной туман"
+            s.contains("fog") -> "Туман"
+            s.contains("mist") || s.contains("haze") -> "Дымка"
+            s.contains("partly cloudy") || s.contains("partly") -> "Переменная облачность"
+            s.contains("overcast") -> "Пасмурно"
+            s.contains("cloudy") -> "Облачно"
+            s.contains("sunny") || s.contains("clear") -> "Ясно"
+            s.contains("fair") -> "Малооблачно"
+            raw.isNotEmpty() -> when (condition?.lowercase(java.util.Locale.ROOT)) {
+                "storm" -> "Гроза"
+                "snow" -> "Снег"
+                "rain" -> "Дождь"
+                "fog" -> "Туман"
+                "partly_cloudy" -> "Переменная облачность"
+                "cloudy" -> "Облачно"
+                "clear" -> "Ясно"
+                else -> raw
+            }
+            else -> ""
+        }
+    }
+
     fun formatWeatherPill(
         valid: Boolean,
         tempC: Int,
-        @Suppress("UNUSED_PARAMETER") condition: String?,
+        condition: String?,
         conditionText: String?,
         city: String?
     ): String? {
         if (!valid) return null
         val temp = formatTemperature(tempC)
-        val desc = conditionText?.trim().orEmpty()
+        val desc = localizeWeatherRu(condition, conditionText)
         val loc = city?.trim().orEmpty()
         val tail = listOf(desc, loc).filter { it.isNotEmpty() }.joinToString(" · ")
         return if (tail.isNotEmpty()) "$temp  ·  $tail" else temp

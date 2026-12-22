@@ -1383,7 +1383,7 @@ class StationAudioService : Service() {
                     var bytes = result.toString().toByteArray(Charsets.UTF_8)
                     if (bytes.size > 60000) {
                         // Trim large list fields defensively to fit a single loopback UDP datagram
-                        for (k in listOf("items", "tracks", "albums", "podcasts", "podcastEpisodes", "playlists")) {
+                        for (k in listOf("items", "tracks", "albums", "artists", "podcasts", "podcastEpisodes", "playlists")) {
                             val a = result.optJSONArray(k)
                             if (a != null && a.length() > 12) {
                                 val trimmed = org.json.JSONArray()
