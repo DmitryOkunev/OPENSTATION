@@ -45,6 +45,11 @@ public:
                                    bool external_android_audio_active = false);
     bool live_snapshot_json(json::Value& out, int64_t now_ms, int64_t& out_updated_ms, uint64_t& out_seq) const;
     std::string live_track_banner() const;
+    static bool is_station_device_name(std::string_view name, std::string_view extra_name = {});
+    static bool matches_station_device_info(std::string_view id, std::string_view name,
+                                            std::string_view type, bool is_active, bool is_restricted,
+                                            std::string_view expected_id, bool allow_active_fallback,
+                                            std::string_view extra_name = {});
 
 private:
     struct LivePlayback {

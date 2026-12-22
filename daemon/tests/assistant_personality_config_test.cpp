@@ -183,7 +183,9 @@ int main() {
         assert(c.assistant.voice_barge_in_mode == "commands");
     }
     assert(defaults.network.wifi_adb_enabled == true);
-    assert(defaults.assistant.gemini_model == "gemini-3.8-live");
+    assert(defaults.assistant.gemini_model == "gemini-4-live");
+    assert(defaults.assistant.agent_orchestrator == true);
+    assert(defaults.assistant.agent_model == "gemini-3.6-flash");
     assert(defaults.assistant.wake_phrase == "alisa");
     assert(defaults.led_screen.visualizer_style == "pulse_bars");
 
@@ -227,12 +229,12 @@ int main() {
         assert(vc.led_screen.visualizer_style == "pulse_bars");
     }
 
-    // Default gemini-3.8-live when unset, while preserving explicit model overrides (bounded to 96 bytes).
+    // Default gemini-4-live when unset, while preserving explicit model overrides (bounded to 96 bytes).
     {
         DaemonConfig mc;
         mc.assistant.gemini_model.clear();
         mc.sanitize_and_validate();
-        assert(mc.assistant.gemini_model == "gemini-3.8-live");
+        assert(mc.assistant.gemini_model == "gemini-4-live");
 
         mc.assistant.gemini_model = "gemini-2.5-flash";
         mc.sanitize_and_validate();
@@ -355,7 +357,7 @@ int main() {
     restored.sanitize_and_validate();
     assert(!restored.assistant.system_prompt.empty());
     assert(!restored.assistant.name.empty());
-    assert(restored.assistant.gemini_model == "gemini-3.8-live");
+    assert(restored.assistant.gemini_model == "gemini-4-live");
 
     // wakePhrase validation & JSON roundtrip
     {

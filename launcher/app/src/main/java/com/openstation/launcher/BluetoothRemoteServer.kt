@@ -613,6 +613,26 @@ internal class BluetoothRemoteServer(private val context: Context) {
             // Forward to openstationd on 127.0.0.1:8080
             val proxied = proxyLocalHttp(method, path, contentType, bodyStr, bodyIsB64)
             if (proxied != null) {
+                // On some Station Max 00053 builds right after boot, FocusHelper/root scan can
+                // occasionally return an empty list before WifiScanner warms up; merge with
+                // Launcher's SYSTEM-privileged WifiManager scan results when empty.
+                if (path.startsWith("/api/wifi/scan") && proxied.status == 200 && !proxied.isBase64) {
+                    val emptyNet = try {
+                        val pj = JSONObject(proxied.body)
+                        val arr = pj.optJSONArray("networks")
+                        !pj.optBoolean("ok", false) || arr == null || arr.length() == 0
+                    } catch (_: Throwable) {
+                        false
+                    }
+                    if (emptyNet) {
+                        val refresh = !path.contains("refresh=0") && !path.contains("refresh=false")
+                        val localScan = wifiProvisioner.scanJson(refresh)
+                        val localArr = localScan.optJSONArray("networks")
+                        if (localScan.optBoolean("ok", false) && localArr != null && localArr.length() > 0) {
+                            return buildRpcResponse(reqId, 200, "application/json", localScan.toString(), false)
+                        }
+                    }
+                }
                 return buildRpcResponse(reqId, proxied.status, proxied.contentType, proxied.body, proxied.isBase64)
             }
 

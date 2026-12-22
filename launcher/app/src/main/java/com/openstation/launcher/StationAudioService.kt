@@ -137,6 +137,10 @@ class StationAudioService : Service() {
     private lateinit var audioManager: AudioManager
     private val panelLazy = lazy { PanelBridge(this) }
     private val panel get() = panelLazy.value
+    private val ymRpcExecutor = java.util.concurrent.ThreadPoolExecutor(
+        1, 2, 20L, java.util.concurrent.TimeUnit.SECONDS,
+        java.util.concurrent.ArrayBlockingQueue(8)
+    )
     private val localSpeechLazy = lazy { LocalSpeech(this) }
     private val localSpeech get() = localSpeechLazy.value
     lateinit var musicPlayer: YandexMusicPlayer
@@ -473,7 +477,7 @@ class StationAudioService : Service() {
     }
 
     private fun pauseMediaForSleep() {
-        radioPlayer.pause()
+        radioPlayer.stop()
         musicPlayer.pause()
         soundCloudPlayer.pause()
         pauseRemoteDaemonPlayers()
@@ -669,6 +673,7 @@ class StationAudioService : Service() {
         volumeSyncThread?.interrupt()
         volumeSyncThread = null
         if (panelLazy.isInitialized()) panelLazy.value.close()
+        try { ymRpcExecutor.shutdownNow() } catch (_: Throwable) {}
         if (localSpeechLazy.isInitialized()) localSpeechLazy.value.close()
         dspHandler.removeCallbacksAndMessages(null)
         dspThread.quitSafely()
@@ -919,6 +924,7 @@ class StationAudioService : Service() {
             val obj = JSONObject(raw)
             when (obj.optString("cmd")) {
                 "panel" -> panel.request(obj,socket,packet.address,packet.port)
+                "ym_rpc" -> handleYmRpc(obj, socket, packet.address, packet.port)
                 "local_library" -> musicPlayer.playLocalLibrary(obj.optString("query", ""))
                 "local_say" -> handler.post {
                     if (running) localSpeech.say(obj.optLong("id"),obj.optString("text"),obj.optBoolean("pc"))
@@ -1317,6 +1323,97 @@ class StationAudioService : Service() {
             }
         } catch (t: Throwable) {
             Log.w(TAG, "Bad UDP command: ${t.message}")
+        }
+    }
+
+    private fun handleYmRpc(req: JSONObject, socket: DatagramSocket, address: InetAddress, port: Int) {
+        if (!address.isLoopbackAddress) return
+        try {
+            ymRpcExecutor.execute {
+                val respBytes = try {
+                    val action = req.optString("action", "").trim().lowercase()
+                    val result: JSONObject = when (action) {
+                        "search" -> {
+                            val q = req.optString("query", "")
+                            val typ = req.optString("type", "all")
+                            val lim = req.optInt("limit", 8)
+                            musicPlayer.api.searchCatalogForAgent(q, typ, lim)
+                        }
+                        "collection" -> {
+                            val kind = req.optString("kind", "")
+                            val id = req.optString("id", "")
+                            val uid = req.optString("uid", "")
+                            val lim = req.optInt("limit", 30)
+                            musicPlayer.api.getCollectionForAgent(kind, id, uid, lim)
+                        }
+                        "play_exact" -> {
+                            val kind = req.optString("kind", "track")
+                            val id = req.optString("id", "")
+                            val uid = req.optString("uid", "")
+                            val startIndex = req.optInt("startIndex", 0)
+                            val startTrackId = req.optString("startTrackId", "")
+                            val newestFirst = req.optBoolean("newestFirst", false)
+                            val label = req.optString("label", "")
+                            val mood = req.optString("mood", "any")
+                            val openUi = req.optBoolean("openUi", false)
+                            val tids = ArrayList<String>()
+                            req.optJSONArray("trackIds")?.let { arr ->
+                                for (i in 0 until arr.length()) {
+                                    val s = arr.optString(i, "").trim()
+                                    if (s.isNotEmpty()) tids.add(s)
+                                }
+                            }
+                            musicPlayer.playExact(
+                                kind = kind,
+                                id = id,
+                                uid = uid,
+                                startIndex = startIndex,
+                                startTrackId = startTrackId,
+                                trackIds = tids,
+                                newestFirst = newestFirst,
+                                label = label,
+                                mood = mood,
+                                openUiOnAuthNeeded = false
+                            )
+                            if (openUi) openYandexMusicActivity("search")
+                            JSONObject().put("ok", true).put("dispatched", true)
+                        }
+                        else -> JSONObject().put("ok", false).put("error", "Unknown ym_rpc action: $action")
+                    }
+                    var bytes = result.toString().toByteArray(Charsets.UTF_8)
+                    if (bytes.size > 60000) {
+                        // Trim large list fields defensively to fit a single loopback UDP datagram
+                        for (k in listOf("items", "tracks", "albums", "podcasts", "podcastEpisodes", "playlists")) {
+                            val a = result.optJSONArray(k)
+                            if (a != null && a.length() > 12) {
+                                val trimmed = org.json.JSONArray()
+                                for (i in 0 until 12) trimmed.put(a.get(i))
+                                result.put(k, trimmed)
+                            }
+                        }
+                        bytes = result.toString().toByteArray(Charsets.UTF_8)
+                    }
+                    bytes
+                } catch (ae: YandexMusicApi.AuthException) {
+                    JSONObject()
+                        .put("ok", false)
+                        .put("authRequired", true)
+                        .put("error", ae.message ?: "Требуется авторизация в Яндекс Музыке")
+                        .toString()
+                        .toByteArray(Charsets.UTF_8)
+                } catch (t: Throwable) {
+                    JSONObject()
+                        .put("ok", false)
+                        .put("error", t.message ?: "Ошибка Яндекс Музыки")
+                        .toString()
+                        .toByteArray(Charsets.UTF_8)
+                }
+                runCatching { socket.send(DatagramPacket(respBytes, respBytes.size, address, port)) }
+            }
+        } catch (_: java.util.concurrent.RejectedExecutionException) {
+            val err = JSONObject().put("ok", false).put("error", "Яндекс Музыка занята, повторите запрос")
+                .toString().toByteArray(Charsets.UTF_8)
+            runCatching { socket.send(DatagramPacket(err, err.size, address, port)) }
         }
     }
 

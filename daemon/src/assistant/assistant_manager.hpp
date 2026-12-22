@@ -1,5 +1,6 @@
 #pragma once
 
+#include "assistant/gemini_key_pool.hpp"
 #include "assistant/wake_word.hpp"
 #include "assistant/conversation_input.hpp"
 #include "assistant/local_commands.hpp"
@@ -19,6 +20,7 @@
 #include <cstdint>
 #include <deque>
 #include <functional>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -55,6 +57,7 @@ struct AssistantCallbacks {
     std::function<void()> play_error_chime;
     std::function<void(VoiceVisualState)> set_visual_state;
     std::function<void(const std::string& text, uint8_t r, uint8_t g, uint8_t b, int duration_ms)> show_screen_text;
+    std::function<bool()> is_reply_marquee_disabled;
     std::function<void(const json::Value& evt)> broadcast_event;
     std::function<json::Value(const std::string& name, const json::Value& args,
                               const std::atomic<bool>* abort_req)> execute_tool;
@@ -112,6 +115,8 @@ public:
     bool start(const AssistantConfig& cfg, AssistantCallbacks cb);
     void stop();
     void update_config(const AssistantConfig& cfg);
+    void set_gemini_key_pool(std::shared_ptr<GeminiKeyPool> pool);
+    json::Value gemini_key_pool_status_json() const;
     void set_mic_muted(bool muted);
     void set_mic_sensitivity(int sensitivity);
 
@@ -348,6 +353,7 @@ private:
     std::atomic<int64_t> tool_deadline_ms_{0};
     std::atomic<bool> use_proxy_host_{false};
     std::atomic<bool> search_quota_unsupported_{false};
+    std::atomic<bool> gemini_live4_fallback_{false};
 
     // Guard to avoid self-retriggering right after a session ends
     std::atomic<int64_t> wake_suppress_until_ms_{0};
@@ -399,6 +405,8 @@ private:
     int64_t warm_next_try_ms_ = 0;
     int warm_fail_count_ = 0;
     std::atomic<uint64_t> warm_hits_{0};
+    mutable std::mutex key_pool_mu_;
+    std::shared_ptr<GeminiKeyPool> gemini_key_pool_ = std::make_shared<GeminiKeyPool>();
 };
 
 } // namespace openstation

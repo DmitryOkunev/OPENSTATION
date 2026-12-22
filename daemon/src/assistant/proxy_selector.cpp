@@ -648,7 +648,7 @@ bool probe_gemini_endpoint(const std::string& ip_override,
         out_err = "aborted";
         return false;
     }
-    std::string clean_model = model.empty() ? std::string("gemini-3.8-live") : model;
+    std::string clean_model = model.empty() ? std::string("gemini-4-live") : model;
     if (clean_model.rfind("models/", 0) != 0) clean_model = "models/" + clean_model;
     const std::string setup = "{\"setup\":{\"model\":\"" + json_escape_str(clean_model) +
                               "\",\"generationConfig\":{\"responseModalities\":[\"AUDIO\"]}}}";

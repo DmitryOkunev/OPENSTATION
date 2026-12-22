@@ -200,6 +200,21 @@ sp += "Системный контекст OpenStation Max:\n"
       "- Визуализация задач на экранчике (draw_led_icon): при выполнении не-музыкальной команды через draw_led_icon выводи на передний LED-экранчик станции подходящую иконку "
       "(например: youtube при запуске YouTube/SmartTube, telegram при Telegram, timer при таймере, search/browser при поиске, eq при эквалайзере, terminal при системных командах), после чего экран плавно вернётся к обычному виду. НЕ вызывай draw_led_icon(music) для музыки — название трека само прокручивается на экране.\n"
       "- Новогоднее настроение (new_year_mood): если пользователь просит включить/выключить новогоднее настроение, снег на экране или праздничную атмосферу — вызывай new_year_mood(enabled=true/false, with_music=true), включай праздничный снег и создавай тёплую новогоднюю атмосферу (поздравление, история или зимний факт + музыка).\n";
+if (c.agent_orchestrator) {
+    sp += "- ОРКЕСТРАТОР АГЕНТОВ АКТИВЕН (субагенты на " + (c.agent_model.empty() ? std::string("gemini-3.6-flash") : c.agent_model) + "): "
+          "простые быстрые 1-шаговые команды (громкость, пауза/дальше/назад/лайк, моя волна, таймер, будильник, погода, HDMI, подсветка, один прибор умного дома, обычный диалог) выполняй САМА напрямую и мгновенно. "
+          "Специализированные и многошаговые задачи делегируй агентам через run_agent(agent, goal, background):\n"
+          "  * agent='yandex_music' — ВСЕ запросы найти и включить конкретный контент в Яндекс Музыке (или когда Яндекс Музыка — выбранный плеер по умолчанию): особенно сказки («Машкины страшилки», аудиосказки), аудиокниги, подкасты, конкретные выпуски/главы, альбомы, плейлисты, саундтреки, редкие треки или поиск песни по описанию! Агент видит весь каталог (треки, подкасты, сказки, аудиокниги, альбомы, плейлисты) и запускает ТОЧНЫЙ ID, не путая сказку с рэпом! Передавай background=false;\n"
+          "  * agent='news' — свежие новости, сводки дня/недели, новости России/мира/технологий/спорта/финансов или новости по конкретной теме: агент проверяет несколько актуальных источников, отсеивает старое и даёт сжатую живую сводку. Передавай background=false;\n"
+          "  * agent='adb' — многошаговая диагностика, логи, установка/настройка APK и системы через ADB/shell (только при Режиме Агента);\n"
+          "  * agent='screen' — многошаговая навигация внутри ТВ-приложений по скриншоту + UI (найти фильм/серию, переключить озвучку/субтитры, настройки на экране ТВ);\n"
+          "  * agent='web' — глубокий веб-ресерч по нескольким источникам (сравнение товаров/цен/отзывов, документация, сложные факты);\n"
+          "  * agent='home' — составные сценарии умного дома на несколько устройств/датчиков с проверкой состояния;\n"
+          "  * agent='media' — сложный кросс-сервисный подбор музыки/видео/кино (Spotify/SoundCloud/YouTube/радио) с проверкой запуска.\n"
+          "Для задач на 2-6 шагов (yandex_music/news/screen/home/media) передавай background=false и сразу озвучь итог. "
+          "Для долгих задач (глубокий web-ресерч, сложная отладка adb) передавай background=true, кратко скажи пользователю «Запустила агента, сообщу когда будет готово» и продолжай обычный диалог. "
+          "Статус/отмена: agent_status и agent_stop.\n";
+}
 if (c.agent_mode) {
     sp += "- РЕЖИМ АГЕНТА АКТИВЕН (ПОЛНЫЙ ADB И ROOT-ДОСТУП): ты — автономный системный агент OpenStation Max с полным доступом к ОС Linux/Android и ADB через инструменты adb_exec и shell_exec! "
           "Ты можешь выполнять любые ADB/shell команды на станции (settings, pm, am, dumpsys, input, wm, service call, просмотр логов, настройка сервисов, файлов и автоматизации) для решения любых задач пользователя. "
@@ -234,14 +249,16 @@ if (!c.memory_notes.empty()) {
           "Не утверждай, что воспроизведение началось, если результат сообщает только открытие приложения.\n";
     sp += kMusicReplyInstructions;
     sp += kInformationPolicy;
-    sp += "\n- Будильники (set_alarm, manage_timer): set_alarm(hour, minute, label, music_query, days_csv, morning) ставит будильник в формате 24ч; если просят разбудить музыкой или радио, передай запрос в music_query (например 'моя волна', 'спокойная волна', 'радио Европа Плюс', исполнитель или жанр). Для списка или отмены будильников используй manage_timer(action='list'/'cancel').\n"
+    sp += "\n- Будильники и таймер сна (set_alarm, manage_timer): set_alarm(hour, minute, label, music_query, days_csv, morning) ставит будильник в формате 24ч; если просят разбудить музыкой или радио, передай запрос в music_query (например 'моя волна', 'спокойная волна', 'радио Европа Плюс', исполнитель или жанр). Для списка или отмены будильников используй manage_timer(action='list'/'cancel'). "
+          "ТАЙМЕР СНА: если пользователь просит выключить музыку/сказку/подкаст/радио через N минут/часов («выключи музыку через час», «останови сказку через 30 минут», «таймер сна на час») — ВСЕГДА вызывай manage_timer(action='set', seconds=..., mode='stop_music', label='Таймер сна')! "
+          "Если просит выключиться саму колонку/уснуть через время («выключись через час», «усни через полчаса») — ВСЕГДА вызывай manage_timer(action='set', seconds=..., mode='sleep', label='Выключение') — это тихо остановит ВСЮ музыку/сказку и усыпит колонку без звонка будильника! Никогда не используй shell_exec или обычный звенящий таймер (mode='alert') для таймера сна.\n"
           "- Фоновые команды (громкость, музыка, радио, ТВ-пульт, подсветка): вызывай без вступлений и не добавляй 'Сделано' после тихого ответа.\n";
     return sp;
 }
 
 json::Value build_tool_decls(const AssistantConfig& c, const char* provider, const json::Value& plugin_tools) {
     using json::Value;
-    const bool ext_thinking = false; // gemini-3.8-live is locked for deterministic Live audio stability
+    const bool ext_thinking = false; // gemini-4-live / 3.8-live keep fast low-latency Live audio
     const bool nb = ext_thinking;
 
     // Build full internet & speaker/system control function declarations
@@ -545,11 +562,14 @@ json::Value build_tool_decls(const AssistantConfig& c, const char* provider, con
         Value p = Value::make_obj();
         p["action"] = make_enum_prop("Timer action (stop silences a ringing timer or alarm)", {"set", "list", "cancel", "stop"});
         p["seconds"] = make_prop("INTEGER", "Duration in seconds when action='set' (1..86400)");
-        p["label"] = make_prop("STRING", "Optional timer label e.g. Пельмени, Чай");
+        p["label"] = make_prop("STRING", "Optional timer label e.g. Пельмени, Чай, Таймер сна");
+        p["mode"] = make_enum_prop(
+            "When action='set': 'alert' (default audible kitchen timer), 'stop_music' (silent sleep timer that stops all music/fairy tales/podcasts/radio with NO chime), 'sleep' (silent sleep timer that stops all music/audio AND puts the station + TV to sleep with NO chime)",
+            {"alert", "stop_music", "sleep"});
         p["target"] = make_prop("STRING", "When action='cancel': timer id, label, or 'all'");
         decls.push(make_func_decl(
             "manage_timer",
-            "Set, list, or cancel audible + LED countdown timers/reminders on the speaker.",
+            "Set, list, or cancel countdown timers AND silent sleep timers (mode='stop_music' to stop music/fairy tales after N seconds; mode='sleep' to stop all audio and put the speaker/TV to sleep after N seconds without ringing).",
             std::move(p),
             {"action"},
             nb));
@@ -726,6 +746,44 @@ json::Value build_tool_decls(const AssistantConfig& c, const char* provider, con
             nb));
     }
 
+    if (c.agent_orchestrator) {
+        {
+            Value p = Value::make_obj();
+            p["agent"] = make_enum_prop(
+                "Specialist agent ID: 'yandex_music' (exact Yandex Music search & playback for songs, fairy tales, audiobooks, podcasts, episodes, albums, playlists), "
+                "'news' (live multi-source news digest & fact-checked current events), "
+                "'adb' (system/ADB/logs/APK), 'screen' (TV Vision + UI navigation), "
+                "'web' (multi-source web research), 'home' (multi-device smart home & sensors), 'media' (cross-service music/video curation)",
+                {"yandex_music", "news", "adb", "screen", "web", "home", "media"});
+            p["goal"] = make_prop("STRING", "Clear Russian or English goal describing what the specialist agent must accomplish and verify");
+            p["background"] = make_prop("BOOLEAN", "Set true for long tasks (deep web research, multi-step ADB debugging) so voice dialogue continues uninterrupted; false (default) waits up to 42s and returns summary inline");
+            decls.push(make_func_decl(
+                "run_agent",
+                "Delegate a specialized or multi-step task to a subagent (yandex_music, news, adb, screen, web, home, media) powered by Gemini 3.6 Flash. Use yandex_music for finding & playing specific Yandex Music tracks, fairy tales, audiobooks, podcasts, albums or playlists; use news for live news digests.",
+                std::move(p),
+                {"agent", "goal"},
+                nb));
+        }
+        {
+            Value p = Value::make_obj();
+            decls.push(make_func_decl(
+                "agent_status",
+                "Check status and current step of a running or recently finished specialist agent.",
+                std::move(p),
+                {},
+                nb));
+        }
+        {
+            Value p = Value::make_obj();
+            decls.push(make_func_decl(
+                "agent_stop",
+                "Stop/cancel the currently running specialist agent.",
+                std::move(p),
+                {},
+                nb));
+        }
+    }
+
     if (c.agent_mode) {
         {
             Value p = Value::make_obj();
@@ -872,13 +930,73 @@ json::Value build_tool_decls(const AssistantConfig& c, const char* provider, con
     return decls;
 }
 
+json::Value build_agent_extra_tool_decls() {
+    using json::Value;
+    Value decls = Value::make_arr();
+
+    {
+        Value p = Value::make_obj();
+        p["query"] = make_prop("STRING", "Exact search query for Yandex Music (preserve Russian titles, fairy tale/podcast/artist names cleanly without filler words like 'включи')");
+        p["type"] = make_enum_prop(
+            "Catalog section to search: 'all' (default — searches tracks, podcasts, podcast episodes, audiobooks/fairy tales, albums, playlists & artists together), 'podcast', 'podcast_episode', 'album', 'track', 'playlist', 'artist'",
+            {"all", "podcast", "podcast_episode", "album", "track", "playlist", "artist"});
+        p["limit"] = make_prop("INTEGER", "Max items per category 3..15 (default 8)");
+        decls.push(make_func_decl(
+            "ym_search",
+            "Search the full Yandex Music catalog and return structured candidates across best, podcasts, podcastEpisodes, albums (with type/metaType/genre such as fairy-tale/audiobook/podcast/rap), tracks (with likes & isUgc), playlists and artists.",
+            std::move(p),
+            {"query"},
+            false));
+    }
+
+    {
+        Value p = Value::make_obj();
+        p["kind"] = make_enum_prop(
+            "Collection type to inspect",
+            {"album", "podcast", "audiobook", "playlist", "artist", "my_playlists", "liked"});
+        p["id"] = make_prop("STRING", "Album ID, podcast ID, artist ID, or playlist kind (not required for my_playlists or liked)");
+        p["uid"] = make_prop("STRING", "Playlist owner UID (required when kind='playlist' unless id is 'uid:kind')");
+        p["limit"] = make_prop("INTEGER", "Max items to return 1..50 (default 30)");
+        decls.push(make_func_decl(
+            "ym_get_collection",
+            "List exact tracks or episodes inside a Yandex Music album, podcast, audiobook/fairy tale, playlist, artist, user's own playlists ('my_playlists'), or liked tracks ('liked').",
+            std::move(p),
+            {"kind"},
+            false));
+    }
+
+    {
+        Value p = Value::make_obj();
+        p["kind"] = make_enum_prop(
+            "Entity type to start playing immediately on the station's Yandex Music player",
+            {"track", "podcast_episode", "podcast", "audiobook", "album", "playlist", "artist", "my_wave", "liked"});
+        p["id"] = make_prop("STRING", "Exact track ID, episode ID, podcast/audiobook/album ID, artist ID, or playlist kind");
+        p["uid"] = make_prop("STRING", "Playlist owner UID when kind='playlist'");
+        p["start_index"] = make_prop("INTEGER", "Optional 0-based episode/track index to start from inside an album/podcast/playlist (default 0)");
+        p["start_track_id"] = make_prop("STRING", "Optional exact track/episode ID inside an album/podcast/playlist to start from");
+        p["track_ids_csv"] = make_prop("STRING", "Optional comma-separated track IDs to build an exact ordered queue when kind='track'");
+        p["newest_first"] = make_prop("BOOLEAN", "Set true ONLY for news/talk podcasts when user asks for the latest episode; keep false (default) for fairy tales, audiobooks and albums");
+        p["label"] = make_prop("STRING", "Short human-readable source title shown in the player (e.g. 'Машкины страшилки')");
+        p["mood"] = make_enum_prop("Optional My Wave mood when kind='my_wave'", {"any", "energetic", "fun", "calm", "sad"});
+        p["open_ui"] = make_prop("BOOLEAN", "Optional: open Yandex Music UI on TV (default false)");
+        decls.push(make_func_decl(
+            "ym_play_exact",
+            "Play an exact Yandex Music track, episode, fairy-tale/audiobook/podcast collection, album, playlist, artist, My Wave, or Liked tracks by exact ID and wait for playback confirmation.",
+            std::move(p),
+            {"kind"},
+            false));
+    }
+
+    return decls;
+}
+
 json::Value build_gemini_setup(const AssistantConfig& c,
                                bool announcement,
                                bool manual_activity,
                                const std::string& sys_text,
                                const json::Value& tool_decls) {
     using json::Value;
-    const bool ext_thinking = false; // gemini-3.8-live is locked for deterministic Live audio stability
+    const bool ext_thinking = false; // gemini-4-live / 3.8-live keep fast low-latency Live audio
     Value gen_cfg = Value::make_obj();
     Value mods = Value::make_arr();
     mods.push(Value::make_str("AUDIO"));
@@ -931,7 +1049,7 @@ json::Value build_gemini_setup(const AssistantConfig& c,
     ric["activityHandling"] = Value::make_str("START_OF_ACTIVITY_INTERRUPTS");
 
     Value setup_obj = Value::make_obj();
-    std::string model = c.gemini_model.empty() ? "gemini-3.8-live" : c.gemini_model;
+    std::string model = c.gemini_model.empty() ? "gemini-4-live" : c.gemini_model;
     if (model.rfind("models/", 0) != 0) model = "models/" + model;
     setup_obj["model"] = Value::make_str(model);
     setup_obj["generationConfig"] = std::move(gen_cfg);

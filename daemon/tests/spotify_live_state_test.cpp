@@ -110,6 +110,32 @@ int main() {
     assert(sp.clear_tv_session());
     assert(!sp.is_live_tv_session());
 
+    // 6. Test station Spotify device name & metadata matching (OpenStation Max, yandexstation_2, Spotify TV)
+    assert(openstation::SpotifyMusic::is_station_device_name("OpenStation Max"));
+    assert(openstation::SpotifyMusic::is_station_device_name("  openstation max  "));
+    assert(openstation::SpotifyMusic::is_station_device_name("OpenStation Max (A1B2)"));
+    assert(openstation::SpotifyMusic::is_station_device_name("yandexstation_2"));
+    assert(openstation::SpotifyMusic::is_station_device_name("YANDEXSTATION_2"));
+    assert(openstation::SpotifyMusic::is_station_device_name("Yandex Station Max"));
+    assert(openstation::SpotifyMusic::is_station_device_name("Яндекс Станция Макс"));
+    assert(openstation::SpotifyMusic::is_station_device_name("CustomStationModel", "CustomStationModel"));
+    assert(!openstation::SpotifyMusic::is_station_device_name("iPhone 15 Pro"));
+    assert(!openstation::SpotifyMusic::is_station_device_name("MacBook Pro"));
+    assert(!openstation::SpotifyMusic::is_station_device_name(""));
+
+    assert(openstation::SpotifyMusic::matches_station_device_info(
+        "tv-dev-123", "yandexstation_2", "TV", false, false, "sha1-openstation-max", false, "yandexstation_2"));
+    assert(openstation::SpotifyMusic::matches_station_device_info(
+        "sha1-openstation-max", "Renamed Speaker", "Speaker", false, false, "sha1-openstation-max", false));
+    assert(!openstation::SpotifyMusic::matches_station_device_info(
+        "tv-dev-123", "yandexstation_2", "TV", true, true, "sha1-openstation-max", true)); // restricted must be rejected
+    assert(!openstation::SpotifyMusic::matches_station_device_info(
+        "phone-1", "iPhone 15", "Smartphone", true, false, "sha1-openstation-max", true));
+    assert(openstation::SpotifyMusic::matches_station_device_info(
+        "spk-1", "Other Speaker", "Speaker", true, false, "sha1-openstation-max", true));
+    assert(!openstation::SpotifyMusic::matches_station_device_info(
+        "spk-1", "Other Speaker", "Speaker", true, false, "sha1-openstation-max", false));
+
     std::puts("spotify_live_state_test PASSED");
     return 0;
 }

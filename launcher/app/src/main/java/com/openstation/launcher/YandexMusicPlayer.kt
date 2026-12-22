@@ -611,6 +611,78 @@ class YandexMusicPlayer(private val context: Context) {
         }
     }
 
+    /**
+     * Exact ID-based playback for the Yandex Music specialist agent (tracks, fairy-tale / audiobook /
+     * podcast collections, playlists, artists, My Wave, or Liked).
+     */
+    fun playExact(
+        kind: String,
+        id: String = "",
+        uid: String = "",
+        startIndex: Int = 0,
+        startTrackId: String = "",
+        trackIds: List<String> = emptyList(),
+        newestFirst: Boolean = false,
+        label: String = "",
+        mood: String = "any",
+        openUiOnAuthNeeded: Boolean = false
+    ) {
+        val normKind = kind.trim().lowercase()
+        if (normKind == "my_wave" || normKind == "wave") {
+            playMyWave(mood.ifBlank { "any" }, "", openUiOnAuthNeeded)
+            return
+        }
+        if (normKind == "liked" || normKind == "likes") {
+            playLikedTracks(openUiOnAuthNeeded)
+            return
+        }
+        activatePlayer()
+        submitWorker {
+            synchronized(lock) {
+                lastError = ""
+                isBuffering = true
+                sourceType = normKind
+                sourceLabel = label.ifBlank { "Яндекс Музыка" }
+                rotorSessionId = ""
+            }
+            emitSnapshot(forceDaemon = true)
+            try {
+                val (defaultLabel, tracks) = api.loadTracksForExactPlay(
+                    kind = normKind,
+                    id = id,
+                    uid = uid,
+                    trackIds = trackIds,
+                    newestFirst = newestFirst
+                )
+                if (tracks.isEmpty()) throw Exception("Не найдено доступных треков для воспроизведения")
+                val resolvedIdx = when {
+                    startTrackId.isNotBlank() -> {
+                        val found = tracks.indexOfFirst { it.id == startTrackId || it.realId == startTrackId }
+                        if (found >= 0) found else startIndex.coerceIn(0, tracks.size - 1)
+                    }
+                    else -> startIndex.coerceIn(0, tracks.size - 1)
+                }
+                val forceSequential = normKind in setOf("podcast", "audiobook", "album")
+                val startIdx = synchronized(lock) {
+                    lastError = ""
+                    sourceLabel = label.ifBlank { defaultLabel }
+                    setFiniteQueueLocked(tracks, resolvedIdx, forceSequential = forceSequential)
+                }
+                startTrackAtLocked(startIdx)
+            } catch (ae: YandexMusicApi.AuthException) {
+                handleAuthFailure(ae.message ?: "Нужна авторизация в Яндекс Музыке", openUiOnAuthNeeded)
+            } catch (t: Throwable) {
+                Log.w(TAG, "playExact($normKind, $id) error: ${t.message}")
+                synchronized(lock) {
+                    isBuffering = false
+                    isPlaying = try { mediaPlayer?.isPlaying == true } catch (_: Throwable) { false }
+                    lastError = t.message ?: "Не удалось запустить выбранный элемент"
+                }
+                emitSnapshot(forceDaemon = true)
+            }
+        }
+    }
+
     fun playLikedTracks(openUiOnAuthNeeded: Boolean = true) {
         activatePlayer()
         submitWorker {
@@ -833,13 +905,14 @@ class YandexMusicPlayer(private val context: Context) {
             val changed = synchronized(lock) {
                 if (deactivateSession) sessionDeactivatedByFocusLoss = true
                 val mp = mediaPlayer
-                if (isBuffering && !isPlaying && currentTrack != null) {
-                    // Pause must also cancel a pending URL lookup or prepareAsync().
+                if (isBuffering && !isPlaying) {
+                    // Pause must cancel any pending URL lookup, search, or prepareAsync(),
+                    // even before currentTrack is populated.
                     playTokenGen.incrementAndGet()
                     releaseMediaPlayerLocked()
                     if (!keepFocus) abandonFocusLocked()
                     isBuffering = false
-                    isPaused = true
+                    isPaused = (currentTrack != null)
                     updateMediaSessionLocked()
                     true
                 } else if (mp != null && isPlaying && !isPaused) {
@@ -993,12 +1066,17 @@ class YandexMusicPlayer(private val context: Context) {
         }
     }
 
-    private fun setFiniteQueueLocked(tracks: List<YmTrack>, startIndex: Int): Int {
+    private fun setFiniteQueueLocked(
+        tracks: List<YmTrack>,
+        startIndex: Int,
+        forceSequential: Boolean = false
+    ): Int {
         consecutivePlaybackErrors = 0
         unshuffledQueue.clear()
         queue.clear()
-        if (shuffleEnabled) unshuffledQueue.addAll(tracks)
-        if (shuffleEnabled && tracks.size > 1) {
+        val doShuffle = shuffleEnabled && !forceSequential && tracks.size > 1
+        if (doShuffle) unshuffledQueue.addAll(tracks)
+        if (doShuffle) {
             val (shuffled, idx) = shuffleQueuePreservingAnchor(tracks, startIndex.coerceIn(0, tracks.size - 1))
             queue.addAll(shuffled)
             currentIndex = idx

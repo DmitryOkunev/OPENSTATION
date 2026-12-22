@@ -75,6 +75,7 @@ if(ANDROID)
         src/assistant/tls_ws_client.cpp
         src/assistant/proxy_selector.cpp
         src/assistant/assistant_catalog.cpp
+        src/assistant/agent_runner.cpp
         src/assistant/gemini_live_parser.cpp
         src/assistant/openai_realtime.cpp
         src/assistant/chatgpt_oauth.cpp
@@ -441,6 +442,17 @@ if(OPENSTATION_BUILD_TESTS)
         openstation_add_test(pcm_duck_proxy_test
             tests/pcm_duck_proxy_test.cpp
         )
+
+        openstation_add_test(agent_runner_test
+            tests/agent_runner_test.cpp
+            src/assistant/agent_runner.cpp
+            src/assistant/assistant_catalog.cpp
+            src/net/http_client.cpp
+            src/system/station_helpers.cpp
+            src/assistant/proxy_selector.cpp
+            src/assistant/tls_ws_client.cpp
+        )
+        target_link_libraries(agent_runner_test PRIVATE mbedtls mbedx509 mbedcrypto Threads::Threads)
 
         openstation_add_test(chatgpt_oauth_test
             tests/chatgpt_oauth_test.cpp

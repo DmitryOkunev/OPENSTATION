@@ -78,7 +78,7 @@
   fold("Часы, музыка и таймер", $("clockStyle").closest(".grid-2-tight"),
     row("autoMusicVisualizer"), row("scrSleepClock"), row("scrTimerCountdown"));
   if ($("nightScheduleBox")) fold("Ночной режим (не беспокоить)", $("nightScheduleBox"));
-  fold("Бегущая строка", row("scrText"));
+  fold("Бегущая строка", row("scrText"), row("scrDisableReplyMarquee"));
   $("scrMode").closest(".form-row").after($("scrBri").closest(".form-row"), $("scrAutoBri").closest(".form-row"));
   $("houseXiaomi").before(fold("Устройства Zigbee", $("zigbeeCard")));
   fold("Резервная копия", $("settingsDownload").closest(".settings-copy"));
@@ -174,6 +174,8 @@
     ["astApiKey", "Ключ API ассистента", "gemini openai api key ключ токен"],
     ["astPrompt", "Характер ассистента", "промпт инструкция стиль ответа общение"],
     ["astAgentMode", "Режим агента", "управление adb агент система"],
+    ["astAgentOrchestrator", "Оркестратор агентов (Gemini 3.6 Flash)", "оркестратор субагенты агенты 3.6 flash gemini 4 live яндекс музыка сказки новости экран adb web home media"],
+  ["astGeminiFallbackKeys", "Ротация API-ключей Gemini", "ротация резервный ключ gemini квота лимит бесплатный платный автовозврат"],
     ["audioRoutes", "Куда выводить звук", "hdmi телевизор проектор наушники динамики выход звука"],
     ["eqPreset", "Эквалайзер", "профиль звук музыка баланс ночной режим"],
     ["bassBoost", "Усиление баса", "бас низкие частоты басы"],
@@ -191,6 +193,7 @@
     ["visualizerStyle", "Анимация под музыку", "спектр визуализация визуализатор музыка экран"],
     ["faceStudio", "Лицо на экране", "персонаж аватар предпросмотр эмоции матрица"],
     ["scrText", "Бегущая строка", "текст надпись экран показать"],
+    ["scrDisableReplyMarquee", "Отключить бегущую строку при ответах", "бегущая строка ответы ассистент алиса экран матрица отключить выключить текст"],
     ["housePresets", "Сценарии дома", "кино спокойной ночи я дома запустить сценарий избранное"],
     ["houseXiaomi", "Xiaomi и Aqara", "сяоми аккара акара ксяоми"],
     ["houseDevices", "Устройства дома", "подключить устройство умный дом розетки лампы датчики"],

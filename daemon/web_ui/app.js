@@ -971,7 +971,8 @@
         visualizerStyle: $("visualizerStyle")?.value || "pulse_bars",
         autoMusicVisualizer: $("autoMusicVisualizer") ? $("autoMusicVisualizer").checked : true,
         sleepShowClock: $("scrSleepClock") ? $("scrSleepClock").checked : true,
-        timerCountdown: $("scrTimerCountdown") ? $("scrTimerCountdown").checked : true
+        timerCountdown: $("scrTimerCountdown") ? $("scrTimerCountdown").checked : true,
+        disableReplyMarquee: $("scrDisableReplyMarquee") ? $("scrDisableReplyMarquee").checked : false
       };
       if ($("scrAutoBri")) ls.autoBrightness = $("scrAutoBri").checked;
       if ($("scrSpeed")) ls.scrollSpeed = parseInt($("scrSpeed").value, 10);
@@ -1097,6 +1098,10 @@
             : (savedAst.voiceName || "Aoede");
         }
         if (newKey) ast.geminiApiKey = newKey;
+        const rawFb = $("astGeminiFallbackKeys")?.value.trim() || "";
+        if (rawFb) {
+          ast.geminiFallbackKeys = rawFb.split(/[\r\n,;]+/).map((s) => s.trim()).filter(Boolean);
+        }
         ast.geminiModel = ($("astModel")?.value.trim()) || state?.config?.assistant?.geminiModel || GEMINI_MODEL;
         if ($("astProxyHost")) ast.geminiProxyHost = $("astProxyHost").value.trim();
         if ($("astSearch")) ast.googleSearch = $("astSearch").checked;
@@ -1108,6 +1113,8 @@
       if ($("astQuietWhisper")) ast.quietWhisperReply = $("astQuietWhisper").checked;
       if ($("astSpeakerRecognition")) ast.speakerRecognition = $("astSpeakerRecognition").checked;
       if ($("astAgentMode")) ast.agentMode = $("astAgentMode").checked;
+      if ($("astAgentOrchestrator")) ast.agentOrchestrator = $("astAgentOrchestrator").checked;
+      if ($("astAgentModel")) ast.agentModel = $("astAgentModel").value.trim() || "gemini-3.6-flash";
       ast.memoryNotes = currentMemoryNotes;
       payload.assistant = ast;
     }
@@ -1162,6 +1169,9 @@
           providerOf({ mode: uiProviderMode() }) === sentAssistantProvider) {
         $("astApiKey").value = "";
         $("astApiKey").placeholder = KEY_SAVED_PLACEHOLDER;
+      }
+      if (payload.assistant?.geminiFallbackKeys && $("astGeminiFallbackKeys")) {
+        $("astGeminiFallbackKeys").value = "";
       }
       if (notify) showToast("Настройки сохранены");
     } catch (e) {
@@ -1692,7 +1702,7 @@
   const FALLBACK_PROVIDERS = {
     gemini: {
       id: "gemini", label: "Gemini Live",
-      models: ["gemini-3.8-live"], defaultModel: "gemini-3.8-live", defaultVoice: "Aoede",
+      models: ["gemini-4-live", "gemini-3.8-live", "gemini-2.5-flash-native-audio-preview"], defaultModel: "gemini-4-live", defaultVoice: "Aoede",
       keyLabel: "Gemini API Key", keyPlaceholder: "AIza... или AQ.Ab8...", keySet: false,
       routeLabel: "Соединение с Gemini", routeSupported: true, routeHint: "", warning: "",
       voices: [
@@ -1731,7 +1741,7 @@
     openai: ["marin", "cedar", "coral", "sage", "shimmer", "ash", "echo", "verse", "ballad", "alloy"]
   };
   const KEY_SAVED_PLACEHOLDER = "Ключ уже сохранён; пустое поле оставляет его без изменений";
-  const GEMINI_MODEL = "gemini-3.8-live";
+  const GEMINI_MODEL = "gemini-4-live";
   let appliedProvider = "";
   let astVoiceListSig = "";
   let wizVoiceListSig = "";
@@ -2408,6 +2418,7 @@
       if ($("autoMusicVisualizer")) $("autoMusicVisualizer").checked = cfg.ledScreen?.autoMusicVisualizer !== false;
       if ($("scrSleepClock")) $("scrSleepClock").checked = cfg.ledScreen?.sleepShowClock !== false;
       if ($("scrTimerCountdown")) $("scrTimerCountdown").checked = cfg.ledScreen?.timerCountdown !== false;
+      if ($("scrDisableReplyMarquee")) $("scrDisableReplyMarquee").checked = !!cfg.ledScreen?.disableReplyMarquee;
       if (cfg.night && $("nightEnabled")) {
         const fmtMin = (m) => `${String(Math.floor((m || 0) / 60)).padStart(2, "0")}:${String((m || 0) % 60).padStart(2, "0")}`;
         $("nightEnabled").checked = cfg.night.enabled === true;
@@ -2544,6 +2555,32 @@
         if ($("astQuietWhisper")) $("astQuietWhisper").checked = cfgAst.quietWhisperReply === true;
         if ($("astSpeakerRecognition")) $("astSpeakerRecognition").checked = cfgAst.speakerRecognition !== false;
         if ($("astAgentMode")) $("astAgentMode").checked = cfgAst.agentMode !== false;
+        if ($("astAgentOrchestrator")) $("astAgentOrchestrator").checked = cfgAst.agentOrchestrator !== false;
+        if ($("astAgentModel") && document.activeElement !== $("astAgentModel")) {
+          $("astAgentModel").value = cfgAst.agentModel || "gemini-3.6-flash";
+        }
+        if ($("astGeminiFallbackKeys")) {
+          const fbCount = Number(cfgAst.geminiFallbackKeyCount || 0);
+          const pool = cfgAst.geminiKeyPool || {};
+          if (document.activeElement !== $("astGeminiFallbackKeys")) {
+            $("astGeminiFallbackKeys").placeholder = fbCount > 0
+              ? `Сохранено резервных ключей: ${fbCount}. Введите новые для замены или оставьте пустым.`
+              : "По одному ключу на строку (например, платный ключ в резерв).";
+          }
+          if ($("btnClearGeminiFallbackKeys")) {
+            $("btnClearGeminiFallbackKeys").hidden = fbCount <= 0;
+          }
+          if ($("geminiKeyPoolHint")) {
+            if (fbCount > 0 && pool.usingFallback) {
+              const mins = Math.max(1, Math.ceil((Number(pool.primaryCooldownSec || 0)) / 60));
+              $("geminiKeyPoolHint").textContent = `Активен резервный ключ #${pool.activeIndex} (автовозврат на основной через ~${mins} мин).`;
+            } else if (fbCount > 0) {
+              $("geminiKeyPoolHint").textContent = `Активен основной ключ · резервных в пуле: ${fbCount} (автопереключение при лимите и автовозврат).`;
+            } else {
+              $("geminiKeyPoolHint").textContent = "При лимите основного (бесплатного) ключа станция автоматически переключится на резервный и сама вернётся на основной после восстановления квоты.";
+            }
+          }
+        }
         if ($("astFollowUp")) $("astFollowUp").value = cfgAst.followUpSec ?? 4;
         if ($("astMaxSess")) $("astMaxSess").value = cfgAst.maxSessionSec ?? 120;
         if (Array.isArray(cfgAst.memoryNotes)) {
@@ -3143,12 +3180,12 @@
   [
     "ringColor", "ringSecColor", "ringAutoBrightness",
     "scrFace", "scrBackground", "scrGlitches", "scrEmotions", "scrEffects",
-    "scrMode", "scrText", "scrColor", "scrAutoBri", "scrSleepClock", "scrTimerCountdown", "clockStyle", "visualizerStyle", "autoMusicVisualizer",
+    "scrMode", "scrText", "scrColor", "scrAutoBri", "scrSleepClock", "scrTimerCountdown", "scrDisableReplyMarquee", "clockStyle", "visualizerStyle", "autoMusicVisualizer",
     "nightEnabled", "nightStart", "nightEnd", "nightLight", "nightVolume",
     "captureMode", "aecEnable", "nsEnable", "pdmGain", "pdmFilter", "startupVolume", "startupMaxVolume", "alarmVolume", "timerVolume", "actShort", "actLong", "remoteShort", "remoteLong", "remoteDouble",
     "remoteLeftLong", "remoteRightLong", "remoteBackLong", "remotePlayDouble",
     "rotaryInvert", "rotaryStep", "locCity",
-    "wyoEn", "wyoAlways", "astEnabled", "astMode", "astRouting", "astPcAddress", "astPcModel", "astOauthRealtimeModel", "astOauthVoice", "astOauthModel", "astOauthProxy", "astVoice", "astModel",
+    "wyoEn", "wyoAlways", "astEnabled", "astMode", "astRouting", "astPcAddress", "astPcModel", "astOauthRealtimeModel", "astOauthVoice", "astOauthModel", "astOauthProxy", "astVoice", "astModel", "astAgentOrchestrator", "astAgentModel",
     "astProxyHost", "astOpenAiModel", "astOpenAiTranscription", "astOpenAiProxyHost",
     "astPrompt", "astWakeEn", "astQuickMusic", "astVoiceVolStep", "astWakeGuard", "astChime", "astSearch", "astEchoGuard", "astQuietWhisper", "astSpeakerRecognition",
     "astFollowUp", "astMaxSess", "otaAutoCheck", "otaSyncBootanim", "otaRepo", "otaBranch"
@@ -3398,6 +3435,28 @@
 
   if ($("btnSaveAll")) $("btnSaveAll").addEventListener("click", () => pushConfig(true));
   if ($("btnSaveAlice")) $("btnSaveAlice").addEventListener("click", () => pushConfig(true));
+  function renderAgentBanner(agent, text, step, maxSteps, model, running) {
+    const box = $("agentLiveBanner");
+    const lbl = $("agentLiveText");
+    if (!box || !lbl) return;
+    box.hidden = !running;
+    if (!running) { lbl.textContent = ""; return; }
+    const stepStr = maxSteps > 0 ? ` [${step}/${maxSteps}]` : "";
+    const mdlStr = model ? ` · ${model}` : "";
+    lbl.textContent = `Агент ${agent}${stepStr}${mdlStr}: ${text}`;
+  }
+  if ($("btnStopAgent")) {
+    $("btnStopAgent").addEventListener("click", async () => {
+      try {
+        await api("/api/assistant/agents/stop", "POST", {});
+        renderAgentBanner("", "", 0, 0, "", false);
+        showToast("Останавливаю агента...");
+      } catch (e) {
+        showToast("Не удалось остановить агента", true);
+      }
+    });
+  }
+
   if ($("astAgentMode")) {
     $("astAgentMode").addEventListener("change", async () => {
       const enabled = $("astAgentMode").checked;
@@ -3424,6 +3483,18 @@
       const show = inp.type === "password";
       inp.type = show ? "text" : "password";
       $("btnToggleKeyVis").textContent = show ? "Скрыть" : "Показать";
+    });
+  }
+  if ($("btnClearGeminiFallbackKeys")) {
+    $("btnClearGeminiFallbackKeys").addEventListener("click", async () => {
+      try {
+        const next = await api("/api/config", "POST", { assistant: { clearGeminiFallbackKeys: true } });
+        if ($("astGeminiFallbackKeys")) $("astGeminiFallbackKeys").value = "";
+        applyTelemetry(next, false);
+        showToast("Резервные ключи Gemini очищены");
+      } catch (e) {
+        showToast("Не удалось очистить резервные ключи: " + (e?.message || e), true);
+      }
     });
   }
 
@@ -4518,6 +4589,10 @@
       lastWsMsgAt = Date.now();
       stopHttpFallbackPoll();
       api("/api/assistant/search_sources").then(renderSearchSources).catch(() => {});
+      api("/api/assistant/agents").then((st) => {
+        if (st?.active?.running) renderAgentBanner(st.active.agent, st.active.lastStep || st.active.goal, st.active.step, st.active.maxSteps, st.active.model, true);
+        else renderAgentBanner("", "", 0, 0, "", false);
+      }).catch(() => {});
     };
     ws.onerror = () => {
       try { ws?.close(); } catch {}
@@ -4564,6 +4639,12 @@
             }
           } else if (msg.type === "search_sources") {
             renderSearchSources(msg);
+          } else if (msg.type === "agent_event") {
+            const running = msg.kind === "start" || msg.kind === "step" || msg.kind === "stopping";
+            renderAgentBanner(msg.agent || "", msg.text || "", msg.step || 0, msg.maxSteps || 0, msg.model || "", running);
+            if (msg.kind === "done" || msg.kind === "error" || msg.kind === "stopped") {
+              showToast(`Агент ${msg.agent || ""}: ${String(msg.text || "").slice(0, 90)}`);
+            }
           } else if (msg.type === "assistant_event") {
             const fakeAst = Object.assign({}, state?.assistant || {}, {
               state: msg.state || "idle",

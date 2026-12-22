@@ -168,6 +168,13 @@ void prepare_spotify_runtime(const MediaReceiverSpec& receiver, bool restart_if_
         ctl_updated = write_file_mode_atomic(ctl_path, want_ctl, 0700);
     }
 
+    const std::string autostart_path = root + "/.autostart";
+    const auto status_before = receiver_command(receiver, "status");
+    const bool already_running = (status_before.exit_code == 0 && trim_ws_copy(status_before.output) == "running");
+    if (already_running && !trusted_path(autostart_path.c_str(), false)) {
+        write_file_mode_atomic(autostart_path, "1\n", 0600);
+    }
+
     const std::string bin_path = root + "/librespot";
     bool binary_patched = false;
     bool was_running = false;
@@ -177,8 +184,7 @@ void prepare_spotify_runtime(const MediaReceiverSpec& receiver, bool restart_if_
             bool mod = false;
             if (patch_librespot_resolv_path_bytes(bin, &mod) && mod) {
                 // Stop running librespot BEFORE replacing binary so /proc/$pid/exe never turns into "(deleted)".
-                const auto st = receiver_command(receiver, "status");
-                was_running = (st.exit_code == 0 && trim_ws_copy(st.output) == "running");
+                was_running = already_running;
                 if (was_running) {
                     receiver_command(receiver, "stop");
                 }
@@ -190,15 +196,17 @@ void prepare_spotify_runtime(const MediaReceiverSpec& receiver, bool restart_if_
         }
     }
 
-    if (restart_if_patched_running && (binary_patched || ctl_updated || duck_updated)) {
+    if (restart_if_patched_running) {
+        const bool want_autostart = trusted_path(autostart_path.c_str(), false);
         bool need_start = was_running;
-        if (!need_start) {
-            const auto st = receiver_command(receiver, "status");
-            if (st.exit_code == 0 && trim_ws_copy(st.output) == "running") {
-                LOGI("Receivers", "Restarting Spotify Connect after DNS/runtime fix");
-                receiver_command(receiver, "stop");
-                need_start = true;
-            }
+        if (!need_start && (binary_patched || ctl_updated || duck_updated) && already_running) {
+            LOGI("Receivers", "Restarting Spotify Connect after DNS/runtime fix");
+            receiver_command(receiver, "stop");
+            need_start = true;
+        }
+        if (!need_start && want_autostart && !already_running) {
+            LOGI("Receivers", "Auto-starting Spotify Connect after reboot/OTA");
+            need_start = true;
         }
         if (need_start) {
             receiver_command(receiver, "start");
@@ -330,6 +338,8 @@ const char* MediaReceiverManager::install_receiver(const MediaReceiverSpec& rece
             prepare_spotify_runtime(receiver, false);
             if (receiver_command(receiver, "start").exit_code != 0)
                 error = "Spotify Connect установлен, но не запустился. Нажмите «Включить»";
+            else
+                write_file_mode_atomic(std::string(receiver.root) + "/.autostart", "1\n", 0600);
         }
     }
     std::error_code cleanup_error;
@@ -491,10 +501,12 @@ HttpResponse MediaReceiverManager::handle_post(const HttpRequest& req,
     value["ok"] = json::Value::make_bool(changed);
     if (!changed) value["error"] = json::Value::make_str(
         result.timed_out ? "Приёмник не ответил вовремя" : "Не удалось переключить приёмник");
-    if (changed && action == "start" && !is_airplay(spec_copy) && on_spotify_started) {
-        on_spotify_started();
-    } else if (changed && action == "stop" && !is_airplay(spec_copy) && on_spotify_stopped) {
-        on_spotify_stopped();
+    if (changed && action == "start" && !is_airplay(spec_copy)) {
+        write_file_mode_atomic(std::string(spec_copy.root) + "/.autostart", "1\n", 0600);
+        if (on_spotify_started) on_spotify_started();
+    } else if (changed && action == "stop" && !is_airplay(spec_copy)) {
+        ::unlink((std::string(spec_copy.root) + "/.autostart").c_str());
+        if (on_spotify_stopped) on_spotify_stopped();
     }
     return HttpResponse::json(value.dump(-1), changed ? 200 : 500);
 }

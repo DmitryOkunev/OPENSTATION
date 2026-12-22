@@ -1,46 +1,46 @@
 {
   "name": "OpenStation Max",
   "device": "yandexstation_2",
-  "version": "2.0.24",
+  "version": "2.0.25",
   "autonomous": true,
-  "changelog": "OpenStation Max 2.0.24 — исправлено приглушение музыки при вызове ассистента для всех источников (включая плавный PCM-duck для Spotify Connect и прямой UDP-дубль для Яндекс Музыки, радио и SoundCloud); починены быстрые команды во время музыки («тише», «дальше», «следующая», «предыдущая», «пауза», «стоп») с адаптивным порогом, отложенным подтверждением конца слова и звуковым откликом; исправлено переключение треков Spotify голосом и с вкладки «Музыка» (прямой MediaController для Spotify TV / Mobile, гибкий поиск Spotify Connect, мгновенные события librespot и подтверждение «назад»); обновлён OpenStation Mobile 1.0.1 (подпись v1+v2+v3) и OpenStationInstaller-2.0.24.apk.",
-  "buildTimeUtc": "2026-12-22T07:33:41Z",
+  "changelog": "OpenStation Max 2.0.25 — оркестратор на Gemini 4 Live + 7 специализированных субагентов на Gemini 3.6 Flash (выделенный агент Яндекс Музыки с точным поиском сказок/аудиокниг/подкастов/треков, агент-ресерчер свежих новостей, экран ТВ, веб, умный дом, медиа, ADB); ротация API-ключей Gemini с автовозвратом на основной бесплатный ключ после восстановления квоты; тихий таймер сна («выключи музыку / выключись через час») с полной остановкой всех плееров; починена цветная «Радуга» кольца при активной персоне и яркость часов на LED-экране в режиме ожидания; добавлена опция «Отключить бегущую строку при ответах»; исправлен пустой список Wi-Fi при первичной настройке по Bluetooth (00053), распознавание Spotify Connect (yandexstation_2) + автозапуск после ребута и нижняя панель OpenStation Mobile 1.0.2.",
+  "buildTimeUtc": "2026-12-22T11:06:57Z",
   "files": {
     "daemon": {
       "fileName": "openstationd",
-      "size": 14159944,
-      "sha256": "ead6f0f6977a7676d643c753c9658f8a07c47ec147604ac97caa174442d00e9c",
-      "url": "https://github.com/Olegu621/OPENSTATION/releases/download/v2.0.24/openstationd"
+      "size": 14477576,
+      "sha256": "45065bc62f4d77aded550b07ded94002a9c94441bb23ccd93102ec9ee81ea1e9",
+      "url": "https://github.com/Olegu621/OPENSTATION/releases/download/v2.0.25/openstationd"
     },
     "bootlogod": {
       "fileName": "bootlogod",
       "size": 672128,
-      "sha256": "83cbb9b17ab7a6aec4adbe4a2924c7a90ca89be09748b2ae7ecd0516768d4073",
-      "url": "https://github.com/Olegu621/OPENSTATION/releases/download/v2.0.24/bootlogod"
+      "sha256": "72340c7336b621b9d30aad82488745869b24f0c79fa384ffbf09f16b0970f1e2",
+      "url": "https://github.com/Olegu621/OPENSTATION/releases/download/v2.0.25/bootlogod"
     },
     "launcher": {
       "fileName": "OpenStationLauncher.apk",
-      "size": 30555056,
-      "sha256": "9919e799378e5185f0ba474e1c6028885643290207f1083952701cf2f68ddcfd",
-      "url": "https://github.com/Olegu621/OPENSTATION/releases/download/v2.0.24/OpenStationLauncher.apk"
+      "size": 30576200,
+      "sha256": "e658420789f2c6854a17e879b872418f2cc4320e3e77b26eeca481ef840bc272",
+      "url": "https://github.com/Olegu621/OPENSTATION/releases/download/v2.0.25/OpenStationLauncher.apk"
     },
     "ime": {
       "fileName": "OpenStationIME.apk",
       "size": 875975,
       "sha256": "2f4973d10704ebbddce6be8efffa18b14ee9b4b24385290db51af42e491249bd",
-      "url": "https://github.com/Olegu621/OPENSTATION/releases/download/v2.0.24/OpenStationIME.apk"
+      "url": "https://github.com/Olegu621/OPENSTATION/releases/download/v2.0.25/OpenStationIME.apk"
     },
     "bootanimation": {
       "fileName": "bootanimation.zip",
       "size": 6709382,
       "sha256": "8fa9b41c8cefc5597c87f4bec33eb7dfa6889fea0b9a327ae6c8a3b4aa8c0b86",
-      "url": "https://github.com/Olegu621/OPENSTATION/releases/download/v2.0.24/bootanimation.zip"
+      "url": "https://github.com/Olegu621/OPENSTATION/releases/download/v2.0.25/bootanimation.zip"
     },
     "bootlogo": {
       "fileName": "logo.img",
       "size": 2252608,
       "sha256": "349bfd8074c83e7ddc8ef51bc88b9d3d93a3118871e1442866f1e82f17ffc444",
-      "url": "https://github.com/Olegu621/OPENSTATION/releases/download/v2.0.24/logo.img"
+      "url": "https://github.com/Olegu621/OPENSTATION/releases/download/v2.0.25/logo.img"
     }
   }
 }

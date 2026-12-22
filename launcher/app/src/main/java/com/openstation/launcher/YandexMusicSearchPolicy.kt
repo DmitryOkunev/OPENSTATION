@@ -7,7 +7,9 @@ internal data class RankedTrackCandidate(
     val isBestTrack: Boolean = false,
     val isUgc: Boolean = false,
     val likesCount: Int = 0,
-    val originalIndex: Int = 0
+    val originalIndex: Int = 0,
+    val contentType: String = "",
+    val genre: String = ""
 )
 
 internal object YandexMusicSearchPolicy {
@@ -45,6 +47,111 @@ internal object YandexMusicSearchPolicy {
     private val LIVE_MARKERS = listOf(
         "live", "концерт", "акустика на", "unplugged"
     )
+
+    private val SPOKEN_QUERY_PREFIXES = listOf(
+        "сказк", "сказоч", "аудиосказ", "аудиокниг", "страшилк", "подкаст", "podcast",
+        "басн", "радиоспектакл", "спектакл", "былин", "колыбельн"
+    )
+
+    private val SPOKEN_QUERY_EXACT = setOf(
+        "книга", "книгу", "книги", "выпуск", "выпуска", "выпуски", "эпизод", "эпизоды",
+        "рассказ", "рассказы", "истории", "история", "сказки", "сказка", "сказку", "сказок"
+    )
+
+    private val SPOKEN_META_TOKENS = setOf(
+        "podcast", "podcast-episode", "podcast_episode", "audiobook", "audiobooks",
+        "fairy-tale", "fairy_tale", "fairytale", "fairytales", "forchildren",
+        "children", "kids", "spoken", "literature", "story", "stories", "book", "books"
+    )
+
+    private val RAP_GENRE_TOKENS = setOf(
+        "rap", "rusrap", "foreignrap", "hiphop", "hip-hop", "trap", "phonk", "drill"
+    )
+
+    fun wantsSpokenContent(rawQuery: String): Boolean {
+        val tokens = tokenize(rawQuery)
+        return tokens.any { tok ->
+            tok in SPOKEN_QUERY_EXACT || SPOKEN_QUERY_PREFIXES.any { tok.startsWith(it) }
+        }
+    }
+
+    fun wantsPodcastNewestFirst(rawQuery: String): Boolean {
+        val tokens = tokenize(rawQuery)
+        val hasPodcastWord = tokens.any {
+            it.startsWith("подкаст") || it.startsWith("podcast") ||
+                it == "выпуск" || it == "выпуска" || it == "эпизод"
+        }
+        val hasStoryWord = tokens.any {
+            it.startsWith("сказк") || it.startsWith("аудиосказ") ||
+                it.startsWith("аудиокниг") || it.startsWith("страшилк") ||
+                it.startsWith("басн") || it == "книга" || it == "книгу"
+        }
+        return hasPodcastWord && !hasStoryWord
+    }
+
+    fun isSpokenMeta(type: String = "", metaType: String = "", genre: String = ""): Boolean {
+        for (raw in listOf(type, metaType, genre)) {
+            val low = raw.trim().lowercase()
+            if (low.isEmpty()) continue
+            if (low in SPOKEN_META_TOKENS) return true
+            if (low.contains("podcast") || low.contains("audiobook") ||
+                low.contains("fairy") || low.contains("child") || low.contains("сказ")) {
+                return true
+            }
+        }
+        return false
+    }
+
+    fun isRapOrHipHopGenre(genre: String): Boolean {
+        val low = genre.trim().lowercase()
+        if (low.isEmpty()) return false
+        return low in RAP_GENRE_TOKENS || low.contains("rap") || low.contains("hiphop") || low.contains("hip-hop")
+    }
+
+    fun titleMatchRatio(query: String, candidateTitle: String): Double {
+        val qTokens = cleanQueryTokens(query).distinct()
+        if (qTokens.isEmpty()) return 0.0
+        val titleWords = tokenize(candidateTitle)
+        if (titleWords.isEmpty()) return 0.0
+        val normQ = qTokens.joinToString(" ")
+        val normTitle = titleWords.joinToString(" ")
+        if (normQ == normTitle) return 1.0
+        val matched = qTokens.count { tokenMatchesWordList(it, titleWords) }
+        return matched.toDouble() / qTokens.size.toDouble()
+    }
+
+    /**
+     * Decides whether a matching collection (podcast, audiobook, fairy-tale album, or best album)
+     * should be expanded and played ahead of loose track search results.
+     * Prevents fairy tales like "Машкины страшилки" from playing an unrelated rap track.
+     */
+    fun shouldPreferCollection(
+        query: String,
+        collectionTitle: String,
+        collectionType: String = "",
+        collectionMetaType: String = "",
+        collectionGenre: String = "",
+        isBest: Boolean = false,
+        topTrackTitle: String = "",
+        topTrackContentType: String = "",
+        topTrackGenre: String = "",
+        explicitTrackHint: Boolean = false
+    ): Boolean {
+        if (explicitTrackHint || collectionTitle.isBlank()) return false
+        val colMatch = titleMatchRatio(query, collectionTitle)
+        if (colMatch < 0.6) return false
+        val colIsSpoken = isSpokenMeta(collectionType, collectionMetaType, collectionGenre) ||
+            wantsSpokenContent(collectionTitle)
+        val queryWantsSpoken = wantsSpokenContent(query)
+        val trackIsSpoken = isSpokenMeta(topTrackContentType, "", topTrackGenre)
+        if (colIsSpoken && (!trackIsSpoken || queryWantsSpoken || isBest || colMatch >= 0.99)) {
+            return true
+        }
+        if (queryWantsSpoken && isBest && !trackIsSpoken) return true
+        val trackMatch = if (topTrackTitle.isNotBlank()) titleMatchRatio(query, topTrackTitle) else 0.0
+        if (isBest && colMatch >= 0.99 && trackMatch < 0.8) return true
+        return false
+    }
 
     fun normalize(raw: String): String =
         raw.lowercase()
@@ -145,6 +252,10 @@ internal object YandexMusicSearchPolicy {
         val wantsKaraoke = containsMarker(fullQueryNorm, KARAOKE_MARKERS)
         val wantsRemix = containsMarker(fullQueryNorm, REMIX_MARKERS)
         val wantsLive = containsMarker(fullQueryNorm, LIVE_MARKERS)
+        val wantsSpoken = wantsSpokenContent(fullQueryNorm)
+        val wantsRap = containsMarker(fullQueryNorm, listOf("рэп", "rap", "хип хоп", "hip hop", "phonk", "фонк"))
+        val explicitMusicHint = hintTitle.isNotBlank() ||
+            containsMarker(fullQueryNorm, listOf("песня", "песню", "трек", "композиция", "композицию", "сингл"))
 
         val scored = candidates.map { c ->
             val tr = c.track
@@ -235,6 +346,18 @@ internal object YandexMusicSearchPolicy {
 
             // Prefer official catalog tracks over UGC user uploads
             if (c.isUgc) score -= 420 else score += 200
+
+            // Spoken / fairy-tale / audiobook / podcast content alignment
+            val trackIsSpoken = isSpokenMeta(c.contentType, "", c.genre) ||
+                wantsSpokenContent("${tr.title} ${tr.album}")
+            if (wantsSpoken) {
+                if (trackIsSpoken) score += 420 else score -= 180
+                if (!wantsRap && isRapOrHipHopGenre(c.genre)) score -= 380
+            } else if (explicitMusicHint && !trackIsSpoken && c.contentType.equals("music", ignoreCase = true)) {
+                score += 80
+            } else if (explicitMusicHint && isSpokenMeta(c.contentType, "", "")) {
+                score -= 140
+            }
 
             // Best-result boost only if track actually matches the request
             if (c.isBestTrack && totalUniqueMatched > 0) score += 60

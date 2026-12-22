@@ -619,12 +619,11 @@ class MainActivity : Activity(), StationTransportManager.Listener {
                     #playerTrackTitle::-webkit-scrollbar,#playerTrackArtist::-webkit-scrollbar,.mini-title::-webkit-scrollbar,.mini-artist::-webkit-scrollbar,.player__legend__title::-webkit-scrollbar,.player__legend__sub-title::-webkit-scrollbar{display:none}
                     @media (max-width:760px){
                       input,select,textarea{font-size:16px!important}
-                      .bottom-nav{display:flex!important;flex-wrap:nowrap;gap:2px;width:100%;max-width:100vw;box-sizing:border-box;overflow-x:auto;overflow-y:hidden;overscroll-behavior-x:contain;overscroll-behavior-y:none;touch-action:pan-x;-webkit-overflow-scrolling:touch;scrollbar-width:none;-ms-overflow-style:none;scroll-snap-type:x proximity}
-                      .bottom-nav::-webkit-scrollbar{display:none}
-                      .bottom-nav .tab{flex:1 0 68px;width:auto;min-width:68px;padding:0 4px;box-sizing:border-box;overflow:hidden;scroll-snap-align:center}
-                      .bottom-nav .tab>span:last-child{display:block;max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-                      .bottom-nav .pill{width:42px;height:28px;flex:0 0 auto}
-                      .bottom-nav .pill svg,.bottom-nav .pill .ico{width:20px;height:20px}
+                      .bottom-nav{display:grid!important;grid-template-columns:repeat(5,minmax(0,1fr))!important;width:100%;max-width:100vw;box-sizing:border-box;overflow:visible!important;overscroll-behavior:none}
+                      .bottom-nav button{min-width:0;width:100%;padding:0 2px;box-sizing:border-box;overflow:visible!important}
+                      .bottom-nav button>span:not(.pill){display:block;max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+                      .bottom-nav #mobTabAlice{overflow:visible!important}
+                      .bottom-nav #mobTabAlice .pill{margin-top:-13px;width:42px;height:42px;border-radius:50%;flex:none}
                       .mini-bottom{max-width:calc(100vw - 20px);box-sizing:border-box;overflow:hidden}
                       .mini-bottom .mini-meta{min-width:0!important;flex:1 1 0!important;overflow:hidden!important}
                       .mini-bottom .mini-ctrls{flex:0 0 auto!important}
@@ -674,6 +673,7 @@ class MainActivity : Activity(), StationTransportManager.Listener {
                   if (nav) {
                     var lastActive = null;
                     var ensureActive = function () {
+                      if (nav.scrollWidth <= nav.clientWidth + 4) return;
                       var active = nav.querySelector('.tab.active');
                       if (active && active !== lastActive) {
                         lastActive = active;

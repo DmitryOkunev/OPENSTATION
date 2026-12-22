@@ -59,6 +59,7 @@ struct LedScreenConfig {
     bool auto_music_visualizer = true;   // smooth auto morph orb + LED screen when music plays
     bool sleep_show_clock = true;        // keep dimmed clock visible on front LED screen during sleep
     bool timer_countdown = true;         // show remaining timer MM:SS on front LED screen while running
+    bool disable_reply_marquee = false;  // suppress scrolling answer text banner on LED matrix during assistant replies
     std::string text = "OPEN STATION MAX";
     std::string color = "#ffffff";
     int brightness = 100;                // 0..100 or max_brightness
@@ -145,7 +146,14 @@ struct AssistantConfig {
     std::string name = "\xD0\x90\xD0\xBB\xD0\xB8\xD1\x81\xD0\xB0"; // Алиса (dynamic custom wake & persona name)
     std::string wake_phrase = "alisa"; // alisa or yandex (stock Yandex spotter only)
     std::string gemini_api_key;
-    std::string gemini_model = "gemini-3.8-live";
+    // Backup Gemini API keys (e.g. paid fallback after primary free-tier quota hits 429).
+    // Automatic cooldown & Pacific-midnight reset return traffic to the primary key once quota recovers.
+    std::vector<std::string> gemini_fallback_keys;
+    std::string gemini_model = "gemini-4-live";
+    // Multi-agent orchestrator: Live voice model delegates complex multi-step tasks
+    // (adb, screen, web, home, media, yandex_music, news) to a fast specialist executor model.
+    bool agent_orchestrator = true;
+    std::string agent_model = "gemini-3.6-flash";
     // Transport remains independent from the Wyoming/off selector.
     std::string routing = "live"; // live, pc, cloud, chatgpt_oauth (offline/hybrid Vosk modes removed)
     std::string pc_address;

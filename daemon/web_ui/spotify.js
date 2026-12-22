@@ -154,7 +154,7 @@
       missing: "Установите приёмник для воспроизведения на станции.",
       installing: "Скачивание и установка…",
       stopped: "Приёмник выключен.",
-      running: "На телефоне выберите «OpenStation Max» в списке устройств Spotify.",
+      running: "На телефоне выберите «OpenStation Max» (или «yandexstation_2») в списке устройств Spotify.",
       error: "Приёмник не отвечает.",
     };
     byId("spReceiverState").textContent = (receiver && receiver.message) || descriptions[state] || "Статус подключения недоступен.";

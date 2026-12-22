@@ -1030,10 +1030,9 @@ void FramebufferHw::render_ring(double t_sec, const LedRingConfig& cfg) {
 
     const bool has_persona_col = !persona_hex.empty();
     const Rgb persona_col = has_persona_col ? parse_hex_color(persona_hex, primary) : primary;
-    if (has_persona_col) {
-        primary = persona_col;
-        secondary = lerp_rgb(persona_col, Rgb{255, 255, 255}, 0.28f);
-    }
+    // Persona color only tints voice-assistant active states (Listening/Thinking/Speaking),
+    // never hijacking the user's explicit idle ring mode (rainbow/solid/breathe/spinner/music)
+    // or overriding the user's chosen primary/secondary colors.
 
     // What the ring is showing right now (same priority as the branches below); a change
     // crossfades from the previous ring image instead of jumping.
@@ -1048,7 +1047,7 @@ void FramebufferHw::render_ring(double t_sec, const LedRingConfig& cfg) {
     else if (asleep) ring_key = "sleep";
     else if (muted && cfg.mode != "off") ring_key = "muted";
     else if (ny_active) ring_key = "new_year";
-    else ring_key = "mode:" + cfg.mode + ":" + persona_hex;
+    else ring_key = "mode:" + cfg.mode;
 
     if (led_ind_active) {
         // Host API v3: persistent alert indicator, highest priority ring scene.
@@ -1232,18 +1231,10 @@ void FramebufferHw::render_ring(double t_sec, const LedRingConfig& cfg) {
             }
         }
     } else { // "rainbow"
-        if (has_persona_col) {
-            for (int i = 0; i < 24; ++i) {
-                float w = 0.5f + 0.5f * std::sin(static_cast<float>(t_sec * spd * 2.4 - i * (2.0 * kPi / 12.0)));
-                Rgb hi = lerp_rgb(persona_col, Rgb{255, 255, 255}, 0.24f);
-                logical[i] = lerp_rgb(scale_rgb(persona_col, 0.30f), hi, w);
-            }
-        } else {
-            float phase = static_cast<float>(t_sec * spd * 45.0);
-            for (int i = 0; i < 24; ++i) {
-                float hue = phase + (360.0f / 24.0f) * i;
-                logical[i] = hsv_to_rgb(hue, 0.95f, 1.0f);
-            }
+        float phase = static_cast<float>(t_sec * spd * 45.0);
+        for (int i = 0; i < 24; ++i) {
+            float hue = phase + (360.0f / 24.0f) * i;
+            logical[i] = hsv_to_rgb(hue, 0.95f, 1.0f);
         }
     }
 
@@ -1463,11 +1454,15 @@ void FramebufferHw::render_screen(double t_sec, const LedScreenConfig& cfg) {
     int max_bl = std::max(1, fb5_max_bl_);
     int bl = std::clamp((bri_pct * max_bl) / 100, 0, max_bl);
     double cur_lux = std::max(0.0, last_lux_.load());
-    if (cfg.auto_brightness) {
+    if (cfg.auto_brightness && lux_valid_.load()) {
         if (bri_pct <= 0) {
             bl = 0;
         } else {
-            double norm = std::clamp(std::log10(cur_lux + 1.0) / 2.4, 0.05, 1.0);
+            // Calibrated for the IS31FL3733 25x16 dot matrix behind Station Max acoustic cloth:
+            // indoor shaded readings next to a TV are often 1..15 lux, so keep a readable floor
+            // (28% in pitch dark -> ~54% at 5 lux -> 100% in bright daylight) scaled by bri_pct.
+            double t_lux = std::clamp(std::log10(cur_lux + 1.0) / 2.2, 0.0, 1.0);
+            double norm = 0.28 + 0.72 * t_lux;
             double scaled = norm * static_cast<double>(max_bl) * (static_cast<double>(bri_pct) / 100.0);
             bl = std::clamp(static_cast<int>(std::lround(scaled)), 1, max_bl);
         }

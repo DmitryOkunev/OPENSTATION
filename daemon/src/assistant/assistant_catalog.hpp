@@ -42,6 +42,10 @@ std::string build_system_prompt_text(const AssistantConfig& c,
 // by `plugin_tools` verbatim when it is an array.
 json::Value build_tool_decls(const AssistantConfig& c, const char* provider, const json::Value& plugin_tools);
 
+// Specialist-agent-only tool declarations (e.g. structured Yandex Music search/inspect/exact-play
+// tools) kept out of the Live voice model's setup to keep Gemini Live lean and fast.
+json::Value build_agent_extra_tool_decls();
+
 // Wraps the system text and declarations into the Gemini Live {"setup":{...}}
 // client message. `announcement` drops the tools array (one-way speech),
 // `manual_activity` disables server VAD (remote/ptt capture).

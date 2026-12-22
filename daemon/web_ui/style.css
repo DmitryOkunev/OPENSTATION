@@ -1770,6 +1770,7 @@ body.offline .content { opacity: 0.45; pointer-events: none; }
     padding: 7px 2px calc(7px + env(safe-area-inset-bottom));
     background: #1a1a1f;
     border-top: 1px solid var(--border);
+    overflow: visible;
   }
   .bottom-nav .tab:is([data-tab="sound"], [data-tab="home"], [data-tab="system"], [data-tab="plugins"]) { display: none; }
   .bottom-nav button {
@@ -1785,9 +1786,10 @@ body.offline .content { opacity: 0.45; pointer-events: none; }
     background: transparent;
     color: var(--muted);
     cursor: pointer;
+    overflow: visible;
     font: 500 clamp(.70rem, 3.1vw, .8rem)/1.32 var(--font);
   }
-  .bottom-nav .tab span:last-child {
+  .bottom-nav button > span:not(.pill) {
     max-width: 96%;
     overflow: hidden;
     white-space: nowrap;

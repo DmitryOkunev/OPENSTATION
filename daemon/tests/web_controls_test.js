@@ -1166,3 +1166,77 @@ test("custom LLM provider configurator supports presets, custom base URL, per-pr
   assert.equal(calls[1].body.assistant.cloudApiKey, undefined);
   assert.equal(calls[1].body.assistant.cloudModel, "llama-3.3-70b-versatile");
 });
+
+test("LED screen option disables assistant reply marquee and is searchable", () => {
+  const html = fs.readFileSync(path.join(__dirname, "../web_ui", "index.html"), "utf8");
+  assert.match(html, /for="scrDisableReplyMarquee">Отключить бегущую строку при ответах<\/label>/);
+  assert.match(html, /id="scrDisableReplyMarquee"/);
+
+  const collect = fragment("app.js", 'if (want("ledScreen") && $("scrMode"))', 'if (want("audio") && $("eqPreset"))');
+  const fields = {
+    scrMode: { value: "clock" },
+    scrFace: { value: "auto" },
+    scrBackground: { checked: true },
+    scrGlitches: { checked: true },
+    scrEmotions: { checked: true },
+    scrEffects: { checked: true },
+    scrText: { value: "TEST" },
+    scrBri: { value: "90" },
+    clockStyle: { value: "classic" },
+    visualizerStyle: { value: "pulse_bars" },
+    autoMusicVisualizer: { checked: true },
+    scrSleepClock: { checked: true },
+    scrTimerCountdown: { checked: true },
+    scrDisableReplyMarquee: { checked: true }
+  };
+  const payload = {};
+  vm.runInNewContext(collect, { payload, want: () => true, $: id => fields[id] || null });
+  assert.equal(payload.ledScreen.disableReplyMarquee, true);
+
+  const catalogue = fragment("settings.js", "const entries = [", "// Navigate without");
+  const search = fragment("settings.js", "function normalize(value)", "function render()");
+  const lookup = vm.runInNewContext(catalogue + search + "\nq => findSettings(normalize(q))", {
+    $: () => ({ closest: () => null })
+  });
+  assert.equal(lookup("бегущая строка при ответах")[0].id, "scrDisableReplyMarquee");
+});
+
+test("mobile bottom navigation keeps 5-column unclipped grid for Alice orb and More tab", () => {
+  const html = fs.readFileSync(path.join(__dirname, "../web_ui", "index.html"), "utf8");
+  assert.match(html, /id="dashMore"[^>]*>.*<span>Ещё<\/span><\/button>/);
+
+  const css = fs.readFileSync(path.join(__dirname, "../web_ui", "style.css"), "utf8");
+  assert.match(css, /\.bottom-nav\s*\{[^}]*grid-template-columns:\s*repeat\(5,\s*minmax\(0,\s*1fr\)\)[^}]*overflow:\s*visible;/);
+
+  const kt = fs.readFileSync(path.join(__dirname, "../../mobile/app/src/main/java/com/openstation/mobile/MainActivity.kt"), "utf8");
+  assert.doesNotMatch(kt, /\.bottom-nav\{[^}]*overflow-y:hidden/);
+  assert.doesNotMatch(kt, /\.bottom-nav\{[^}]*display:flex!important/);
+  assert.match(kt, /\.bottom-nav\{display:grid!important;grid-template-columns:repeat\(5,minmax\(0,1fr\)\)!important;[^}]*overflow:visible!important/);
+});
+
+test("agent orchestrator defaults to gemini-4-live + gemini-3.6-flash with 7 agents and Gemini key rotation", () => {
+  const html = fs.readFileSync(path.join(__dirname, "../web_ui", "index.html"), "utf8");
+  assert.match(html, /id="astModel"[^>]*value="gemini-4-live"/);
+  assert.match(html, /id="astAgentOrchestrator"/);
+  assert.match(html, /yandex_music.*news/);
+  assert.match(html, /id="astAgentModel"[^>]*value="gemini-3\.6-flash"/);
+  assert.match(html, /id="btnStopAgent"/);
+  assert.match(html, /id="astGeminiFallbackKeys"/);
+  assert.match(html, /id="btnClearGeminiFallbackKeys"/);
+  assert.match(html, /id="geminiKeyPoolHint"/);
+
+  const appJs = fs.readFileSync(path.join(__dirname, "../web_ui", "app.js"), "utf8");
+  assert.match(appJs, /const GEMINI_MODEL = "gemini-4-live"/);
+  assert.match(appJs, /msg\.type === "agent_event"/);
+  assert.match(appJs, /\/api\/assistant\/agents\/stop/);
+  assert.match(appJs, /geminiFallbackKeys/);
+  assert.match(appJs, /clearGeminiFallbackKeys/);
+
+  const catalogue = fragment("settings.js", "const entries = [", "// Navigate without");
+  const search = fragment("settings.js", "function normalize(value)", "function render()");
+  const lookup = vm.runInNewContext(catalogue + search + "\nq => findSettings(normalize(q))", {
+    $: () => ({ closest: () => null })
+  });
+  assert.equal(lookup("оркестратор 3.6 flash")[0].id, "astAgentOrchestrator");
+  assert.equal(lookup("ротация резервный ключ gemini")[0].id, "astGeminiFallbackKeys");
+});

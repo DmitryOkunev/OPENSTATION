@@ -23,6 +23,10 @@
 #include <ctime>
 #include <unistd.h>
 
+#if defined(__ANDROID__)
+#include <sys/system_properties.h>
+#endif
+
 namespace openstation {
 namespace {
 
@@ -62,6 +66,32 @@ bool iequals_ascii(std::string_view a, std::string_view b) {
     return true;
 }
 
+bool istarts_with_ascii(std::string_view s, std::string_view prefix) {
+    return s.size() >= prefix.size() && iequals_ascii(s.substr(0, prefix.size()), prefix);
+}
+
+std::string_view trim_ascii_view(std::string_view s) {
+    while (!s.empty() && std::isspace(static_cast<unsigned char>(s.front()))) s.remove_prefix(1);
+    while (!s.empty() && std::isspace(static_cast<unsigned char>(s.back()))) s.remove_suffix(1);
+    return s;
+}
+
+const std::string& station_model_name() {
+    static const std::string cached = []() -> std::string {
+#if defined(__ANDROID__)
+        char buf[PROP_VALUE_MAX] {};
+        if (__system_property_get("ro.product.model", buf) > 0 && buf[0] != '\0') {
+            return std::string(buf);
+        }
+        if (__system_property_get("ro.product.device", buf) > 0 && buf[0] != '\0') {
+            return std::string(buf);
+        }
+#endif
+        return "yandexstation_2";
+    }();
+    return cached;
+}
+
 constexpr char kScope[] = "user-read-playback-state user-modify-playback-state "
                           "playlist-read-private playlist-read-collaborative user-library-read user-library-modify";
 
@@ -76,19 +106,15 @@ std::string str(const Value& object, const char* key) {
 }
 
 bool matches_station_device(const Value& device, const std::string& expected_id, bool allow_active_fallback) {
-    const std::string id = str(device, "id");
-    if (id.empty() || field(device, "is_restricted").as_bool()) return false;
-    if (!expected_id.empty() && id == expected_id) return true;
-    const std::string name = str(device, "name");
-    if (!name.empty() && iequals_ascii(name, kDeviceName)) return true;
-    if (allow_active_fallback && field(device, "is_active").as_bool()) {
-        const std::string dtype = str(device, "type");
-        if (dtype.empty() || iequals_ascii(dtype, "Speaker") || iequals_ascii(dtype, "AVR") ||
-            iequals_ascii(dtype, "TV") || iequals_ascii(dtype, "Computer")) {
-            return true;
-        }
-    }
-    return false;
+    return SpotifyMusic::matches_station_device_info(
+        str(device, "id"),
+        str(device, "name"),
+        str(device, "type"),
+        field(device, "is_active").as_bool(),
+        field(device, "is_restricted").as_bool(),
+        expected_id,
+        allow_active_fallback,
+        station_model_name());
 }
 
 HttpResponse reply(Value value, int status = 200) {
@@ -865,11 +891,16 @@ HttpResponse SpotifyMusic::command(const Value& input, const std::atomic<bool>* 
     const int devices = api("/me/player/devices", result, "GET", "", abort);
     if (devices != 200) return api_error(devices);
     const auto& list = field(result, "devices").arr_val;
+    const auto& model_name = station_model_name();
     auto find_receiver = [&](int mode) {
         return std::find_if(list.begin(), list.end(), [&](const Value& item) {
             if (field(item, "is_restricted").as_bool() || str(item, "id").empty()) return false;
+            const std::string item_name = str(item, "name");
             if (mode == 0) return str(item, "id") == target;
-            if (mode == 1) return iequals_ascii(str(item, "name"), kDeviceName);
+            if (mode == 1) return iequals_ascii(item_name, kDeviceName);
+            if (mode == 2) return field(item, "is_active").as_bool() &&
+                                  SpotifyMusic::is_station_device_name(item_name, model_name);
+            if (mode == 3) return SpotifyMusic::is_station_device_name(item_name, model_name);
             return live_connect_playing && field(item, "is_active").as_bool() &&
                    matches_station_device(item, target, true);
         });
@@ -877,8 +908,10 @@ HttpResponse SpotifyMusic::command(const Value& input, const std::atomic<bool>* 
     auto receiver = find_receiver(0);
     if (receiver == list.end()) receiver = find_receiver(1);
     if (receiver == list.end()) receiver = find_receiver(2);
+    if (receiver == list.end()) receiver = find_receiver(3);
+    if (receiver == list.end()) receiver = find_receiver(4);
     if (receiver == list.end()) return error(
-        "Включите Spotify Connect на станции и выберите «OpenStation Max» в списке устройств Spotify на телефоне.", 409);
+        "Включите Spotify Connect на станции и выберите «OpenStation Max» (или «yandexstation_2») в списке устройств Spotify на телефоне.", 409);
     const std::string resolved_id = str(*receiver, "id");
     const bool matched_is_active = field(*receiver, "is_active").as_bool();
     int response = api("/me/player" + path + "device_id=" + url_encode(resolved_id), result, method,
@@ -1820,6 +1853,37 @@ json::Value SpotifyMusic::music_command(const std::string& action, const Value& 
         } while (Clock::now() < deadline);
     }
     return result;
+}
+
+bool SpotifyMusic::is_station_device_name(std::string_view name, std::string_view extra_name) {
+    const std::string_view trimmed = trim_ascii_view(name);
+    if (trimmed.empty()) return false;
+    if (iequals_ascii(trimmed, kDeviceName)) return true;
+    if (istarts_with_ascii(trimmed, "OpenStation Max ")) return true;
+    if (iequals_ascii(trimmed, "OpenStation")) return true;
+    if (iequals_ascii(trimmed, "yandexstation_2")) return true;
+    if (iequals_ascii(trimmed, "Yandex Station Max")) return true;
+    if (iequals_ascii(trimmed, "Station Max")) return true;
+    if (trimmed == "Яндекс Станция Макс" || trimmed == "яндекс станция макс") return true;
+    const std::string_view extra_trimmed = trim_ascii_view(extra_name);
+    if (!extra_trimmed.empty() && iequals_ascii(trimmed, extra_trimmed)) return true;
+    return false;
+}
+
+bool SpotifyMusic::matches_station_device_info(std::string_view id, std::string_view name,
+                                               std::string_view type, bool is_active, bool is_restricted,
+                                               std::string_view expected_id, bool allow_active_fallback,
+                                               std::string_view extra_name) {
+    if (id.empty() || is_restricted) return false;
+    if (!expected_id.empty() && id == expected_id) return true;
+    if (is_station_device_name(name, extra_name)) return true;
+    if (allow_active_fallback && is_active) {
+        if (type.empty() || iequals_ascii(type, "Speaker") || iequals_ascii(type, "AVR") ||
+            iequals_ascii(type, "TV") || iequals_ascii(type, "Computer")) {
+            return true;
+        }
+    }
+    return false;
 }
 
 } // namespace openstation

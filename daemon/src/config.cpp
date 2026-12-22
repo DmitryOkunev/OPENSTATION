@@ -349,11 +349,21 @@ void DaemonConfig::sanitize_and_validate() {
            (assistant.gemini_api_key.back() == '\n' || assistant.gemini_api_key.back() == '\r' || assistant.gemini_api_key.back() == ' ')) {
         assistant.gemini_api_key.pop_back();
     }
-    // Default to gemini-3.8-live if unset, while preserving explicit overrides.
+    // Default to gemini-4-live if unset, while preserving explicit overrides.
     if (assistant.gemini_model.empty()) {
-        assistant.gemini_model = "gemini-3.8-live";
+        assistant.gemini_model = "gemini-4-live";
     }
     utf8_truncate(assistant.gemini_model, 96);
+    {
+        std::string clean_am;
+        clean_am.reserve(assistant.agent_model.size());
+        for (unsigned char uc : assistant.agent_model) {
+            if (uc <= 0x20 || uc >= 0x7F) continue;
+            clean_am.push_back(static_cast<char>(uc));
+            if (clean_am.size() >= 96) break;
+        }
+        assistant.agent_model = clean_am.empty() ? std::string("gemini-3.6-flash") : std::move(clean_am);
+    }
     {
         std::string clean_proxy;
         clean_proxy.reserve(assistant.gemini_proxy_host.size());
@@ -588,6 +598,7 @@ json::Value DaemonConfig::to_json() const {
     ls["autoMusicVisualizer"] = Value::make_bool(led_screen.auto_music_visualizer);
     ls["sleepShowClock"] = Value::make_bool(led_screen.sleep_show_clock);
     ls["timerCountdown"] = Value::make_bool(led_screen.timer_countdown);
+    ls["disableReplyMarquee"] = Value::make_bool(led_screen.disable_reply_marquee);
     ls["text"] = Value::make_str(led_screen.text);
     ls["color"] = Value::make_str(led_screen.color);
     ls["brightness"] = Value::make_int(led_screen.brightness);
@@ -692,7 +703,16 @@ json::Value DaemonConfig::to_json() const {
     ast["name"] = Value::make_str(assistant.name);
     ast["wakePhrase"] = Value::make_str(assistant.wake_phrase);
     ast["geminiApiKey"] = Value::make_str(assistant.gemini_api_key);
+    {
+        Value fbk = Value::make_arr();
+        for (const auto& k : assistant.gemini_fallback_keys) {
+            if (!k.empty()) fbk.push(Value::make_str(k));
+        }
+        ast["geminiFallbackKeys"] = std::move(fbk);
+    }
     ast["geminiModel"] = Value::make_str(assistant.gemini_model);
+    ast["agentOrchestrator"] = Value::make_bool(assistant.agent_orchestrator);
+    ast["agentModel"] = Value::make_str(assistant.agent_model);
     ast["quickCommands"] = Value::make_bool(assistant.quick_commands);
     ast["quickMusicCommands"] = Value::make_bool(assistant.quick_music_commands);
     ast["voiceVolumeStep"] = Value::make_int(assistant.voice_volume_step);
@@ -841,6 +861,7 @@ void DaemonConfig::from_json(const json::Value& v) {
         if (auto* x = ls->get("autoMusicVisualizer"); x && x->is_bool()) led_screen.auto_music_visualizer = x->as_bool();
         if (auto* x = ls->get("sleepShowClock"); x && x->is_bool()) led_screen.sleep_show_clock = x->as_bool();
         if (auto* x = ls->get("timerCountdown"); x && x->is_bool()) led_screen.timer_countdown = x->as_bool();
+        if (auto* x = ls->get("disableReplyMarquee"); x && x->is_bool()) led_screen.disable_reply_marquee = x->as_bool();
         if (auto* x = ls->get("text"); x && x->is_str()) led_screen.text = x->as_str();
         if (auto* x = ls->get("color"); x && x->is_str()) led_screen.color = x->as_str();
         if (auto* x = ls->get("brightness"); x && x->is_num()) led_screen.brightness = x->as_int();
@@ -1013,7 +1034,55 @@ void DaemonConfig::from_json(const json::Value& v) {
         if (auto* x = ast->get("wakePhrase"); x && x->is_str()) assistant.wake_phrase = x->as_str();
         // Empty = preserve stored secret because status JSON masks secrets.
         if (auto* x = ast->get("geminiApiKey"); x && x->is_str() && !x->as_str().empty()) assistant.gemini_api_key = x->as_str();
+        if (auto* x = ast->get("clearGeminiFallbackKeys"); x && x->is_bool() && x->as_bool()) {
+            assistant.gemini_fallback_keys.clear();
+        }
+        if (auto* fb = ast->get("geminiFallbackKeys")) {
+            auto push_clean_fb = [&](std::vector<std::string>& dst, const std::string& raw) {
+                std::string s;
+                s.reserve(raw.size());
+                for (unsigned char uc : raw) {
+                    if (uc <= 0x20 || uc >= 0x7F) continue;
+                    s.push_back(static_cast<char>(uc));
+                }
+                if (s.empty() || s.size() > 256) return;
+                if (s == assistant.gemini_api_key) return;
+                if (std::find(dst.begin(), dst.end(), s) != dst.end()) return;
+                if (dst.size() < 8) dst.push_back(std::move(s));
+            };
+            if (fb->is_arr()) {
+                std::vector<std::string> parsed;
+                for (const auto& item : fb->arr_val) {
+                    if (item.is_str()) push_clean_fb(parsed, item.as_str());
+                }
+                if (!parsed.empty()) assistant.gemini_fallback_keys = std::move(parsed);
+            } else if (fb->is_str() && !fb->as_str().empty()) {
+                std::vector<std::string> parsed;
+                std::string cur;
+                for (char ch : fb->as_str()) {
+                    if (ch == '\n' || ch == '\r' || ch == ',' || ch == ';' || ch == ' ') {
+                        if (!cur.empty()) {
+                            push_clean_fb(parsed, cur);
+                            cur.clear();
+                        }
+                    } else {
+                        cur.push_back(ch);
+                    }
+                }
+                if (!cur.empty()) push_clean_fb(parsed, cur);
+                if (!parsed.empty()) assistant.gemini_fallback_keys = std::move(parsed);
+            }
+        }
         if (auto* x = ast->get("geminiModel"); x && x->is_str() && !x->as_str().empty()) assistant.gemini_model = x->as_str();
+        const auto* ao = ast->get("agentOrchestrator");
+        if (ao && ao->is_bool()) {
+            assistant.agent_orchestrator = ao->as_bool();
+        } else if (assistant.gemini_model == "gemini-3.8-live") {
+            // One-time upgrade for pre-v2.0.25 configs: promote legacy default 3.8-live -> 4-live
+            // (runtime auto-fallback to 3.8-live protects keys without 4-live access).
+            assistant.gemini_model = "gemini-4-live";
+        }
+        if (auto* x = ast->get("agentModel"); x && x->is_str() && !x->as_str().empty()) assistant.agent_model = x->as_str();
         if (auto* x = ast->get("geminiProxyHost"); x && x->is_str()) assistant.gemini_proxy_host = x->as_str();
         if (auto* x = ast->get("voiceName"); x && x->is_str()) assistant.voice_name = x->as_str();
         if (auto* x = ast->get("systemPrompt"); x && x->is_str()) assistant.system_prompt = x->as_str();

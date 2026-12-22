@@ -867,11 +867,11 @@ inline void format_timer_countdown_digits(int remaining_sec, int (&digits)[4], b
     }
 }
 
-// Night/standby clock brightness when HDMI is off: gently dimmed (max ~32% of panel max)
-// so the clock stays readable in a dark room without glaring, never turning completely black.
+// Night/standby clock brightness when HDMI is off: gently dimmed (12%..32% of panel max)
+// so the clock stays readable through acoustic cloth without glaring, never turning invisible.
 inline int effective_sleep_clock_backlight(int normal_bl, int max_bl, bool auto_brightness) {
     const int hi = std::max(1, max_bl);
-    const int min_bl = std::max(1, hi / 20);
+    const int min_bl = std::max(1, (hi * 12) / 100);
     const int night_cap = std::max(min_bl, (hi * 32) / 100);
     if (normal_bl <= 0 && !auto_brightness) return 0;
     return std::clamp(normal_bl, min_bl, night_cap);

@@ -106,4 +106,51 @@ class YandexMusicSearchPolicyTest {
         )
         assertEquals("10", remixRequested.first().id)
     }
+
+    @Test
+    fun fairyTalesLikeMashkinyStrashilkiBeatRandomRapTracks() {
+        assertTrue(YandexMusicSearchPolicy.wantsSpokenContent("Машкины страшилки"))
+        assertTrue(YandexMusicSearchPolicy.wantsSpokenContent("включи сказку Колобок"))
+        assertFalse(YandexMusicSearchPolicy.wantsPodcastNewestFirst("Машкины страшилки"))
+        assertTrue(YandexMusicSearchPolicy.wantsPodcastNewestFirst("включи последний выпуск подкаста Куджи"))
+
+        assertTrue(
+            YandexMusicSearchPolicy.shouldPreferCollection(
+                query = "Машкины страшилки",
+                collectionTitle = "Машкины страшилки",
+                collectionType = "podcast",
+                collectionMetaType = "podcast",
+                collectionGenre = "fairytales",
+                isBest = false,
+                topTrackTitle = "Машкины страшилки",
+                topTrackContentType = "music",
+                topTrackGenre = "rusrap",
+                explicitTrackHint = false
+            )
+        )
+
+        val rapTrack = RankedTrackCandidate(
+            track = tr("100", "Машкины страшилки", "MC Random", "Уличный альбом"),
+            isBestTrack = false,
+            isUgc = false,
+            likesCount = 15000,
+            originalIndex = 0,
+            contentType = "music",
+            genre = "rusrap"
+        )
+        val realFairyTale = RankedTrackCandidate(
+            track = tr("101", "Машкины страшилки. Выпуск 1", "Маша и Медведь", "Машкины страшилки"),
+            isBestTrack = false,
+            isUgc = false,
+            likesCount = 1200,
+            originalIndex = 1,
+            contentType = "podcast-episode",
+            genre = "fairytales"
+        )
+        val ranked = YandexMusicSearchPolicy.rankCandidates(
+            listOf(rapTrack, realFairyTale),
+            rawQuery = "Машкины страшилки"
+        )
+        assertEquals("101", ranked.first().id)
+    }
 }

@@ -8,14 +8,25 @@
 #include <functional>
 #include <mutex>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <vector>
 
 namespace openstation {
 
+enum class TimerMode {
+    Alert,      // Standard countdown timer with sound chime + LED banner
+    StopMusic,  // Sleep timer: silently stops all music/audio playback, no chime
+    Sleep,      // Sleep timer: silently stops all music/audio playback AND puts station/TV to sleep
+};
+
+const char* timer_mode_to_str(TimerMode mode);
+TimerMode parse_timer_mode(std::string_view mode_str, std::string_view label = {});
+
 struct TimerEntry {
     int id = 0;
     std::string label;
+    TimerMode mode = TimerMode::Alert;
     int total_sec = 0;
     std::chrono::steady_clock::time_point fire_tp{};
 };
@@ -30,11 +41,11 @@ public:
     void start(FireCallback on_fire);
     void stop();
 
-    int set_timer(int seconds, const std::string& label);
+    int set_timer(int seconds, const std::string& label, TimerMode mode = TimerMode::Alert);
     int cancel_timer(const std::string& id_or_label);
     json::Value list_timers_json();
     size_t active_count();
-    // Seconds remaining on the soonest active timer, or -1 if no timers are running.
+    // Seconds remaining on the soonest active alert timer, or -1 if none are running.
     int next_remaining_sec();
 
 private:

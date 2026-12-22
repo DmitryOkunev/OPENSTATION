@@ -868,7 +868,7 @@ json::Value probe_gemini_live_json(const std::string& api_key_in,
 
     std::string key = trim_ws_copy(api_key_in);
     std::string model = trim_ws_copy(model_in);
-    if (model.empty()) model = "gemini-3.8-live";
+    if (model.empty()) model = "gemini-4-live";
     if (model.rfind("models/", 0) != 0) model = "models/" + model;
     std::string proxy_host = trim_ws_copy(proxy_host_in);
 

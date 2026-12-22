@@ -8,6 +8,46 @@
 
 namespace openstation {
 
+const char* timer_mode_to_str(TimerMode mode) {
+    switch (mode) {
+        case TimerMode::StopMusic: return "stop_music";
+        case TimerMode::Sleep: return "sleep";
+        default: return "alert";
+    }
+}
+
+TimerMode parse_timer_mode(std::string_view mode_str, std::string_view label) {
+    const auto m = alarm_utf8_lower(alarm_trim_copy(std::string(mode_str)));
+    if (!m.empty()) {
+        if (m == "stop_music" || m == "music_off" || m == "stop_audio" || m == "sleep_music" || m == "stop") {
+            return TimerMode::StopMusic;
+        }
+        if (m == "sleep" || m == "power_off" || m == "sleep_station" || m == "standby" || m == "off") {
+            return TimerMode::Sleep;
+        }
+        if (m == "alert" || m == "alarm" || m == "chime" || m == "normal") {
+            return TimerMode::Alert;
+        }
+    }
+    const auto l = alarm_utf8_lower(alarm_trim_copy(std::string(label)));
+    if (!l.empty()) {
+        auto has = [&](const char* needle) { return l.find(needle) != std::string::npos; };
+        if (has("выключись") || has("усыпить") || has("усни") ||
+            has("выключение колонки") || has("выключить колонку") ||
+            has("выключение станции") || has("выключить станцию") ||
+            has("sleep_station") || has("power_off")) {
+            return TimerMode::Sleep;
+        }
+        if (has("таймер сна") || has("выключить музыку") || has("выключение музыки") ||
+            has("остановить музыку") || has("выключить сказку") || has("остановить сказку") ||
+            has("выключить аудио") || has("выключить звук") || has("выключить воспроизведение") ||
+            has("sleep timer") || has("stop music")) {
+            return TimerMode::StopMusic;
+        }
+    }
+    return TimerMode::Alert;
+}
+
 TimerManager::~TimerManager() {
     stop();
 }
@@ -31,19 +71,29 @@ void TimerManager::stop() {
     }
 }
 
-int TimerManager::set_timer(int seconds, const std::string& label) {
+int TimerManager::set_timer(int seconds, const std::string& label, TimerMode mode) {
     int clamped = std::clamp(seconds, 1, 24 * 3600);
     TimerEntry e;
     {
         std::lock_guard<std::mutex> lk(mu_);
         e.id = next_id_++;
-        e.label = label.empty() ? ("Таймер #" + std::to_string(e.id)) : label;
+        e.mode = mode;
+        if (!label.empty()) {
+            e.label = label;
+        } else if (mode == TimerMode::StopMusic) {
+            e.label = "Таймер сна (музыка)";
+        } else if (mode == TimerMode::Sleep) {
+            e.label = "Таймер выключения";
+        } else {
+            e.label = "Таймер #" + std::to_string(e.id);
+        }
         e.total_sec = clamped;
         e.fire_tp = std::chrono::steady_clock::now() + std::chrono::seconds(clamped);
         timers_.push_back(e);
     }
     cv_.notify_all();
-    LOGI("Timer", "Scheduled timer #%d (%s) for %ds", e.id, e.label.c_str(), e.total_sec);
+    LOGI("Timer", "Scheduled timer #%d (%s, mode=%s) for %ds",
+         e.id, e.label.c_str(), timer_mode_to_str(e.mode), e.total_sec);
     return e.id;
 }
 
@@ -81,11 +131,16 @@ size_t TimerManager::active_count() {
 int TimerManager::next_remaining_sec() {
     auto now = std::chrono::steady_clock::now();
     std::lock_guard<std::mutex> lk(mu_);
-    if (timers_.empty()) return -1;
-    auto soonest = timers_.front().fire_tp;
+    bool found = false;
+    std::chrono::steady_clock::time_point soonest{};
     for (const auto& t : timers_) {
-        if (t.fire_tp < soonest) soonest = t.fire_tp;
+        if (t.mode != TimerMode::Alert) continue;
+        if (!found || t.fire_tp < soonest) {
+            soonest = t.fire_tp;
+            found = true;
+        }
     }
+    if (!found) return -1;
     auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(soonest - now).count();
     if (ms <= 0) return 0;
     return static_cast<int>((ms + 999) / 1000);
@@ -101,6 +156,7 @@ json::Value TimerManager::list_timers_json() {
         Value o = Value::make_obj();
         o["id"] = Value::make_int(t.id);
         o["label"] = Value::make_str(t.label);
+        o["mode"] = Value::make_str(timer_mode_to_str(t.mode));
         o["totalSec"] = Value::make_int(t.total_sec);
         o["remainingSec"] = Value::make_int(std::max<int64_t>(0, rem));
         arr.push(std::move(o));
