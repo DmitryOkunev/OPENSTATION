@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="270" height="54" viewBox="0 0 270 54" role="img" aria-label="Telegram-чат @YaStationHackNew">
+  <rect x="1" y="1" width="268" height="52" rx="12" fill="#0F172A" stroke="#38BDF8" stroke-opacity="0.65" stroke-width="1.4"/>
+  <path d="M19 20h16a3 3 0 013 3v8a3 3 0 01-3 3h-8l-5 4v-4h-3a3 3 0 01-3-3v-8a3 3 0 013-3z" stroke="#38BDF8" stroke-width="2" stroke-linejoin="round" fill="none"/>
+  <text x="50" y="25" fill="#F8FAFC" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Arial, sans-serif" font-size="13.5" font-weight="700">ЧАТ ПОМОЩИ В TELEGRAM</text>
+  <text x="50" y="41" fill="#94A3B8" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Arial, sans-serif" font-size="11.5" font-weight="500">@YaStationHackNew · обсуждение</text>
+</svg>

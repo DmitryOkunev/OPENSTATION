@@ -1,202 +1,253 @@
 <div align="center">
 
-<img src="assets/openstation-avatar-256.png" alt="OpenStation Max" width="108" />
+<img src="assets/openstation-avatar-256.png" alt="OpenStation Max" width="112" />
 
 # OpenStation Max
 
-**Открытая автономная прошивка, ИИ-ассистент и 4K ТВ-оболочка для Яндекс Станции Макс (`yandexstation_2`)**
+### Свободная прошивка для Яндекс Станции Макс
 
-[![Release](https://img.shields.io/github/v/release/Olegu621/OPENSTATION?label=OTA%20%D0%A0%D0%B5%D0%BB%D0%B8%D0%B7&color=6c5ce7&style=for-the-badge)](https://github.com/Olegu621/OPENSTATION/releases/latest)
-[![Telegram Channel](https://img.shields.io/badge/Telegram_%D0%9A%D0%B0%D0%BD%D0%B0%D0%BB-@openstation__max-26A5E4?style=for-the-badge&logo=telegram&logoColor=white)](https://t.me/openstation_max)
-[![Telegram Chat](https://img.shields.io/badge/Telegram_%D0%A7%D0%B0%D1%82-@YaStationHackNew-0088cc?style=for-the-badge&logo=telegram&logoColor=white)](https://t.me/YaStationHackNew)
-[![Device](https://img.shields.io/badge/%D0%A0%D0%B5%D0%B2%D0%B8%D0%B7%D0%B8%D0%B8-0008_(TI)_%7C_00052_%7C_00053-00b894?style=for-the-badge)](#)
+Превращает колонку в **открытый умный центр и 4K ТВ-приставку без обязательных подписок**:<br/>
+живой разговор с **Gemini, ChatGPT и любыми нейросетями**, музыка из любых сервисов,<br/>
+**YouTube и кино на телевизоре**, умный дом **Zigbee / Home Assistant** и удобный пульт на телефон.
 
-**Gemini Live · ChatGPT Realtime & Plus/Pro OAuth · Любой свой ИИ (OpenAI / Groq / OpenRouter / Ollama / DeepSeek) · Заводской 7-микрофонный Yandex VQE · Студийный DSP `f64` · Яндекс Музыка · SoundCloud · Spotify Connect · AirPlay 2 · Zigbee 3.0 · Home Assistant на колонке**
+<p>
+  <a href="https://t.me/openstation_max"><img src="docs/images/btn_telegram_channel.svg" alt="Telegram-канал @openstation_max" height="48" /></a>
+  &nbsp;
+  <a href="https://t.me/YaStationHackNew"><img src="docs/images/btn_telegram_chat.svg" alt="Чат помощи в Telegram @YaStationHackNew" height="48" /></a>
+  &nbsp;
+  <a href="https://t.tb.ru/pm_short/57J4piiwt3D"><img src="docs/images/btn_donate_tbank.svg" alt="Поддержать проект в Т-Банк" height="48" /></a>
+</p>
 
-[Скачать релиз](https://github.com/Olegu621/OPENSTATION/releases/latest) · [Мобильный пульт (APK)](https://github.com/Olegu621/OPENSTATION/releases/download/v2.0.22/OpenStationMobile-1.0.0.apk) · [Установка с телефона (APK)](https://telegra.ph/Ustanovka-OpenStation-Max-2010-s-telefona-12-19) · [Telegram-канал](https://t.me/openstation_max) · [Telegram-чат](https://t.me/YaStationHackNew) · [Поддержать проект (Донат)](#-сообщество-и-поддержка-проекта)
-
-<br/>
-
-<img src="docs/images/08_web_remote_leds.png" alt="OpenStation Max — Главная веб-панель управления" width="94%" />
+[![Актуальная версия](https://img.shields.io/github/v/release/Olegu621/OPENSTATION?label=%D0%90%D0%BA%D1%82%D1%83%D0%B0%D0%BB%D1%8C%D0%BD%D0%B0%D1%8F%20%D0%B2%D0%B5%D1%80%D1%81%D0%B8%D1%8F&color=7c3aed&style=flat-square)](https://github.com/Olegu621/OPENSTATION/releases/latest)
+[![Совместимость](https://img.shields.io/badge/%D0%9F%D0%BE%D0%B4%D1%85%D0%BE%D0%B4%D0%B8%D1%82_%D0%B4%D0%BB%D1%8F_%D0%B2%D1%81%D0%B5%D1%85_%D1%80%D0%B5%D0%B2%D0%B8%D0%B7%D0%B8%D0%B9-0008_%7C_00052_%7C_00053-10b981?style=flat-square)](#)
 
 </div>
 
 ---
 
-## 💬 Сообщество и поддержка проекта
+## ⬇️ Скачать — выберите нужный файл
 
 <table>
   <tr>
     <td width="50%" valign="top">
-      <h3>📢 Telegram-ресурсы проекта</h3>
+      <h3>📱 1. Прошить колонку с телефона (без ПК)</h3>
+      <p><b>Самый простой способ — рекомендуется большинству.</b><br/>Позволяет установить прошивку прямо с Android-смартфона за несколько минут. Компьютер, провода и разборка колонки не нужны.</p>
+      <p>
+        <a href="https://github.com/Olegu621/OPENSTATION/releases/latest/download/OpenStationInstaller-2.0.10.apk"><img src="docs/images/btn_download_phone_installer.svg" alt="Скачать установщик прошивки на телефон (APK)" height="58" /></a><br/>
+        <a href="https://telegra.ph/Ustanovka-OpenStation-Max-2010-s-telefona-12-19"><img src="docs/images/btn_open_phone_guide.svg" alt="Открыть пошаговую инструкцию с фото" height="58" /></a>
+      </p>
+    </td>
+    <td width="50%" valign="top">
+      <h3>📲 2. Пульт управления на телефон</h3>
+      <p><b>Установите на Android-телефон после прошивки!</b><br/>Приложение <b>само находит колонку по Bluetooth</b> без ввода IP-адресов — работает даже сразу после прошивки без интернета. Через него вы подключите колонку к домашнему Wi-Fi и сможете управлять всеми функциями.</p>
+      <p>
+        <a href="https://github.com/Olegu621/OPENSTATION/releases/latest/download/OpenStationMobile-1.0.0.apk"><img src="docs/images/btn_download_mobile_remote.svg" alt="Скачать мобильный пульт OpenStation Mobile (APK)" height="58" /></a>
+      </p>
+      <p><sub>💡 <i>Если у вас iPhone или ПК: после подключения к Wi-Fi пульт также открывается в любом браузере по адресу <code>http://station-max.local:8080</code></i></sub></p>
+    </td>
+  </tr>
+  <tr>
+    <td colspan="2" valign="top">
+      <h3>💻 3. Установка или восстановление с компьютера (Windows 10 / 11)</h3>
+      <p>Если вы хотите прошить колонку с компьютера: используйте программу <b>OpenStationFlasher.exe</b> (для чистой прошивки и восстановления через USB-разъём) либо готовый скрипт <b>FLASH_OPENSTATION.bat</b> из ZIP-архива (если на колонке уже открыт доступ по ADB).</p>
+      <p>
+        <a href="https://github.com/Olegu621/OPENSTATION/releases/latest/download/OpenStationFlasher.exe"><img src="docs/images/btn_download_pc_flasher.svg" alt="Скачать программу прошивки для Windows (.exe)" height="58" /></a>
+        &nbsp;
+        <a href="https://github.com/Olegu621/OPENSTATION/archive/refs/heads/main.zip"><img src="docs/images/btn_download_adb_zip.svg" alt="Скачать ZIP-архив со скриптом FLASH_OPENSTATION.bat" height="58" /></a>
+      </p>
+      <p><sub>Все версии прошивок и список изменений доступны на <a href="https://github.com/Olegu621/OPENSTATION/releases/latest"><b>странице релизов GitHub (v2.0.22)</b></a>.</sub></p>
+    </td>
+  </tr>
+</table>
+
+---
+
+## 🚀 Как начать пользоваться за 3 простых шага
+
+1. **Прошейте станцию удобным способом**
+   Откройте **[пошаговую инструкцию с фото](https://telegra.ph/Ustanovka-OpenStation-Max-2010-s-telefona-12-19)** и установите прошивку с телефона через **`OpenStationInstaller-2.0.10.apk`** *(или с компьютера через **`OpenStationFlasher.exe`**)*.
+2. **Подключитесь по Bluetooth и настройте домашний Wi-Fi**
+   Установите на смартфон пульт **`OpenStationMobile-1.0.0.apk`** и включите Bluetooth. Приложение само обнаружит станцию рядом и предложит выбрать вашу сеть Wi-Fi (2.4 или 5 ГГц) и ввести пароль.
+3. **Обновитесь по воздуху и выберите голосового помощника**
+   В мобильном пульте (или на экране ТВ) зайдите в раздел **«Система» → «Проверить обновления»**, чтобы в один клик обновиться до свежей версии **`v2.0.22`**. Затем выберите часовой пояс, подключите нейросеть (Gemini, вход в аккаунт ChatGPT или свой сервис) и войдите в музыку.
+
+<div align="center">
+  <img src="docs/images/08_web_remote_leds.png" alt="Панель управления OpenStation Max" width="96%" />
+</div>
+
+---
+
+## ✨ Что умеет колонка после прошивки
+
+### 🗣 Живое общение с умными нейросетями вместо шаблонных ответов
+- **Чётко слышит «Алиса» даже сквозь громкую музыку:** используются все 7 микрофонов колонки с заводским шумоподавлением. При желании имя отклика можно сменить на любое своё (*«Джарвис»*, *«Макс»*, *«Пятница»* и др.).
+- **Любой искусственный интеллект на выбор:**
+  - **Google Gemini Live** — мгновенный живой голосовой диалог (30 голосов, режим шёпота, умеет смотреть на экран вашего ТВ и отвечать по картинке, работает без сторонних VPN/прокси благодаря встроенному Smart DNS).
+  - **ChatGPT** — живой голос и умные модели OpenAI; можно войти просто через свою подписку **ChatGPT Plus / Pro** без покупки отдельных ключей.
+  - **Любая другая нейросеть** — готовые кнопки для **DeepSeek, Groq, OpenRouter, Qwen, локальной Ollama / LM Studio** или любого своего сервиса.
+- **Персонажи с характером:** можно переключать и создавать своих голосовых персонажей с разным голосом, манерой общения, цветом кольца и пиксельными эмоциями на переднем экранчике.
+
+### 🎵 Музыка без ограничений и быстрые команды
+- **Все популярные сервисы:** встроенная **Яндекс Музыка** (вход по QR-коду, «Моя волна», лайки и коллекция), **SoundCloud**, **Spotify Connect**, **Интернет-радио**, вывод звука с iPhone и Mac по **AirPlay**, передача звука с ПК и режим **Bluetooth-колонки**.
+- **Команды без слова «Алиса»:** когда играет музыка или звонит будильник, достаточно просто сказать *«тише»*, *«громче»*, *«пауза»*, *«стоп»* или *«дальше»*.
+
+### 📺 Полноценная 4K ТВ-приставка и магазин приложений
+- **Встроенный Маркет ТВ-приложений:** установка в один клик **SmartTube (YouTube без рекламы)**, **Кинопоиск**, **VK Видео**, **RuStore TV**, онлайн-кинотеатров и медиаплееров, а также загрузка любых своих `.apk` файлов прямо с телефона.
+- **Включение видео голосом:** скажите *«Алиса, включи видео про космос»* — колонка сама включит телевизор и сразу запустит нужный ролик на весь экран.
+- **Красивое меню и живой камин:** удобная ТВ-оболочка с обложками треков в 4K, управлением с комплектного пульта или сенсорного тачпада на телефоне и реалистичной заставкой **камина в 4K 60 кадров/с**.
+
+### 🔊 Отличный звук, экранчик и Умный дом
+- **Работает на всех версиях Станции Макс:** полная поддержка всех ревизий колонки (`0008`, `00052`, `00053`), 10-полосный эквалайзер, настройка баса, студийное улучшение звука, автоподстройка под комнату и режим одновременного звука **«Колонка + Телевизор»**.
+- **Настройка подсветки и экрана:** плавная регулировка яркости в процентах, ночной режим, свои рисунки и анимации на переднем экранчике, красивые эффекты верхнего светового кольца.
+- **Умный дом прямо внутри колонки:** встроенный **Zigbee-хаб** для прямого подключения умных ламп, розеток и датчиков, а также установка полноценного **Home Assistant** прямо на саму колонку в один клик.
+
+---
+
+## 📸 Скриншоты интерфейса
+
+### Пульт управления (на телефоне и в браузере)
+
+<table>
+  <tr>
+    <td width="50%" align="center"><img src="docs/images/09_web_remote_alice.png" alt="Голосовой помощник" /><br/><sub><b>Голосовой помощник:</b> выбор нейросети, голоса, имени отклика и чувствительности микрофонов</sub></td>
+    <td width="50%" align="center"><img src="docs/images/09b_web_custom_ai.png" alt="Подключение любого ИИ" /><br/><sub><b>Любой ИИ на выбор:</b> быстрые пресеты OpenAI, Gemini, Groq, OpenRouter, DeepSeek, Ollama</sub></td>
+  </tr>
+  <tr>
+    <td width="50%" align="center"><img src="docs/images/11_web_remote_audio_dsp.png" alt="Звук и подсветка" /><br/><sub><b>Звук и подсветка:</b> 10-полосный эквалайзер, бас, яркость экрана и световое кольцо</sub></td>
+    <td width="50%" align="center"><img src="docs/images/12_web_remote_mics.png" alt="Плагины и улучшение звука" /><br/><sub><b>Дополнения:</b> студийное улучшение звука, живые ИИ-персонажи и цифры громкости 1–10</sub></td>
+  </tr>
+  <tr>
+    <td width="50%" align="center"><img src="docs/images/10_web_remote_music_tv.png" alt="Музыка и будильники" /><br/><sub><b>Музыка и будильники:</b> Моя волна, Яндекс Музыка, Spotify, SoundCloud, Радио и таймеры</sub></td>
+    <td width="50%" align="center"><img src="docs/images/13_web_remote_smart_home.png" alt="Умный дом" /><br/><sub><b>Умный дом:</b> голосовые сценарии, Zigbee-устройства и Home Assistant прямо на колонке</sub></td>
+  </tr>
+  <tr>
+    <td width="50%" align="center"><img src="docs/images/16_web_remote_system.png" alt="Система и обновления" /><br/><sub><b>Система:</b> обновление по воздуху в 1 клик, часовой пояс, резервная копия и удобный сброс по разделам</sub></td>
+    <td width="50%" align="center">
+      <img src="docs/images/14_web_remote_mobile_leds.png" alt="Мобильный пульт: Звук" width="47%" />
+      <img src="docs/images/15_web_remote_mobile_pad.png" alt="Мобильный пульт: Тачпад ТВ" width="47%" /><br/>
+      <sub><b>На экране смартфона:</b> удобное мобильное меню, мини-плеер и сенсорный пульт для ТВ</sub>
+    </td>
+  </tr>
+</table>
+
+### Меню на телевизоре (4K ТВ-лаунчер)
+
+<table>
+  <tr>
+    <td width="50%" align="center"><img src="docs/images/01_home_orb_ready.png" alt="Главный экран Сфера" /><br/><sub><b>Главный экран:</b> голосовая сфера, часы, погода и быстрый запуск</sub></td>
+    <td width="50%" align="center"><img src="docs/images/04_screen_media_dock.png" alt="Музыка и ТВ-приложения" /><br/><sub><b>Музыка и ТВ:</b> единый плеер слева и ваши установленные ТВ-приложения</sub></td>
+  </tr>
+  <tr>
+    <td width="50%" align="center"><img src="docs/images/05_screen_station_settings.png" alt="Настройки станции на ТВ" /><br/><sub><b>Экран «Станция»:</b> QR-код для телефона, быстрые настройки звука и проверка обновлений</sub></td>
+    <td width="50%" align="center"><img src="docs/images/06_yandex_music_player.png" alt="Музыкальный плеер на ТВ" /><br/><sub><b>Музыкальный плеер:</b> Моя волна, плейлисты и яркие обложки на экране телевизора</sub></td>
+  </tr>
+</table>
+
+---
+
+## 💬 Помощь, Telegram и поддержка проекта
+
+<table>
+  <tr>
+    <td width="50%" valign="top">
+      <h3>📢 Наш Telegram — новости и помощь</h3>
       <ul>
-        <li><b>Официальный канал (новости, релизы, гайды):</b><br/><a href="https://t.me/openstation_max"><b>https://t.me/openstation_max</b></a> (<code>@openstation_max</code>)</li>
-        <li><b>Чат сообщества (помощь, обсуждение, плагины):</b><br/><a href="https://t.me/YaStationHackNew"><b>https://t.me/YaStationHackNew</b></a> (<code>@YaStationHackNew</code>)</li>
-        <li><b>Баг-репорты и предложения:</b><br/><a href="https://github.com/Olegu621/OPENSTATION/issues">GitHub Issues</a></li>
+        <li><b>Официальный канал (обновления, гайды, новости):</b><br/><a href="https://t.me/openstation_max"><b>t.me/openstation_max</b></a> (<code>@openstation_max</code>)</li>
+        <li><b>Чат сообщества (помогут с прошивкой и настройкой):</b><br/><a href="https://t.me/YaStationHackNew"><b>t.me/YaStationHackNew</b></a> (<code>@YaStationHackNew</code>)</li>
+        <li><b>Сообщить о баге или предложить идею:</b><br/><a href="https://github.com/Olegu621/OPENSTATION/issues"><b>GitHub Issues</b></a></li>
       </ul>
     </td>
     <td width="50%" valign="top">
       <h3>❤️ Поддержать разработку (Донат)</h3>
-      <p>Проект развивается открыто и бесплатно. Если вам нравится прошивка, поддержать автора можно переводом на карту <b>Т-Банк (Тинькофф)</b>:</p>
+      <p>Прошивка развивается открыто и полностью бесплатно. Если проект вам полезен, поддержать автора можно переводом на карту <b>Т-Банк (Тинькофф)</b>:</p>
       <pre><code>2200 3961 2394 9584</code></pre>
-      <p><a href="https://t.tb.ru/pm_short/57J4piiwt3D">🔗 Быстрая ссылка для перевода в Т-Банк</a></p>
+      <p><a href="https://t.tb.ru/pm_short/57J4piiwt3D"><img src="docs/images/btn_donate_tbank.svg" alt="Перевести в Т-Банк" height="46" /></a></p>
     </td>
   </tr>
 </table>
 
-> **Независимый проект.** OpenStation Max создан для владельцев устройств, желающих свободно выбирать голосового помощника, приложения и оболочку ТВ. Название модели указывает исключительно на аппаратную совместимость. Проект не связан с компанией Яндекс и не представляет её интересы. Перед установкой ознакомьтесь с разделом [Перед установкой](#перед-установкой).
-
 ---
 
-## ✨ Главные возможности (`v2.0.22`)
+## 📖 Частые вопросы и дополнительные инструкции
 
-### 🤖 Любой ИИ-ассистент и живой голосовой диалог
-- **Gemini Live (прямой голосовой поток):** мгновенный отклик с предпрогревом WebSocket, 30 живых голосов, компьютерное зрение экрана ТВ (`look_at_screen` — ассистент видит, что открыто на телевизоре), режим шёпота и встроенный автовыбор **Smart DNS (`smart-auto`)** без сторонних прокси.
-- **ChatGPT (OpenAI Realtime и подписка Plus/Pro по OAuth):** поддержка нативного потокового голоса OpenAI Realtime (`gpt-realtime-1.5`, `gpt-live-1.1-codex`, голоса `marin`, `cedar` и др.) и актуальных моделей Codex (`gpt-6.2-sol`, `gpt-6.3-astra`, `gpt-6-luna` с автообновлением каталога) как по API-ключу, так и через вход по подписке **ChatGPT Plus / Pro (OAuth)** без API-ключа.
-- **Настройка любого своего ИИ-провайдера вручную:** готовые пресеты **OpenAI**, **OpenRouter**, **Groq**, **Google Gemini**, **DeepSeek**, **GLM (Z.ai)**, **Qwen**, **Ollama**, **LM Studio**, **Своё**, сохранение собственных пресетов (`+`), редактируемый **Адрес API** (`cloudBaseUrl`), кнопка **«Список»** (автозагрузка моделей с `/models`) и раздельное хранение ключей на колонке для каждого провайдера (включая авто-распознавание голоса `Whisper` / `DeepSeek ASR`).
-- **Живые персонажи (`live-personas`):** переключение и создание своих ИИ-персонажей с индивидуальным голосом, характером, памятью диалогов, эмоциями на переднем экране `25×16` и цветом LED-кольца.
+<details>
+<summary><b>❓ Частые вопросы новичков (нажмите, чтобы раскрыть)</b></summary>
 
-### 🎙 Микрофоны, отклик на «Алису» и студийный звук `IEEE-754 f64`
-- **Заводской режим `Заводская Yandex VQE` (`stock_vqe`):** задействует все **7 PDM-микрофонов**, аппаратную обратную связь динамиков и штатный двухканальный споттер, обеспечивая чёткий отклик на *«Алиса»* спокойным голосом даже поверх громкой музыки. Также поддерживаются `AAudio VQE + WebRTC AEC3/NS2` и `sherpa-onnx` для любого кастомного имени активации (*«Джарвис»*, *«Пятница»*, *«Макс»* и др.).
-- **Быстрые команды без имени:** *«тише»*, *«громче»* (с настраиваемым шагом громкости), *«пауза»*, *«стоп»*, *«дальше»*, *«хватит»* работают локально во время музыки и звонка будильника/таймера.
-- **Студийный 64-битный DSP-тракт (`Студийный звук f64`):** выделение голоса *Clarity Vx Pro `f64`*, компрессор *Pro-C 2 `f64`* (6 стилей), кирпичный True-Peak лимитер *Pro-L 2 `f64`* и высокоточная **6-полосная калибровка акустики комнаты** прямо в аппаратные биквады усилителей.
-- **Поддержка всех ревизий железа и эквалайзер:** полная поддержка плат **`0008` (`TI TAS5825M` + `PCM1774`)**, **`00052`** и **`00053` (`SY6045S` + `ES8156`)**, 10-полосный графический эквалайзер на ТВ и смартфонах, тонкий баланс НЧ/ВЧ, HDMI AudioPolicy с ТВ-кривой громкости и одновременный вывод звука **«Вместе» (Колонка + HDMI)**.
+<br/>
 
-### 🎵 Музыка, видео голосом и 4K ТВ-лаунчер
-- **Все музыкальные сервисы в одном месте:** нативная **Яндекс Музыка** (Моя волна, поиск, коллекция, вход по QR), **SoundCloud** (тренды, поиск, OAuth-вход и плейлисты), **Spotify + Spotify Connect**, **Интернет-радио**, **OpenStation Connect** (передача звука с ПК по сети), **AirPlay 2**, режим **Bluetooth-колонки (A2DP Sink)** и плагины (*Music Assistant*).
-- **Прямое включение видео голосом (`play_video`):** фразы вроде *«Алиса, включи видео про космос»* или *«включи на ютубе…»* автоматически находят нужный ролик, будят ТВ по HDMI-CEC и сразу запускают полноэкранное воспроизведение в **SmartTube** или **YouTube TV**.
-- **Обновлённый 4K ТВ-лаунчер:** 3 экрана (*«Сфера» ↔ «Музыка и ТВ» ↔ «Станция»*), единый мини-плеер на левом экране (отображает и переключает активный Spotify, Яндекс Музыку, SoundCloud или сторонний плеер), заставка **живого камина в 4K 60fps** и встроенный **Маркет ТВ-приложений** (*SmartTube, RuStore TV, Happ TV, Кинопоиск, VK Видео, CloudStream, TorrServe, Nova Player* и др., плюс загрузка любых APK через веб-панель).
+- **Подойдёт ли прошивка к моей Яндекс Станции Макс?**
+  Да. Поддерживаются все существующие ревизии Яндекс Станции Макс (`0008`, `00052`, `00053`), звук и микрофоны настраиваются автоматически под вашу плату.
+- **Нужно ли разбирать колонку или паять провода?**
+  Нет! Если устанавливать прошивку с телефона по [фото-инструкции](https://telegra.ph/Ustanovka-OpenStation-Max-2010-s-telefona-12-19) через `OpenStationInstaller-2.0.10.apk`, разбирать колонку не требуется.
+- **Как подключить прошитую станцию к новому Wi-Fi (например, сразу после прошивки или после переезда)?**
+  Откройте приложение **`OpenStation Mobile`** (`OpenStationMobile-1.0.0.apk`) на Android-смартфоне рядом с колонкой. Оно само подключится к станции напрямую по Bluetooth без интернета и откроет список доступных Wi-Fi сетей.
+- **Нужно ли при выходе новых версий снова прошивать колонку вручную?**
+  Нет. Все обновления приходят «по воздуху» (OTA): просто нажмите **«Система» → «Проверить обновления»** в мобильном пульте, браузере или на экране ТВ.
+- **Что делать, если я изменил много настроек и хочу вернуть стандартные?**
+  В разделе **«Система» → «Сброс настроек»** можно сбросить любой отдельный раздел (например, только *Звук* или только *Голосового помощника*), не теряя подключение к Wi-Fi и сохранённые пароли.
 
-### 🏠 Умный дом, матрица `25×16` и модульные плагины
-- **Умный дом без внешних серверов:** встроенный **Zigbee 3.0 хаб** (лампы RGB/CCT, розетки, термостаты, датчики климата/протечки/открытия), установка полноценного **Home Assistant прямо на саму колонку (`:8123`)** в один клик или подключение к внешнему серверу HA, **Wyoming Satellite (`:10700`)**, **MQTT Auto-Discovery** и запуск сценариев голосом (*«Спокойной ночи»*, *«Я дома»*, *«Кино»*).
-- **Экран-матрица `25×16` (`fb5`) и 24 RGB LED-кольцо (`fb4`):** плавная ручная и авто-яркость (в процентах), редактор пиксельных лиц и иконок задач, анимация снега, синхронное следование кольца за колесом громкости и встроенный плагин **«Громкость 1–10»** со штатной дробной прокруткой цифр.
-- **Мобильное приложение `OpenStation Mobile 1.0.0` (Android APK):** само находит станцию и подключается по **Bluetooth (BLE GATT + RFCOMM)** без ввода IP и без PIN-кода — работает **даже сразу после прошивки станции без настроенного Wi-Fi**! Включает все разделы веб-панели, медиа-плеер в шторке Android и встроенную **настройку Wi-Fi сетей 2.4 / 5 ГГц** со смартфона по Bluetooth ([скачать `OpenStationMobile-1.0.0.apk`](https://github.com/Olegu621/OPENSTATION/releases/download/v2.0.22/OpenStationMobile-1.0.0.apk)).
-- **Веб-пульт `http://<IP>:8080` (`http://station-max.local:8080`):** мгновенный поиск по всем настройкам, сенсорная крестовина и тачпад для ТВ, выборочный сброс настроек по категориям, бэкап конфигурации и обновления **OTA в один клик**.
+</details>
 
----
+<details>
+<summary><b>💻 Подробная инструкция по прошивке с компьютера (ADB и сервисный USB-разъём)</b></summary>
 
-## 📸 Галерея интерфейса (`v2.0.22`)
+<br/>
 
-### Веб-панель управления (`http://station-max.local:8080`)
+### Способ А — По сети Wi-Fi или USB через ADB (`FLASH_OPENSTATION.bat`)
+Подходит, если на станции уже открыт root ADB:
+1. Скачайте и распакуйте [ZIP-архив репозитория](https://github.com/Olegu621/OPENSTATION/archive/refs/heads/main.zip), затем запустите `FLASH_OPENSTATION.bat` (при необходимости скрипт сам докачает `adb`).
+2. Выберите `[1]` (USB) или `[2]` (Wi-Fi `IP:5555`). Скрипт проверит контрольные суммы файлов, сохранит резервную копию в папку `backup/`, установит систему и перезагрузит станцию.
+3. При необходимости вернуть файлы штатной оболочки из `backup/` можно скриптом `ROLLBACK_STOCK.bat`.
 
-<table>
-  <tr>
-    <td width="50%" align="center"><img src="docs/images/09_web_remote_alice.png" alt="Алиса и живой диалог" /><br/><sub><b>Алиса:</b> живой диалог, выбор голоса, имени и чувствительности микрофонов</sub></td>
-    <td width="50%" align="center"><img src="docs/images/09b_web_custom_ai.png" alt="Настройка любого ИИ-провайдера" /><br/><sub><b>Свой ИИ-ассистент:</b> пресеты OpenAI / Groq / OpenRouter / Gemini / Ollama, адрес API и список моделей</sub></td>
-  </tr>
-  <tr>
-    <td width="50%" align="center"><img src="docs/images/11_web_remote_audio_dsp.png" alt="Звук и подсветка" /><br/><sub><b>Звук и подсветка:</b> маршруты вывода, 10-полосный EQ, LED-кольцо и экран 25×16</sub></td>
-    <td width="50%" align="center"><img src="docs/images/12_web_remote_mics.png" alt="Плагины и Студийный звук f64" /><br/><sub><b>Плагины:</b> Студийный звук f64 (Clarity Vx / Pro-C 2 / Pro-L 2), Живые персонажи и Громкость 1–10</sub></td>
-  </tr>
-  <tr>
-    <td width="50%" align="center"><img src="docs/images/10_web_remote_music_tv.png" alt="Музыка и таймеры" /><br/><sub><b>Музыка и таймеры:</b> Моя волна, Spotify, SoundCloud, Радио и музыкальные будильники</sub></td>
-    <td width="50%" align="center"><img src="docs/images/13_web_remote_smart_home.png" alt="Умный дом и Zigbee 3.0" /><br/><sub><b>Умный дом:</b> голосовые сценарии, автоматизации, датчики, Zigbee 3.0 и Home Assistant на колонке</sub></td>
-  </tr>
-  <tr>
-    <td width="50%" align="center"><img src="docs/images/16_web_remote_system.png" alt="Система, OTA и сброс" /><br/><sub><b>Система:</b> OTA-обновления v2.0.21, Smart DNS, бэкап, часовой пояс и выборочный сброс настроек</sub></td>
-    <td width="50%" align="center">
-      <img src="docs/images/14_web_remote_mobile_leds.png" alt="Мобильная веб-панель: Звук" width="47%" />
-      <img src="docs/images/15_web_remote_mobile_pad.png" alt="Мобильная веб-панель: Пульт" width="47%" /><br/>
-      <sub><b>На смартфоне:</b> адаптивное меню, эквалайзер, мини-плеер и сенсорный ТВ-пульт / тачпад</sub>
-    </td>
-  </tr>
-</table>
-
-### ТВ-лаунчер 4K (`OpenStationLauncher`)
-
-<table>
-  <tr>
-    <td width="50%" align="center"><img src="docs/images/01_home_orb_ready.png" alt="Главный экран Сфера" /><br/><sub><b>Экран «Сфера»:</b> голосовая сфера, часы и быстрый доступ</sub></td>
-    <td width="50%" align="center"><img src="docs/images/04_screen_media_dock.png" alt="Экран Музыка и ТВ" /><br/><sub><b>Экран «Музыка и ТВ»:</b> плеер и каталог установленных ТВ-приложений</sub></td>
-  </tr>
-  <tr>
-    <td width="50%" align="center"><img src="docs/images/05_screen_station_settings.png" alt="Экран Станция" /><br/><sub><b>Экран «Станция»:</b> QR-код веб-панели, быстрые переключатели, звук и OTA</sub></td>
-    <td width="50%" align="center"><img src="docs/images/06_yandex_music_player.png" alt="Плеер музыки" /><br/><sub><b>ТВ-плеер:</b> Яндекс Музыка, Моя волна, SoundCloud и обложки в 4K</sub></td>
-  </tr>
-</table>
-
----
-
-## 🚀 Установка
-
-### Вариант 1 — С телефона без ПК и разборки (APK-установщик)
-
-Самый простой способ для станций, где можно установить APK:
-
-1. Откройте подробную пошаговую инструкцию со скриншотами: **[📖 Инструкция по установке OpenStation Max с телефона (Telegra.ph)](https://telegra.ph/Ustanovka-OpenStation-Max-2010-s-telefona-12-19)**.
-2. Скачайте APK-установщик **[`OpenStationInstaller-2.0.10.apk`](https://github.com/Olegu621/OPENSTATION/releases/download/v2.0.10/OpenStationInstaller-2.0.10.apk)** и запустите установку по инструкции.
-3. После первого запуска установите на смартфон **[`OpenStationMobile-1.0.0.apk`](https://github.com/Olegu621/OPENSTATION/releases/download/v2.0.22/OpenStationMobile-1.0.0.apk)** (приложение само подключится к станции по Bluetooth и поможет настроить Wi-Fi!) либо откройте **Веб-пульт (`:8080`) → Система → Проверить обновления**, чтобы в один клик обновиться по воздуху до актуальной версии **`v2.0.22`**.
-
-### Вариант 2 — С компьютера по root ADB (`FLASH_OPENSTATION.bat`)
-
-Для станций с уже открытым root ADB по USB или Wi-Fi:
-
-1. Скачайте репозиторий и запустите [`FLASH_OPENSTATION.bat`](FLASH_OPENSTATION.bat) (скрипт сам скачает `adb` при необходимости).
-2. Выберите `[1]` (USB ADB) или `[2]` (Wi-Fi `IP:5555`). Скрипт проверит SHA-256 по `firmware/manifest.json`, сохранит резервную копию конфигов в `backup/`, установит `openstationd`, лаунчер и ТВ-клавиатуру и перезагрузит колонку.
-3. Пройдите Мастер первичной настройки на экране ТВ или с телефона по QR-коду (`http://<IP>:8080/#wizard`): выберите часовой пояс, подключите ИИ-ассистента (Gemini, ChatGPT OAuth или свой API) и музыкальные сервисы.
-
-### Вариант 3 — Через сервисный USB-порт (`OpenStationFlasher.exe` / Unbrick)
-
-Для чистой прошивки разделов (`boot`, `dtbo`, `odm`, `product`, `vbmeta`, `vendor`, `system`) через 7-пиновый сервисный разъём под резиновой заглушкой (`1B8E:C003`, при разблокированном USB Boot):
-
-1. Запустите **`OpenStationFlasher.exe`** от имени администратора *(или [`FLASH_GUI.bat`](FLASH_GUI.bat))*.
-2. Замкните пин `6` (`BOOT`) на `3` (`GND`) на сервисном разъёме (`+5V` USB не подключать, USB Burning Tool закрыть):
+### Способ Б — Чистая прошивка или восстановление через сервисный USB-порт (`OpenStationFlasher.exe`)
+Подходит для полной прошивки системных разделов через 7-контактный сервисный разъём под нижней резиновой накладкой (на устройствах с открытым USB Boot `1B8E:C003`):
+1. Скачайте **[`OpenStationFlasher.exe`](https://github.com/Olegu621/OPENSTATION/releases/latest/download/OpenStationFlasher.exe)** и запустите от имени администратора *(программа Amlogic USB Burning Tool должна быть закрыта)*.
+2. Замкните контакт `6` (`BOOT`) на `3` (`GND`) сервисного разъёма (питание `+5V` от USB подключать не нужно):
    ```text
    [AUX]   1     2     3     4     5     6     7
            DATA+ DATA- GND   ─     ─     BOOT  ─
                        └─────────────────┘ замкнуть 6 на 3 (GND), +5V USB НЕ подключать
    ```
-3. Нажмите **«Проверить подключение и установить»** — установщик проверит драйвер WorldCup, скачает актуальный ROM с проверкой SHA-256 и запишет разделы. Подробности и диагностика блокировки BootROM описаны в [docs/INSTALLER.md](docs/INSTALLER.md).
+3. Нажмите **«Проверить подключение и установить»** — программа проверит драйвер, скачает образ с проверкой целостности и запишет прошивку. Подробная документация: [docs/INSTALLER.md](docs/INSTALLER.md).
 
-### 🔄 Обновления по воздуху (OTA) и откат
-
-- **OTA без ПК:** все последующие обновления (`openstationd`, `bootlogod`, `OpenStationLauncher.apk`, `OpenStationIME.apk`, `bootanimation.zip`, `logo.img`) проверяются по SHA-256 и ставятся прямо из веб-панели или с экрана ТВ с автоматической защитой и откатом при сбое старта.
-- **Выборочный сброс:** в разделе **Система → Сброс настроек** можно сбросить любую отдельную категорию (*Ассистент*, *Звук*, *Подсветка*, *Музыка*, *Умный дом*, *Плагины*, *Сеть*), сохранив API-ключи.
-- **Откат ADB-установки:** скрипт [`ROLLBACK_STOCK.bat`](ROLLBACK_STOCK.bat) возвращает сохранённые в `backup/` файлы штатной оболочки.
-
----
-
-## ⚠️ Перед установкой
-
-- **Право собственности и риски:** убедитесь, что устройство принадлежит вам и вы вправе модифицировать его ПО (для станций по подписке сохраняются условия договора). Сохраните резервные копии важных данных: модификация системных разделов выполняется на ваш страх и риск и может привести к потере гарантии или невозможности возврата на заводской образ без полного дампа eMMC.
-- **Локальная сеть и ключи API:** веб-панель работает в локальной сети на порту `:8080` — используйте её только в доверенной домашней Wi-Fi сети и не пробрасывайте порт `8080` в интернет. API-ключи хранятся локально на колонке и скрыты из публичного `/api/status`.
-- **Сторонние компоненты и авторы:** список используемых библиотек с открытым кодом приведён в [THIRD_PARTY.md](THIRD_PARTY.md). Правила участия в разработке и адаптации под другие Android TV устройства — в [CONTRIBUTING.md](CONTRIBUTING.md).
-
----
-
-## 🛠 Сборка из исходников и структура проекта
+</details>
 
 <details>
-<summary><b>Команды сборки и дерево директорий</b></summary>
+<summary><b>⚠️ Важная информация перед установкой</b></summary>
 
-### Сборка пакета прошивки (`firmware/`)
-Требуются: **JDK 17**, **Android SDK (`android-34`)**, **Android NDK `26.3.11579264`**, **CMake 3.22+**, **Ninja**, **Python 3**, **Node.js 18+**.
+<br/>
 
-```powershell
-# Полная сборка openstationd, bootlogod, OpenStationLauncher.apk и firmware/manifest.json
-powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\build_firmware.ps1
+- **Независимый проект:** OpenStation Max создан энтузиастами для владельцев устройств, желающих свободно выбирать голосового помощника и приложения. Упоминание модели указывает только на аппаратную совместимость; проект никак не связан с компанией Яндекс.
+- **Право собственности и гарантия:** убедитесь, что колонка полностью принадлежит вам (для устройств по подписке действуют условия вашего договора). Любая модификация системного ПО выполняется на ваш страх и риск и может повлечь потерю официальной гарантии.
+- **Безопасность в домашней сети:** веб-пульт управления работает внутри вашей домашней сети на порту `:8080`. Используйте его только в защищённой домашней Wi-Fi сети и не открывайте порт `8080` наружу в интернет в настройках роутера. Все ваши ключи нейросетей хранятся локально на самой колонке.
+- **Открытый код и лицензии:** перечень используемых сторонних библиотек приведён в [THIRD_PARTY.md](THIRD_PARTY.md), руководство для участников разработки — в [CONTRIBUTING.md](CONTRIBUTING.md).
 
-# Запуск JS-тестов веб-панели и локального Home Assistant
-node --test daemon/tests/web_controls_test.js daemon/tests/local_ha_test.js
-```
+</details>
 
-### Структура репозитория
-```text
-├── OpenStationFlasher.exe / FLASH_GUI.bat   # GUI-установщик для Windows (сервисный USB / ADB)
-├── FLASH_OPENSTATION.bat                    # Скрипт установки по root ADB (USB / Wi-Fi)
-├── FLASH_SERVICE_PORT.bat                   # Консольный USB-флешер
-├── ROLLBACK_STOCK.bat                       # Откат ADB-установки из backup/
-├── daemon/                                  # C++17 системный демон openstationd + bootlogod + Web UI (:8080)
-├── launcher/                                # Android TV 4K лаунчер OpenStationLauncher + Маркет + плееры
-├── mobile/                                  # Мобильное Android-приложение OpenStation Companion
-├── ime/                                     # Экранная ТВ-клавиатура OpenStationIME с голосовой диктовкой
-├── plugins/                                 # Встроенные и внешние плагины (DSP f64, персонажи, Music Assistant)
-├── service_flash/ & src_flasher/            # Движок прошивки Amlogic USB и исходники C# WPF установщика
-├── firmware/ & rom/                         # Готовые релизные бинарники, APK и SHA-256 манифесты
-├── assets/                                  # Модели sherpa-onnx / Silero VAD, сертификаты, графика
-├── scripts/                                 # Скрипты сборки, деплоя и упаковки релизов
-└── docs/                                    # Документация и актуальные скриншоты интерфейса
-```
+<details>
+<summary><b>🛠 Для разработчиков: технические детали и сборка из исходников</b></summary>
+
+<br/>
+
+- **Целевая платформа:** `yandexstation_2` (Amlogic S905X2, Android 9, ревизии `0008` с усилителями `TI TAS5825M` + `PCM1774`, а также `00052` / `00053` с `SY6045S` + `ES8156`), 7 PDM-микрофонов (`stock_vqe` / `AAudio VQE + WebRTC AEC3` / `sherpa-onnx`), 64-битный аудио-тракт `IEEE-754 f64`, экран `25×16` (`fb5`), кольцо 24 RGB LED (`fb4`), Zigbee 3.0 UART координатор, Bluetooth BLE GATT + Classic RFCOMM сервер (`BluetoothRemoteServer`).
+- **Сборка прошивки (`JDK 17`, `Android SDK 34`, `NDK 26.3.11579264`, `CMake 3.22+`, `Ninja`, `Python 3`, `Node.js 18+`):**
+  ```powershell
+  # Полная сборка openstationd, bootlogod, OpenStationLauncher.apk и firmware/manifest.json
+  powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\build_firmware.ps1
+
+  # Сборка мобильного Android-приложения OpenStation Mobile
+  Set-Location mobile; ..\launcher\gradlew.bat assembleRelease
+
+  # Запуск автотестов веб-панели и локального Home Assistant
+  node --test daemon/tests/web_controls_test.js daemon/tests/local_ha_test.js
+  ```
+- **Структура репозитория:**
+  - `daemon/` — системный C++17 сервис `openstationd`, `bootlogod` и встроенный веб-интерфейс (`:8080`)
+  - `launcher/` — 4K Android TV оболочка `OpenStationLauncher`, Маркет ТВ-приложений, плееры и Bluetooth-сервер
+  - `mobile/` — мобильное приложение-пульт `OpenStation Mobile` (автоподключение по Bluetooth + настройка Wi-Fi)
+  - `ime/` — экранная ТВ-клавиатура `OpenStationIME` с голосовым вводом
+  - `plugins/` — плагины (`DSP f64`, живые персонажи, громкость `1–10`, Music Assistant)
+  - `service_flash/` и `src_flasher/` — движок USB-прошивки и исходники программы `OpenStationFlasher.exe`
 
 </details>
 
@@ -204,6 +255,6 @@ node --test daemon/tests/web_controls_test.js daemon/tests/local_ha_test.js
 
 <div align="center">
 
-**Канал проекта:** [t.me/openstation_max](https://t.me/openstation_max) · **Чат:** [@YaStationHackNew](https://t.me/YaStationHackNew) · **Донат (Т-Банк):** `2200 3961 2394 9584`
+**Telegram-канал:** [t.me/openstation_max](https://t.me/openstation_max) · **Чат помощи:** [@YaStationHackNew](https://t.me/YaStationHackNew) · **Поддержать (Т-Банк):** `2200 3961 2394 9584`
 
 </div>

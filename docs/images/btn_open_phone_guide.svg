@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="320" height="66" viewBox="0 0 320 66" role="img" aria-label="Открыть пошаговую инструкцию с фото">
+  <rect x="1" y="1" width="318" height="64" rx="14" fill="#1E293B" stroke="#818CF8" stroke-opacity="0.7" stroke-width="1.5"/>
+  <rect x="14" y="13" width="40" height="40" rx="10" fill="#6366F1" fill-opacity="0.22"/>
+  <path d="M26 23h16v20H26z" stroke="#C7D2FE" stroke-width="2.1" stroke-linejoin="round" fill="none"/>
+  <path d="M30 29h8M30 34h8M30 39h5" stroke="#C7D2FE" stroke-width="2.1" stroke-linecap="round"/>
+  <text x="66" y="30" fill="#F8FAFC" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Arial, sans-serif" font-size="15.5" font-weight="700">ИНСТРУКЦИЯ С ФОТО</text>
+  <text x="66" y="48" fill="#CBD5E1" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Arial, sans-serif" font-size="12" font-weight="500">Пошаговая установка с телефона</text>
+</svg>

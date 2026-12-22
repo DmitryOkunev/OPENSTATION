@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="270" height="54" viewBox="0 0 270 54" role="img" aria-label="Поддержать проект в Т-Банк">
+  <defs>
+    <linearGradient id="gtb" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#FACC15"/>
+      <stop offset="100%" stop-color="#EAB308"/>
+    </linearGradient>
+  </defs>
+  <rect x="1" y="1" width="268" height="52" rx="12" fill="url(#gtb)" stroke="#FEF08A" stroke-opacity="0.8" stroke-width="1.2"/>
+  <path d="M27 18.5c-2.6-2.4-6.8-1.9-8.8 1-1.9 2.7-1.4 6.5 1.1 8.8L27 35.5l7.7-7.2c2.5-2.3 3-6.1 1.1-8.8-2-2.9-6.2-3.4-8.8-1z" fill="#18181B"/>
+  <text x="48" y="25" fill="#18181B" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Arial, sans-serif" font-size="13.5" font-weight="800">ПОДДЕРЖАТЬ (Т-БАНК)</text>
+  <text x="48" y="41" fill="#27272A" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Arial, sans-serif" font-size="11.5" font-weight="700">2200 3961 2394 9584</text>
+</svg>
