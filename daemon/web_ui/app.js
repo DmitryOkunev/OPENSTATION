@@ -907,6 +907,136 @@
   });
   $("settingsUndoBtn")?.addEventListener("click", () => settingsAction("undo"));
 
+  const PULSAR_NAME = /^[a-z0-9_-]{1,31}$/;
+  const PULSAR_STATUS = {
+    off: ["Выбор станции выключен", ""],
+    waiting_ha: ["Ожидание подключения Home Assistant", "warn"],
+    starting: ["Запуск локального распознавания…", ""],
+    ready: ["Готово. Скажите «Алиса».", "ok"],
+    voting: ["Станции сравнивают уровень голоса…", "live"],
+    network_error: ["Ошибка сети. Проверьте доступность UDP 6054.", "err"],
+    kws_error: ["Не удалось запустить локальное распознавание «Алисы».", "err"],
+    wake_disabled: ["В настройках ассистента включите отклик на имя и выберите слово «Алиса».", "warn"],
+    inactive: ["Выберите режим Home Assistant (Wyoming) и включите голосовой сателлит.", "warn"],
+    muted: ["Микрофон выключен", "warn"]
+  };
+
+  function pulsarOffsetDb(value) {
+    const n = Number(value);
+    return Number.isFinite(n) ? Math.min(24, Math.max(-24, Math.trunc(n))) : 0;
+  }
+
+  function syncPulsarMode() {
+    const nearest = !!$("wyoPulsarNearest")?.checked;
+    if ($("wyoPulsarOptions")) $("wyoPulsarOptions").hidden = !nearest;
+    if ($("wyoAlways")) {
+      if (nearest) $("wyoAlways").checked = false;
+      $("wyoAlways").disabled = nearest;
+    }
+    if ($("wyoVad")) {
+      if (nearest) $("wyoVad").value = "0";
+      $("wyoVad").disabled = nearest;
+    }
+  }
+
+  function loadWyomingControls(cfg) {
+    if ($("wyoEn")) $("wyoEn").checked = !!cfg.enabled;
+    if ($("wyoName")) $("wyoName").value = cfg.deviceName || "Station Max";
+    if ($("wyoVad")) $("wyoVad").value = cfg.vadThreshold ?? 450;
+    if ($("wyoAlways")) $("wyoAlways").checked = !!cfg.alwaysStream;
+    if ($("wyoPulsarNearest")) $("wyoPulsarNearest").checked = cfg.pulsarNearest === true;
+    const name = $("wyoPulsarName");
+    if (name) {
+      name.value = PULSAR_NAME.test(cfg.pulsarName || "") ? cfg.pulsarName : "station-max";
+      name.defaultValue = name.value;
+    }
+    if ($("wyoPulsarOffsetDb")) $("wyoPulsarOffsetDb").value = pulsarOffsetDb(cfg.pulsarOffsetDb);
+    syncPulsarMode();
+  }
+
+  function readWyomingControls() {
+    const nearest = !!$("wyoPulsarNearest")?.checked;
+    const vad = parseInt($("wyoVad")?.value ?? "450", 10);
+    const name = $("wyoPulsarName");
+    const value = name?.value.trim() || "";
+    return {
+      enabled: $("wyoEn").checked,
+      deviceName: $("wyoName")?.value.trim() || "Station Max",
+      vadThreshold: nearest ? 0 : Number.isFinite(vad) ? Math.max(0, Math.min(32767, vad)) : 450,
+      alwaysStream: !nearest && !!$("wyoAlways")?.checked,
+      pulsarNearest: nearest,
+      pulsarName: PULSAR_NAME.test(value) ? value : name?.defaultValue || "station-max",
+      pulsarOffsetDb: pulsarOffsetDb($("wyoPulsarOffsetDb")?.value)
+    };
+  }
+
+  function showPulsarStatus(report) {
+    const status = $("wyoPulsarStatus");
+    const stats = $("wyoPulsarStats");
+    if (!status || !stats) return;
+    const [label, tone] = Object.prototype.hasOwnProperty.call(PULSAR_STATUS, report?.state)
+      ? PULSAR_STATUS[report.state] : ["Ожидание состояния Pulsar…", ""];
+    if ($("wyoPulsarWakeRow")) $("wyoPulsarWakeRow").hidden = report?.state !== "wake_disabled";
+    if (status.textContent !== label) status.textContent = label;
+    status.className = "status-banner " + tone;
+    const { wins, losses, lastWinner, lastLevelDb, lastWinnerDb } = report || {};
+    const decided = report?.state !== "off" && typeof lastWinner === "string" && lastWinner.trim()
+      && Number.isSafeInteger(wins) && wins >= 0 && Number.isSafeInteger(losses) && losses >= 0
+      && wins + losses > 0;
+    const parts = [];
+    if (decided) {
+      parts.push("Последний выбор — " + lastWinner);
+      if (Number.isFinite(lastLevelDb) && Number.isFinite(lastWinnerDb)) {
+        parts.push(`Макс ${lastLevelDb} дБ, выбранная станция ${lastWinnerDb} дБ`);
+      }
+      parts.push(`Всего выборов Макс ${wins}, других станций ${losses}`);
+    }
+    stats.hidden = !decided;
+    stats.textContent = parts.join(" · ");
+  }
+
+  // The built-in assistant may not enumerate wake models in Wyoming mode.
+  // Only enable local detection on an explicit request, without changing persona or provider.
+  $("wyoPulsarWake")?.addEventListener("click", async () => {
+    if (saveTimer || configPushInFlight || dirtySections.size) {
+      showToast("Дождитесь сохранения настроек", true);
+      return;
+    }
+    const button = $("wyoPulsarWake");
+    button.disabled = true;
+    try {
+      const next = await pushPartialConfig({ assistant: { wakeWordEnabled: true, wakePhrase: "alisa" } });
+      if (!next || dirtySections.has("assistant")) return;
+      const cfg = next.config?.assistant;
+      if (cfg?.wakeWordEnabled && cfg.wakePhrase === "alisa") {
+        if ($("astWakeEn")) $("astWakeEn").checked = true;
+        syncWakePhraseUI("alisa");
+      } else {
+        showToast("Станция не подтвердила отклик на «Алиса».", true);
+      }
+    } finally {
+      button.disabled = false;
+    }
+  });
+
+  ["wyoEn", "wyoName", "wyoVad", "wyoAlways", "wyoPulsarNearest", "wyoPulsarName", "wyoPulsarOffsetDb"].forEach(id => {
+    const field = $(id);
+    field?.addEventListener("change", () => {
+      if (id === "wyoPulsarName") {
+        const name = field.value.trim();
+        if (!PULSAR_NAME.test(name)) {
+          field.value = field.defaultValue;
+          showToast("Имя Pulsar не сохранено. Используйте 1–31 символ из a–z, 0–9, «-» и «_».", true);
+          return;
+        }
+        field.defaultValue = field.value = name;
+      }
+      if (id === "wyoPulsarOffsetDb") field.value = pulsarOffsetDb(field.value);
+      syncPulsarMode();
+      scheduleConfigPush("wyoming");
+    });
+  });
+
   function scheduleConfigPush(section = null) {
     if (section) dirtySections.add(section);
     clearTimeout(saveTimer);
@@ -1112,15 +1242,7 @@
       payload.assistant = ast;
     }
 
-    if (want("wyoming") && $("wyoEn")) {
-      const vadNum = parseInt($("wyoVad")?.value ?? "450", 10);
-      payload.wyoming = {
-        enabled: $("wyoEn").checked,
-        deviceName: $("wyoName")?.value.trim() || "Station Max",
-        vadThreshold: Number.isFinite(vadNum) ? Math.max(0, Math.min(32767, vadNum)) : 450,
-        alwaysStream: $("wyoAlways") ? $("wyoAlways").checked : false
-      };
-    }
+    if (want("wyoming") && $("wyoEn")) payload.wyoming = readWyomingControls();
 
     if (want("mqtt") && $("mqttEn")) {
       payload.mqtt = {
@@ -1907,6 +2029,9 @@
       el.hidden = !warning;
     });
     if ($("astModeHint")) $("astModeHint").hidden = !isOpenAi;
+    const isWyoming = (rawMode ?? uiProviderMode()) === "wyoming";
+    if ($("goToWyoming")) $("goToWyoming").hidden = !isWyoming;
+    if ($("wyoPulsarMode")) $("wyoPulsarMode").hidden = isWyoming;
     if ($("btnModeToChatGptOAuth")) $("btnModeToChatGptOAuth").hidden = !isOpenAi;
     if ($("wizProviderHint")) $("wizProviderHint").hidden = !isOpenAi;
 
@@ -2260,6 +2385,11 @@
         : "Ожидание подключения Home Assistant";
       $("wyoStatusBanner").className = "status-banner " + (wyo.clientConnected ? "ok" : "warn");
     }
+    showPulsarStatus(wyo.pulsar);
+    if (cfg.wyoming && !saveTimer && !configPushInFlight && !dirtySections.has("wyoming")
+        && !document.activeElement?.id?.startsWith("wyo")) {
+      loadWyomingControls(cfg.wyoming);
+    }
 
     if ($("mqttStatusBanner")) {
       $("mqttStatusBanner").textContent = mq.enabled
@@ -2563,11 +2693,6 @@
             : "eyJ…";
         }
       }
-
-      if ($("wyoEn")) $("wyoEn").checked = !!cfg.wyoming?.enabled;
-      if ($("wyoName")) $("wyoName").value = cfg.wyoming?.deviceName || "Station Max";
-      if ($("wyoVad")) $("wyoVad").value = cfg.wyoming?.vadThreshold ?? 450;
-      if ($("wyoAlways")) $("wyoAlways").checked = !!cfg.wyoming?.alwaysStream;
 
       if ($("mqttEn")) $("mqttEn").checked = !!cfg.mqtt?.enabled;
       if ($("mqttZbMirror")) $("mqttZbMirror").checked = !!cfg.mqtt?.zigbeeMirror;
@@ -3148,7 +3273,7 @@
     "captureMode", "aecEnable", "nsEnable", "pdmGain", "pdmFilter", "startupVolume", "startupMaxVolume", "alarmVolume", "timerVolume", "actShort", "actLong", "remoteShort", "remoteLong", "remoteDouble",
     "remoteLeftLong", "remoteRightLong", "remoteBackLong", "remotePlayDouble",
     "rotaryInvert", "rotaryStep", "locCity",
-    "wyoEn", "wyoAlways", "astEnabled", "astMode", "astRouting", "astPcAddress", "astPcModel", "astOauthRealtimeModel", "astOauthVoice", "astOauthModel", "astOauthProxy", "astVoice", "astModel",
+    "astEnabled", "astMode", "astRouting", "astPcAddress", "astPcModel", "astOauthRealtimeModel", "astOauthVoice", "astOauthModel", "astOauthProxy", "astVoice", "astModel",
     "astProxyHost", "astOpenAiModel", "astOpenAiTranscription", "astOpenAiProxyHost",
     "astPrompt", "astWakeEn", "astQuickMusic", "astVoiceVolStep", "astWakeGuard", "astChime", "astSearch", "astEchoGuard", "astQuietWhisper", "astSpeakerRecognition",
     "astFollowUp", "astMaxSess", "otaAutoCheck", "otaSyncBootanim", "otaRepo", "otaBranch"

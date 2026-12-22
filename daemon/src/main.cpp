@@ -67,6 +67,7 @@
 #include "utils/daemon_instance_lock.hpp"
 #include "web/http_ws_server.hpp"
 #include "wyoming/wyoming_server.hpp"
+#include "pulsar/pulsar_wake.hpp"
 #include "zigbee/zigbee_manager.hpp"
 
 #include <algorithm>
@@ -1080,6 +1081,7 @@ int main(int argc, char** argv) {
     DictationManager dictation;
     TimerManager timers;
     WyomingServer wyoming;
+    pulsar::PulsarWake pulsar_wake(wyoming);
     MdnsResponder mdns;
     AdbManager adb_mgr;
     MqttClient mqtt;
@@ -2037,6 +2039,7 @@ int main(int argc, char** argv) {
         assistant.set_mic_muted(c.audio.mic_muted);
         assistant.set_mic_sensitivity(c.audio.mic_sensitivity);
         wyoming.update_config(c.wyoming);
+        pulsar_wake.configure(c);
         mdns.update_hostname(c.device_hostname);
         adb_mgr.update_config(c.network, c.device_hostname);
         mqtt.update_config(c.mqtt);
@@ -2389,6 +2392,7 @@ int main(int argc, char** argv) {
             next_c = cfg;
         }
         mic_muted_by_assistant.store(next_c.audio.mic_muted && by_assistant && !inputs.mic_hardware_muted());
+        pulsar_wake.set_muted(next_c.audio.mic_muted);
         audio.set_mic_muted(next_c.audio.mic_muted);
         assistant.set_mic_muted(next_c.audio.mic_muted);
         leds.set_mic_muted(next_c.audio.mic_muted);
@@ -2496,7 +2500,10 @@ int main(int argc, char** argv) {
         inputs.set_remote_assistant_double_enabled(cfg.input.remote_long != "push_to_talk");
     }
     inputs.start([&](HwEventType ev) {
-        if (is_mute_switch(ev)) audio.set_hardware_mic_muted(inputs.mic_hardware_muted());
+        if (is_mute_switch(ev)) {
+            if (inputs.mic_hardware_muted()) pulsar_wake.set_muted(true);
+            audio.set_hardware_mic_muted(inputs.mic_hardware_muted());
+        }
         DaemonConfig c;
         {
             std::lock_guard<std::mutex> lk(cfg_mu);
@@ -3135,6 +3142,7 @@ int main(int argc, char** argv) {
         {
             std::lock_guard<std::mutex> lk(alarm_mu);
             alarm_ringing = true;
+            pulsar_wake.set_alert(true);
             ringing_alarm = RingingAlarm{t.id, t.label, "", "chime", now, now + std::chrono::seconds(3),
                                          true, false, -1, "", false};
         }
@@ -3163,6 +3171,7 @@ int main(int argc, char** argv) {
         {
             std::lock_guard<std::mutex> lk(alarm_mu);
             alarm_ringing = true;
+            pulsar_wake.set_alert(true);
             ringing_alarm = RingingAlarm{a.id, a.label, a.time, a.sound, now, now + std::chrono::seconds(4),
                                          false, a.morning, -1, a.music_query, false};
         }
@@ -3281,6 +3290,7 @@ int main(int argc, char** argv) {
             if (!alarm_ringing || !request.matches_ring(ringing_alarm.is_timer, ringing_alarm.id,
                                                         ringing_alarm.label, ringing_alarm.time)) return false;
             alarm_ringing = false;
+            pulsar_wake.set_alert(false);
             out = ringing_alarm;
         }
         alarm_start_gen.fetch_add(1);
@@ -3321,6 +3331,7 @@ int main(int argc, char** argv) {
                 }
                 if (steady_now - ringing_alarm.started >= std::chrono::minutes(10)) {
                     alarm_ringing = false;
+                    pulsar_wake.set_alert(false);
                     timed_out_restore = true;
                     timed_out_alarm = ringing_alarm;
                 } else {
@@ -7718,13 +7729,21 @@ fi
             LOGE("Assistant", "Native wake session startup failed");
         }
     });
-    audio.set_native_wake_callback([&] { native_wake.post(); });
-    audio.set_native_spotter_status_callback([&](bool ready) { assistant.set_native_spotter_ready(ready); });
+    pulsar_wake.configure(start_cfg);
+    audio.set_native_wake_callback([&] {
+        if (!dictation.capturing() && !pulsar_wake.on_native()) native_wake.post();
+    });
+    audio.set_native_spotter_status_callback([&](bool ready) {
+        pulsar_wake.set_native_ready(ready);
+        assistant.set_native_spotter_ready(ready);
+    });
     audio.start(
         start_cfg.audio,
-        [&](const int16_t* pcm, size_t count, float rms, bool vqe_input, float raw_rms, float raw_noise) {
+        [&](const int16_t* pcm, size_t count, float rms, bool vqe_input, float raw_rms,
+            float raw_noise, const float* pre_gain) {
             // Keyboard dictation owns the microphone while recording.
             if (dictation.capturing()) {
+                pulsar_wake.cancel();
                 dictation.feed(pcm, count, rms, audio.processed_noise_level());
                 return;
             }
@@ -7742,6 +7761,8 @@ fi
             }
             if (to_wyoming) {
                 wyoming.feed_audio_16k(pcm, count, rms);
+                pulsar_wake.feed(pcm, count, pre_gain, audio.processed_noise_level(),
+                                  audio.is_playback_or_tail_active(100));
             }
         },
         [&](const std::array<float, 24>& bands) {
@@ -7999,6 +8020,7 @@ fi
         root["radioRevision"] = Value::make_int(static_cast<int64_t>(internet_radio.revision()));
         root["timers"] = timers.list_timers_json();
         root["wyoming"] = wyoming.get_status_json();
+        root["wyoming"]["pulsar"] = pulsar_wake.status();
         root["mqtt"] = mqtt.get_status_json();
         root["zigbee"] = zigbee.get_status_json();
         root["ota"] = ota.get_status_json();
@@ -11842,6 +11864,7 @@ fi
 
         if ((now - last_mqtt_tp) >= std::chrono::seconds(5)) {
             last_mqtt_tp = now;
+            pulsar_wake.retry_network();
             if (trial_boot) {
                 trial_boot = file_exists_plain(kTrialPath);
                 if (trial_boot && http_started && android_boot_done()) {
@@ -11994,6 +12017,7 @@ fi
     // Stop timers, input/network triggers, and helper threads BEFORE tearing down core services.
     timers.stop();
     inputs.stop();
+    pulsar_wake.shutdown();
     wyoming.stop();
     dictation.stop();
     startup_ramp_cancel.store(true);

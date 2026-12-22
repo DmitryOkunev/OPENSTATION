@@ -12,6 +12,134 @@ function fragment(file, start, end) {
   return src.slice(a, b);
 }
 
+function wyomingControls() {
+  const html = fs.readFileSync(path.join(__dirname, "../web_ui/index.html"), "utf8");
+  const nodes = {}, posts = [], errors = [];
+  for (const [, id] of html.matchAll(/id="(wyo\w+|astWakeEn)"/g)) {
+    assert.ok(!nodes[id], "duplicate control " + id);
+    nodes[id] = {
+      value: "", checked: false, textContent: "",
+      addEventListener(type, cb) { this[type] = cb; }
+    };
+  }
+  const code = fragment("app.js", "const PULSAR_NAME =", "const ALICE_STATE_RU =");
+  const ui = vm.runInNewContext(code +
+    "\n({ load:loadWyomingControls, status:showPulsarStatus, read:readWyomingControls, save:pushConfig })", {
+    $: id => nodes[id], saveTimer: null, dirtySections: new Set(), configPushInFlight: 0,
+    setTimeout: () => 1, clearTimeout() {}, showToast: msg => errors.push(msg),
+    api: async (url, method, data) => posts.push([url, method, JSON.parse(JSON.stringify(data))]),
+    applyTelemetry() {},
+    async pushPartialConfig(patch) {
+      posts.push(JSON.parse(JSON.stringify(patch)));
+      return {config: patch};
+    },
+    syncWakePhraseUI(phrase) { nodes.phrase = phrase; }
+  });
+  return { ...ui, nodes, posts, errors, html };
+}
+
+test("Pulsar is opt-in and Wyoming saves the local wake settings atomically", async () => {
+  const { nodes: n, load, read, save, posts, html } = wyomingControls();
+  assert.doesNotMatch(html.match(/<input[^>]+id="wyoPulsarNearest"[^>]*>/)[0], /checked/);
+  assert.match(html, /data-goto="alice" data-target="astMode"/);
+  assert.match(html, /data-goto="system" data-target="wyoEn"/);
+  load({ enabled: true, deviceName: "Макс", alwaysStream: true, vadThreshold: 280 });
+  assert.equal(read().pulsarNearest, false);
+  assert.equal(n.wyoPulsarOptions.hidden, true);
+  assert.equal(n.wyoAlways.checked, true);
+  assert.equal(n.wyoVad.disabled, false);
+  n.wyoPulsarNearest.checked = true;
+  n.wyoPulsarNearest.change();
+  assert.equal(n.wyoPulsarOptions.hidden, false);
+  assert.equal(n.wyoAlways.disabled, true);
+  assert.equal(n.wyoAlways.checked, false);
+  assert.equal(n.wyoVad.disabled, true);
+  assert.equal(Number(n.wyoVad.value), 0);
+  await save();
+  assert.deepEqual(posts, [["/api/config", "POST", { wyoming: {
+    enabled: true, deviceName: "Макс", alwaysStream: false, vadThreshold: 0,
+    pulsarNearest: true, pulsarName: "station-max", pulsarOffsetDb: 0
+  } }]]);
+  // Reloading a contradictory stored configuration cannot re-enable streaming.
+  load({ ...posts[0][2].wyoming, alwaysStream: true, vadThreshold: 400 });
+  assert.equal(read().alwaysStream, false);
+  assert.equal(read().vadThreshold, 0);
+  n.wyoPulsarNearest.checked = false;
+  n.wyoPulsarNearest.change();
+  assert.equal(n.wyoAlways.disabled, false);
+  assert.equal(n.wyoAlways.checked, false);
+  assert.equal(n.wyoVad.disabled, false);
+  n.wyoVad.value = "210";
+  n.wyoVad.change();
+  await save();
+  assert.equal(posts[1][2].wyoming.vadThreshold, 210);
+  assert.equal(posts[1][2].wyoming.pulsarNearest, false);
+});
+
+test("Pulsar validates unique LAN names and clamps integral gain without editing the satellite name", async () => {
+  const { nodes: n, load, read, save, posts, errors } = wyomingControls();
+  load({ enabled: true, deviceName: "Гостиная", pulsarNearest: true, pulsarName: "max_2-1", pulsarOffsetDb: -6 });
+  assert.equal(read().pulsarOffsetDb, -6);
+  for (const name of ["", "Кухня", "hello world", "name.x", "a".repeat(32)]) {
+    n.wyoPulsarName.value = name;
+    n.wyoPulsarName.change();
+    assert.equal(n.wyoPulsarName.value, "max_2-1");
+    await save();
+  }
+  assert.equal(errors.length, 5);
+  assert.equal(posts.length, 0);
+  n.wyoPulsarName.value = "a".repeat(31);
+  n.wyoPulsarName.change();
+  await save();
+  assert.equal(posts[0][2].wyoming.pulsarName, "a".repeat(31));
+  assert.equal(posts[0][2].wyoming.deviceName, "Гостиная");
+  for (const [value, expected] of [["71", 24], ["-29", -24], ["3.5", 3], ["", 0]]) {
+    n.wyoPulsarOffsetDb.value = value;
+    n.wyoPulsarOffsetDb.change();
+    await save();
+    assert.equal(posts.at(-1)[2].wyoming.pulsarOffsetDb, expected);
+  }
+});
+
+test("Pulsar offers explicit local activation even when Wyoming hides built-in phrase choices", async () => {
+  const { nodes: n, status, load, posts } = wyomingControls();
+  load({ enabled: true, pulsarNearest: true });
+  status({ state: "wake_disabled" });
+  assert.match(n.wyoPulsarStatus.textContent, /включите отклик.*Алиса/);
+  assert.equal(n.wyoPulsarWakeRow.hidden, false);
+  assert.equal(posts.length, 0);
+  await n.wyoPulsarWake.click();
+  assert.deepEqual(posts, [{ assistant: { wakeWordEnabled: true, wakePhrase: "alisa" } }]);
+  assert.equal(n.astWakeEn.checked, true);
+  assert.equal(n.phrase, "alisa");
+  assert.equal(n.wyoPulsarWake.disabled, false);
+  status({ state: "ready" });
+  assert.equal(n.wyoPulsarWakeRow.hidden, true);
+});
+
+test("Pulsar shows actual decisions only and keeps polling independent of edits", () => {
+  const { nodes: n, status, load } = wyomingControls();
+  load({ pulsarNearest: true });
+  n.wyoPulsarName.value = "draft";
+  const stats = n.wyoPulsarStats;
+  for (const state of ["off", "waiting_ha", "starting", "ready", "voting", "network_error", "kws_error", "inactive", "muted"]) {
+    status({ state, lastWinner: "", wins: 0, losses: 0, lastLevelDb: 0, lastWinnerDb: 0 });
+    assert.equal(stats.hidden, true);
+    assert.equal(stats.textContent, "");
+    assert.ok(n.wyoPulsarStatus.textContent.length);
+    assert.doesNotMatch(n.wyoPulsarStatus.textContent, /Ожидание состояния Pulsar/);
+  }
+  status({ state: "ready", lastWinner: "midi", wins: 0, losses: 1, lastLevelDb: -42, lastWinnerDb: -35 });
+  assert.equal(stats.hidden, false);
+  assert.match(stats.textContent, /midi.*-42 дБ.*-35 дБ.*0.*1/);
+  status({ state: "ready", lastWinner: "max", wins: 1, losses: 0, lastLevelDb: null });
+  assert.doesNotMatch(stats.textContent, /дБ|undefined|NaN/);
+  status(undefined);
+  assert.equal(stats.hidden, true);
+  assert.equal(stats.textContent, "");
+  assert.equal(n.wyoPulsarName.value, "draft");
+});
+
 test("assistant controls show the effective persona settings for each provider", () => {
   const code = fragment("app.js", "function effectiveAssistantConfig(d)", "function providersFromStatus()");
   for (const [mode, routing, voiceKey] of [["gemini", "live", "voiceName"], ["openai", "live", "openaiVoice"], ["gemini", "chatgpt_oauth", "openaiOauthVoice"]]) {

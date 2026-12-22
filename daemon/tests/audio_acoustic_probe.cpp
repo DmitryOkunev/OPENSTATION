@@ -39,7 +39,7 @@ struct AudioCaptureFixture {
     int triggers = 0, ticks = -1;
     std::atomic<int> frames{0};
     std::atomic<bool> bad{false};
-    void receive(const int16_t* out, size_t n, float rms, bool vqe, float raw, float floor) {
+    void receive(const int16_t* out, size_t n, float rms, bool vqe, float raw, float floor, const float*) {
         if (!vqe || n != chunk || engine.clean_buf_.size()!=chunk ||
             engine.raw_batch_buf_.size()!=chunk || engine.active_channels_.load()!=1 ||
             engine.active_sample_rate_.load()!=hz) { bad.store(true); return; }

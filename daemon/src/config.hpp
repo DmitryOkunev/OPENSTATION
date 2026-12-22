@@ -229,6 +229,9 @@ struct WyomingConfig {
     bool always_stream = false;       // true for HA openWakeWord continuous stream, false for VAD/Button
     int vad_threshold = 260;          // RMS threshold for VAD
     int mic_sample_rate = 16000;
+    bool pulsar_nearest = false;
+    std::string pulsar_name = "station-max";
+    int pulsar_offset_db = 0;
 };
 
 struct MqttConfig {

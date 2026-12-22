@@ -481,6 +481,16 @@ void DaemonConfig::sanitize_and_validate() {
 
     wyoming.port = (wyoming.port >= 1 && wyoming.port <= 65535) ? wyoming.port : 10700;
     wyoming.vad_threshold = std::clamp(wyoming.vad_threshold, 0, 32767);
+    if (wyoming.pulsar_name.empty() || wyoming.pulsar_name.size() > 31 ||
+        wyoming.pulsar_name.find_first_not_of("abcdefghijklmnopqrstuvwxyz0123456789_-") != std::string::npos) {
+        wyoming.pulsar_name = "station-max";
+    }
+    wyoming.pulsar_offset_db = std::clamp(wyoming.pulsar_offset_db, -24, 24);
+    if (wyoming.pulsar_nearest) {
+        // Only a local election or explicit push-to-talk may start the stream.
+        wyoming.always_stream = false;
+        wyoming.vad_threshold = 0;
+    }
     wyoming.mic_sample_rate = std::clamp(wyoming.mic_sample_rate, 8000, 48000);
 
     mqtt.port = (mqtt.port >= 1 && mqtt.port <= 65535) ? mqtt.port : 1883;
@@ -741,6 +751,9 @@ json::Value DaemonConfig::to_json() const {
     wy["deviceName"] = Value::make_str(wyoming.device_name);
     wy["alwaysStream"] = Value::make_bool(wyoming.always_stream);
     wy["vadThreshold"] = Value::make_int(wyoming.vad_threshold);
+    wy["pulsarNearest"] = Value::make_bool(wyoming.pulsar_nearest);
+    wy["pulsarName"] = Value::make_str(wyoming.pulsar_name);
+    wy["pulsarOffsetDb"] = Value::make_int(wyoming.pulsar_offset_db);
     wy["micSampleRate"] = Value::make_int(wyoming.mic_sample_rate);
     root["wyoming"] = std::move(wy);
 
@@ -1070,6 +1083,9 @@ void DaemonConfig::from_json(const json::Value& v) {
         if (auto* x = wy->get("deviceName"); x && x->is_str()) wyoming.device_name = x->as_str();
         if (auto* x = wy->get("alwaysStream"); x && x->is_bool()) wyoming.always_stream = x->as_bool();
         if (auto* x = wy->get("vadThreshold"); x && x->is_num()) wyoming.vad_threshold = x->as_int();
+        if (auto* x = wy->get("pulsarNearest"); x && x->is_bool()) wyoming.pulsar_nearest = x->as_bool();
+        if (auto* x = wy->get("pulsarName"); x && x->is_str()) wyoming.pulsar_name = x->as_str();
+        if (auto* x = wy->get("pulsarOffsetDb"); x && x->is_num()) wyoming.pulsar_offset_db = x->as_int();
         if (auto* x = wy->get("micSampleRate"); x && x->is_num()) wyoming.mic_sample_rate = x->as_int();
     }
 

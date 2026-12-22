@@ -1,3 +1,5 @@
+> **Ветка Pulsar** · [Выбор между Миди и Макс для Home Assistant](PULSAR.md). Функция выключена по умолчанию. Нужна сборка службы из этой ветки. Установщики исходного проекта ниже её не включают.
+
 <div align="center">
 
 <img src="assets/openstation-avatar-256.png" alt="OpenStation Max" width="112" />

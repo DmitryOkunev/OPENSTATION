@@ -21,7 +21,11 @@ struct AudioCaptureFixture {
         engine.cap_warmup_frames_ = 8;
         engine.reset_capture_dsp();
         engine.render_reference_.begin(0);
-        engine.pcm_cb_ = [this](const int16_t* p, size_t n, float, bool, float level, float noise) {
+        engine.pcm_cb_ = [this](const int16_t* p, size_t n, float, bool, float level, float noise, const float* pre_gain) {
+            assert(pre_gain);
+            double sum = 0;
+            for (size_t i = 0; i < n; ++i) sum += double(pre_gain[i]) * pre_gain[i];
+            assert(std::abs(std::sqrt(sum / n) - level) < 0.01);
             aligned.push_back(engine.echo_reference_aligned());
             levels.push_back(level);
             floors.push_back(noise);
@@ -68,7 +72,7 @@ struct AudioCaptureFixture {
         assert(sent == 1 && delivered.size() == 320);
         engine.set_mic_muted(false);
         engine.reopen_capture_.store(false); // simulate capture restart
-        engine.pcm_cb_ = [&](const int16_t*,size_t,float,bool,float,float) {
+        engine.pcm_cb_ = [&](const int16_t*,size_t,float,bool,float,float,const float*) {
             engine.set_hardware_mic_muted(true);
         };
         engine.process_frame(frames.data(),960,1,16000,true);

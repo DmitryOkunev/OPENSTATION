@@ -1035,7 +1035,7 @@ void AudioEngine::process_frame(const int16_t* interleaved, size_t frames, int c
         if (blocked()) return;
         if (pcm_cb_) {
             pcm_cb_(frame16, 320, rms, vqe_input, raw_rms,
-                    cfg_copy.mic_muted ? 0.0f : std::clamp(agc_noise_floor_, 15.0f, 1200.0f));
+                    cfg_copy.mic_muted ? 0.0f : std::clamp(agc_noise_floor_, 15.0f, 1200.0f), frame_raw);
         }
         WsAudioCallback ws_cb_copy;
         {
