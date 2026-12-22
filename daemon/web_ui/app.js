@@ -2284,9 +2284,18 @@
           $("astRouting").value = effRouting;
           $("astPcAddress").value = c.pcAddress || "";
           $("astPcModel").value = c.pcModel || "";
-          if ($("astOauthRealtimeModel")) $("astOauthRealtimeModel").value = c.openaiOauthRealtimeModel || "gpt-realtime-2.1-mini";
+          if ($("astOauthRealtimeModel")) $("astOauthRealtimeModel").value = c.openaiOauthRealtimeModel || "gpt-realtime-1.5";
           if ($("astOauthVoice")) $("astOauthVoice").value = c.openaiOauthVoice || "marin";
-          if ($("astOauthModel")) $("astOauthModel").value = c.openaiOauthModel || "gpt-5.4-mini";
+          if ($("astOauthModel")) {
+            const m = c.openaiOauthModel || "gpt-6.2-sol";
+            if (!Array.from($("astOauthModel").options || []).some((o) => o.value === m)) {
+              const opt = document.createElement("option");
+              opt.value = m;
+              opt.textContent = m;
+              $("astOauthModel").appendChild(opt);
+            }
+            $("astOauthModel").value = m;
+          }
           if ($("astOauthProxy")) $("astOauthProxy").value = c.openaiOauthProxy || "smart-auto";
           showRouting();
           if (effRouting === "chatgpt_oauth" && $("astVoice") && document.activeElement !== $("astVoice")) {
@@ -2314,7 +2323,7 @@
       } else if (c.routing === "chatgpt_oauth") {
         const oa = ast.chatgptOAuth || {};
         if (!oa.loggedIn) info.push("Выполните вход в ChatGPT");
-        else info.push("ChatGPT OAuth (" + (c.openaiOauthRealtimeModel || "gpt-realtime-2.1-mini") + ")");
+        else info.push("ChatGPT OAuth (" + (c.openaiOauthRealtimeModel || "gpt-realtime-1.5") + ")");
       } else if (c.routing !== "live") {
         const deepSeek = deepSeekStatus(c);
         if (deepSeek) info.push(deepSeek.text);

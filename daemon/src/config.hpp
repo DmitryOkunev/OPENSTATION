@@ -204,9 +204,9 @@ struct AssistantConfig {
     // Experimental ChatGPT Plus/Pro OAuth mode (routing == "chatgpt_oauth"):
     // primary path uses native OpenAI Realtime voice via ephemeral client_secrets;
     // automatic fallback uses Codex Responses + Russian TTS.
-    std::string openai_oauth_realtime_model = "gpt-realtime-2.1-mini";
+    std::string openai_oauth_realtime_model = "gpt-realtime-1.5";
     std::string openai_oauth_voice = "marin";
-    std::string openai_oauth_model = "gpt-5.4-mini";
+    std::string openai_oauth_model = "gpt-6.2-sol";
     std::string openai_oauth_proxy = "smart-auto";
 };
 

@@ -198,6 +198,7 @@ class StationAudioService : Service() {
     private var volumeOverlayManager: VolumeOverlayManager? = null
     var bleRemoteManager: BleRemoteManager? = null
         private set
+    private var bluetoothRemoteServer: BluetoothRemoteServer? = null
     private var remoteVoiceCapture: RemoteVoiceCapture? = null
     @Volatile
     private var lastBtEventMs = 0L
@@ -366,6 +367,7 @@ class StationAudioService : Service() {
             if (action == BluetoothAdapter.ACTION_STATE_CHANGED || action == BluetoothAdapter.ACTION_SCAN_MODE_CHANGED) {
                 if (action == BluetoothAdapter.ACTION_STATE_CHANGED) {
                     val state = intent.getIntExtra(BluetoothAdapter.EXTRA_STATE, BluetoothAdapter.ERROR)
+                    bluetoothRemoteServer?.onBluetoothStateChanged(state)
                     if (state == BluetoothAdapter.STATE_ON) {
                         val ad = BluetoothAdapter.getDefaultAdapter()
                         if (ad != null) ensureA2dpSinkProxy(ad)
@@ -389,6 +391,7 @@ class StationAudioService : Service() {
             val devType = try { dev?.type ?: BluetoothDevice.DEVICE_TYPE_UNKNOWN } catch (_: Throwable) { BluetoothDevice.DEVICE_TYPE_UNKNOWN }
             val devMajor = try { dev?.bluetoothClass?.majorDeviceClass ?: 0 } catch (_: Throwable) { 0 }
             if (bleRemoteManager?.isYandexRemoteName(devName) == true ||
+                bluetoothRemoteServer?.isRemoteClient(dev?.address) == true ||
                 devType == BluetoothDevice.DEVICE_TYPE_LE ||
                 devMajor == BluetoothClass.Device.Major.PERIPHERAL
             ) {
@@ -565,6 +568,7 @@ class StationAudioService : Service() {
             getSharedPreferences("openstation_bt", Context.MODE_PRIVATE).getBoolean("a2dp_enabled", false)
         } catch (_: Throwable) { false }
         bleRemoteManager?.startReconnect()
+        bluetoothRemoteServer = BluetoothRemoteServer(this).also { it.start() }
         startForegroundNotification()
         running = true
         try {
@@ -669,6 +673,8 @@ class StationAudioService : Service() {
         dspHandler.removeCallbacksAndMessages(null)
         dspThread.quitSafely()
         bleRemoteManager?.stopReconnect()
+        try { bluetoothRemoteServer?.stop() } catch (_: Throwable) {}
+        bluetoothRemoteServer = null
         if (instance === this) instance = null
         try { overlayManager?.stop() } catch (_: Throwable) {}
         overlayManager = null
@@ -1441,6 +1447,7 @@ class StationAudioService : Service() {
             when (action.lowercase()) {
                 "enable", "discoverable", "on" -> {
                     val dur = durationSec.coerceIn(30, 3600)
+                    bluetoothRemoteServer?.setExplicitAdapterDisabled(false)
                     a2dpModeEnabled = true
                     btPrefs.edit().putBoolean("a2dp_enabled", true).apply()
                     if (!adapter.isEnabled) {
@@ -1487,6 +1494,7 @@ class StationAudioService : Service() {
                             )
                             setScanMode.invoke(adapter, BluetoothAdapter.SCAN_MODE_CONNECTABLE, 0)
                         } catch (_: Throwable) {}
+                        bluetoothRemoteServer?.ensureStarted()
                     }
                     Log.i(TAG, "Bluetooth A2DP Sink disabled (BT/BLE adapter kept active for remote)")
                     thread(isDaemon = true) { syncBluetoothAdapterState() }
@@ -1504,6 +1512,8 @@ class StationAudioService : Service() {
                     a2dpModeEnabled = false
                     a2dpDeviceName = ""
                     btPrefs.edit().putBoolean("a2dp_enabled", false).apply()
+                    bluetoothRemoteServer?.setExplicitAdapterDisabled(true)
+                    bluetoothRemoteServer?.stopTransports()
                     try {
                         val setScanMode = adapter.javaClass.getMethod(
                             "setScanMode",
@@ -2017,11 +2027,12 @@ class StationAudioService : Service() {
             } else if (!discoverable) {
                 a2dpDeviceName = ""
             }
-            val a2dpOn = adapterOn && (a2dpModeEnabled || discoverable || a2dpConn)
+            val a2dpDiscoverable = a2dpModeEnabled && discoverable
+            val a2dpOn = adapterOn && (a2dpModeEnabled || a2dpConn)
             postJsonToDaemon("/api/bluetooth/adapter_state", JSONObject()
                 .put("enabled", a2dpOn)
                 .put("adapterEnabled", adapterOn)
-                .put("discoverable", discoverable)
+                .put("discoverable", a2dpDiscoverable)
                 .put("a2dpConnected", a2dpConn)
                 .put("a2dpDevice", a2dpDeviceName))
         } catch (t: Throwable) {

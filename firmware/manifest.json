@@ -1,46 +1,46 @@
 {
-  "name": "OpenStation Max",
-  "device": "yandexstation_2",
-  "version": "2.0.21",
-  "autonomous": true,
-  "changelog": "OpenStation Max 2.0.21 — режим заводской обработки 7 микрофонов Yandex VQE + штатный отклик «Алиса» с обратной связью динамиков и авто-резервом (Issue #34); встроенный плагин «Громкость 1–10» со штатной дробной анимацией 25×16 (Issue #33); настройка любого OpenAI-совместимого ИИ-провайдера (OpenAI, Groq, OpenRouter, Google Gemini, DeepSeek, GLM, Qwen, Ollama, LM Studio, свой URL, сохранение ключей по провайдерам и загрузка списка моделей /models); прямой голосовой запуск видео на YouTube / SmartTube по запросу («включи видео…»); синхронизация голоса/имени/таймаута живых персонажей с веб-панелью и защита таблиц громкости от лишних перезапусков audioserver.",
-  "buildTimeUtc": "2026-12-21T23:48:05Z",
-  "files": {
-    "daemon": {
-      "fileName": "openstationd",
-      "size": 14085320,
-      "sha256": "ef2c4d86a50d308bcec5ab6ce5118ef6bbf32ec1c20712764f3bbfd6a751e33e",
-      "url": "https://github.com/Olegu621/OPENSTATION/releases/download/v2.0.21/openstationd"
-    },
-    "bootlogod": {
-      "fileName": "bootlogod",
-      "size": 672128,
-      "sha256": "83cbb9b17ab7a6aec4adbe4a2924c7a90ca89be09748b2ae7ecd0516768d4073",
-      "url": "https://github.com/Olegu621/OPENSTATION/releases/download/v2.0.21/bootlogod"
-    },
-    "launcher": {
-      "fileName": "OpenStationLauncher.apk",
-      "size": 30534296,
-      "sha256": "8e8bc61e99ef8e39c92514fa9a9e01426427c02af91c0e5784f3e005f3910bc0",
-      "url": "https://github.com/Olegu621/OPENSTATION/releases/download/v2.0.21/OpenStationLauncher.apk"
-    },
-    "ime": {
-      "fileName": "OpenStationIME.apk",
-      "size": 875975,
-      "sha256": "2f4973d10704ebbddce6be8efffa18b14ee9b4b24385290db51af42e491249bd",
-      "url": "https://github.com/Olegu621/OPENSTATION/releases/download/v2.0.21/OpenStationIME.apk"
-    },
-    "bootanimation": {
-      "fileName": "bootanimation.zip",
-      "size": 6709382,
-      "sha256": "8fa9b41c8cefc5597c87f4bec33eb7dfa6889fea0b9a327ae6c8a3b4aa8c0b86",
-      "url": "https://github.com/Olegu621/OPENSTATION/releases/download/v2.0.21/bootanimation.zip"
-    },
-    "bootlogo": {
-      "fileName": "logo.img",
-      "size": 2252608,
-      "sha256": "349bfd8074c83e7ddc8ef51bc88b9d3d93a3118871e1442866f1e82f17ffc444",
-      "url": "https://github.com/Olegu621/OPENSTATION/releases/download/v2.0.21/logo.img"
-    }
-  }
+    "name":  "OpenStation Max",
+    "device":  "yandexstation_2",
+    "version":  "2.0.22",
+    "autonomous":  true,
+    "changelog":  "OpenStation Max 2.0.22 — авто-сервер Bluetooth (BLE GATT + Insecure RFCOMM) для мобильного приложения OpenStation Mobile 1.0.0 с авто-подключением без настроек сразу после прошивки; настройка Wi-Fi 2.4/5 ГГц со смартфона по Bluetooth (/api/wifi/...); обновление каталога моделей ChatGPT OAuth (gpt-6.2-sol, gpt-6.3-astra, gpt-6-luna, gpt-realtime-1.5, gpt-live-1.1-codex) с авто-переключением на актуальные модели при HTTP 400.",
+    "buildTimeUtc":  "2026-12-22T01:21:11Z",
+    "files":  {
+                  "daemon":  {
+                                 "fileName":  "openstationd",
+                                 "size":  14132616,
+                                 "sha256":  "895bc6f8d210124a54d5866b066de0a9ac72e6e83c8f8a237f626f63b68c96d5",
+                                 "url":  "https://github.com/Olegu621/OPENSTATION/releases/download/v2.0.22/openstationd"
+                             },
+                  "bootlogod":  {
+                                    "fileName":  "bootlogod",
+                                    "size":  672128,
+                                    "sha256":  "83cbb9b17ab7a6aec4adbe4a2924c7a90ca89be09748b2ae7ecd0516768d4073",
+                                    "url":  "https://github.com/Olegu621/OPENSTATION/releases/download/v2.0.22/bootlogod"
+                                },
+                  "launcher":  {
+                                   "fileName":  "OpenStationLauncher.apk",
+                                   "size":  30555056,
+                                   "sha256":  "1e39f9a4b9eb48480739c8fd87dc49bddf8239570c25362fb655c7d4e62caabe",
+                                   "url":  "https://github.com/Olegu621/OPENSTATION/releases/download/v2.0.22/OpenStationLauncher.apk"
+                               },
+                  "ime":  {
+                              "fileName":  "OpenStationIME.apk",
+                              "size":  875975,
+                              "sha256":  "2f4973d10704ebbddce6be8efffa18b14ee9b4b24385290db51af42e491249bd",
+                              "url":  "https://github.com/Olegu621/OPENSTATION/releases/download/v2.0.22/OpenStationIME.apk"
+                          },
+                  "bootanimation":  {
+                                        "fileName":  "bootanimation.zip",
+                                        "size":  6709382,
+                                        "sha256":  "8fa9b41c8cefc5597c87f4bec33eb7dfa6889fea0b9a327ae6c8a3b4aa8c0b86",
+                                        "url":  "https://github.com/Olegu621/OPENSTATION/releases/download/v2.0.22/bootanimation.zip"
+                                    },
+                  "bootlogo":  {
+                                   "fileName":  "logo.img",
+                                   "size":  2252608,
+                                   "sha256":  "349bfd8074c83e7ddc8ef51bc88b9d3d93a3118871e1442866f1e82f17ffc444",
+                                   "url":  "https://github.com/Olegu621/OPENSTATION/releases/download/v2.0.22/logo.img"
+                               }
+              }
 }

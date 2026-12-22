@@ -6,8 +6,8 @@
 #>
 [CmdletBinding()]
 param(
-    [string]$Version = "2.0.21",
-    [string]$Changelog = "OpenStation Max 2.0.21 — режим заводской обработки 7 микрофонов Yandex VQE + штатный отклик «Алиса» с обратной связью динамиков и авто-резервом (Issue #34); встроенный плагин «Громкость 1–10» со штатной дробной анимацией 25×16 (Issue #33); настройка любого OpenAI-совместимого ИИ-провайдера (OpenAI, Groq, OpenRouter, Google Gemini, DeepSeek, GLM, Qwen, Ollama, LM Studio, свой URL, сохранение ключей по провайдерам и загрузка списка моделей /models); прямой голосовой запуск видео на YouTube / SmartTube по запросу («включи видео…»); синхронизация голоса/имени/таймаута живых персонажей с веб-панелью и защита таблиц громкости от лишних перезапусков audioserver.",
+    [string]$Version = "2.0.22",
+    [string]$Changelog = "OpenStation Max 2.0.22 — авто-сервер Bluetooth (BLE GATT + Insecure RFCOMM) для мобильного приложения OpenStation Mobile 1.0.0 с авто-подключением без настроек сразу после прошивки; настройка Wi-Fi 2.4/5 ГГц со смартфона по Bluetooth (/api/wifi/...); обновление каталога моделей ChatGPT OAuth (gpt-6.2-sol, gpt-6.3-astra, gpt-6-luna, gpt-realtime-1.5, gpt-live-1.1-codex) с авто-переключением на актуальные модели при HTTP 400.",
     [switch]$Clean,
     [switch]$RebuildIme
 )

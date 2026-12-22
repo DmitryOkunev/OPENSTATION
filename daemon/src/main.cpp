@@ -102,7 +102,8 @@
 
 namespace {
 
-constexpr const char* kFirmwareVersion = "2.0.21";
+constexpr const char* kFirmwareVersion = "2.0.22";
+constexpr const char* kBtExplicitOffPath = "/data/local/openstation/.bt_explicit_off";
 constexpr const char* kPostOtaWizardPath = "/data/local/openstation/post_ota_wizard.ver";
 constexpr const char* kLastBootedFwPath = "/data/local/openstation/.last_booted_fw_ver";
 constexpr const char* kVolumeTargetPath = "/data/local/openstation/volume_target";
@@ -562,6 +563,16 @@ int main(int argc, char** argv) {
             __system_property_get("sys.boot_completed", boot);
             if (strcmp(boot, "1") == 0) {
                 grant_post_install_app_permissions("com.openstation.launcher", false);
+                // Ensure Android 9 BLE/Wi-Fi scan visibility & unthrottled Wi-Fi provisioning on fresh flash
+                run_argv_with_timeout({"/system/bin/settings", "put", "secure", "location_mode", "3"}, 4);
+                run_argv_with_timeout({"/system/bin/settings", "put", "global", "wifi_scan_always_enabled", "1"}, 4);
+                run_argv_with_timeout({"/system/bin/settings", "put", "global", "wifi_scan_throttle_enabled", "0"}, 4);
+                if (!file_exists_plain(kBtExplicitOffPath)) {
+                    run_argv_with_timeout({"/system/bin/settings", "put", "global", "bluetooth_on", "1"}, 4);
+                    run_argv_with_timeout({"/system/bin/svc", "bluetooth", "enable"}, 4);
+                }
+                spawn_detached({"/system/bin/am", "start-foreground-service", "-n",
+                                "com.openstation.launcher/.StationAudioService"});
                 ensure_openstation_ime_active(false, 8);
                 ensure_openstation_voice_recognizer_active();
                 ShellResult fz = run_argv_with_timeout(
@@ -833,6 +844,43 @@ int main(int argc, char** argv) {
         while (::waitpid(p1, &wst, 0) < 0 && errno == EINTR) {}
     };
 
+    std::mutex wifi_helper_mu;
+    auto run_wifi_helper_json = [&](const std::vector<std::string>& helper_args, int timeout_sec) -> std::string {
+        std::lock_guard<std::mutex> lk(wifi_helper_mu);
+        install_focus_dex();
+        if (access(kFocusDex, R_OK) != 0) {
+            return "{\"ok\":false,\"error\":\"wifi helper dex unavailable\"}";
+        }
+        std::vector<std::string> argv = {
+            "/system/bin/env",
+            "-u", "LD_LIBRARY_PATH",
+            "ANDROID_DATA=/data",
+            "ANDROID_ROOT=/system",
+            std::string("CLASSPATH=") + kFocusDex,
+            "/system/bin/app_process",
+            "/system/bin",
+            "FocusHelper"
+        };
+        for (const auto& a : helper_args) argv.push_back(a);
+        const ShellResult sr = run_argv_with_timeout(argv, timeout_sec, 65536);
+        const std::string tag = "WIFI_JSON:";
+        const size_t pos = sr.output.find(tag);
+        if (pos != std::string::npos) {
+            size_t start = pos + tag.size();
+            size_t end = sr.output.find('\n', start);
+            std::string line = (end == std::string::npos)
+                ? sr.output.substr(start)
+                : sr.output.substr(start, end - start);
+            line = trim_ws_copy(line);
+            if (!line.empty() && line.front() == '{') return line;
+        }
+        json::Value err = json::Value::make_obj();
+        err["ok"] = json::Value::make_bool(false);
+        err["error"] = json::Value::make_str(
+            sr.timed_out ? "Таймаут подсистемы Wi-Fi" : "Не удалось обратиться к подсистеме Wi-Fi");
+        return err.dump(-1);
+    };
+
     // Live native Yandex Music state pushed by StationAudioService (/api/music/state)
     std::mutex music_mu;
     MusicPlaybackState music_state;
@@ -1020,6 +1068,7 @@ int main(int argc, char** argv) {
         }
 
         if (enable) {
+            ::unlink(kBtExplicitOffPath);
             bluetooth_adapter_enabled.store(true);
             LOGI("Main", "Enabling Bluetooth A2DP Sink (discoverable=%d, duration=%ds)...", discoverable, duration_sec);
             spawn_detached({"/system/bin/svc", "bluetooth", "enable"});
@@ -1050,6 +1099,7 @@ int main(int argc, char** argv) {
             spawn_detached({"/system/bin/settings", "put", "global", "bluetooth_discoverable", "0"});
             if (full_adapter_off) {
                 LOGI("Main", "Disabling entire Bluetooth adapter on explicit request...");
+                write_text_file_atomic(kBtExplicitOffPath, "1\n");
                 bluetooth_adapter_enabled.store(false);
                 spawn_detached({"/system/bin/svc", "bluetooth", "disable"});
                 spawn_detached({"/system/bin/settings", "put", "global", "bluetooth_on", "0"});
@@ -8996,7 +9046,58 @@ fi
                     std::max<int64_t>(0, (bt_discoverable_until_ms.load() - steady_ms_now()) / 1000)
                 );
                 bt["deviceName"] = json::Value::make_str("OpenStation Max");
+                bt["remoteBleReady"] = json::Value::make_bool(bluetooth_adapter_enabled.load());
                 return HttpResponse::json(bt.dump(-1));
+            }
+            if (req.method == "GET" && req.path == "/api/wifi/status") {
+                return HttpResponse::json(run_wifi_helper_json({"--wifi-status"}, 8));
+            }
+            if ((req.method == "GET" || req.method == "POST") && req.path == "/api/wifi/scan") {
+                bool refresh = true;
+                const std::string qref = get_query_param(req.query, "refresh");
+                if (qref == "0" || qref == "false") refresh = false;
+                if (req.method == "POST" && !req.body.empty()) {
+                    json::Value b;
+                    if (json::Parser::parse(req.body, b) && b.is_obj()) {
+                        if (const auto* r = b.get("refresh")) refresh = r->as_bool(true);
+                    }
+                }
+                return HttpResponse::json(run_wifi_helper_json({"--wifi-scan", refresh ? "1" : "0"}, 14));
+            }
+            if (req.method == "POST" && req.path == "/api/wifi/connect") {
+                json::Value b;
+                if (!json::Parser::parse(req.body, b) || !b.is_obj()) {
+                    return HttpResponse::json("{\"ok\":false,\"error\":\"invalid json\"}", 400);
+                }
+                const std::string ssid = b.get("ssid") && b.get("ssid")->is_str() ? b.get("ssid")->as_str() : "";
+                const std::string pass = b.get("password") && b.get("password")->is_str() ? b.get("password")->as_str() : "";
+                const std::string sec  = b.get("security") && b.get("security")->is_str() ? b.get("security")->as_str() : "AUTO";
+                const bool hidden      = b.get("hidden") ? b.get("hidden")->as_bool(false) : false;
+                if (ssid.empty() || ssid.size() > 128 || pass.size() > 128) {
+                    return HttpResponse::json("{\"ok\":false,\"error\":\"Некорректное имя сети или пароль\"}", 400);
+                }
+                const std::string ssid_b64 = openstation::b64::encode_str(ssid);
+                const std::string pass_b64 = pass.empty() ? "-" : openstation::b64::encode_str(pass);
+                std::string safe_sec = "AUTO";
+                if (sec == "OPEN" || sec == "NONE" || sec == "WEP" || sec == "WPA" || sec == "WPA2" || sec == "WPA3" || sec == "WPA2/WPA3") {
+                    safe_sec = sec;
+                }
+                return HttpResponse::json(run_wifi_helper_json(
+                    {"--wifi-connect", ssid_b64, pass_b64, safe_sec, hidden ? "1" : "0"}, 24));
+            }
+            if (req.method == "POST" && req.path == "/api/wifi/forget") {
+                json::Value b;
+                if (!json::Parser::parse(req.body, b) || !b.is_obj()) {
+                    return HttpResponse::json("{\"ok\":false,\"error\":\"invalid json\"}", 400);
+                }
+                const std::string ssid = b.get("ssid") && b.get("ssid")->is_str() ? b.get("ssid")->as_str() : "";
+                const int net_id = b.get("networkId") ? b.get("networkId")->as_int(-1) : -1;
+                if (ssid.empty() && net_id < 0) {
+                    return HttpResponse::json("{\"ok\":false,\"error\":\"Укажите сеть для удаления\"}", 400);
+                }
+                const std::string ssid_b64 = ssid.empty() ? "-" : openstation::b64::encode_str(ssid);
+                return HttpResponse::json(run_wifi_helper_json(
+                    {"--wifi-forget", ssid_b64, std::to_string(net_id)}, 10));
             }
             if (req.path == "/api/plugins" && req.method == "GET") {
                 return HttpResponse::json(plugins.get_plugins_json().dump(-1));

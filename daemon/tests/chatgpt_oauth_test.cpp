@@ -29,16 +29,37 @@ std::string b64url_encode(const std::string& in) {
 }
 
 void test_canonical_helpers() {
-    assert(model_allowed("gpt-5.4-mini"));
-    assert(model_allowed("gpt-5.4"));
+    assert(model_allowed("gpt-6.2-sol"));
+    assert(model_allowed("gpt-6.3-astra"));
+    assert(model_allowed("gpt-6-luna"));
+    assert(model_allowed("gpt-7.1-sol"));
+    assert(!model_allowed("gpt-5.4-mini"));
+    assert(!model_allowed("gpt-5.4"));
     assert(!model_allowed("invalid-model"));
-    assert(canonical_model("  gpt-5.4  ") == "gpt-5.4");
+    assert(is_retired_codex_model("gpt-5.4-mini"));
+    assert(canonical_model("  gpt-6.3-astra  ") == "gpt-6.3-astra");
+    assert(canonical_model("gpt-5.4-mini") == "gpt-6.2-sol");
+    assert(canonical_model("gpt-5.4") == "gpt-6.3-astra");
     assert(canonical_model("unknown") == kDefaultModel);
+
+    const auto catalog = parse_codex_models_catalog(
+        R"({"models":[{"slug":"gpt-6.3-astra","visibility":"list"},{"slug":"gpt-6.2-sol","visibility":"list"},{"slug":"gpt-reserve","visibility":"hide"},{"slug":"codex-auto-review","visibility":"hide"},{"slug":"gpt-5.4-mini","visibility":"list"}]})");
+    assert(catalog.size() == 3);
+    assert(catalog[0] == "gpt-6.2-sol"); // fast -sol/-luna prioritized for voice latency
+    assert(catalog[1] == "gpt-6.3-astra");
+    assert(catalog[2] == "gpt-reserve");
+
+    assert(extract_codex_http_error(R"({"detail":"The 'gpt-5.4-mini' model is not supported when using Codex with a ChatGPT account."})") ==
+           "The 'gpt-5.4-mini' model is not supported when using Codex with a ChatGPT account.");
+    assert(extract_codex_http_error(R"({"error":{"message":"Model not in accessible catalog"}})") ==
+           "Model not in accessible catalog");
 
     assert(realtime_model_allowed("gpt-realtime-2.1-mini"));
     assert(realtime_model_allowed("gpt-realtime-1.5"));
+    assert(realtime_model_allowed("gpt-live-1.1-codex"));
     assert(!realtime_model_allowed("whisper-1"));
     assert(canonical_realtime_model("gpt-realtime-1.5") == "gpt-realtime-1.5");
+    assert(canonical_realtime_model("gpt-live-1.1-codex") == "gpt-live-1.1-codex");
     assert(canonical_realtime_model("bogus") == kDefaultRealtimeModel);
 
     assert(canonical_realtime_voice("coral") == "coral");

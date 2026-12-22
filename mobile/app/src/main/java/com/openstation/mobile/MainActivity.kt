@@ -1,50 +1,68 @@
 package com.openstation.mobile
 
 import android.Manifest
+import android.annotation.SuppressLint
 import android.app.Activity
 import android.app.AlertDialog
 import android.app.DownloadManager
-import android.annotation.SuppressLint
+import android.bluetooth.BluetoothAdapter
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.net.Uri
-import android.net.http.SslError
 import android.os.Build
 import android.os.Bundle
 import android.os.Environment
+import android.util.Base64
 import android.util.Log
 import android.view.View
+import android.webkit.JavascriptInterface
 import android.webkit.PermissionRequest
-import android.webkit.SslErrorHandler
 import android.webkit.ValueCallback
 import android.webkit.WebChromeClient
-import android.webkit.WebResourceError
 import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
 import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import android.widget.Button
-import android.widget.ScrollView
 import android.widget.ProgressBar
+import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
+import org.json.JSONObject
+import java.io.ByteArrayInputStream
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.ConcurrentLinkedQueue
 
-class MainActivity : Activity() {
+class MainActivity : Activity(), StationTransportManager.Listener {
+
+    private lateinit var transportDot: View
+    private lateinit var transportTitle: TextView
+    private lateinit var wifiQuickBtn: TextView
+    private lateinit var stationsQuickBtn: TextView
 
     private lateinit var webView: WebView
     private lateinit var progress: ProgressBar
     private lateinit var errorOverlay: ScrollView
+    private lateinit var overlaySpinner: ProgressBar
+    private lateinit var errorTitle: TextView
     private lateinit var errorDetail: TextView
     private lateinit var errorUrl: TextView
     private lateinit var retryButton: Button
     private lateinit var changeButton: Button
 
     private lateinit var store: StationStore
-    private var currentBaseUrl: String = ""
-    private var mainFrameError = false
+    private lateinit var transport: StationTransportManager
+    private var wifiDialog: WifiSetupDialog? = null
+
+    private var panelLoadedOnce = false
+    private var promptedWifiOnce = false
+    private var promptedBtEnableOnce = false
+
+    private val completedApiResponses = ConcurrentHashMap<Int, String>()
+    private val wsIncomingQueue = ConcurrentLinkedQueue<String>()
 
     private var filePathCallback: ValueCallback<Array<Uri>>? = null
     private var pendingDownload: PendingDownload? = null
@@ -62,48 +80,293 @@ class MainActivity : Activity() {
         setContentView(R.layout.activity_main)
 
         store = StationStore(this)
-
-        val resolvedBaseUrl = intent.getStringExtra(IntentKeys.EXTRA_BASE_URL)
-            ?: store.current()?.baseUrl
-        if (resolvedBaseUrl == null || resolvedBaseUrl.isBlank()) {
-            startActivity(Intent(this, SetupActivity::class.java))
-            finish()
-            return
-        }
-
-        currentBaseUrl = resolvedBaseUrl
+        transport = StationTransportManager.get(this)
 
         bindViews()
         setupWebView()
-        loadStation(currentBaseUrl)
 
-        requestNotificationPermission()
-        PlaybackService.start(this, currentBaseUrl)
+        val explicitUrl = intent?.getStringExtra(IntentKeys.EXTRA_BASE_URL)?.takeIf { it.isNotBlank() }
+        val explicitBt = intent?.getStringExtra(IntentKeys.EXTRA_BT_ADDRESS)?.takeIf { it.isNotBlank() }
+        val explicitName = intent?.getStringExtra(IntentKeys.EXTRA_STATION_NAME)?.takeIf { it.isNotBlank() }
+
+        ensurePermissionsAndStartConnect(explicitUrl, explicitBt, explicitName)
+        PlaybackService.start(this, explicitUrl.orEmpty())
     }
 
-    private fun requestNotificationPermission() {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
-            checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) !=
-            PackageManager.PERMISSION_GRANTED
-        ) {
-            requestPermissions(
-                arrayOf(Manifest.permission.POST_NOTIFICATIONS),
-                REQUEST_NOTIFICATION_PERMISSION,
-            )
+    override fun onNewIntent(intent: Intent?) {
+        super.onNewIntent(intent)
+        if (intent == null) return
+        setIntent(intent)
+        val explicitUrl = intent.getStringExtra(IntentKeys.EXTRA_BASE_URL)?.takeIf { it.isNotBlank() }
+        val explicitBt = intent.getStringExtra(IntentKeys.EXTRA_BT_ADDRESS)?.takeIf { it.isNotBlank() }
+        val explicitName = intent.getStringExtra(IntentKeys.EXTRA_STATION_NAME)?.takeIf { it.isNotBlank() }
+        if (explicitUrl != null || explicitBt != null) {
+            promptedWifiOnce = false
+            transport.connectToExplicitStation(explicitUrl, explicitBt, explicitName)
         }
     }
 
     private fun bindViews() {
+        transportDot = findViewById(R.id.transportDot)
+        transportTitle = findViewById(R.id.transportTitle)
+        wifiQuickBtn = findViewById(R.id.wifiQuickBtn)
+        stationsQuickBtn = findViewById(R.id.stationsQuickBtn)
+
         webView = findViewById(R.id.webView)
         progress = findViewById(R.id.progress)
         errorOverlay = findViewById(R.id.errorOverlay)
+        overlaySpinner = findViewById(R.id.overlaySpinner)
+        errorTitle = findViewById(R.id.errorTitle)
         errorDetail = findViewById(R.id.errorDetail)
         errorUrl = findViewById(R.id.errorUrl)
         retryButton = findViewById(R.id.retryButton)
         changeButton = findViewById(R.id.changeButton)
 
-        retryButton.setOnClickListener { retry() }
+        wifiQuickBtn.setOnClickListener { openWifiConfigurator() }
+        stationsQuickBtn.setOnClickListener { changeStation() }
+        retryButton.setOnClickListener { onRetryClicked() }
         changeButton.setOnClickListener { changeStation() }
+    }
+
+    private fun ensurePermissionsAndStartConnect(
+        explicitUrl: String? = null,
+        explicitBt: String? = null,
+        explicitName: String? = null,
+    ) {
+        val needed = ArrayList<String>()
+        for (p in BluetoothStationClient.requiredPermissions()) {
+            if (checkSelfPermission(p) != PackageManager.PERMISSION_GRANTED) {
+                needed.add(p)
+            }
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+        ) {
+            needed.add(Manifest.permission.POST_NOTIFICATIONS)
+        }
+        if (needed.isNotEmpty()) {
+            requestPermissions(needed.toTypedArray(), REQUEST_BT_PERMISSIONS)
+        } else {
+            maybePromptEnableBluetooth()
+        }
+
+        if (explicitUrl != null || explicitBt != null) {
+            transport.connectToExplicitStation(explicitUrl, explicitBt, explicitName)
+        } else {
+            transport.startAutoConnect()
+        }
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun maybePromptEnableBluetooth() {
+        if (promptedBtEnableOnce) return
+        if (!BluetoothStationClient.hasPermissions(this)) return
+        val adapter = transport.btClient.getAdapter() ?: return
+        if (!adapter.isEnabled) {
+            promptedBtEnableOnce = true
+            try {
+                startActivityForResult(Intent(BluetoothAdapter.ACTION_REQUEST_ENABLE), REQUEST_ENABLE_BT)
+            } catch (_: Throwable) {}
+        }
+    }
+
+    private fun onRetryClicked() {
+        if (!BluetoothStationClient.hasPermissions(this)) {
+            requestPermissions(BluetoothStationClient.requiredPermissions(), REQUEST_BT_PERMISSIONS)
+            return
+        }
+        val adapter = transport.btClient.getAdapter()
+        if (adapter != null && !adapter.isEnabled) {
+            promptedBtEnableOnce = false
+            maybePromptEnableBluetooth()
+            return
+        }
+        transport.startAutoConnect()
+    }
+
+    private fun openWifiConfigurator() {
+        val snap = transport.snapshot()
+        if (!snap.isConnected) {
+            Toast.makeText(this, "Дождитесь подключения к станции по Bluetooth или Wi-Fi", Toast.LENGTH_SHORT).show()
+            onRetryClicked()
+            return
+        }
+        if (wifiDialog == null) {
+            wifiDialog = WifiSetupDialog(this, transport)
+        }
+        wifiDialog?.show()
+    }
+
+    // --- StationTransportManager.Listener ------------------------------------
+
+    override fun onTransportStateChanged(snapshot: StationTransportManager.ConnectionSnapshot) {
+        if (isFinishing || isDestroyed) return
+
+        // Update top bar dot, title, and Wi-Fi quick button
+        when (snapshot.mode) {
+            StationTransportManager.TransportMode.BLUETOOTH_AND_WIFI -> {
+                transportDot.setBackgroundResource(R.drawable.bg_dot_ok)
+                val ipShort = snapshot.wifiIp.ifBlank { snapshot.lanBaseUrl.removePrefix("http://") }
+                transportTitle.text = "${snapshot.stationName} · BT + Wi-Fi ($ipShort)"
+            }
+            StationTransportManager.TransportMode.WIFI -> {
+                transportDot.setBackgroundResource(R.drawable.bg_dot_ok)
+                val ipShort = snapshot.wifiIp.ifBlank { snapshot.lanBaseUrl.removePrefix("http://") }
+                transportTitle.text = "${snapshot.stationName} · Wi-Fi ($ipShort)"
+            }
+            StationTransportManager.TransportMode.BLUETOOTH -> {
+                transportDot.setBackgroundResource(R.drawable.bg_dot_ok)
+                transportTitle.text = "${snapshot.stationName} · Bluetooth"
+            }
+            StationTransportManager.TransportMode.SEARCHING -> {
+                transportDot.setBackgroundResource(R.drawable.bg_dot_warn)
+                transportTitle.text = getString(R.string.searching_station_short)
+            }
+            StationTransportManager.TransportMode.DISCONNECTED -> {
+                transportDot.setBackgroundResource(R.drawable.bg_dot_idle)
+                transportTitle.text = getString(R.string.no_connection_title)
+            }
+        }
+
+        if (snapshot.isConnected && !snapshot.wifiConnected && snapshot.mode == StationTransportManager.TransportMode.BLUETOOTH) {
+            wifiQuickBtn.text = getString(R.string.wifi_setup_needed_label)
+            wifiQuickBtn.setTextColor(getColor(R.color.warning))
+        } else if (snapshot.wifiSsid.isNotBlank()) {
+            wifiQuickBtn.text = "Wi-Fi: ${snapshot.wifiSsid.take(12)}"
+            wifiQuickBtn.setTextColor(getColor(R.color.accent))
+        } else {
+            wifiQuickBtn.text = getString(R.string.wifi_button_label)
+            wifiQuickBtn.setTextColor(getColor(R.color.accent))
+        }
+
+        if (snapshot.isConnected) {
+            errorOverlay.visibility = View.GONE
+            if (!panelLoadedOnce) {
+                panelLoadedOnce = true
+                loadVirtualStationUi()
+            }
+            PlaybackService.start(this, snapshot.lanBaseUrl)
+
+            // Freshly flashed station connected over Bluetooth with NO Wi-Fi:
+            // automatically open the Wi-Fi setup sheet once so the user can pick their router right away!
+            if (!promptedWifiOnce &&
+                snapshot.mode == StationTransportManager.TransportMode.BLUETOOTH &&
+                !snapshot.wifiConnected &&
+                snapshot.wifiIp.isBlank()
+            ) {
+                promptedWifiOnce = true
+                webView.postDelayed({
+                    if (!isFinishing && !isDestroyed && !transport.snapshot().wifiConnected) {
+                        openWifiConfigurator()
+                    }
+                }, 700L)
+            }
+        } else if (!panelLoadedOnce) {
+            errorOverlay.visibility = View.VISIBLE
+            val searching = snapshot.mode == StationTransportManager.TransportMode.SEARCHING
+            overlaySpinner.visibility = if (searching) View.VISIBLE else View.GONE
+            errorTitle.text = getString(
+                if (searching) R.string.auto_connect_title else R.string.no_connection_title
+            )
+            errorDetail.text = snapshot.statusHint
+            errorUrl.text = if (!BluetoothStationClient.hasPermissions(this)) {
+                "Требуется разрешение Bluetooth"
+            } else if (!transport.btClient.isAdapterEnabled()) {
+                "Bluetooth на телефоне выключен"
+            } else {
+                "Автопоиск BLE / Classic BT + mDNS"
+            }
+        }
+    }
+
+    override fun onTelemetryMessage(rawWsJson: String) {
+        if (isFinishing || isDestroyed || !panelLoadedOnce) return
+        // Bound queue size if WebView is backgrounded
+        while (wsIncomingQueue.size > 16) {
+            wsIncomingQueue.poll()
+        }
+        wsIncomingQueue.offer(rawWsJson)
+        runOnUiThread {
+            if (!isFinishing && !isDestroyed && this::webView.isInitialized) {
+                webView.evaluateJavascript("window.__osmFlushWs && window.__osmFlushWs();", null)
+            }
+        }
+    }
+
+    // --- Virtual Origin WebView + Native JS Bridge ---------------------------
+
+    inner class NativeJsBridge {
+        @JavascriptInterface
+        fun apiRequest(
+            reqId: Int,
+            method: String,
+            pathWithQuery: String,
+            contentType: String,
+            body: String,
+            isBase64: Boolean,
+        ) {
+            transport.executeApiAsync(method, pathWithQuery, contentType, body, isBase64) { res ->
+                val packed = JSONObject()
+                    .put("s", res.status)
+                    .put("ct", res.contentType)
+                    .put("b", res.body)
+                    .put("b64", res.isBase64)
+                    .toString()
+                completedApiResponses[reqId] = packed
+                runOnUiThread {
+                    if (!isFinishing && !isDestroyed && this@MainActivity::webView.isInitialized) {
+                        webView.evaluateJavascript(
+                            "window.__osmNotifyApi && window.__osmNotifyApi($reqId);",
+                            null
+                        )
+                    } else {
+                        completedApiResponses.remove(reqId)
+                    }
+                }
+            }
+        }
+
+        @JavascriptInterface
+        fun takeResponse(reqId: Int): String =
+            completedApiResponses.remove(reqId).orEmpty()
+
+        @JavascriptInterface
+        fun wsOpen(@Suppress("UNUSED_PARAMETER") wsId: Int) {
+            // Force an immediate status refresh when the Web UI opens /ws
+            transport.executeApiAsync("GET", "/api/status") { res ->
+                if (res.status == 200 && res.body.startsWith("{")) {
+                    try {
+                        val env = JSONObject()
+                            .put("type", "telemetry")
+                            .put("data", JSONObject(res.body))
+                            .toString()
+                        onTelemetryMessage(env)
+                    } catch (_: Throwable) {}
+                }
+            }
+        }
+
+        @JavascriptInterface
+        fun wsSend(@Suppress("UNUSED_PARAMETER") wsId: Int, data: String) {
+            transport.sendWsText(data)
+        }
+
+        @JavascriptInterface
+        fun wsClose(@Suppress("UNUSED_PARAMETER") wsId: Int) = Unit
+
+        @JavascriptInterface
+        fun takeWsMessage(): String =
+            wsIncomingQueue.poll().orEmpty()
+
+        @JavascriptInterface
+        fun openWifiSetup() {
+            runOnUiThread { openWifiConfigurator() }
+        }
+
+        @JavascriptInterface
+        fun openStationPicker() {
+            runOnUiThread { changeStation() }
+        }
     }
 
     @SuppressLint("SetJavaScriptEnabled")
@@ -123,7 +386,7 @@ class MainActivity : Activity() {
         settings.displayZoomControls = false
         settings.setTextZoom(100)
         settings.defaultTextEncodingName = "UTF-8"
-        settings.cacheMode = WebSettings.LOAD_DEFAULT
+        settings.cacheMode = WebSettings.LOAD_NO_CACHE
         settings.mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
         settings.allowFileAccess = false
         settings.allowContentAccess = true
@@ -131,6 +394,7 @@ class MainActivity : Activity() {
             " OpenStationMobile/" + BuildConfig.VERSION_NAME
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            @Suppress("DEPRECATION")
             settings.setForceDark(WebSettings.FORCE_DARK_OFF)
         }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
@@ -139,73 +403,28 @@ class MainActivity : Activity() {
 
         webView.setBackgroundColor(getColor(R.color.bg))
         webView.overScrollMode = View.OVER_SCROLL_NEVER
-        webView.setScrollbarFadingEnabled(true)
+        webView.isScrollbarFadingEnabled = true
+        webView.addJavascriptInterface(NativeJsBridge(), "OpenStationNative")
 
         webView.webViewClient = object : WebViewClient() {
+            override fun shouldInterceptRequest(
+                view: WebView?,
+                request: WebResourceRequest?,
+            ): WebResourceResponse? {
+                val uri = request?.url ?: return null
+                val host = uri.host?.lowercase().orEmpty()
+                if (host != VIRTUAL_HOST) return null
+                return serveVirtualResource(uri)
+            }
+
             override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
-                mainFrameError = false
                 progress.visibility = View.VISIBLE
                 progress.progress = 0
             }
 
             override fun onPageFinished(view: WebView?, url: String?) {
                 progress.visibility = View.GONE
-                if (!mainFrameError) {
-                    errorOverlay.visibility = View.GONE
-                }
                 injectEnhancements(view)
-            }
-
-            override fun onReceivedError(
-                view: WebView?,
-                request: WebResourceRequest?,
-                error: WebResourceError?,
-            ) {
-                if (request?.isForMainFrame == true) {
-                    mainFrameError = true
-                    val code = error?.errorCode ?: -1
-                    showError(
-                        describeWebError(code),
-                        request?.url?.toString() ?: currentBaseUrl
-                    )
-                }
-            }
-
-            override fun onReceivedHttpError(
-                view: WebView?,
-                request: WebResourceRequest?,
-                errorResponse: WebResourceResponse?,
-            ) {
-                if (request?.isForMainFrame == true && (errorResponse?.statusCode ?: 0) >= 400) {
-                    mainFrameError = true
-                    val code = errorResponse?.statusCode ?: 0
-                    val message = if (code == 401 || code == 403) {
-                        getString(R.string.error_unauthorized)
-                    } else {
-                        getString(R.string.error_http, code)
-                    }
-                    showError(
-                        message,
-                        request?.url?.toString() ?: currentBaseUrl
-                    )
-                }
-            }
-
-            override fun onReceivedSslError(
-                view: WebView?,
-                handler: SslErrorHandler?,
-                error: SslError?,
-            ) {
-                handler?.cancel()
-                val sslUrl = error?.url?.takeIf { it.isNotBlank() } ?: currentBaseUrl
-                val mainUrl = view?.url?.takeIf { it.isNotBlank() } ?: currentBaseUrl
-                val normalizedSsl = sslUrl.trimEnd('/')
-                val normalizedMain = mainUrl.trimEnd('/')
-                val normalizedBase = currentBaseUrl.trimEnd('/')
-                if (normalizedSsl == normalizedMain || normalizedSsl == normalizedBase) {
-                    mainFrameError = true
-                    showError(getString(R.string.error_ssl), sslUrl)
-                }
             }
 
             override fun shouldOverrideUrlLoading(
@@ -213,14 +432,14 @@ class MainActivity : Activity() {
                 request: WebResourceRequest?,
             ): Boolean {
                 if (request?.isForMainFrame != true) return false
-                return handleUrl(request?.url?.toString().orEmpty())
+                return handleUrl(request.url?.toString().orEmpty())
             }
         }
 
         webView.webChromeClient = object : WebChromeClient() {
             override fun onProgressChanged(view: WebView?, newProgress: Int) {
                 progress.progress = newProgress
-                if (newProgress >= 100 && !mainFrameError) {
+                if (newProgress >= 100) {
                     progress.visibility = View.GONE
                 }
             }
@@ -228,16 +447,11 @@ class MainActivity : Activity() {
             override fun onShowFileChooser(
                 webView: WebView?,
                 filePathCallback: ValueCallback<Array<Uri>>?,
-                fileChooserParams: WebChromeClient.FileChooserParams?,
+                fileChooserParams: FileChooserParams?,
             ): Boolean {
                 this@MainActivity.filePathCallback?.onReceiveValue(null)
                 this@MainActivity.filePathCallback = filePathCallback
-
-                val intent = try {
-                    fileChooserParams?.createIntent()
-                } catch (_: Exception) {
-                    null
-                }
+                val intent = try { fileChooserParams?.createIntent() } catch (_: Exception) { null }
                 if (intent == null) {
                     this@MainActivity.filePathCallback = null
                     return false
@@ -252,38 +466,127 @@ class MainActivity : Activity() {
             }
 
             override fun onPermissionRequest(request: PermissionRequest?) {
-                // The station owns its microphones. Web permission prompts are
-                // intentionally denied until a native remote-mic feature exists.
                 request?.deny()
             }
 
             override fun onConsoleMessage(consoleMessage: android.webkit.ConsoleMessage?): Boolean {
-                Log.d(
-                    "OpenStationWeb",
-                    "${consoleMessage?.message()} @${consoleMessage?.lineNumber()}"
-                )
+                Log.d("OpenStationWeb", "${consoleMessage?.message()} @${consoleMessage?.lineNumber()}")
                 return true
             }
         }
 
         webView.setDownloadListener { url, userAgent, contentDisposition, mimeType, contentLength ->
-            onDownloadRequested(
-                url.orEmpty(),
-                userAgent,
-                contentDisposition,
-                mimeType,
-                contentLength
-            )
+            onDownloadRequested(url.orEmpty(), userAgent, contentDisposition, mimeType, contentLength)
         }
     }
 
-    private fun loadStation(baseUrl: String) {
-        currentBaseUrl = baseUrl
-        mainFrameError = false
-        errorOverlay.visibility = View.GONE
+    private fun loadVirtualStationUi() {
         progress.visibility = View.VISIBLE
         progress.progress = 0
-        webView.loadUrl(baseUrl)
+        webView.loadUrl(VIRTUAL_ORIGIN)
+    }
+
+    private fun serveVirtualResource(uri: Uri): WebResourceResponse {
+        val rawPath = uri.path.orEmpty().ifEmpty { "/" }
+        if (rawPath == "/__osm_bridge.js") {
+            return WebResourceResponse(
+                "application/javascript",
+                "UTF-8",
+                ByteArrayInputStream(WebBridgeJs.SCRIPT.toByteArray(Charsets.UTF_8))
+            )
+        }
+
+        // Direct GET /api/... resources (e.g. <img src="/api/...">)
+        if (rawPath.startsWith("/api/")) {
+            val pq = rawPath + (uri.encodedQuery?.let { "?$it" } ?: "")
+            val res = transport.executeApi("GET", pq)
+            val bytes = if (res.isBase64) {
+                Base64.decode(res.body, Base64.DEFAULT)
+            } else {
+                res.body.toByteArray(Charsets.UTF_8)
+            }
+            val mime = res.contentType.substringBefore(';').trim().ifEmpty { "application/json" }
+            return WebResourceResponse(
+                mime,
+                if (res.isBase64) null else "UTF-8",
+                res.status.coerceIn(200, 599),
+                if (res.status in 200..299) "OK" else "ERR",
+                mapOf("Cache-Control" to "no-store"),
+                ByteArrayInputStream(bytes)
+            )
+        }
+
+        val normalized = when (rawPath) {
+            "/", "" -> "index.html"
+            else -> rawPath.trimStart('/')
+        }
+        val mime = guessMimeType(normalized)
+
+        // Prefer live LAN static file when LAN is active (picks up future OTA Web UI changes),
+        // with instant fallback to the bundled `assets/web_ui/` copy (works offline over Bluetooth!).
+        val rawBytes: ByteArray = transport.fetchLanStaticAsset("/$normalized")?.second
+            ?: readBundledWebAsset(normalized)
+            ?: return WebResourceResponse(
+                "text/plain",
+                "UTF-8",
+                404,
+                "Not Found",
+                emptyMap(),
+                ByteArrayInputStream("Not found: $normalized".toByteArray(Charsets.UTF_8))
+            )
+
+        val finalBytes = if (mime == "text/html") {
+            injectBridgeScriptTag(rawBytes)
+        } else {
+            rawBytes
+        }
+        return WebResourceResponse(
+            mime,
+            if (mime.startsWith("text/") || mime.contains("javascript") || mime.contains("json") || mime.contains("svg")) "UTF-8" else null,
+            200,
+            "OK",
+            mapOf("Cache-Control" to "no-cache"),
+            ByteArrayInputStream(finalBytes)
+        )
+    }
+
+    private fun readBundledWebAsset(relPath: String): ByteArray? {
+        if (relPath.contains("..")) return null
+        return try {
+            assets.open("web_ui/$relPath").use { it.readBytes() }
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    private fun injectBridgeScriptTag(htmlBytes: ByteArray): ByteArray {
+        val html = String(htmlBytes, Charsets.UTF_8)
+        if (html.contains("/__osm_bridge.js")) return htmlBytes
+        val tag = """<script src="/__osm_bridge.js"></script>"""
+        val headIdx = html.indexOf("<head>", ignoreCase = true)
+        val patched = if (headIdx >= 0) {
+            val insertAt = headIdx + "<head>".length
+            html.substring(0, insertAt) + tag + html.substring(insertAt)
+        } else {
+            tag + html
+        }
+        return patched.toByteArray(Charsets.UTF_8)
+    }
+
+    private fun guessMimeType(path: String): String {
+        val lower = path.lowercase()
+        return when {
+            lower.endsWith(".html") || lower.endsWith(".htm") -> "text/html"
+            lower.endsWith(".js") || lower.endsWith(".mjs") -> "application/javascript"
+            lower.endsWith(".css") -> "text/css"
+            lower.endsWith(".svg") -> "image/svg+xml"
+            lower.endsWith(".png") -> "image/png"
+            lower.endsWith(".jpg") || lower.endsWith(".jpeg") -> "image/jpeg"
+            lower.endsWith(".webp") -> "image/webp"
+            lower.endsWith(".ico") -> "image/x-icon"
+            lower.endsWith(".json") -> "application/json"
+            else -> "application/octet-stream"
+        }
     }
 
     private fun injectEnhancements(view: WebView?) {
@@ -292,7 +595,8 @@ class MainActivity : Activity() {
               try {
                 window.__OPENSTATION_MOBILE__ = {
                   version: '${BuildConfig.VERSION_NAME}',
-                  platform: 'android'
+                  platform: 'android',
+                  bluetoothBridge: true
                 };
                 if (!document.getElementById('osm-mobile-style')) {
                   var style = document.createElement('style');
@@ -357,8 +661,6 @@ class MainActivity : Activity() {
                       .mini-bottom .mini-artist{font-size:.64rem}
                     }
                     @media (max-width:640px){
-                      /* The station turns .player into a column here. Keep the
-                         thumb at its natural height and the controls fixed. */
                       .player__thumb{flex:0 0 auto!important;width:100%!important;height:auto!important}
                       .player__controls{flex:0 0 auto!important;width:100%!important}
                       .player__legend{flex:1 1 0!important;min-width:0!important}
@@ -399,73 +701,6 @@ class MainActivity : Activity() {
                   }
                 }
                 try {
-                  if (!window.__osmMarqueeBound) {
-                    window.__osmMarqueeBound = true;
-                    var mqSelector = '#playerTrackTitle,#playerTrackArtist,.mini-title,.mini-artist,.player__legend__title,.player__legend__sub-title';
-                    var setupMarquee = function (el) {
-                      if (!el || el.__osmMarquee) return;
-                      el.__osmMarquee = true;
-                      var dir = 1;
-                      var pos = 0;
-                      var pauseUntil = 0;
-                      var lastTs = 0;
-                      var speed = 28;
-                      var pauseMs = 1400;
-                      var hold = function () {
-                        pauseUntil = performance.now() + 3000;
-                      };
-                      el.addEventListener('touchstart', hold, {passive: true});
-                      el.addEventListener('pointerdown', hold, {passive: true});
-                      var tick = function (ts) {
-                        if (!document.documentElement.contains(el)) return;
-                        if (document.hidden) {
-                          lastTs = ts;
-                          requestAnimationFrame(tick);
-                          return;
-                        }
-                        var max = el.scrollWidth - el.clientWidth;
-                        if (max <= 1) {
-                          pos = 0;
-                          if (el.scrollLeft !== 0) el.scrollLeft = 0;
-                          lastTs = ts;
-                          requestAnimationFrame(tick);
-                          return;
-                        }
-                        var current = el.scrollLeft;
-                        if (Math.abs(current - pos) > 2) pos = current;
-                        if (!lastTs) lastTs = ts;
-                        var dt = Math.min(80, ts - lastTs);
-                        lastTs = ts;
-                        if (ts < pauseUntil) {
-                          requestAnimationFrame(tick);
-                          return;
-                        }
-                        pos = Math.min(max, Math.max(0, pos + dir * speed * dt / 1000));
-                        el.scrollLeft = pos;
-                        if (dir > 0 && pos >= max) {
-                          pos = max;
-                          el.scrollLeft = max;
-                          dir = -1;
-                          pauseUntil = ts + pauseMs;
-                        } else if (dir < 0 && pos <= 0) {
-                          pos = 0;
-                          el.scrollLeft = 0;
-                          dir = 1;
-                          pauseUntil = ts + pauseMs;
-                        }
-                        requestAnimationFrame(tick);
-                      };
-                      requestAnimationFrame(tick);
-                    };
-                    var setupAllMarquees = function () {
-                      var list = document.querySelectorAll(mqSelector);
-                      for (var i = 0; i < list.length; i++) setupMarquee(list[i]);
-                    };
-                    setupAllMarquees();
-                    setInterval(setupAllMarquees, 3000);
-                  }
-                } catch (e) {}
-                try {
                   if (!window.__osmSwipeBound) {
                     window.__osmSwipeBound = true;
                     var swipeSkip = 'input,select,textarea,button,a,label,summary,[contenteditable],.eq-sliders-row,.badges,.appbar,.tabs,.bottom-nav,.mini-bottom,.mini-player,.player__legend__title,.player__legend__sub-title,.mini-title,.mini-artist,#playerTrackTitle,#playerTrackArtist';
@@ -476,40 +711,27 @@ class MainActivity : Activity() {
                       if (!tabs.length) return;
                       var idx = -1;
                       for (var j = 0; j < tabs.length; j++) {
-                        if (tabs[j].classList.contains('active')) {
-                          idx = j;
-                          break;
-                        }
+                        if (tabs[j].classList.contains('active')) { idx = j; break; }
                       }
                       if (idx < 0) idx = 0;
                       var next = (idx + dir + tabs.length) % tabs.length;
                       tabs[next].click();
                       var scroller = document.querySelector('.content');
                       if (scroller) scroller.scrollTop = 0;
-                      try {
-                        window.scrollTo({top: 0, behavior: 'smooth'});
-                      } catch (e) {
-                        try { window.scrollTo(0, 0); } catch (e2) {}
-                      }
+                      try { window.scrollTo({top: 0, behavior: 'smooth'}); } catch (e) {}
                     };
                     var bindSwipe = function () {
                       var surface = document.querySelector('.content') || document.querySelector('.main');
                       if (!surface || surface.__osmSwipeBound) return;
                       surface.__osmSwipeBound = true;
-                      var sx = 0;
-                      var sy = 0;
-                      var st = 0;
-                      var active = false;
+                      var sx = 0, sy = 0, st = 0, active = false;
                       surface.addEventListener('touchstart', function (event) {
                         active = false;
                         if (!event.touches || event.touches.length !== 1) return;
                         var target = event.target;
                         if (target && target.closest && target.closest(swipeSkip)) return;
                         var touch = event.touches[0];
-                        sx = touch.clientX;
-                        sy = touch.clientY;
-                        st = Date.now();
-                        active = true;
+                        sx = touch.clientX; sy = touch.clientY; st = Date.now(); active = true;
                       }, {passive: true});
                       surface.addEventListener('touchend', function (event) {
                         if (!active) return;
@@ -517,10 +739,8 @@ class MainActivity : Activity() {
                         if (!event.changedTouches || !event.changedTouches.length) return;
                         if (Date.now() - st > 900) return;
                         var touch = event.changedTouches[0];
-                        var dx = touch.clientX - sx;
-                        var dy = touch.clientY - sy;
-                        if (Math.abs(dx) < 64) return;
-                        if (Math.abs(dx) < Math.abs(dy) * 1.4) return;
+                        var dx = touch.clientX - sx, dy = touch.clientY - sy;
+                        if (Math.abs(dx) < 64 || Math.abs(dx) < Math.abs(dy) * 1.4) return;
                         switchTab(dx < 0 ? 1 : -1);
                       }, {passive: true});
                     };
@@ -534,18 +754,9 @@ class MainActivity : Activity() {
         view?.evaluateJavascript(js, null)
     }
 
-    private fun describeWebError(code: Int): String = when (code) {
-        WebViewClient.ERROR_HOST_LOOKUP -> getString(R.string.error_unknown_host)
-        WebViewClient.ERROR_CONNECT -> getString(R.string.error_connect)
-        WebViewClient.ERROR_TIMEOUT -> getString(R.string.error_timeout)
-        WebViewClient.ERROR_FAILED_SSL_HANDSHAKE -> getString(R.string.error_ssl)
-        else -> getString(R.string.error_generic, "WebView $code")
-    }
-
     private fun handleUrl(url: String): Boolean {
         if (url.isBlank()) return false
-        if (url.startsWith("http://") || url.startsWith("https://")) {
-            // Keep the station UI and its API/WebSocket calls inside the app.
+        if (url.startsWith("http://$VIRTUAL_HOST") || url.startsWith("https://$VIRTUAL_HOST")) {
             return false
         }
         if (url.startsWith("about:") || url.startsWith("javascript:")) {
@@ -560,22 +771,10 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun showError(detail: String, url: String) {
-        errorDetail.text = detail
-        errorUrl.text = url
-        errorOverlay.scrollTo(0, 0)
-        errorOverlay.visibility = View.VISIBLE
-        progress.visibility = View.GONE
-    }
-
-    private fun retry() {
-        errorOverlay.visibility = View.GONE
-        loadStation(currentBaseUrl)
-    }
-
     private fun changeStation() {
+        val snap = transport.snapshot()
         val address = try {
-            StationAddress.parse(currentBaseUrl, null)
+            if (snap.lanBaseUrl.isNotBlank()) StationAddress.parse(snap.lanBaseUrl, null) else null
         } catch (_: Exception) {
             null
         }
@@ -595,16 +794,19 @@ class MainActivity : Activity() {
         if (requestCode == REQUEST_FILE) {
             val callback = filePathCallback
             filePathCallback = null
-            callback?.onReceiveValue(
-                WebChromeClient.FileChooserParams.parseResult(resultCode, data)
-            )
+            callback?.onReceiveValue(WebChromeClient.FileChooserParams.parseResult(resultCode, data))
+            return
+        }
+        if (requestCode == REQUEST_ENABLE_BT) {
+            transport.startAutoConnect()
             return
         }
         if (requestCode == REQUEST_CHANGE && resultCode == RESULT_OK) {
             val baseUrl = data?.getStringExtra(IntentKeys.EXTRA_BASE_URL)
-            if (baseUrl != null && baseUrl.isNotBlank()) {
-                loadStation(baseUrl)
-            }
+            val btAddr = data?.getStringExtra(IntentKeys.EXTRA_BT_ADDRESS)
+            val name = data?.getStringExtra(IntentKeys.EXTRA_STATION_NAME)
+            promptedWifiOnce = false
+            transport.connectToExplicitStation(baseUrl, btAddr, name)
             return
         }
         super.onActivityResult(requestCode, resultCode, data)
@@ -617,21 +819,21 @@ class MainActivity : Activity() {
         mimeType: String?,
         contentLength: Long,
     ) {
-        if (!url.startsWith("http://") && !url.startsWith("https://")) {
+        val realUrl = if (url.startsWith("http://$VIRTUAL_HOST") && transport.snapshot().lanBaseUrl.isNotBlank()) {
+            transport.snapshot().lanBaseUrl + url.removePrefix("http://$VIRTUAL_HOST")
+        } else {
+            url
+        }
+        if (!realUrl.startsWith("http://") && !realUrl.startsWith("https://")) {
             Toast.makeText(this, R.string.download_failed, Toast.LENGTH_SHORT).show()
             return
         }
-
-        val download = PendingDownload(url, userAgent, contentDisposition, mimeType, contentLength)
+        val download = PendingDownload(realUrl, userAgent, contentDisposition, mimeType, contentLength)
         if (Build.VERSION.SDK_INT in 23..28 &&
-            checkSelfPermission(android.Manifest.permission.WRITE_EXTERNAL_STORAGE) !=
-            PackageManager.PERMISSION_GRANTED
+            checkSelfPermission(Manifest.permission.WRITE_EXTERNAL_STORAGE) != PackageManager.PERMISSION_GRANTED
         ) {
             pendingDownload = download
-            requestPermissions(
-                arrayOf(android.Manifest.permission.WRITE_EXTERNAL_STORAGE),
-                REQUEST_STORAGE
-            )
+            requestPermissions(arrayOf(Manifest.permission.WRITE_EXTERNAL_STORAGE), REQUEST_STORAGE)
             return
         }
         enqueueDownload(download)
@@ -647,21 +849,15 @@ class MainActivity : Activity() {
             val request = DownloadManager.Request(Uri.parse(download.url))
                 .setTitle(fileName)
                 .setDescription(getString(R.string.downloading, fileName))
-                .setNotificationVisibility(
-                    DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED
-                )
-                .setDestinationInExternalPublicDir(
-                    Environment.DIRECTORY_DOWNLOADS,
-                    fileName
-                )
+                .setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED)
+                .setDestinationInExternalPublicDir(Environment.DIRECTORY_DOWNLOADS, fileName)
                 .setMimeType(download.mimeType ?: "application/octet-stream")
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
                 request.setAllowedOverMetered(true)
             }
             request.setAllowedOverRoaming(true)
-            val downloadUserAgent = download.userAgent
-            if (!downloadUserAgent.isNullOrBlank()) {
-                request.addRequestHeader("User-Agent", downloadUserAgent ?: "")
+            if (!download.userAgent.isNullOrBlank()) {
+                request.addRequestHeader("User-Agent", download.userAgent)
             }
             val manager = getSystemService(Context.DOWNLOAD_SERVICE) as DownloadManager
             manager.enqueue(request)
@@ -678,6 +874,11 @@ class MainActivity : Activity() {
         permissions: Array<out String>,
         grantResults: IntArray,
     ) {
+        if (requestCode == REQUEST_BT_PERMISSIONS) {
+            maybePromptEnableBluetooth()
+            transport.startAutoConnect()
+            return
+        }
         if (requestCode == REQUEST_STORAGE) {
             val download = pendingDownload
             if (grantResults.isNotEmpty() &&
@@ -702,10 +903,20 @@ class MainActivity : Activity() {
         AlertDialog.Builder(this)
             .setTitle(R.string.back_dialog_title)
             .setMessage(R.string.back_dialog_message)
-            .setPositiveButton(R.string.change_station) { _, _ -> changeStation() }
+            .setPositiveButton(R.string.wifi_setup_menu) { _, _ -> openWifiConfigurator() }
+            .setNeutralButton(R.string.change_station) { _, _ -> changeStation() }
             .setNegativeButton(R.string.exit) { _, _ -> finish() }
-            .setNeutralButton(R.string.cancel, null)
             .show()
+    }
+
+    override fun onStart() {
+        super.onStart()
+        transport.addListener(this)
+    }
+
+    override fun onStop() {
+        transport.removeListener(this)
+        super.onStop()
     }
 
     override fun onResume() {
@@ -713,8 +924,8 @@ class MainActivity : Activity() {
         if (this::webView.isInitialized) {
             webView.onResume()
         }
-        if (currentBaseUrl.isNotBlank()) {
-            PlaybackService.start(this, currentBaseUrl)
+        if (!transport.snapshot().isConnected) {
+            transport.startAutoConnect()
         }
     }
 
@@ -726,6 +937,8 @@ class MainActivity : Activity() {
     }
 
     override fun onDestroy() {
+        wifiDialog?.dismiss()
+        wifiDialog = null
         if (this::webView.isInitialized) {
             webView.stopLoading()
             webView.destroy()
@@ -734,9 +947,12 @@ class MainActivity : Activity() {
     }
 
     companion object {
+        private const val VIRTUAL_HOST = "openstation.local"
+        private const val VIRTUAL_ORIGIN = "http://openstation.local/"
         private const val REQUEST_CHANGE = 1001
         private const val REQUEST_FILE = 1002
         private const val REQUEST_STORAGE = 1003
-        private const val REQUEST_NOTIFICATION_PERMISSION = 1004
+        private const val REQUEST_BT_PERMISSIONS = 1005
+        private const val REQUEST_ENABLE_BT = 1006
     }
 }

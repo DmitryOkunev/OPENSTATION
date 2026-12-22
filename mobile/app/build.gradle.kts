@@ -19,8 +19,8 @@ android {
         applicationId = "com.openstation.mobile"
         minSdk = 23
         targetSdk = 34
-        versionCode = 12
-        versionName = "0.2.5"
+        versionCode = 20
+        versionName = "1.0.0"
     }
 
     signingConfigs {
@@ -65,6 +65,16 @@ android {
         jvmTarget = "17"
     }
 
+    sourceSets {
+        getByName("main") {
+            assets.srcDir(layout.buildDirectory.dir("generated/station_web_ui"))
+        }
+    }
+
+    testOptions {
+        unitTests.isReturnDefaultValues = true
+    }
+
     lint {
         abortOnError = false
         checkReleaseBuilds = false
@@ -78,4 +88,13 @@ dependencies {
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
     testImplementation("junit:junit:4.13.2")
     testImplementation("org.json:json:20240303")
+}
+
+val syncStationWebUi by tasks.registering(Sync::class) {
+    from(rootProject.file("../daemon/web_ui"))
+    into(layout.buildDirectory.dir("generated/station_web_ui/web_ui"))
+}
+
+tasks.named("preBuild") {
+    dependsOn(syncStationWebUi)
 }

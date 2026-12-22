@@ -23,11 +23,13 @@ constexpr const char* kOAuthTokenUrl = "https://auth.openai.com/oauth/token";
 constexpr const char* kDeviceRedirectUri = "https://auth.openai.com/deviceauth/callback";
 constexpr const char* kDeviceVerificationUrl = "https://auth.openai.com/codex/device";
 constexpr const char* kCodexResponsesUrl = "https://chatgpt.com/backend-api/codex/responses";
+constexpr const char* kCodexModelsUrl = "https://chatgpt.com/backend-api/codex/models?client_version=0.179.0";
 constexpr const char* kCodexRealtimeClientSecretsUrl = "https://chatgpt.com/backend-api/codex/realtime/client_secrets";
 constexpr const char* kTranscribeUrl = "https://chatgpt.com/backend-api/transcribe";
-constexpr const char* kDefaultRealtimeModel = "gpt-realtime-2.1-mini";
+constexpr const char* kCodexCliUserAgent = "codex-cli/0.179.0";
+constexpr const char* kDefaultRealtimeModel = "gpt-realtime-1.5";
 constexpr const char* kDefaultRealtimeVoice = "marin";
-constexpr const char* kDefaultModel = "gpt-5.4-mini";
+constexpr const char* kDefaultModel = "gpt-6.2-sol";
 constexpr const char* kDefaultProxy = "smart-auto";
 constexpr const char* kDefaultTokenPath = "/data/local/openstation/.chatgpt_oauth.json";
 
@@ -52,7 +54,10 @@ struct CodexTurnResult {
 };
 
 bool model_allowed(const std::string& model);
+bool is_retired_codex_model(const std::string& model);
 std::string canonical_model(const std::string& model);
+std::vector<std::string> parse_codex_models_catalog(const std::string& body);
+std::string extract_codex_http_error(const std::string& body);
 bool realtime_model_allowed(const std::string& model);
 std::string canonical_realtime_model(const std::string& model);
 std::string canonical_realtime_voice(const std::string& voice);
@@ -173,6 +178,19 @@ private:
                       int& out_status,
                       std::string& out_body,
                       std::string& out_err);
+    bool perform_get(const std::string& url,
+                     const std::string& target_host,
+                     const std::string& proxy_mode,
+                     const std::string& bearer,
+                     const std::string& account_id,
+                     int timeout_ms,
+                     size_t max_body_bytes,
+                     const std::atomic<bool>* abort_req,
+                     int& out_status,
+                     std::string& out_body,
+                     std::string& out_err);
+    std::vector<std::string> fetch_available_models(const std::string& proxy_mode,
+                                                    const std::atomic<bool>* abort_req);
     void remember_good_proxy(const std::string& target_host, const std::string& ip);
     bool apply_token_response(const json::Value& tok_json, uint64_t expected_epoch, std::string& out_err);
 
@@ -199,10 +217,13 @@ private:
     std::unordered_map<std::string, CachedHostIp> last_good_proxy_by_host_;
     std::unordered_map<std::string, CachedHostIp> doh_cache_by_host_;
 
-    // Realtime ephemeral-key availability state (protected by mu_)
+    // Realtime ephemeral-key availability state & learned working Codex model (protected by mu_)
     std::string realtime_state_ = "unknown"; // unknown | ready | fallback
     std::string realtime_hint_;
     int64_t realtime_unavail_until_ = 0;
+    std::string learned_codex_model_;
+    std::vector<std::string> cached_catalog_models_;
+    int64_t cached_catalog_until_ = 0;
 };
 
 } // namespace chatgpt_oauth

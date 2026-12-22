@@ -25,6 +25,7 @@ import okhttp3.Callback
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.Response
+import org.json.JSONObject
 import java.io.IOException
 import java.util.concurrent.TimeUnit
 
@@ -35,11 +36,12 @@ import java.util.concurrent.TimeUnit
  * android.useAndroidX=false and only needs the platform media APIs (API 21+).
  * The session is a remote control for the station, so no audio is played here.
  */
-class PlaybackService : Service(), StationMediaClient.Listener {
+class PlaybackService : Service(), StationMediaClient.Listener, StationTransportManager.Listener {
 
     private lateinit var session: MediaSession
     private lateinit var notifications: NotificationManager
     private lateinit var client: StationMediaClient
+    private lateinit var transport: StationTransportManager
     private lateinit var handler: Handler
     private val baseHttpClient = OkHttpClient.Builder()
         .connectTimeout(5, TimeUnit.SECONDS)
@@ -86,16 +88,18 @@ class PlaybackService : Service(), StationMediaClient.Listener {
         session.setCallback(object : MediaSession.Callback() {
             override fun onPlay() = ensurePlaying()
             override fun onPause() {
-                if (music.playing) client.sendMusicAction("PLAY_PAUSE")
+                if (music.playing) dispatchMusicCmd(JSONObject().put("cmd", "music_action").put("action", "PLAY_PAUSE"))
             }
-            override fun onSkipToNext() = client.sendMusicAction("NEXT")
-            override fun onSkipToPrevious() = client.sendMusicAction("PREV")
+            override fun onSkipToNext() = dispatchMusicCmd(JSONObject().put("cmd", "music_action").put("action", "NEXT"))
+            override fun onSkipToPrevious() = dispatchMusicCmd(JSONObject().put("cmd", "music_action").put("action", "PREV"))
             override fun onStop() {
-                if (music.playing) client.sendMusicAction("PLAY_PAUSE")
+                if (music.playing) dispatchMusicCmd(JSONObject().put("cmd", "music_action").put("action", "PLAY_PAUSE"))
             }
         })
         session.isActive = false
         client = StationMediaClient(this, baseHttpClient)
+        transport = StationTransportManager.get(this)
+        transport.addListener(this)
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -117,9 +121,9 @@ class PlaybackService : Service(), StationMediaClient.Listener {
 
         when (intent?.action) {
             ACTION_PLAY_PAUSE -> togglePlayPause()
-            ACTION_PREV -> client.sendMusicAction("PREV")
-            ACTION_NEXT -> client.sendMusicAction("NEXT")
-            ACTION_LIKE -> client.toggleLike()
+            ACTION_PREV -> dispatchMusicCmd(JSONObject().put("cmd", "music_action").put("action", "PREV"))
+            ACTION_NEXT -> dispatchMusicCmd(JSONObject().put("cmd", "music_action").put("action", "NEXT"))
+            ACTION_LIKE -> dispatchMusicCmd(JSONObject().put("cmd", "music_action").put("action", "LIKE"))
             ACTION_ALICE -> toggleAssistant()
         }
         return START_STICKY
@@ -129,6 +133,7 @@ class PlaybackService : Service(), StationMediaClient.Listener {
 
     override fun onDestroy() {
         destroyed = true
+        transport.removeListener(this)
         handler.removeCallbacksAndMessages(null)
         coverCall?.cancel()
         coverCall = null
@@ -203,24 +208,72 @@ class PlaybackService : Service(), StationMediaClient.Listener {
         }, 4_000)
     }
 
+    // --- StationTransportManager.Listener (Bluetooth + Hybrid support) ---
+
+    override fun onTransportStateChanged(snapshot: StationTransportManager.ConnectionSnapshot) {
+        if (destroyed) return
+        if (snapshot.lanBaseUrl.isNotBlank() && snapshot.lanBaseUrl != baseUrl) {
+            baseUrl = snapshot.lanBaseUrl
+            client.connect(baseUrl)
+        }
+        onConnectionChanged(snapshot.isConnected)
+    }
+
+    override fun onTelemetryMessage(rawWsJson: String) {
+        if (destroyed || baseUrl.isNotBlank()) return
+        // When operating purely over Bluetooth (no LAN baseUrl), drive MediaSession directly!
+        try {
+            val msg = JSONObject(rawWsJson)
+            if (msg.optString("type") == "telemetry") {
+                val data = msg.optJSONObject("data") ?: return
+                val m = StationMusic.fromJson(data.optJSONObject("music")) ?: return
+                val a = StationAssistant.fromJson(data.optJSONObject("assistant"))
+                handler.post { onStationState(m, a) }
+            }
+        } catch (_: Throwable) {}
+    }
+
+    private fun dispatchMusicCmd(cmdObj: JSONObject) {
+        if (baseUrl.isBlank() && transport.snapshot().isConnected) {
+            transport.executeApiAsync("POST", "/api/music/command", "application/json", cmdObj.toString()) { res ->
+                handler.post { onCommandResult("music", res.status in 200..299) }
+            }
+            return
+        }
+        when (cmdObj.optString("cmd")) {
+            "play_my_wave" -> client.playMyWave(cmdObj.optString("mood", "any"))
+            else -> client.sendMusicAction(cmdObj.optString("action", "PLAY_PAUSE"))
+        }
+    }
+
     // --- Actions ---------------------------------------------------------
 
     private fun ensurePlaying() {
         when {
             music.playing -> Unit
-            music.paused -> client.sendMusicAction("PLAY_PAUSE")
-            else -> client.playMyWave()
+            music.paused -> dispatchMusicCmd(JSONObject().put("cmd", "music_action").put("action", "PLAY_PAUSE"))
+            else -> dispatchMusicCmd(JSONObject().put("cmd", "play_my_wave").put("mood", "any").put("openUi", false))
         }
     }
 
     private fun togglePlayPause() {
         when {
-            music.playing || music.paused || music.buffering -> client.sendMusicAction("PLAY_PAUSE")
-            else -> client.playMyWave()
+            music.playing || music.paused || music.buffering ->
+                dispatchMusicCmd(JSONObject().put("cmd", "music_action").put("action", "PLAY_PAUSE"))
+            else ->
+                dispatchMusicCmd(JSONObject().put("cmd", "play_my_wave").put("mood", "any").put("openUi", false))
         }
     }
 
     private fun toggleAssistant() {
+        if (baseUrl.isBlank() && transport.snapshot().isConnected) {
+            val path = if (assistant.isBusy) "/api/assistant/stop" else "/api/assistant/trigger"
+            val body = if (assistant.isBusy) "{}" else """{"reason":"mobile"}"""
+            transport.executeApiAsync("POST", path, "application/json", body) { res ->
+                handler.post { onCommandResult("assistant", res.status in 200..299) }
+            }
+            return
+        }
         if (assistant.isBusy) {
             client.stopAssistant()
         } else {

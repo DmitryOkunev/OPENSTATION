@@ -104,21 +104,121 @@ std::string query_pereval_doh_ipv4(const std::string& domain, const std::atomic<
 
 } // namespace
 
-bool model_allowed(const std::string& model) {
+bool is_retired_codex_model(const std::string& model) {
     return model == "gpt-5.4-mini" || model == "gpt-5.4" || model == "gpt-5.3-codex" ||
-           model == "gpt-5.2" || model == "gpt-5.1-codex-mini";
+           model == "gpt-5.2" || model == "gpt-5.1-codex-mini" || model == "gpt-5" ||
+           model == "gpt-5-mini" || model == "codex-mini-latest";
+}
+
+bool model_allowed(const std::string& model) {
+    if (model.size() < 3 || model.size() > 64 || is_retired_codex_model(model)) return false;
+    if (model == "gpt-6.2-sol" || model == "gpt-6.3-astra" || model == "gpt-6-luna" ||
+        model == "gpt-6.2-astra" || model == "gpt-6.1-terra" || model == "gpt-6.1-sol" ||
+        model == "gpt-6-astra" || model == "gpt-6-sol" || model == "gpt-5.6-luna" ||
+        model == "gpt-5.6-sol" || model == "gpt-5.6-terra" || model == "gpt-reserve") {
+        return true;
+    }
+    // Accept newer future gpt-* / codex-* slugs from the live catalog without requiring an OTA first.
+    if (model.rfind("gpt-6", 0) != 0 && model.rfind("gpt-7", 0) != 0 && model.rfind("codex-", 0) != 0) {
+        return false;
+    }
+    for (unsigned char uc : model) {
+        const bool ok = (uc >= 'a' && uc <= 'z') || (uc >= '0' && uc <= '9') ||
+                        uc == '-' || uc == '.' || uc == '_';
+        if (!ok) return false;
+    }
+    return true;
 }
 
 std::string canonical_model(const std::string& model) {
     const std::string m = trim_copy(model);
+    if (m == "gpt-5.4" || m == "gpt-5.2") return "gpt-6.3-astra";
+    if (is_retired_codex_model(m)) return kDefaultModel;
     if (model_allowed(m)) return m;
     return kDefaultModel;
 }
 
+std::vector<std::string> parse_codex_models_catalog(const std::string& body) {
+    std::vector<std::string> visible_fast;
+    std::vector<std::string> visible_other;
+    std::vector<std::string> hidden;
+    json::Value root;
+    if (!json::Parser::parse(body, root)) return {};
+    const json::Value* arr = nullptr;
+    if (root.is_obj()) {
+        arr = root.get("models");
+        if (!arr) arr = root.get("data");
+    } else if (root.is_arr()) {
+        arr = &root;
+    }
+    if (!arr || !arr->is_arr()) return {};
+    std::unordered_set<std::string> seen;
+    for (const auto& item : arr->arr_val) {
+        if (!item.is_obj()) continue;
+        std::string slug;
+        if (const auto* s = item.get("slug"); s && s->is_str()) slug = trim_copy(s->as_str());
+        else if (const auto* id = item.get("id"); id && id->is_str()) slug = trim_copy(id->as_str());
+        if (slug.empty() || is_retired_codex_model(slug) || slug == "codex-auto-review") continue;
+        bool safe = slug.size() >= 3 && slug.size() <= 64;
+        for (unsigned char uc : slug) {
+            if (!((uc >= 'a' && uc <= 'z') || (uc >= 'A' && uc <= 'Z') ||
+                  (uc >= '0' && uc <= '9') || uc == '-' || uc == '.' || uc == '_')) {
+                safe = false;
+                break;
+            }
+        }
+        if (!safe || !seen.insert(slug).second) continue;
+        const std::string vis = item.get("visibility") && item.get("visibility")->is_str()
+            ? item.get("visibility")->as_str() : "list";
+        if (vis == "hide") {
+            hidden.push_back(std::move(slug));
+        } else if (slug.find("-sol") != std::string::npos || slug.find("-luna") != std::string::npos) {
+            visible_fast.push_back(std::move(slug));
+        } else {
+            visible_other.push_back(std::move(slug));
+        }
+    }
+    std::vector<std::string> out;
+    out.reserve(visible_fast.size() + visible_other.size() + hidden.size());
+    for (auto& s : visible_fast) out.push_back(std::move(s));
+    for (auto& s : visible_other) out.push_back(std::move(s));
+    for (auto& s : hidden) out.push_back(std::move(s));
+    return out;
+}
+
+std::string extract_codex_http_error(const std::string& body) {
+    const std::string trimmed = trim_copy(body);
+    if (trimmed.empty()) return {};
+    json::Value v;
+    if (json::Parser::parse(trimmed, v) && v.is_obj()) {
+        if (const auto* err = v.get("error")) {
+            if (err->is_obj()) {
+                if (const auto* m = err->get("message"); m && m->is_str() && !trim_copy(m->as_str()).empty()) {
+                    return trim_copy(m->as_str());
+                }
+            } else if (err->is_str() && !trim_copy(err->as_str()).empty()) {
+                return trim_copy(err->as_str());
+            }
+        }
+        if (const auto* d = v.get("detail")) {
+            if (d->is_str() && !trim_copy(d->as_str()).empty()) return trim_copy(d->as_str());
+            if (d->is_obj()) {
+                if (const auto* m = d->get("message"); m && m->is_str() && !trim_copy(m->as_str()).empty()) {
+                    return trim_copy(m->as_str());
+                }
+            }
+        }
+        if (const auto* m = v.get("message"); m && m->is_str() && !trim_copy(m->as_str()).empty()) {
+            return trim_copy(m->as_str());
+        }
+    }
+    return {};
+}
+
 bool realtime_model_allowed(const std::string& model) {
-    return model == "gpt-realtime-2.1-mini" || model == "gpt-realtime-2.1" ||
-           model == "gpt-realtime-1.5" || model == "gpt-realtime-mini" ||
-           model == "gpt-realtime";
+    return model == "gpt-realtime-1.5" || model == "gpt-live-1.1-codex" ||
+           model == "gpt-realtime-2.1-mini" || model == "gpt-realtime-2.1" ||
+           model == "gpt-realtime-mini" || model == "gpt-realtime";
 }
 
 std::string canonical_realtime_model(const std::string& model) {
@@ -647,14 +747,13 @@ bool ChatGptOAuthManager::perform_post(const std::string& url,
         req.method = "POST";
         req.url = url;
         req.connect_host = ip;
-        req.headers["User-Agent"] = "codex-cli/0.104.0";
+        req.headers["User-Agent"] = kCodexCliUserAgent;
         req.headers["Content-Type"] = content_type;
         req.headers["Accept"] = sse_accept ? "text/event-stream" : "application/json";
         if (!bearer.empty()) req.headers["Authorization"] = "Bearer " + bearer;
         if (!account_id.empty()) req.headers["chatgpt-account-id"] = account_id;
         if (target_host == "chatgpt.com") {
             req.headers["originator"] = "codex_cli_rs";
-            req.headers["OpenAI-Beta"] = "responses=experimental";
         }
         req.body = body;
         req.timeout_ms = timeout_ms;
@@ -694,6 +793,104 @@ bool ChatGptOAuthManager::perform_post(const std::string& url,
     }
     if (out_err.empty()) out_err = "Не удалось подключиться к серверу OpenAI";
     return false;
+}
+
+bool ChatGptOAuthManager::perform_get(const std::string& url,
+                                      const std::string& target_host,
+                                      const std::string& proxy_mode,
+                                      const std::string& bearer,
+                                      const std::string& account_id,
+                                      int timeout_ms,
+                                      size_t max_body_bytes,
+                                      const std::atomic<bool>* abort_req,
+                                      int& out_status,
+                                      std::string& out_body,
+                                      std::string& out_err) {
+    out_status = 0;
+    out_body.clear();
+    out_err.clear();
+    const auto candidates = candidate_connect_hosts(proxy_mode, target_host, abort_req);
+    for (const auto& ip : candidates) {
+        if (abort_req && abort_req->load()) {
+            out_err = "Отменено";
+            return false;
+        }
+        HttpClientRequest req;
+        req.method = "GET";
+        req.url = url;
+        req.connect_host = ip;
+        req.headers["User-Agent"] = kCodexCliUserAgent;
+        req.headers["Accept"] = "application/json";
+        if (!bearer.empty()) req.headers["Authorization"] = "Bearer " + bearer;
+        if (!account_id.empty()) req.headers["chatgpt-account-id"] = account_id;
+        if (target_host == "chatgpt.com") {
+            req.headers["originator"] = "codex_cli_rs";
+        }
+        req.timeout_ms = timeout_ms;
+        req.max_redirects = 0;
+        req.max_body_bytes = max_body_bytes;
+        req.abort_req = abort_req;
+
+        HttpClientResponse resp = http_perform(req);
+        if (abort_req && abort_req->load()) {
+            out_err = "Отменено";
+            return false;
+        }
+        if (resp.ok && resp.status_code > 0) {
+            const bool is_cf_block =
+                (resp.status_code == 403) &&
+                (resp.body.find("unsupported_country") != std::string::npos ||
+                 resp.body.find("Just a moment") != std::string::npos ||
+                 resp.body.find("cf-browser-verification") != std::string::npos);
+            const bool is_proxy_5xx =
+                (resp.status_code == 502 || resp.status_code == 503 || resp.status_code == 504);
+            if ((is_cf_block || is_proxy_5xx) && candidates.size() > 1) {
+                out_status = resp.status_code;
+                out_body = std::move(resp.body);
+                continue;
+            }
+            if (!ip.empty() && resp.status_code >= 200 && resp.status_code < 300) {
+                remember_good_proxy(target_host, ip);
+            }
+            out_status = resp.status_code;
+            out_body = std::move(resp.body);
+            return true;
+        }
+        out_err = resp.error.empty() ? "Ошибка сети" : resp.error;
+    }
+    if (out_err.empty()) out_err = "Не удалось подключиться к серверу OpenAI";
+    return false;
+}
+
+std::vector<std::string> ChatGptOAuthManager::fetch_available_models(const std::string& proxy_mode,
+                                                                     const std::atomic<bool>* abort_req) {
+    const int64_t now = steady_now_s();
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (!cached_catalog_models_.empty() && now < cached_catalog_until_) {
+            return cached_catalog_models_;
+        }
+    }
+    std::string tok, acc, err, body;
+    if (!ensure_valid_access_token(proxy_mode, tok, acc, err, false, abort_req)) {
+        return {};
+    }
+    int status = 0;
+    if (!perform_get(kCodexModelsUrl, "chatgpt.com", proxy_mode, tok, acc,
+                     8000, 1024 * 1024, abort_req, status, body, err) ||
+        status != 200) {
+        LOGW("ChatGptOAuth", "codex/models probe failed (status=%d): %s", status, err.c_str());
+        return {};
+    }
+    auto models = parse_codex_models_catalog(body);
+    if (!models.empty()) {
+        std::lock_guard<std::mutex> lk(mu_);
+        cached_catalog_models_ = models;
+        cached_catalog_until_ = steady_now_s() + 1800;
+        LOGI("ChatGptOAuth", "Loaded %zu active Codex models from live catalog (primary=%s)",
+             models.size(), models.front().c_str());
+    }
+    return models;
 }
 
 bool ChatGptOAuthManager::apply_token_response(const json::Value& tok_json,
@@ -763,6 +960,9 @@ bool ChatGptOAuthManager::apply_token_response(const json::Value& tok_json,
         realtime_state_ = "unknown";
         realtime_hint_.clear();
         realtime_unavail_until_ = 0;
+        learned_codex_model_.clear();
+        cached_catalog_models_.clear();
+        cached_catalog_until_ = 0;
         saved = save_locked();
     }
     if (!saved) {
@@ -961,6 +1161,9 @@ void ChatGptOAuthManager::logout() {
     realtime_state_ = "unknown";
     realtime_hint_.clear();
     realtime_unavail_until_ = 0;
+    learned_codex_model_.clear();
+    cached_catalog_models_.clear();
+    cached_catalog_until_ = 0;
     ::unlink(token_path_.c_str());
     LOGI("ChatGptOAuth", "Logged out and cleared OAuth tokens");
 }
@@ -1045,6 +1248,7 @@ void ChatGptOAuthManager::reset_realtime_availability() {
     realtime_state_ = "unknown";
     realtime_hint_.clear();
     realtime_unavail_until_ = 0;
+    learned_codex_model_.clear();
 }
 
 bool ChatGptOAuthManager::mint_realtime_ephemeral_key(const std::string& requested_model,
@@ -1220,32 +1424,89 @@ bool ChatGptOAuthManager::run_voice_turn(const std::string& model,
         input.push(std::move(umsg));
     }
 
+    std::string active_model = canonical_model(model);
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (!learned_codex_model_.empty() && is_retired_codex_model(trim_copy(model))) {
+            active_model = learned_codex_model_;
+        }
+    }
+
     for (int round = 0; round < 5; ++round) {
         if (abort_req && abort_req->load()) {
             out_err = "Отменено";
             return false;
         }
-        const Value req_json = build_codex_responses_body(model, instructions, input, tools);
-        const std::string req_str = req_json.dump(-1);
+
+        auto post_responses_for_model = [&](const std::string& candidate_model,
+                                            int& out_st,
+                                            std::string& out_resp) -> bool {
+            Value req_json = build_codex_responses_body(candidate_model, instructions, input, tools);
+            req_json["model"] = Value::make_str(candidate_model);
+            const std::string req_str = req_json.dump(-1);
+            for (int attempt = 0; attempt < 2; ++attempt) {
+                std::string tok, acc;
+                if (!ensure_valid_access_token(proxy_mode, tok, acc, out_err, attempt == 1, abort_req)) {
+                    return false;
+                }
+                if (!perform_post(kCodexResponsesUrl, "chatgpt.com", proxy_mode,
+                                  "application/json", req_str, tok, acc, true,
+                                  45000, 512 * 1024, abort_req, out_st, out_resp, out_err)) {
+                    return false;
+                }
+                if (out_st == 401 && attempt == 0) continue;
+                return true;
+            }
+            return false;
+        };
 
         int status = 0;
         std::string resp_body;
-        bool http_ok = false;
-        for (int attempt = 0; attempt < 2; ++attempt) {
-            std::string tok, acc;
-            if (!ensure_valid_access_token(proxy_mode, tok, acc, out_err, attempt == 1, abort_req)) {
-                return false;
-            }
-            if (!perform_post(kCodexResponsesUrl, "chatgpt.com", proxy_mode,
-                              "application/json", req_str, tok, acc, true,
-                              45000, 512 * 1024, abort_req, status, resp_body, out_err)) {
-                return false;
-            }
-            if (status == 401 && attempt == 0) continue;
-            http_ok = true;
-            break;
+        if (!post_responses_for_model(active_model, status, resp_body)) {
+            return false;
         }
-        if (!http_ok) return false;
+
+        // Automatic self-healing when OpenAI retires a Codex model slug or restricts a tier:
+        // fetch the account's live /backend-api/codex/models catalog and retry transparently.
+        if (status == 400 || status == 404 || status == 422) {
+            const std::string first_detail = extract_codex_http_error(resp_body);
+            LOGW("ChatGptOAuth", "codex/responses HTTP %d for model '%s': %s (raw=%.200s)",
+                 status, active_model.c_str(), first_detail.c_str(), resp_body.c_str());
+
+            std::vector<std::string> fallbacks = fetch_available_models(proxy_mode, abort_req);
+            for (const char* builtin : {"gpt-6.2-sol", "gpt-6.3-astra", "gpt-6-luna", "gpt-5.6-luna"}) {
+                if (std::find(fallbacks.begin(), fallbacks.end(), builtin) == fallbacks.end()) {
+                    fallbacks.emplace_back(builtin);
+                }
+            }
+            int tried_fallbacks = 0;
+            for (const auto& fb_model : fallbacks) {
+                if (fb_model.empty() || fb_model == active_model) continue;
+                if (abort_req && abort_req->load()) {
+                    out_err = "Отменено";
+                    return false;
+                }
+                int fb_status = 0;
+                std::string fb_body;
+                if (!post_responses_for_model(fb_model, fb_status, fb_body)) {
+                    return false;
+                }
+                status = fb_status;
+                resp_body = std::move(fb_body);
+                if (status == 200) {
+                    LOGI("ChatGptOAuth", "Recovered from HTTP 400 by switching Codex model '%s' -> '%s'",
+                         active_model.c_str(), fb_model.c_str());
+                    active_model = fb_model;
+                    std::lock_guard<std::mutex> lk(mu_);
+                    learned_codex_model_ = fb_model;
+                    break;
+                }
+                if ((status != 400 && status != 404 && status != 422) || ++tried_fallbacks >= 3) {
+                    break;
+                }
+            }
+        }
+
         if (status == 401 || status == 403) {
             out_err = "ChatGPT отклонил токен (HTTP " + std::to_string(status) + "). Выполните повторный вход в веб-панели.";
             return false;
@@ -1255,7 +1516,9 @@ bool ChatGptOAuthManager::run_voice_turn(const std::string& model,
             return false;
         }
         if (status != 200) {
-            out_err = "ChatGPT вернул ошибку HTTP " + std::to_string(status) + ".";
+            const std::string detail = extract_codex_http_error(resp_body);
+            out_err = "ChatGPT вернул ошибку HTTP " + std::to_string(status) +
+                      (detail.empty() ? "." : (": " + detail));
             LOGW("ChatGptOAuth", "codex/responses HTTP %d: %.240s", status, resp_body.c_str());
             return false;
         }

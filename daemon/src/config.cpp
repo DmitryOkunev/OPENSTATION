@@ -418,17 +418,25 @@ void DaemonConfig::sanitize_and_validate() {
         assistant.openai_proxy_host = std::move(clean_oa_proxy);
         if (!is_one_of(assistant.openai_turn_mode, {"manual", "server_vad"})) assistant.openai_turn_mode = "manual";
         if (!is_one_of(assistant.openai_oauth_realtime_model,
-                       {"gpt-realtime-2.1-mini", "gpt-realtime-2.1", "gpt-realtime-1.5",
+                       {"gpt-realtime-1.5", "gpt-live-1.1-codex",
+                        "gpt-realtime-2.1-mini", "gpt-realtime-2.1",
                         "gpt-realtime-mini", "gpt-realtime"})) {
-            assistant.openai_oauth_realtime_model = "gpt-realtime-2.1-mini";
+            assistant.openai_oauth_realtime_model = "gpt-realtime-1.5";
         }
         if (!is_one_of(assistant.openai_oauth_voice,
                        {"alloy", "ash", "ballad", "coral", "echo", "sage", "shimmer", "verse", "marin", "cedar"})) {
             assistant.openai_oauth_voice = "marin";
         }
-        if (!is_one_of(assistant.openai_oauth_model,
-                       {"gpt-5.4-mini", "gpt-5.4", "gpt-5.3-codex", "gpt-5.2", "gpt-5.1-codex-mini"})) {
-            assistant.openai_oauth_model = "gpt-5.4-mini";
+        if (assistant.openai_oauth_model == "gpt-5.4" || assistant.openai_oauth_model == "gpt-5.2") {
+            assistant.openai_oauth_model = "gpt-6.3-astra";
+        } else if (assistant.openai_oauth_model == "gpt-5.4-mini" ||
+                   assistant.openai_oauth_model == "gpt-5.3-codex" ||
+                   assistant.openai_oauth_model == "gpt-5.1-codex-mini" ||
+                   !is_one_of(assistant.openai_oauth_model,
+                              {"gpt-6.2-sol", "gpt-6.3-astra", "gpt-6-luna",
+                               "gpt-6.2-astra", "gpt-6.1-terra", "gpt-6.1-sol",
+                               "gpt-6-astra", "gpt-6-sol", "gpt-5.6-luna", "gpt-reserve"})) {
+            assistant.openai_oauth_model = "gpt-6.2-sol";
         }
         std::string clean_oauth_proxy;
         clean_oauth_proxy.reserve(assistant.openai_oauth_proxy.size());
