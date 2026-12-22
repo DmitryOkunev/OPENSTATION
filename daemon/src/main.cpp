@@ -11027,6 +11027,20 @@ fi
                 }
                 return HttpResponse::json("{\"ok\":true}");
             }
+            if (req.method == "POST" && req.path == "/api/music/fkcensor") {
+                json::Value v;
+                if (!json::Parser::parse(req.body, v) || !v.is_obj() || !v.get("op") || !v.get("op")->is_str())
+                    return HttpResponse::json("{\"error\":\"invalid operation\"}", 400);
+                const auto op = v.get("op")->as_str();
+                if (op != "status" && op != "enable" && op != "disable" && op != "show" && op != "hide" &&
+                    op != "autoOn" && op != "autoOff" && op != "refresh" && op != "clear")
+                    return HttpResponse::json("{\"error\":\"invalid operation\"}", 400);
+                json::Value rpc = json::Value::make_obj();
+                rpc["action"] = json::Value::make_str("fkcensor");
+                rpc["op"] = json::Value::make_str(op);
+                const auto res = call_ym_rpc(std::move(rpc), 4000, nullptr);
+                return HttpResponse::json(res.dump(-1), res.get("ok") && res.get("ok")->as_bool(false) ? 200 : 502);
+            }
             if (req.method == "POST" && req.path == "/api/music/ym_search") {
                 json::Value v;
                 if (!json::Parser::parse(req.body, v)) {

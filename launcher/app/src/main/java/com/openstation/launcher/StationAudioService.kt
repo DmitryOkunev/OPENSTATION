@@ -1333,6 +1333,7 @@ class StationAudioService : Service() {
                 val respBytes = try {
                     val action = req.optString("action", "").trim().lowercase()
                     val result: JSONObject = when (action) {
+                        "fkcensor" -> musicPlayer.fkCommand(req.optString("op", "status"))
                         "search" -> {
                             val q = req.optString("query", "")
                             val typ = req.optString("type", "all")

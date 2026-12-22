@@ -76,6 +76,14 @@ class YandexMusicPlayer(private val context: Context) {
     private val proxyServer = AesCtrProxyServer()
     private val audioManager = context.getSystemService(AudioManager::class.java)
     private val mainHandler = Handler(Looper.getMainLooper())
+    private val fkCensor = FkCensorManager(context)
+    internal fun fkCommand(op: String): JSONObject {
+        val result = fkCensor.command(op)
+        if (op == "show" || op == "hide") emitSnapshot(forceDaemon = true)
+        return result
+    }
+    private var replacementTimeout: Runnable? = null
+    private var lastPlaybackPosition = 0L
     private val worker = Executors.newSingleThreadExecutor()
     private val netPool = Executors.newCachedThreadPool()
 
@@ -213,6 +221,7 @@ class YandexMusicPlayer(private val context: Context) {
 
     fun release() {
         released = true
+        fkCensor.close()
         playTokenGen.incrementAndGet()
         mainHandler.removeCallbacks(progressTicker)
         mainHandler.removeCallbacks(pauseReleaseRunnable)
@@ -245,6 +254,7 @@ class YandexMusicPlayer(private val context: Context) {
             } catch (_: Throwable) {
                 if (isPaused && currentTrack?.id == savedPausedTrackId) savedPausedPosMs else 0L
             }
+            if (isPlaying && !isBuffering && pos > 0) lastPlaybackPosition = pos
             val dur = try {
                 val mp = mediaPlayer
                 val d = if (mp != null && (isPlaying || isPaused) && !isBuffering) mp.duration.toLong() else 0L
@@ -263,7 +273,7 @@ class YandexMusicPlayer(private val context: Context) {
                 sourceLabel = sourceLabel,
                 waveMood = waveMood,
                 quality = api.getPreferredQuality(),
-                codecLabel = currentCodecLabel,
+                codecLabel = if (currentCodecLabel == "F_ckCensor" && !fkCensor.showBadge) "" else currentCodecLabel,
                 currentTrack = currentTrack,
                 positionMs = pos.coerceAtLeast(0L),
                 durationMs = dur.coerceAtLeast(0L),
@@ -345,7 +355,7 @@ class YandexMusicPlayer(private val context: Context) {
                     .putString(MediaMetadata.METADATA_KEY_TITLE, tr.title)
                     .putString(MediaMetadata.METADATA_KEY_ARTIST, tr.artists)
                     .putString(MediaMetadata.METADATA_KEY_ALBUM, tr.album)
-                    .putLong(MediaMetadata.METADATA_KEY_DURATION, tr.durationMs)
+                    .putLong(MediaMetadata.METADATA_KEY_DURATION, lastReportedDurMs.takeIf { it > 0 } ?: tr.durationMs)
                 if (coverBmp != null) {
                     mb.putBitmap(MediaMetadata.METADATA_KEY_ALBUM_ART, coverBmp)
                 }
@@ -1221,7 +1231,9 @@ class YandexMusicPlayer(private val context: Context) {
     private fun startTrackAtLocked(
         index: Int,
         forceNormalQuality: Boolean = false,
-        resumeSeekMs: Long = 0L
+        resumeSeekMs: Long = 0L,
+        skipReplacement: Boolean = false,
+        alreadyStarted: Boolean = false
     ) {
         if (released || yieldedToExternal) return
         cancelPauseRelease()
@@ -1246,6 +1258,7 @@ class YandexMusicPlayer(private val context: Context) {
             isPlaying = false
             currentTrackStartElapsed = SystemClock.elapsedRealtime()
             lastReportedDurMs = track.durationMs
+            lastPlaybackPosition = resumeSeekMs
             savedPausedPosMs = resumeSeekMs
             savedPausedTrackId = if (resumeSeekMs > 0) track.id else ""
             currentCodecLabel = ""
@@ -1266,13 +1279,35 @@ class YandexMusicPlayer(private val context: Context) {
             submitNet { refillRotorQueue(sid, queueTailIds) }
         }
 
+        val replacement = if (skipReplacement || forceNormalQuality) null else fkCensor.lookup(track)
+        fun fallback(timeout: Runnable? = null) {
+            submitWorker {
+                synchronized(lock) {
+                    if (released || yieldedToExternal || tok != playTokenGen.get() || isPaused ||
+                        (timeout != null && timeout !== replacementTimeout) ||
+                        queue.getOrNull(currentIndex)?.id != track.id) return@submitWorker
+                    fkCensor.recordPlayback(fallback = true)
+                    startTrackAtLocked(currentIndex, resumeSeekMs = lastPlaybackPosition,
+                        skipReplacement = true, alreadyStarted = isPlaying)
+                }
+            }
+        }
+        fun armTimeout() {
+            cancelReplacementTimeout()
+            val timer = object : Runnable {
+                override fun run() = fallback(this)
+            }
+            replacementTimeout = timer
+            mainHandler.postDelayed(timer, 10_000L)
+        }
+
         submitNet {
             try {
                 if (playTokenGen.get() != tok || released) return@submitNet
-                val stream = if (track.localPath == null) api.resolveStream(track.id, forceNormalQuality = forceNormalQuality) else null
+                val stream = if (track.localPath == null && replacement == null) api.resolveStream(track.id, forceNormalQuality = forceNormalQuality) else null
                 if (playTokenGen.get() != tok || released) return@submitNet
 
-                val playUrl = track.localPath ?: if (stream != null && stream.keyHex.length == 32) {
+                val playUrl = track.localPath ?: replacement?.url ?: if (stream != null && stream.keyHex.length == 32) {
                     proxyServer.registerStream(stream.url, stream.keyHex, stream.codec)
                 } else {
                     stream?.url ?: return@submitNet
@@ -1280,7 +1315,8 @@ class YandexMusicPlayer(private val context: Context) {
 
                 synchronized(lock) {
                     if (playTokenGen.get() != tok || released || yieldedToExternal) return@submitNet
-                    currentCodecLabel = stream?.label ?: track.localPath.orEmpty().substringAfterLast('.').uppercase()
+                    currentCodecLabel = if (replacement != null) "" else
+                        stream?.label ?: track.localPath.orEmpty().substringAfterLast('.').uppercase()
                     if (!requestFocusLocked()) {
                         isBuffering = false
                         isPlaying = false
@@ -1292,6 +1328,21 @@ class YandexMusicPlayer(private val context: Context) {
 
                     val mp = MediaPlayer()
                     mediaPlayer = mp
+                    if (replacement != null) {
+                        armTimeout()
+                        mp.setOnInfoListener { source, what, _ ->
+                            synchronized(lock) {
+                                if (mediaPlayer === source && !isBuffering) {
+                                    when (what) {
+                                        MediaPlayer.MEDIA_INFO_BUFFERING_START -> armTimeout()
+                                        MediaPlayer.MEDIA_INFO_BUFFERING_END -> cancelReplacementTimeout()
+                                        else -> Unit
+                                    }
+                                }
+                            }
+                            false
+                        }
+                    }
                     mp.setAudioAttributes(
                         AudioAttributes.Builder()
                             .setUsage(AudioAttributes.USAGE_MEDIA)
@@ -1302,11 +1353,12 @@ class YandexMusicPlayer(private val context: Context) {
                     mp.setOnPreparedListener { readyMp ->
                         synchronized(lock) {
                             if (playTokenGen.get() != tok || released || yieldedToExternal || mediaPlayer !== readyMp) return@setOnPreparedListener
+                            cancelReplacementTimeout()
                             isBuffering = false
                             isPlaying = true
                             isPaused = false
                             currentTrackStartElapsed = SystemClock.elapsedRealtime()
-                            val durMs = readyMp.duration.toLong().coerceAtLeast(track.durationMs)
+                            val durMs = readyMp.duration.toLong().takeIf { it > 0 } ?: replacement?.durationMs ?: track.durationMs
                             lastReportedDurMs = durMs
                             if (resumeSeekMs > 0L) {
                                 try {
@@ -1315,14 +1367,25 @@ class YandexMusicPlayer(private val context: Context) {
                                 } catch (_: Throwable) {}
                             }
                             applyPlayerVolumeLocked()
-                            readyMp.start()
+                            try {
+                                readyMp.start()
+                            } catch (e: IllegalStateException) {
+                                if (replacement == null) throw e
+                                isPlaying = false
+                                fallback()
+                                return@setOnPreparedListener
+                            }
+                            if (replacement != null) {
+                                currentCodecLabel = "F_ckCensor"
+                                if (resumeSeekMs == 0L) fkCensor.recordPlayback(fallback = false)
+                            }
                             consecutivePlaybackErrors = 0
                             updateMediaSessionLocked()
                         }
                         startProgressTicker()
                         emitSnapshot(forceDaemon = true)
                         lastTickerTrackId = track.id
-                        if (sid.isNotEmpty()) {
+                        if (sid.isNotEmpty() && !alreadyStarted) {
                             enqueueRotorFeedback(sid, "trackStarted", track)
                         }
                         loadCoverForMediaSession(track, tok)
@@ -1341,6 +1404,10 @@ class YandexMusicPlayer(private val context: Context) {
                     mp.setOnErrorListener { _, what, extra ->
                         Log.w(TAG, "MediaPlayer error what=$what extra=$extra for ${track.id}")
                         if (playTokenGen.get() != tok || released) return@setOnErrorListener true
+                        if (replacement != null) {
+                            fallback()
+                            return@setOnErrorListener true
+                        }
                         submitWorker {
                             // A skip, stop or shuffle can run while the callback waits for the worker.
                             var pausedHandled = false
@@ -1365,7 +1432,7 @@ class YandexMusicPlayer(private val context: Context) {
                                 return@submitWorker
                             }
                             if (!forceNormalQuality) {
-                                startTrackAtLocked(retryIndex, forceNormalQuality = true, resumeSeekMs = resumeSeekMs)
+                                startTrackAtLocked(retryIndex, forceNormalQuality = true, resumeSeekMs = resumeSeekMs, alreadyStarted = alreadyStarted)
                             } else {
                                 val tryNext = synchronized(lock) {
                                     isBuffering = false
@@ -1392,6 +1459,10 @@ class YandexMusicPlayer(private val context: Context) {
                 }
             } catch (t: Throwable) {
                 Log.w(TAG, "resolveStream(${track.id}) failed: ${t.message}")
+                if (replacement != null) {
+                    fallback()
+                    return@submitNet
+                }
                 val tryNext = synchronized(lock) {
                     if (playTokenGen.get() != tok || released) return@submitNet
                     releaseMediaPlayerLocked()
@@ -1408,13 +1479,20 @@ class YandexMusicPlayer(private val context: Context) {
         }
     }
 
+    private fun cancelReplacementTimeout() {
+        replacementTimeout?.let { mainHandler.removeCallbacks(it) }
+        replacementTimeout = null
+    }
+
     private fun releaseMediaPlayerLocked() {
+        cancelReplacementTimeout()
         val mp = mediaPlayer
         mediaPlayer = null
         if (mp != null) {
             try { mp.setOnPreparedListener(null) } catch (_: Throwable) {}
             try { mp.setOnCompletionListener(null) } catch (_: Throwable) {}
             try { mp.setOnErrorListener(null) } catch (_: Throwable) {}
+            try { mp.setOnInfoListener(null) } catch (_: Throwable) {}
             try { if (mp.isPlaying) mp.stop() } catch (_: Throwable) {}
             try { mp.reset() } catch (_: Throwable) {}
             try { mp.release() } catch (_: Throwable) {}

@@ -43,6 +43,8 @@
 
 ## Музыка, шрифты и графика
 
+- [F_ckCensor, S4YN3X, ревизия 35b9fbd](https://github.com/S4YN3X/F_ckCensor/blob/35b9fbda6dfd10b1f15e42d6dfd8bfe5e5431deb/assets/inject.js) — логика разбора списка замен и приоритета источников адаптирована на Kotlin с ограничением адресов хранилищ. [Уведомление MIT](launcher/app/src/main/assets/licenses/F_ckCensor-MIT.txt) входит в APK. Внешний каталог [FkCensorData](https://github.com/fcensor-data/FkCensorData) и аудиозаписи не включены в поставку. Лицензия на код не регулирует использование аудиозаписей.
+
 - За интеграцию с Яндекс Музыкой в лаунчере отвечает [клиент на Kotlin](launcher/app/src/main/java/com/openstation/launcher/YandexMusicApi.kt). Это сторонняя интеграция. Доступность функций зависит от сервиса и учётной записи. Применяются [условия сервиса](https://yandex.ru/legal/music_termsofuse/ru/) и [правила использования](https://yandex.ru/legal/rules/ru/).
 - Ранее отдельно поставлялась копия веб-интерфейса из YandexMusicMod-XLam с изменениями для Android WebView. Она исключена из текущей цепочки упаковки. Это не меняет ранее выложенные файлы и не удаляет данные на уже настроенных устройствах.
 - В прежних сборках экрана заставки использовались YS Display и YS Text. В метаданных TTF указаны Commercial Type, Inc., © 2017, версия 1.1. Текущий код использует системные начертания Android.

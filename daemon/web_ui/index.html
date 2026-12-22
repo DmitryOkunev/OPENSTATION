@@ -225,6 +225,25 @@
           <p class="hint" id="musicVoiceHint">По команде «включи трек» и на экране «Музыка» ТВ откроется выбранный сервис. Переключение вкладок выше его не меняет.</p>
         </div>
         <div id="musicYandexLogin">
+        <details id="fkPanel" class="card">
+          <summary><strong>F_ckCensor</strong> <span id="fkLabel">Настройки замены треков</span></summary>
+          <div class="fk-body">
+            <label><input id="fkEnabled" type="checkbox" disabled> Замена треков со следующего запуска</label>
+            <label><input id="fkAuto" type="checkbox" disabled> Автообновление каждые 10 минут при включённой замене</label>
+            <label><input id="fkBadge" type="checkbox" disabled> Показывать ★ рядом с заменённым треком</label>
+            <div class="fk-stats">
+              <div><strong id="fkCount">—</strong>В базе</div>
+              <div><strong id="fkPlayed">—</strong>Запусков с заменой</div>
+              <div><strong id="fkFallbacks">—</strong>Возвратов к обычной версии</div>
+            </div>
+            <div role="status" id="fkState">Загрузка…</div>
+            <div class="hint" id="fkTime"></div>
+            <div class="btn-row">
+              <button type="button" class="btn btn-sm btn-accent" id="fkRefresh" disabled>Обновить базу</button>
+              <button type="button" class="btn btn-sm" id="fkClear" disabled>Очистить кеш</button>
+            </div>
+          </div>
+        </details>
         <div class="card login-card" id="musicLoginCard" hidden style="margin-bottom:18px;">
           <div class="login-ico"><svg class="ico" width="30" height="30" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 18V5l11-2v13"/><circle cx="6" cy="18" r="3"/><circle cx="17" cy="16" r="3"/></svg></div>
           <h2>Подключите Яндекс Музыку</h2>

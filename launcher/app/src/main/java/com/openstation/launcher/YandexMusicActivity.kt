@@ -147,6 +147,21 @@ class YandexMusicActivity : Activity() {
     private lateinit var tvAuthSummary: TextView
     private lateinit var btnAuthLogout: LinearLayout
     private lateinit var btnQualityNormal: TextView
+    private lateinit var tabFk: LinearLayout
+    private lateinit var viewFk: ScrollView
+    private lateinit var fkSummary: TextView
+    private lateinit var fkEnable: TextView
+    private lateinit var fkAuto: TextView
+    private lateinit var fkBadge: TextView
+    private lateinit var fkUpdate: TextView
+    private lateinit var fkClear: TextView
+    private val fkTicker = object : Runnable {
+        override fun run() {
+            if (activeTab != "fkcensor") return
+            renderFk()
+            handler.postDelayed(this, 1500)
+        }
+    }
     private lateinit var ivWebQr: ImageView
     private lateinit var tvWebHint: TextView
 
@@ -197,6 +212,8 @@ class YandexMusicActivity : Activity() {
 
     override fun onResume() {
         super.onResume()
+        handler.removeCallbacks(fkTicker)
+        handler.post(fkTicker)
         StationAudioService.ensureStarted(this)
         refreshFromService()
         if (!explicitYandex) refreshProvider()
@@ -210,6 +227,7 @@ class YandexMusicActivity : Activity() {
     }
 
     override fun onPause() {
+        handler.removeCallbacks(fkTicker)
         spotifyView?.evaluateJavascript("window.spotifyVisible && window.spotifyVisible(false)", null)
         spotifyView?.onPause()
         soundcloudView?.evaluateJavascript("window.scVisible && window.scVisible(false)", null)
@@ -257,7 +275,7 @@ class YandexMusicActivity : Activity() {
         } else if (explicitYandex) {
             selectProvider("yandex", persist = false)
         }
-        if (!tab.isNullOrBlank() && tab in listOf("wave", "search", "collection", "auth")) {
+        if (!tab.isNullOrBlank() && tab in listOf("wave", "search", "collection", "auth", "fkcensor")) {
             switchTab(tab)
         }
         if (intent?.getBooleanExtra("open_login", false) == true) {
@@ -353,7 +371,7 @@ class YandexMusicActivity : Activity() {
         soundcloudProvider.isSelected = isSc
         spotifyProvider.isSelected = isSpotify
         yandexBody.visibility = if (isYandex) View.VISIBLE else View.GONE
-        for (view in listOf(tabWave, tabSearch, tabCollection, tabAuth, tvAcctBadge))
+        for (view in listOf(tabWave, tabSearch, tabCollection, tabFk, tabAuth, tvAcctBadge))
             view.visibility = if (isYandex) View.VISIBLE else View.GONE
         if (isSpotify) {
             if (spotifyView == null) spotifyView = createSpotifyView()
@@ -609,11 +627,12 @@ class YandexMusicActivity : Activity() {
         tabSearch = makeIconTextPill(R.drawable.ic_search, "Поиск", Color.parseColor("#38BDF8")) { switchTab("search") }
         tabCollection = makeIconTextPill(R.drawable.ic_heart_filled, "Коллекция", null) { switchTab("collection") }
         tabAuth = makeIconTextPill(R.drawable.ic_settings, "Вход", Color.parseColor("#CBD5E1")) { switchTab("auth") }
+        tabFk = makeIconTextPill(R.drawable.ic_settings, "F_ckCensor", Color.parseColor("#E8C686")) { switchTab("fkcensor") }
         val btnBackHome = makeIconTextPill(R.drawable.ic_home, "Домой", Color.parseColor("#F1F5F9")) { finish() }.apply {
             (layoutParams as LinearLayout.LayoutParams).marginEnd = 0
         }
 
-        listOf(tabWave, tabSearch, tabCollection, tabAuth, btnBackHome).forEach {
+        listOf(tabWave, tabSearch, tabCollection, tabFk, tabAuth, btnBackHome).forEach {
             it.setPadding(dp(7), dp(6), dp(7), dp(6))
             tabsRow.addView(it)
         }
@@ -888,11 +907,13 @@ class YandexMusicActivity : Activity() {
         viewSearch = buildSearchTab()
         viewCollection = buildCollectionTab()
         viewAuth = buildAuthTab()
+        viewFk = buildFkTab()
 
         rightContainer.addView(viewWave)
         rightContainer.addView(viewSearch)
         rightContainer.addView(viewCollection)
         rightContainer.addView(viewAuth)
+        rightContainer.addView(viewFk)
 
         bodyRow.addView(heroCardContainer)
         bodyRow.addView(rightContainer)
@@ -1138,6 +1159,66 @@ class YandexMusicActivity : Activity() {
         return panel
     }
 
+    private fun buildFkTab(): ScrollView {
+        val panel = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        fun label(value: String, size: Float, color: String) = TextView(this).apply {
+            text = value
+            textSize = size
+            setTextColor(Color.parseColor(color))
+            setPadding(0, dp(4), 0, dp(8))
+            panel.addView(this)
+        }
+        fun button(action: () -> Unit) = makeTextPill("…", action).apply {
+            (layoutParams as LinearLayout.LayoutParams).bottomMargin = dp(6)
+            panel.addView(this)
+        }
+        label("F_ckCensor", 18f, "#E8C686")
+        fkEnable = button { renderFk(if (fkEnable.isSelected) "disable" else "enable") }
+        fkAuto = button { renderFk(if (fkAuto.isSelected) "autoOff" else "autoOn") }
+        fkBadge = button { renderFk(if (fkBadge.isSelected) "hide" else "show") }
+        fkSummary = label("Загрузка…", 13f, "#F1F5F9")
+        fkUpdate = button { renderFk("refresh") }.apply { text = "Обновить базу" }
+        fkClear = button {
+            AlertDialog.Builder(this).setTitle("Очистить кеш F_ckCensor?")
+                .setMessage("До обновления базы новые треки будут играть без замены. Статистика сохранится.")
+                .setNegativeButton("Отмена", null)
+                .setPositiveButton("Очистить") { _, _ -> renderFk("clear") }.show()
+        }.apply { text = "Очистить кеш" }
+        label("Изменение замены применяется со следующего трека.", 12f, "#CBD5E1")
+        return ScrollView(this).apply { addView(panel) }
+    }
+
+    private fun renderFk(op: String = "status") {
+        val s = player()?.fkCommand(op)
+        if (s == null || !s.optBoolean("ok")) {
+            fkSummary.text = s?.optString("error") ?: "Ожидание плеера…"
+            return
+        }
+        fun toggle(button: TextView, title: String, key: String) {
+            button.isSelected = s.optBoolean(key)
+            button.text = title + if (button.isSelected) " · вкл" else " · выкл"
+        }
+        toggle(fkEnable, "Замена треков", "enabled")
+        toggle(fkAuto, "Автообновление каждые 10 минут", "auto")
+        toggle(fkBadge, "★ рядом с заменённым треком", "badge")
+        val count = s.optInt("count")
+        val state = when (s.optString("state")) {
+            "busy" -> "Обработка…"
+            "cached" -> "Сохранённая копия"
+            "ready" -> "База загружена"
+            "clearError" -> "Не удалось очистить кеш"
+            "error" -> if (count > 0) "Сбой обновления · используется кеш" else "База недоступна"
+            else -> "Кеш пуст"
+        }
+        val time = s.optLong("updatedAt").takeIf { it > 0 }?.let {
+            java.text.SimpleDateFormat("dd.MM.yyyy HH:mm", java.util.Locale.getDefault()).format(java.util.Date(it))
+        } ?: "—"
+        fkUpdate.isEnabled = s.optString("state") != "busy"
+        fkClear.isEnabled = fkUpdate.isEnabled && count > 0
+        fkSummary.text = "$state · в базе $count\nПоследнее обновление: $time\n" +
+            "Запусков с заменой: ${s.optLong("played")} · Возвратов к обычной версии: ${s.optLong("fallbacks")}"
+    }
+
     private fun buildAuthTab(): ScrollView {
         val scroll = ScrollView(this).apply {
             isVerticalScrollBarEnabled = false
@@ -1204,6 +1285,7 @@ class YandexMusicActivity : Activity() {
             Toast.makeText(this, "Качество: Стандарт (MP3/AAC)", Toast.LENGTH_SHORT).show()
         }
         qualRow.addView(btnQualityNormal)
+        qualRow.addView(makeTextPill("Настройки F_ckCensor") { switchTab("fkcensor") })
 
         val qrBox = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -1274,6 +1356,10 @@ class YandexMusicActivity : Activity() {
         viewSearch.visibility = if (tab == "search") View.VISIBLE else View.GONE
         viewCollection.visibility = if (tab == "collection") View.VISIBLE else View.GONE
         viewAuth.visibility = if (tab == "auth") View.VISIBLE else View.GONE
+        viewFk.visibility = if (tab == "fkcensor") View.VISIBLE else View.GONE
+        tabFk.isSelected = tab == "fkcensor"
+        handler.removeCallbacks(fkTicker)
+        if (tabFk.isSelected) handler.post(fkTicker)
 
         tabWave.isSelected = (tab == "wave")
         tabSearch.isSelected = (tab == "search")
@@ -1551,7 +1637,7 @@ class YandexMusicActivity : Activity() {
 
         val tr = s.currentTrack
         if (tr != null) {
-            tvTrackTitle.text = tr.title
+            tvTrackTitle.text = if (s.codecLabel == "F_ckCensor") "★ ${tr.title}" else tr.title
             tvTrackArtist.text = if (tr.album.isNotBlank()) "${tr.artists} · ${tr.album}" else tr.artists
             val cUrl = tr.coverUrl(400)
             if (cUrl != lastRenderedCoverUrl) {
