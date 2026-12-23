@@ -39,7 +39,9 @@ struct AudioCaptureFixture {
             engine.render_reference_.write(stereo, 251, time);
             engine.render_reference_.write(stereo + 502, count*3 - 251, time);
         }
-        engine.process_frame(mic, count, ch, ch == 1 ? 16000 : 48000, ch == 1);
+        engine.process_frame(mic, count, ch, ch == 1 ? 16000 : 48000,
+                             ch == 1 ? AudioEngine::CaptureFrameSource::AAudioVqe
+                                     : AudioEngine::CaptureFrameSource::Alsa);
         raw.insert(raw.end(), engine.raw_batch_buf_.begin(), engine.raw_batch_buf_.end());
         assert(!engine.apm_errors_.load());
     }
@@ -50,28 +52,46 @@ struct AudioCaptureFixture {
         if (!active) assert(engine.last_erle_db_.load() == 0.0f);
     }
 
+    void native_fallback_test() {
+        engine.cfg_.capture_mode = "stock_vqe";
+        engine.cfg_.native_vqe_enabled = true;
+        engine.stock_feedback_rms_.store(100.0f);
+        std::vector<int16_t> pcm(320, 450);
+        engine.process_frame(pcm.data(), pcm.size(), 1, 16000, AudioEngine::CaptureFrameSource::StockVqe);
+        assert(engine.aec_source_.load() == 3 && engine.ns_level_.load() == -1);
+        assert(delivered.size() == 320);
+        engine.process_frame(pcm.data(), pcm.size(), 1, 16000, AudioEngine::CaptureFrameSource::AAudioVqe);
+        assert(engine.cfg_.capture_mode == "stock_vqe" && engine.cfg_.native_vqe_enabled);
+        assert(engine.aec_source_.load() != 3 && engine.ns_level_.load() >= 0);
+        assert(!engine.apm_errors_.load() && delivered.size() == 640);
+        engine.process_frame(pcm.data(), pcm.size(), 1, 16000, AudioEngine::CaptureFrameSource::StockVqe);
+        assert(engine.aec_source_.load() == 3 && engine.ns_level_.load() == -1);
+        assert(delivered.size() == 960);
+        std::puts("native -> AAudio fallback -> native: PASS");
+    }
+
     void mute_test() {
         std::vector<int16_t> frames(960, 450);
         int sent = 0;
         engine.set_ws_audio_sink([&](const int16_t*, size_t) { ++sent; });
-        engine.process_frame(frames.data(),320,1,16000,true);
+        engine.process_frame(frames.data(),320,1,16000,AudioEngine::CaptureFrameSource::AAudioVqe);
         assert(sent == 1 && delivered.size() == 320 && engine.wav_filled_ == 320);
         engine.set_hardware_mic_muted(true);
         engine.update_config(AudioConfig{}); // stale "live" settings cannot undo hardware mute
         engine.set_mic_muted(false);
-        engine.process_frame(frames.data(),960,1,16000,true);
+        engine.process_frame(frames.data(),960,1,16000,AudioEngine::CaptureFrameSource::AAudioVqe);
         assert(sent == 1 && delivered.size() == 320 && !engine.wav_filled_);
         assert(engine.export_recent_wav(1).size() == 44);
         engine.set_mic_muted(true);
         engine.set_hardware_mic_muted(false);
-        engine.process_frame(frames.data(),320,1,16000,true);
+        engine.process_frame(frames.data(),320,1,16000,AudioEngine::CaptureFrameSource::AAudioVqe);
         assert(sent == 1 && delivered.size() == 320);
         engine.set_mic_muted(false);
         engine.reopen_capture_.store(false); // simulate capture restart
         engine.pcm_cb_ = [&](const int16_t*,size_t,float,bool,float,float) {
             engine.set_hardware_mic_muted(true);
         };
-        engine.process_frame(frames.data(),960,1,16000,true);
+        engine.process_frame(frames.data(),960,1,16000,AudioEngine::CaptureFrameSource::AAudioVqe);
         assert(engine.mic_muted() && sent == 1 && !engine.wav_filled_);
     }
 
@@ -452,6 +472,7 @@ static void check_speech(const char* far_path, const char* near_path, Scene scen
 int main(int argc, char** argv) {
     AudioCaptureFixture(true, true).room_test(false);
     AudioCaptureFixture(true, true).room_test(true);
+    AudioCaptureFixture(true, true).native_fallback_test();
     AudioCaptureFixture(true, true).mute_test();
     check_alignment();
     check_reference();

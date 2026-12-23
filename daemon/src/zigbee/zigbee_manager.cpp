@@ -1513,7 +1513,14 @@ void ZigbeeManager::handle_zdo_message(ZigbeeDevice& dev,
                 }
                 if (serves(0x0006) && (!dev.on_ep || color_server)) dev.on_ep = ep;
                 if (serves(0x0008) && (!dev.level_ep || color_server)) dev.level_ep = ep;
-                update_device_category_locked(dev);
+                if (tuya_dimmer) {
+        dev.has_target_temp = false;
+        dev.has_hvac_mode = false;
+        dev.tuya_setpoint_known = false;
+        dev.has_on = true;
+        dev.has_brightness = true;
+    }
+    update_device_category_locked(dev);
                 const bool tclk_busy = (tclk_pending_.count(dev.ieee) && tclk_pending_[dev.ieee]);
                 dev.interviewed = !tclk_busy;
                 db_dirty_ = true;
@@ -1666,7 +1673,8 @@ void ZigbeeManager::handle_zcl_message(ZigbeeDevice& dev,
     uint8_t cmd_id = 0, tsn = 0;
     bool cluster_spec = false;
     const bool button = zigbee::is_aqara_t1_button(dev.model);
-    auto updates = zigbee::decode_zcl_frame(cluster_id, src_ep, zcl_pay, cmd_id, tsn, cluster_spec, button);
+    const bool tuya_dimmer = zigbee::is_tuya_dimmer_nero8pii(dev.model, dev.manufacturer);
+    auto updates = zigbee::decode_zcl_frame(cluster_id, src_ep, zcl_pay, cmd_id, tsn, cluster_spec, button, tuya_dimmer);
 
     if (!src_ep || src_ep > 240) return;
     if (std::find(dev.endpoints.begin(), dev.endpoints.end(), src_ep) == dev.endpoints.end()) {
@@ -1827,6 +1835,7 @@ void ZigbeeManager::handle_zcl_message(ZigbeeDevice& dev,
             dev.has_on = true;
             dev.on_state = u.bool_val;
         } else if (u.key == "brightness") {
+            if (u.tuya_dp) dev.tuya_ep = src_ep;
             dev.has_brightness = true;
             dev.brightness_pct = std::clamp(static_cast<int>(u.num_val + 0.5), 0, 100);
         } else if (u.key == "temperature") {
@@ -1885,6 +1894,13 @@ void ZigbeeManager::handle_zcl_message(ZigbeeDevice& dev,
             dev.last_action_epoch = epoch_sec_now();
         }
     }
+    if (tuya_dimmer) {
+        dev.has_target_temp = false;
+        dev.has_hvac_mode = false;
+        dev.tuya_setpoint_known = false;
+        dev.has_on = true;
+        dev.has_brightness = true;
+    }
     update_device_category_locked(dev);
     configure_button_locked(dev);
     db_dirty_ = true;
@@ -1907,6 +1923,7 @@ void ZigbeeManager::configure_button_locked(ZigbeeDevice& dev, bool force) {
 
 void ZigbeeManager::update_device_category_locked(ZigbeeDevice& d) {
     if (zigbee::is_aqara_t1_button(d.model)) d.category = "button";
+    else if (zigbee::is_tuya_dimmer_nero8pii(d.model, d.manufacturer)) d.category = "light";
     else if (d.has_cluster(0x0201) || d.has_target_temp || d.has_hvac_mode) d.category = "thermostat";
     else if (d.has_cluster(0x0300) || d.has_cluster(0x0008)) d.category = "light";
     else if (d.has_cluster(0x0B04) || d.has_cluster(0x0702)) d.category = "plug";
@@ -2415,34 +2432,69 @@ bool ZigbeeManager::control_device(const std::string& id_or_name,
             db_dirty_ = true;
             dev_copy = *d;
         } else if (cmd == "on" || cmd == "turn_on") {
-            send_zcl_frame(*d, on_ep, 0x0006, 0x01, 0x01, {});
+            if (zigbee::is_tuya_dimmer_nero8pii(d->model, d->manufacturer)) {
+                send_zcl_frame(*d, d->tuya_endpoint(), 0xEF00, 0x01, 0x00, {0x00, zcl_tsn_, 0x01, 0x01, 0x00, 0x01, 0x01});
+            } else {
+                send_zcl_frame(*d, on_ep, 0x0006, 0x01, 0x01, {});
+            }
             d->has_on = true;
             d->on_state = true;
         } else if (cmd == "off" || cmd == "turn_off") {
-            send_zcl_frame(*d, on_ep, 0x0006, 0x01, 0x00, {});
+            if (zigbee::is_tuya_dimmer_nero8pii(d->model, d->manufacturer)) {
+                send_zcl_frame(*d, d->tuya_endpoint(), 0xEF00, 0x01, 0x00, {0x00, zcl_tsn_, 0x01, 0x01, 0x00, 0x01, 0x00});
+            } else {
+                send_zcl_frame(*d, on_ep, 0x0006, 0x01, 0x00, {});
+            }
             d->has_on = true;
             d->on_state = false;
         } else if (cmd == "toggle") {
-            send_zcl_frame(*d, on_ep, 0x0006, 0x01, 0x02, {});
+            const bool next_on = !d->on_state;
+            if (zigbee::is_tuya_dimmer_nero8pii(d->model, d->manufacturer)) {
+                send_zcl_frame(*d, d->tuya_endpoint(), 0xEF00, 0x01, 0x00, {0x00, zcl_tsn_, 0x01, 0x01, 0x00, 0x01, static_cast<uint8_t>(next_on ? 1 : 0)});
+            } else {
+                send_zcl_frame(*d, on_ep, 0x0006, 0x01, 0x02, {});
+            }
             d->has_on = true;
-            d->on_state = !d->on_state;
+            d->on_state = next_on;
         } else if (cmd == "brightness") {
             if (value < 0 || value > 100) {
                 if (error_out) *error_out = "invalid_brightness";
                 return false;
             }
-            if (!d->has_cluster(0x0008) && !d->has_brightness) {
-                if (error_out) *error_out = "unsupported_brightness";
-                return false;
+            if (zigbee::is_tuya_dimmer_nero8pii(d->model, d->manufacturer)) {
+                const int pct = value;
+                if (pct == 0) {
+                    send_zcl_frame(*d, d->tuya_endpoint(), 0xEF00, 0x01, 0x00, {0x00, zcl_tsn_, 0x01, 0x01, 0x00, 0x01, 0x00});
+                } else {
+                    const uint32_t raw = static_cast<uint32_t>(std::clamp(pct * 10, 10, 1000));
+                    std::vector<uint8_t> pl{0x00, zcl_tsn_, 0x02, 0x02, 0x00, 0x04,
+                        static_cast<uint8_t>((raw >> 24) & 0xFF),
+                        static_cast<uint8_t>((raw >> 16) & 0xFF),
+                        static_cast<uint8_t>((raw >> 8) & 0xFF),
+                        static_cast<uint8_t>(raw & 0xFF)};
+                    send_zcl_frame(*d, d->tuya_endpoint(), 0xEF00, 0x01, 0x00, pl);
+                    if (!d->on_state) {
+                        send_zcl_frame(*d, d->tuya_endpoint(), 0xEF00, 0x01, 0x00, {0x00, zcl_tsn_, 0x01, 0x01, 0x00, 0x01, 0x01});
+                    }
+                }
+                d->has_brightness = true;
+                d->brightness_pct = pct;
+                d->has_on = true;
+                d->on_state = (pct > 0);
+            } else {
+                if (!d->has_cluster(0x0008) && !d->has_brightness) {
+                    if (error_out) *error_out = "unsupported_brightness";
+                    return false;
+                }
+                const int pct = value;
+                const uint8_t lvl = static_cast<uint8_t>(std::clamp(pct * 254 / 100, 0, 254));
+                std::vector<uint8_t> pl{lvl, 0x03, 0x00}; // MoveToLevelWithOnOff, 0.3s transition
+                send_zcl_frame(*d, d->light_endpoint(0x0008), 0x0008, 0x01, 0x04, pl);
+                d->has_brightness = true;
+                d->brightness_pct = pct;
+                d->has_on = true;
+                d->on_state = (pct > 0);
             }
-            const int pct = value;
-            const uint8_t lvl = static_cast<uint8_t>(std::clamp(pct * 254 / 100, 0, 254));
-            std::vector<uint8_t> pl{lvl, 0x03, 0x00}; // MoveToLevelWithOnOff, 0.3s transition
-            send_zcl_frame(*d, d->light_endpoint(0x0008), 0x0008, 0x01, 0x04, pl);
-            d->has_brightness = true;
-            d->brightness_pct = pct;
-            d->has_on = true;
-            d->on_state = (pct > 0);
         } else if (cmd == "color") {
             if (value < 0 || value > 0xFFFFFF) {
                 if (error_out) *error_out = "invalid_color";
@@ -2905,6 +2957,14 @@ bool ZigbeeManager::load_network_db() {
                 for (const auto& cv : ocls->arr_val) d.out_clusters.push_back(static_cast<uint16_t>(cv.as_int()));
             }
             if (zigbee::is_aqara_t1_button(d.model)) update_device_category_locked(d);
+            if (zigbee::is_tuya_dimmer_nero8pii(d.model, d.manufacturer)) {
+                d.has_target_temp = false;
+                d.has_hvac_mode = false;
+                d.tuya_setpoint_known = false;
+                d.has_on = true;
+                d.has_brightness = true;
+                update_device_category_locked(d);
+            }
             devices_[d.ieee] = std::move(d);
         }
     }

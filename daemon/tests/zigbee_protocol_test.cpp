@@ -527,6 +527,26 @@ int main() {
         assert(read_le64(aps_out.payload.data() + 18) == dev);
         assert(read_le64(aps_out.payload.data() + 26) == coord);
     }
+    {
+        // Issue #41: Tuya dimmer TS0601 (_TZE284_nero8pii) DP1=ON, DP2=920 -> on=true, brightness=92 (no HVAC/temp).
+        assert(is_tuya_dimmer_nero8pii("TS0601", "_TZE284_nero8pii"));
+        assert(!is_tuya_dimmer_nero8pii("TS0601", "_TZE200_other"));
+        uint8_t cmd = 0, tsn = 0;
+        bool spec = false;
+        const std::vector<uint8_t> frame{
+            0x09, 0x01, 0x02,       // cluster-specific server->client, report cmd 0x02
+            0x00, 0x07,             // seq
+            0x01, 0x01, 0x00, 0x01, 0x01,                   // DP1 bool = true
+            0x02, 0x02, 0x00, 0x04, 0x00, 0x00, 0x03, 0x98, // DP2 value = 920
+        };
+        const auto ups = decode_zcl_frame(0xEF00, 1, frame, cmd, tsn, spec, false, true);
+        assert(ups.size() == 2);
+        assert(ups[0].key == "on" && ups[0].bool_val);
+        assert(ups[1].key == "brightness" && ups[1].num_val == 92.0 && ups[1].tuya_dp == 2 && ups[1].tuya_scale == 10);
+        for (const auto& u : ups) {
+            assert(u.key != "hvac_mode" && u.key != "target_temp");
+        }
+    }
 
     std::printf("ZIGBEE_PROTOCOL_TEST_OK\n");
     return 0;

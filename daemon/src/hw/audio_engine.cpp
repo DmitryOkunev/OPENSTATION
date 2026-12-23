@@ -529,7 +529,9 @@ void AudioEngine::reset_capture_dsp() {
 }
 
 void AudioEngine::process_frame(const int16_t* interleaved, size_t frames, int ch_count, int sample_rate,
-                                bool vqe_input, bool room_input) {
+                                CaptureFrameSource frame_source, bool room_input) {
+    const bool native_stock = frame_source == CaptureFrameSource::StockVqe;
+    const bool vqe_input = native_stock || frame_source == CaptureFrameSource::AAudioVqe;
     // A read already in flight can finish after the switch closes. Gate both
     // the incoming buffer and each outbound frame, including multi-frame reads.
     auto blocked = [&] { return mic_muted() || !capture_enabled_.load(); };
@@ -736,7 +738,6 @@ void AudioEngine::process_frame(const int16_t* interleaved, size_t frames, int c
     // Keep synchronous hardware loopback reference continuously engaged whenever available
     // so AEC3 never resets twice at the start/end of every TTS turn.
     const bool sync_ref = use_aec && ref16_batch_buf_.size() == n16;
-    const bool native_stock = vqe_input && cfg_copy.capture_mode == "stock_vqe";
     if (!native_stock && cfg_copy.aec_enable && !sync_ref && !cfg_copy.mic_muted) {
         ref16_batch_buf_.resize(n16);
         const uint64_t epoch = playback_epoch_.load();
@@ -1521,7 +1522,7 @@ bool AudioEngine::run_alsa_capture_session(int retry_after_seconds, int* out_err
             // Direct ALSA already exposes the microphone array before AEC.
             if (room_.preparing(steady_now_ms()) &&
                 alsa_mon.consecutive_live_chunks >= CaptureSignalMonitor::kHealthyThreshold) start_room_tone();
-            process_frame(buf.data(), got_frames, static_cast<int>(ch), static_cast<int>(rate), false);
+            process_frame(buf.data(), got_frames, static_cast<int>(ch), static_cast<int>(rate), CaptureFrameSource::Alsa);
         }
     }
 
@@ -1643,7 +1644,7 @@ void AudioEngine::capture_loop() {
                         capture_error_.clear();
                         capture_error_detail_.clear();
                     }
-                    process_frame(data, count, 1, 16000, true);
+                    process_frame(data, count, 1, 16000, CaptureFrameSource::StockVqe);
                 }, [&] {
                     stock_spotter_detections_.fetch_add(1);
                     if (keep() && native_wake_cb_) native_wake_cb_();
@@ -1907,7 +1908,9 @@ void AudioEngine::capture_loop() {
                         continue;
                     }
                 }
-                process_frame(buf.data(), static_cast<size_t>(n), ch, rate, preferred_input, room_input);
+                process_frame(buf.data(), static_cast<size_t>(n), ch, rate,
+                              preferred_input ? CaptureFrameSource::AAudioVqe : CaptureFrameSource::AAudioRaw,
+                              room_input);
             } else if (n == 0) {
                 const CaptureChunkStats empty_st{};
                 aa_mon.feed(empty_st, mic_muted());

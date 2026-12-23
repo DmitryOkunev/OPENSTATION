@@ -1524,18 +1524,6 @@ int main(int argc, char** argv) {
             }, 5, 512);
             bool ok = !result.timed_out && result.exit_code == 0 &&
                       result.output.find("Parcel(00000000") != std::string::npos;
-            if (!ok && !g_stop.load() && result.output.find("does not exist") == std::string::npos) {
-                ShellResult alt = run_argv_with_timeout({
-                    "/system/bin/service", "call", "audio", "52",
-                    "i32", "1024", "i32", enabled ? "1" : "0",
-                    "s16", "", "s16", "hdmi", "s16", "openstationd"
-                }, 5, 512);
-                if (!alt.timed_out && alt.exit_code == 0 &&
-                    alt.output.find("Parcel(00000000") != std::string::npos) {
-                    result = std::move(alt);
-                    ok = true;
-                }
-            }
             hdmi_policy_failed.store(!ok);
             if (ok) {
                 hdmi_policy_state.store(enabled ? 1 : 0);

@@ -234,8 +234,11 @@ private:
                                        std::vector<int16_t>& playback_reference);
     bool play_alsa_fallback(PlayChunk& chunk, bool& has_chunk, size_t& chunk_off, uint64_t active_epoch,
                             const std::string& aaudio_err = "");
+    // Per-block provenance must not be inferred from the configured preferred mode:
+    // stock_vqe can temporarily fall back to AAudio without changing that setting.
+    enum class CaptureFrameSource { Alsa, AAudioRaw, AAudioVqe, StockVqe };
     void process_frame(const int16_t* interleaved, size_t frames, int ch_count, int sample_rate,
-                       bool vqe_input, bool room_input = false);
+                       CaptureFrameSource frame_source, bool room_input = false);
 
     AudioConfig cfg_;
     mutable std::mutex cfg_mu_;

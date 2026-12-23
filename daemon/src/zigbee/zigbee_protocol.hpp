@@ -1165,6 +1165,12 @@ inline bool is_aqara_t1_button(const std::string& model) {
     return model == "lumi.remote.b1acn02" || model == "WXKG13LM";
 }
 
+// Single-channel Tuya dimmer TS0601 (_TZE284_nero8pii) uses 0xEF00 DP1 (bool on/off)
+// and DP2 (value 0..1000 -> 0..100% brightness), not thermostat setpoint/HVAC.
+inline bool is_tuya_dimmer_nero8pii(const std::string& model, const std::string& manufacturer) {
+    return model == "TS0601" && manufacturer == "_TZE284_nero8pii";
+}
+
 inline std::vector<uint8_t> aqara_event_mode_write(uint8_t tsn) {
     // EP1, FCC0, manufacturer 0x115F, Write Attributes, mode (0x0009) uint8 = 1.
     return {0x14, 0x5F, 0x11, tsn, 0x02, 0x09, 0x00, 0x20, 0x01};
@@ -1184,7 +1190,8 @@ inline std::vector<ZclAttrUpdate> decode_zcl_frame(uint16_t cluster_id,
                                                    uint8_t& out_cmd_id,
                                                    uint8_t& out_tsn,
                                                    bool& out_cluster_specific,
-                                                   bool aqara_t1 = false) {
+                                                   bool aqara_t1 = false,
+                                                   bool tuya_dimmer = false) {
     std::vector<ZclAttrUpdate> updates;
     if (payload.size() < 3) return updates;
     const uint8_t fc = payload[0];
@@ -1248,12 +1255,17 @@ inline std::vector<ZclAttrUpdate> decode_zcl_frame(uint16_t cluster_id,
                         const bool b = (dp_val[0] != 0);
                         if (dp_id == 1) {
                             updates.push_back({cluster_id, src_ep, "on", true, false, false, b, 0.0, ""});
-                            updates.push_back({cluster_id, src_ep, "hvac_mode", false, false, true, false, 0.0, b ? "heat" : "off"});
+                            if (!tuya_dimmer) {
+                                updates.push_back({cluster_id, src_ep, "hvac_mode", false, false, true, false, 0.0, b ? "heat" : "off"});
+                            }
                         }
                     } else if (dp_type == 2) { // Value (int32 BE)
                         int raw = 0;
                         if (parse_be32(raw)) {
-                            if (dp_id == 2 || dp_id == 16 || dp_id == 102) {
+                            if (tuya_dimmer && dp_id == 2) {
+                                const int pct = std::clamp(raw / 10, 0, 100);
+                                updates.push_back({cluster_id, src_ep, "brightness", false, true, false, false, static_cast<double>(pct), "", dp_id, 10});
+                            } else if (!tuya_dimmer && (dp_id == 2 || dp_id == 16 || dp_id == 102)) {
                                 // Keep the DP and units that the valve actually reported.
                                 const double temp = norm_tuya_temp(raw);
                                 const uint8_t scale = raw >= 500 ? 100 : raw >= 50 ? 10 : 1;
@@ -1266,10 +1278,12 @@ inline std::vector<ZclAttrUpdate> decode_zcl_frame(uint16_t cluster_id,
                             }
                         }
                     } else if (dp_type == 4 && dp_len >= 1) { // Enum
-                        const uint8_t ev = dp_val[0];
-                        if (dp_id == 2 || dp_id == 4) {
-                            const char* mode = (ev == 0) ? "auto" : (ev == 1 ? "heat" : "off");
-                            updates.push_back({cluster_id, src_ep, "hvac_mode", false, false, true, false, 0.0, mode});
+                        if (!tuya_dimmer) {
+                            const uint8_t ev = dp_val[0];
+                            if (dp_id == 2 || dp_id == 4) {
+                                const char* mode = (ev == 0) ? "auto" : (ev == 1 ? "heat" : "off");
+                                updates.push_back({cluster_id, src_ep, "hvac_mode", false, false, true, false, 0.0, mode});
+                            }
                         }
                     }
                 }
