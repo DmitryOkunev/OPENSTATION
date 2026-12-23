@@ -3,13 +3,13 @@
   "device": "yandexstation_2",
   "version": "2.0.28",
   "autonomous": true,
-  "changelog": "OpenStation Max 2.0.28 — плагин «Стереопара» (LAN UDP L/R, задержка, синхронизация громкости); отдельный агент таймеров и будильников (timers) с мгновенной отменой единственного таймера без уточнений; фикс краша SIGSEGV при «включи на ютубе» в тишине; фикс ChatGPT OAuth Realtime (api.openai.com/v1/realtime/client_secrets) и OpenAI web_search gpt-6-sol с fallback на Gemini и российские RSS (Lenta/РИА/ТАСС); шаг громкости пульта по умолчанию = 1 деление; отдельная громкость голоса ассистента переведена на per-TTS усиление без скачков музыки и мгновенным снятием приглушения; фикс постоянного приглушения при Wyoming alwaysStream + локальный KWS; фикс Cloud STT HTTP 404 (цепочка моделей Gemini); улучшено распознавание «тише» без имени и восстановление имени «Алиса»; улучшено выравнивание второго свипа и оценка шума в калибровке Dual-Sweep f64; исправлена вёрстка плеера на мобильных браузерах и Z Fold 2; опция отключения кольца в режиме сна/не беспокоить.",
-  "buildTimeUtc": "2026-12-23T05:07:53Z",
+  "changelog": "OpenStation Max 2.0.28 — плагин «Стереопара» (LAN UDP L/R, задержка, синхронизация громкости); отдельный агент таймеров и будильников (timers) с мгновенной отменой единственного таймера без уточнений; PR #40: F_ckCensor для Яндекс Музыки (восстановление альбомов, настройки в «Плагинах»); PR #37: Pulsar — опциональный выбор ближайшей станции для Wyoming (UDP 6054); Issue #39: CaptureFrameSource enum, убран ложный SDK28 HDMI fallback и добавлен регрессионный тест; Issue #41: поддержка Zigbee-диммера Tuya TS0601 (_TZE284_nero8pii); фикс краша SIGSEGV при «включи на ютубе» в тишине; фикс ChatGPT OAuth Realtime (api.openai.com/v1/realtime/client_secrets) и OpenAI web_search gpt-6-sol с fallback на Gemini и российские RSS (Lenta/РИА/ТАСС); шаг громкости пульта по умолчанию = 1 деление; отдельная громкость голоса ассистента через per-TTS усиление без скачков музыки; фикс постоянного приглушения при Wyoming alwaysStream + локальный KWS; фикс Cloud STT HTTP 404 (цепочка моделей Gemini); улучшено распознавание «тише» без имени и восстановление имени «Алиса»; улучшена калибровка Dual-Sweep f64; исправлена вёрстка плеера на мобильных браузерах и Z Fold 2; опция отключения кольца в режиме сна/не беспокоить.",
+  "buildTimeUtc": "2026-12-23T05:35:07Z",
   "files": {
     "daemon": {
       "fileName": "openstationd",
-      "size": 14673432,
-      "sha256": "24fcf898bef32d4eb442ff1b1d949d97b4f1cc19e6f57d4cce7e908f587a152f",
+      "size": 14738320,
+      "sha256": "ed1e6c415222a84ec183fa7b8310bd89b66c1aa0b46491640914f41f63fd1edd",
       "url": "https://github.com/Olegu621/OPENSTATION/releases/download/v2.0.28/openstationd"
     },
     "bootlogod": {
@@ -20,8 +20,8 @@
     },
     "launcher": {
       "fileName": "OpenStationLauncher.apk",
-      "size": 30578444,
-      "sha256": "62876e2ab35ade1c77e7b34b68cfd065dd8a2ee688b96333aae9d86c44c0a76a",
+      "size": 30602336,
+      "sha256": "7643d320915711c1b45ac79896ad885a1694ed911413fb2d50cf93e406362bb6",
       "url": "https://github.com/Olegu621/OPENSTATION/releases/download/v2.0.28/OpenStationLauncher.apk"
     },
     "ime": {

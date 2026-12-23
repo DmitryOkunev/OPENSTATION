@@ -1519,13 +1519,33 @@ int main(int argc, char** argv) {
                 hdmi_policy_failed.store(true);
                 return false;
             }
-            ShellResult result = run_argv_with_timeout({
-                "/system/bin/service", "call", "audio", "50",
-                "i32", "1024", "i32", enabled ? "1" : "0",
-                "s16", "", "s16", "hdmi", "s16", "openstationd"
-            }, 5, 512);
+            // Different Station Max SDK 28 builds shift IAudioService$Stub codes:
+            // on YNDX-00053/rev5 setWiredDeviceConnectionState=50 (52 is A2DP),
+            // whereas on 2875769476 tx 50 returns a Binder object ('Object #0') and
+            // setWiredDeviceConnectionState=52. Only fall back to 52 when tx 50
+            // proves it is not a void method by returning a Binder object handle.
+            static int cached_hdmi_tx = 50;
+            auto call_wired_tx = [&](int tx) {
+                return run_argv_with_timeout({
+                    "/system/bin/service", "call", "audio", std::to_string(tx),
+                    "i32", "1024", "i32", enabled ? "1" : "0",
+                    "s16", "", "s16", "hdmi", "s16", "openstationd"
+                }, 5, 512);
+            };
+            ShellResult result = call_wired_tx(cached_hdmi_tx);
             bool ok = !result.timed_out && result.exit_code == 0 &&
                       result.output.find("Parcel(00000000") != std::string::npos;
+            if (!ok && !g_stop.load() && cached_hdmi_tx == 50 &&
+                result.output.find("Object #0") != std::string::npos) {
+                ShellResult alt = call_wired_tx(52);
+                if (!alt.timed_out && alt.exit_code == 0 &&
+                    alt.output.find("Parcel(00000000") != std::string::npos) {
+                    cached_hdmi_tx = 52;
+                    result = std::move(alt);
+                    ok = true;
+                    LOGI("Audio", "Resolved SDK 28 setWiredDeviceConnectionState tx=52 (tx 50 returned Binder object)");
+                }
+            }
             hdmi_policy_failed.store(!ok);
             if (ok) {
                 hdmi_policy_state.store(enabled ? 1 : 0);

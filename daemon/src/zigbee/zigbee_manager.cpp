@@ -1513,14 +1513,14 @@ void ZigbeeManager::handle_zdo_message(ZigbeeDevice& dev,
                 }
                 if (serves(0x0006) && (!dev.on_ep || color_server)) dev.on_ep = ep;
                 if (serves(0x0008) && (!dev.level_ep || color_server)) dev.level_ep = ep;
-                if (tuya_dimmer) {
-        dev.has_target_temp = false;
-        dev.has_hvac_mode = false;
-        dev.tuya_setpoint_known = false;
-        dev.has_on = true;
-        dev.has_brightness = true;
-    }
-    update_device_category_locked(dev);
+                if (zigbee::is_tuya_dimmer_nero8pii(dev.model, dev.manufacturer)) {
+                    dev.has_target_temp = false;
+                    dev.has_hvac_mode = false;
+                    dev.tuya_setpoint_known = false;
+                    dev.has_on = true;
+                    dev.has_brightness = true;
+                }
+                update_device_category_locked(dev);
                 const bool tclk_busy = (tclk_pending_.count(dev.ieee) && tclk_pending_[dev.ieee]);
                 dev.interviewed = !tclk_busy;
                 db_dirty_ = true;
@@ -1894,7 +1894,7 @@ void ZigbeeManager::handle_zcl_message(ZigbeeDevice& dev,
             dev.last_action_epoch = epoch_sec_now();
         }
     }
-    if (tuya_dimmer) {
+    if (zigbee::is_tuya_dimmer_nero8pii(dev.model, dev.manufacturer)) {
         dev.has_target_temp = false;
         dev.has_hvac_mode = false;
         dev.tuya_setpoint_known = false;
