@@ -651,7 +651,9 @@ json::Value build_tool_decls(const AssistantConfig& c, const char* provider, con
             "Music dispatcher action: 'play_my_wave' starts the selected service default, "
             "'play_query' with 'query' for specific artist/track, or transport/feedback commands.",
             {"play_my_wave", "play_query", "queue_query", "play_pause", "play", "pause", "stop", "next", "prev", "like", "dislike", "play_liked", "open", "seek", "status", "shuffle", "shuffle_on", "shuffle_off"});
-        p["kind"] = make_enum_prop("Spotify search result type, defaults to track", {"track", "album", "playlist"});
+        p["kind"] = make_enum_prop("Spotify play_query: use playlist for collections, genres and moods "
+                                   "(e.g. «сборник русских песен»), omitting trackTitle and artist. "
+                                   "Use album for a specific album and track for a song or artist.", {"track", "album", "playlist"});
         p["query"] = make_prop("STRING",
                                "Catalog search terms in their original spelling or the full Spotify URI. "
                                "For a generic request like «включи детскую музыку», use play_query with query "

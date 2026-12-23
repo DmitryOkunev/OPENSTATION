@@ -3,7 +3,7 @@
 #include "assistant/music_router.hpp"
 #include "net/external_media_session.hpp"
 #include "net/http_client.hpp"
-#include "net/spotify_track_match.hpp"
+#include "net/spotify_voice_search.hpp"
 #include "system/station_helpers.hpp"
 #include "utils/base64.hpp"
 
@@ -1134,12 +1134,11 @@ HttpResponse SpotifyMusic::voice_command(const Value& args, const std::atomic<bo
         }
         Value selection = Value::make_obj();
         selection["section"] = Value::make_str(action == "play_liked" ? "saved" : "search");
-        const auto search_kind = field(args, "podcast").as_bool() ? "episode" :
-                                 (kind.empty() || action == "queue_query" ? "track" : kind);
-        selection["kind"] = Value::make_str(search_kind);
         const SpotifyTrackRequest requested_track{query, str(args, "trackTitle"), str(args, "artist")};
-        const bool match_track = action != "play_liked" && search_kind == "track";
-        selection["query"] = Value::make_str(match_track ? requested_track.quoted_search_term() : query);
+        const auto search = spotify_voice_search(action, kind, field(args, "podcast").as_bool(), requested_track);
+        selection["kind"] = Value::make_str(search.kind);
+        selection["query"] = Value::make_str(search.query);
+        const bool match_track = action != "play_liked" && search.kind == "track";
         const auto response = browse(selection, match_track ? &requested_track : nullptr, abort);
         if (response.status != 200) return response;
         Value results;
