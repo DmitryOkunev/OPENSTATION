@@ -1354,7 +1354,7 @@
       }
     }
     const tt = $("playerTrackTitle");
-    if (tt) tt.textContent = m.title || "Моя волна";
+    if (tt) tt.textContent = (m.codecLabel === "F_ckCensor" && m.title && !m.title.startsWith("★ ") ? "★ " : "") + (m.title || "Моя волна");
     const ta = $("playerTrackArtist");
     if (ta) ta.textContent = m.artist || (m.sourceLabel || "Яндекс Музыка");
     const cov = $("playerCoverImg");
@@ -3617,6 +3617,89 @@
       if (e.key === "Enter") sendAliceText();
     });
   }
+
+  function bindFkPanel() {
+    const panel = $("fkPanel");
+    if (!panel) return;
+    const toggles = [
+      [$("fkEnabled"), "enabled", "enable", "disable"],
+      [$("fkRestore"), "restore", "restoreOn", "restoreOff"],
+      [$("fkAuto"), "auto", "autoOn", "autoOff"],
+      [$("fkBadge"), "badge", "show", "hide"]
+    ];
+    const refresh = $("fkRefresh"), clear = $("fkClear");
+    const labels = {
+      busy: "Обработка…", ready: "База загружена", cached: "Сохранённая копия",
+      empty: "Кеш пуст", clearError: "Не удалось очистить кеш"
+    };
+    let timer, pending = false, previous, queued;
+    async function sync(op = "status") {
+      if (pending) {
+        if (op !== "status") {
+          queued = op;
+          toggles.forEach(([input]) => input.disabled = true);
+          refresh.disabled = clear.disabled = true;
+        }
+        return;
+      }
+      clearTimeout(timer);
+      pending = true;
+      const writing = op !== "status";
+      if (writing) {
+        toggles.forEach(([input]) => input.disabled = true);
+        refresh.disabled = clear.disabled = true;
+      }
+      try {
+        const s = await api("/api/music/fkcensor", "POST", {op});
+        if (!s?.ok) throw new Error(s?.error || "Нет ответа от плеера");
+        previous = s;
+        $("fkLabel").textContent = s.enabled ? "Включено" : "Выключено";
+        toggles.forEach(([input, key]) => {
+          input.checked = s[key];
+          input.disabled = false;
+        });
+        $("fkCount").textContent = s.count.toLocaleString("ru-RU");
+        $("fkPlayed").textContent = s.played.toLocaleString("ru-RU");
+        $("fkRestored").textContent = (s.restored || 0).toLocaleString("ru-RU");
+        $("fkFallbacks").textContent = s.fallbacks.toLocaleString("ru-RU");
+        $("fkState").textContent = labels[s.state] ||
+          (s.count ? "Сбой обновления · используется кеш" : "База недоступна");
+        $("fkTime").textContent = "Последнее обновление: " +
+          (s.updatedAt ? new Date(s.updatedAt).toLocaleString("ru-RU") : "—");
+        refresh.disabled = s.state === "busy";
+        clear.disabled = refresh.disabled || !s.count;
+      } catch (e) {
+        $("fkLabel").textContent = "Плеер недоступен";
+        $("fkState").textContent = e.message;
+        toggles.forEach(([input, key]) => {
+          input.checked = previous?.[key] || false;
+          input.disabled = true;
+        });
+        refresh.disabled = clear.disabled = true;
+      } finally {
+        pending = false;
+        if (queued) {
+          const next = queued;
+          queued = null;
+          sync(next);
+        } else if (panel.open) timer = setTimeout(poll, previous?.state === "busy" ? 800 : 4000);
+      }
+    }
+    function poll() {
+      if (!panel.open) return;
+      if (!document.hidden && panel.getClientRects().length) sync();
+      else timer = setTimeout(poll, 2000);
+    }
+    panel.addEventListener("toggle", () => { clearTimeout(timer); poll(); });
+    toggles.forEach(([input, , on, off]) => input.addEventListener("change", () => {
+      sync(input.checked ? on : off);
+    }));
+    refresh.addEventListener("click", () => sync("refresh"));
+    clear.addEventListener("click", () => {
+      if (window.confirm("Очистить кеш F_ckCensor? До обновления базы новые треки будут играть без замены. Статистика сохранится.")) sync("clear");
+    });
+  }
+  bindFkPanel();
 
   async function sendMusicCmd(payload, toastOk) {
     try {

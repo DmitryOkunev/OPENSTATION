@@ -1,0 +1,20 @@
+{
+  "schemaVersion": 2,
+  "id": "fk-censor",
+  "name": "F_ckCensor",
+  "version": "1.1.0",
+  "author": "OpenStation · локальная сборка",
+  "category": "Яндекс Музыка",
+  "icon": "/sprites/heart_fill.svg",
+  "description": "Переключатель включает замену со следующего трека. Для разовой операции выберите действие и сохраните настройки. Статистика обновляется автоматически. Очистка кеша сохраняет счётчики.",
+  "settingsSchema": [
+    {"key":"restore","type":"bool","label":"↺ Восстанавливать недоступные треки","default":true},
+    {"key":"restored","type":"string","label":"Запусков восстановленных треков","default":"0"},
+    {"key":"auto","type":"bool","label":"Обновлять базу каждые 10 минут при включённой замене","default":true},
+    {"key":"badge","type":"bool","label":"Показывать ★ у заменённых треков","default":true},
+    {"key":"operation","type":"select","label":"Разовое действие при сохранении","options":["Без изменений","Обновить базу","Очистить кеш"],"default":"Без изменений"},
+    {"key":"catalog","type":"string","label":"Состояние базы · автоматически","default":"Ожидание лаунчера"},
+    {"key":"updated","type":"string","label":"Последнее обновление · время станции","default":"—"},
+    {"key":"counts","type":"string","label":"Статистика · автоматически","default":"—"}
+  ]
+}
