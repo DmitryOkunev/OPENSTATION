@@ -256,7 +256,6 @@ if(OPENSTATION_BUILD_TESTS)
         external_media_session_test
         spotify_runtime_patch_test
         spotify_track_match_test
-        spotify_voice_search_test
         startup_volume_policy_test
         sntp_packet_test
         timezone_db_test
@@ -452,15 +451,17 @@ if(OPENSTATION_BUILD_TESTS)
         )
         target_link_libraries(internet_radio_test PRIVATE mbedtls mbedx509 mbedcrypto Threads::Threads)
 
-        openstation_add_test(spotify_live_state_test
-            tests/spotify_live_state_test.cpp
-            src/net/spotify_music.cpp
-            src/net/http_client.cpp
-            src/assistant/proxy_selector.cpp
-            src/assistant/tls_ws_client.cpp
-            src/system/station_helpers.cpp
-        )
-        target_link_libraries(spotify_live_state_test PRIVATE mbedtls mbedx509 mbedcrypto Threads::Threads)
+        foreach(t spotify_live_state_test spotify_voice_search_test)
+            openstation_add_test(${t}
+                tests/${t}.cpp
+                src/net/spotify_music.cpp
+                src/net/http_client.cpp
+                src/assistant/proxy_selector.cpp
+                src/assistant/tls_ws_client.cpp
+                src/system/station_helpers.cpp
+            )
+            target_link_libraries(${t} PRIVATE mbedtls mbedx509 mbedcrypto Threads::Threads)
+        endforeach()
 
         openstation_add_test(pcm_duck_proxy_test
             tests/pcm_duck_proxy_test.cpp
