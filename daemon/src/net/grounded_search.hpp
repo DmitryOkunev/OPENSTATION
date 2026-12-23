@@ -9,7 +9,7 @@ struct SearchOptions {
     std::string gemini_key;
     // auto prefers OpenAI when configured; Gemini-only installations use Google.
     std::string provider = "auto";
-    std::string openai_model = "gpt-5.4";
+    std::string openai_model = "gpt-6-sol";
     std::string google_model = "gemini-3.5-flash-lite";
     std::string google_connect_host;
     int timeout_ms = 22000;

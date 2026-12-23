@@ -34,7 +34,7 @@
 #dashGrid :is(button,input):focus-visible,.panel-sheet button:focus-visible {outline:2px solid var(--accent);outline-offset:3px}
 #dashGrid button:active:not(:disabled) {transform:scale(.98)}
 /* Player */
-#dashGrid .dash-music {display:flex;align-items:center;gap:var(--pad);
+#dashGrid .dash-music {display:flex;align-items:center;gap:var(--pad);overflow:hidden;
   background:linear-gradient(116deg,#443449,transparent 64%),var(--card)}
 #dashCover {flex:none;width:35%;max-width:210px;aspect-ratio:1;border:0;border-radius:13px;
   overflow:hidden;padding:0;box-shadow:0 6px 18px #0003;background:center / cover url("/sprites/dawn.svg")}
@@ -53,9 +53,9 @@
 .dash-meta span {color:var(--muted);font-size:.95rem}
 .dash-track {margin:14px 0 10px;background:transparent;height:auto;border-radius:6px;overflow:visible}
 .dash-track .player-seek-row {margin-top:0}
-.dash-controls {gap:6px;justify-content:center;align-items:center}
+.dash-controls {gap:4px;justify-content:center;align-items:center;width:100%;max-width:100%;min-width:0;box-sizing:border-box}
 #dashGrid .dash-controls button,#dashGrid .dash-fader button {
-  border:none;background:none;width:40px;height:40px;border-radius:50%;display:grid;place-items:center;padding:0;flex:none;color:var(--text)
+  border:none;background:none;width:40px;height:40px;border-radius:50%;display:grid;place-items:center;padding:0;flex:0 1 40px;min-width:0;color:var(--text)
 }
 .dash-controls svg {width:20px;height:20px;fill:currentColor;display:block}
 .dash-controls [data-mini="like"] svg path {fill:transparent;stroke:currentColor;stroke-width:2}
@@ -172,13 +172,15 @@
   #dashGrid .dash-music {gap:14px}
   #dashCover {width:37%;max-width:170px}
   .dash-meta strong {margin:6px 0 4px;font-size:1.08rem}
-  .dash-controls {justify-content:space-evenly;gap:0}
+  .dash-controls {justify-content:space-between;gap:2px;width:100%}
   .dash-track {margin:13px 0 10px}
   .dash-top {font-size:.85rem;margin:0 0 5px}
   #dashEdit {font-size:.83rem;padding-inline:5px}
   #dashSource,.dash-meta span {font-size:.83rem}
-  #dashGrid .dash-controls button {width:44px;height:44px}
-  #dashGrid .dash-controls [data-mini=play] {width:46px;height:46px}
+  #dashGrid .dash-controls button {width:34px;height:34px;flex:0 1 34px}
+  #dashGrid .dash-controls [data-mini=play] {width:40px;height:40px;flex:0 0 40px}
+  #dashGrid .dash-controls svg {width:18px;height:18px}
+  #dashGrid .dash-controls [data-mini=play] svg {width:20px;height:20px}
   #dashGrid .dash-volume label {font-size:.96rem}
   #dashGrid #dashPercent {font-size:1.25rem}
   #dashMatrix {max-width:190px}
@@ -189,8 +191,9 @@
   .dash-links {gap:5px}
   .dash-links button {font-size:.76rem;gap:4px}
   .dash-links svg {width:15px;height:15px}
-  #dashGrid .dash-music {padding:12px;gap:10px}
-  #dashCover {width:35%}
+  #dashGrid .dash-music {flex-direction:column;align-items:stretch;padding:14px;gap:10px}
+  #dashCover {width:100%;max-width:160px;align-self:center}
+  .dash-meta {width:100%;min-width:0}
   .dash-meta strong {font-size:1rem}
   #dashGrid .dash-volume {column-gap:8px}
   #dashGrid #dashMute {min-width:44px;justify-content:center}

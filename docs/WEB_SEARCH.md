@@ -4,7 +4,7 @@
 
 Оба голосовых агента вызывают один `web_search` через общий `execute_tool`.
 Если сохранён ключ OpenAI, используется Responses API с `web_search`,
-`gpt-5.4`, `reasoning.effort=low`, `store=false`. При отсутствии ключа OpenAI
+`gpt-6-sol`, `reasoning.effort=low`, `store=false`. При отсутствии ключа OpenAI
 используется Google Search grounding с собственным ключом Gemini
 (`gemini-3.5-flash-lite`, GenerateContent). Дополнительный ключ OpenAI для
 этого пути не нужен. При наличии обоих ключей поиск выполняет OpenAI,

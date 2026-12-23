@@ -1629,9 +1629,14 @@ bool gemini_transcribe_16k_pcm(const std::vector<int16_t>& pcm,
     body["generationConfig"] = std::move(gc);
 
     const std::string body_str = body.dump(-1);
-    const std::string url = "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=" + key;
+    static const char* const kSttModels[] = {
+        "gemini-3.6-flash",
+        "gemini-2.5-flash",
+        "gemini-2.0-flash",
+        "gemini-3.5-flash-lite",
+    };
 
-    auto try_post = [&](const std::string& conn_ip) -> HttpClientResponse {
+    auto try_post = [&](const std::string& url, const std::string& conn_ip) -> HttpClientResponse {
         HttpClientRequest req;
         req.method = "POST";
         req.url = url;
@@ -1648,10 +1653,17 @@ bool gemini_transcribe_16k_pcm(const std::vector<int16_t>& pcm,
     if (!proxy_host.empty() && is_proxy_route_preferred()) {
         chosen_ip = select_fast_proxy(proxy_host, "/data/local/openstation/cacert.pem", false);
     }
-    HttpClientResponse resp = try_post(chosen_ip);
-    if ((!resp.ok || resp.status_code == 400 || resp.status_code == 403) && !proxy_host.empty() && chosen_ip.empty()) {
-        chosen_ip = select_fast_proxy(proxy_host, "/data/local/openstation/cacert.pem", true);
-        if (!chosen_ip.empty()) resp = try_post(chosen_ip);
+    HttpClientResponse resp;
+    for (const char* model : kSttModels) {
+        const std::string url = std::string("https://generativelanguage.googleapis.com/v1beta/models/") +
+                                model + ":generateContent?key=" + key;
+        resp = try_post(url, chosen_ip);
+        if ((!resp.ok || resp.status_code == 400 || resp.status_code == 403) && !proxy_host.empty() && chosen_ip.empty()) {
+            chosen_ip = select_fast_proxy(proxy_host, "/data/local/openstation/cacert.pem", true);
+            if (!chosen_ip.empty()) resp = try_post(url, chosen_ip);
+        }
+        if (resp.ok && resp.status_code == 200) break;
+        if (resp.status_code != 404 && resp.status_code != 429 && resp.status_code != 503) break;
     }
 
     if (!resp.ok || resp.status_code != 200) {

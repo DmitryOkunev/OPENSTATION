@@ -619,11 +619,11 @@ class MainActivity : Activity(), StationTransportManager.Listener {
                     #playerTrackTitle::-webkit-scrollbar,#playerTrackArtist::-webkit-scrollbar,.mini-title::-webkit-scrollbar,.mini-artist::-webkit-scrollbar,.player__legend__title::-webkit-scrollbar,.player__legend__sub-title::-webkit-scrollbar{display:none}
                     @media (max-width:760px){
                       input,select,textarea{font-size:16px!important}
-                      .bottom-nav{display:grid!important;grid-template-columns:repeat(5,minmax(0,1fr))!important;width:100%;max-width:100vw;box-sizing:border-box;overflow:visible!important;overscroll-behavior:none}
-                      .bottom-nav button{min-width:0;width:100%;padding:0 2px;box-sizing:border-box;overflow:visible!important}
-                      .bottom-nav button>span:not(.pill){display:block;max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+                      .bottom-nav{display:grid!important;grid-template-columns:repeat(5,minmax(0,1fr))!important;align-items:center!important;width:100%!important;max-width:100vw!important;padding:4px 2px max(6px,env(safe-area-inset-bottom))!important;box-sizing:border-box!important;overflow:visible!important;overscroll-behavior:none}
+                      .bottom-nav button{display:flex!important;flex-direction:column!important;align-items:center!important;justify-content:center!important;min-width:0!important;width:100%!important;height:auto!important;min-height:48px!important;padding:2px 1px!important;gap:2px!important;box-sizing:border-box!important;overflow:visible!important;font-size:0.64rem!important;line-height:1.1!important}
+                      .bottom-nav button>span:not(.pill){display:block!important;max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
                       .bottom-nav #mobTabAlice{overflow:visible!important}
-                      .bottom-nav #mobTabAlice .pill{margin-top:-13px;width:42px;height:42px;border-radius:50%;flex:none}
+                      .bottom-nav #mobTabAlice .pill{margin-top:-8px!important;width:38px!important;height:38px!important;border-radius:50%!important;flex:none!important}
                       .mini-bottom{max-width:calc(100vw - 20px);box-sizing:border-box;overflow:hidden}
                       .mini-bottom .mini-meta{min-width:0!important;flex:1 1 0!important;overflow:hidden!important}
                       .mini-bottom .mini-ctrls{flex:0 0 auto!important}

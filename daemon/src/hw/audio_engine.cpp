@@ -2084,6 +2084,23 @@ void AudioEngine::play_pcm(const int16_t* samples, size_t frame_count, int sampl
             studio_dsp_tele_.pro_l2_momentary_lufs = -70.0;
             studio_dsp_tele_.pro_l2_short_term_lufs = -70.0;
         }
+        // Dedicated assistant TTS gain (keeps system hardware volume untouched while speaking!).
+        if (room_session < 0 && hold_id != 0 && !clocked && out_frames > 0) {
+            const double tg = tts_gain_.load();
+            if (std::abs(tg - 1.0) > 0.01) {
+                auto soft_lim = [](double x) -> double {
+                    const double ax = std::abs(x);
+                    if (ax <= 0.85) return x;
+                    const double excess = ax - 0.85;
+                    const double out = 0.85 + 0.145 * std::tanh(excess / 0.145);
+                    return (x >= 0.0) ? out : -out;
+                };
+                for (size_t i = 0; i < out_frames; ++i) {
+                    play_dsp_l_[i] = soft_lim(play_dsp_l_[i] * tg);
+                    play_dsp_r_[i] = soft_lim(play_dsp_r_[i] * tg);
+                }
+            }
+        }
         const bool use_dither = (room_session < 0) && (apply_dynamics || sample_rate != 48000);
         for (size_t i = 0; i < out_frames; ++i) {
             if (use_dither) {
@@ -2095,6 +2112,14 @@ void AudioEngine::play_pcm(const int16_t* samples, size_t frame_count, int sampl
                 chunk.samples_48k_stereo[i * 2 + 1] = static_cast<int16_t>(
                     std::clamp<long long>(std::llround(play_dsp_r_[i] * 32768.0), -32768LL, 32767LL));
             }
+        }
+        if (room_session < 0 && !clocked && out_frames > 0) {
+            StereoTapCallback tap;
+            {
+                std::lock_guard<std::mutex> tlk(stereo_tap_mu_);
+                tap = stereo_tap_cb_;
+            }
+            if (tap) tap(chunk.samples_48k_stereo.data(), out_frames);
         }
     }
 

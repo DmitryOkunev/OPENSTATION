@@ -1025,7 +1025,9 @@ void FramebufferHw::render_ring(double t_sec, const LedRingConfig& cfg) {
         (vstate != VoiceVisualState::Idle) || (ny_active && !asleep);
     const std::string eff_ring_mode = asleep ? std::string("off") : (ny_active ? std::string("rainbow") : cfg.mode);
     const int nlim_ring = std::clamp(night_light_limit.load(), 0, 100);
-    const int eff_ring_bl = effective_ring_backlight(eff_ring_mode, ring_override, muted, peak_spec, bl);
+    const int eff_ring_bl = (asleep && cfg.sleep_off && vstate == VoiceVisualState::Idle && !osd_active)
+        ? 0
+        : effective_ring_backlight(eff_ring_mode, ring_override, muted, peak_spec, bl);
     const int hw_bl = (nlim_ring == 0)
         ? (ring_override ? std::min(eff_ring_bl, 64) : 0)
         : std::min(nlim_ring * 255 / 100, eff_ring_bl);

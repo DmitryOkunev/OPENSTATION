@@ -109,10 +109,16 @@ int TimerManager::cancel_timer(const std::string& id_or_label) {
         return n;
     }
 
-    if (q.empty()) {
-        timers_.pop_back(); // cancel most recent timer
-        cv_.notify_all();
-        return 1;
+    const bool generic_target =
+        q.empty() || q == "таймер" || q == "timer" || q == "мой таймер" ||
+        q == "последний" || q == "текущий" || q == "этот" || q == "активный" ||
+        q == "единственный";
+    if (generic_target) {
+        if (q.empty() || timers_.size() == 1) {
+            timers_.pop_back(); // cancel sole / most recent timer
+            cv_.notify_all();
+            return 1;
+        }
     }
 
     const int removed = erase_unique_alert(timers_, [&](const TimerEntry& item) -> int {

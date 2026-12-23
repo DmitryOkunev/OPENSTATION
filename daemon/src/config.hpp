@@ -44,6 +44,7 @@ struct LedRingConfig {
     int ring_offset = 0;           // 0..23 LED index calibration
     bool clockwise = true;
     bool bgr_order_override = false; // auto-detected via FBIOGET_VSCREENINFO by default
+    bool sleep_off = false;          // keep ring dark in sleep/DND mode even for mute/indicators
 };
 
 struct LedScreenConfig {
@@ -237,6 +238,7 @@ struct WyomingConfig {
     int port = 10700;
     std::string device_name = "Station Max";
     bool always_stream = false;       // true for HA openWakeWord continuous stream, false for VAD/Button
+    bool use_local_kws = false;       // trigger Wyoming turn via local Sherpa KWS wake word
     int vad_threshold = 260;          // RMS threshold for VAD
     int mic_sample_rate = 16000;
 };

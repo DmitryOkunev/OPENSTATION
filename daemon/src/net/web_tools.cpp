@@ -114,6 +114,44 @@ struct SearchItem {
     std::string snippet;
 };
 
+std::vector<SearchItem> search_ru_news_rss(int max_n, const std::atomic<bool>* abort_req) {
+    static const char* const kFeeds[] = {
+        "https://lenta.ru/rss/news",
+        "https://ria.ru/export/rss2/archive/index.xml",
+        "https://tass.ru/rss/v2.xml",
+    };
+    std::vector<SearchItem> items;
+    for (const char* feed : kFeeds) {
+        if (items.size() >= static_cast<size_t>(max_n) || (abort_req && abort_req->load())) break;
+        HttpClientRequest req;
+        req.url = feed;
+        req.timeout_ms = 4500;
+        req.abort_req = abort_req;
+        req.headers["Accept"] = "application/rss+xml, application/xml, text/xml";
+        HttpClientResponse r = http_perform(req);
+        if (!r.ok || r.status_code != 200 || r.body.empty()) continue;
+        size_t pos = 0;
+        size_t from_feed = 0;
+        while (items.size() < static_cast<size_t>(max_n) && from_feed < 4) {
+            size_t it_s = r.body.find("<item>", pos);
+            if (it_s == std::string::npos) break;
+            size_t it_e = r.body.find("</item>", it_s);
+            if (it_e == std::string::npos) break;
+            std::string blk = r.body.substr(it_s, it_e - it_s + 7);
+            pos = it_e + 7;
+            SearchItem s;
+            s.title = strip_tags_and_decode(extract_xml_tag(blk, "title"));
+            s.url = strip_tags_and_decode(extract_xml_tag(blk, "link"));
+            s.snippet = strip_tags_and_decode(extract_xml_tag(blk, "description"));
+            if (!s.title.empty() && !s.url.empty()) {
+                items.push_back(std::move(s));
+                ++from_feed;
+            }
+        }
+    }
+    return items;
+}
+
 std::vector<SearchItem> search_bing_rss(const std::string& query, int max_n, const std::atomic<bool>* abort_req) {
     std::vector<SearchItem> items;
     HttpClientRequest req;
@@ -793,6 +831,12 @@ json::Value tool_web_search(const std::string& query, int count, const std::atom
     }
     if (combined.size() < static_cast<size_t>(std::min(want, 2))) {
         push_unique(search_wikipedia(q, "ru", 2, abort_req), "wikipedia_ru");
+    }
+    if (combined.empty() || q.find("новост") != std::string::npos || q.find("Новост") != std::string::npos ||
+        q.find("дзен") != std::string::npos || q.find("Дзен") != std::string::npos) {
+        if (combined.size() < static_cast<size_t>(std::min(want, 3))) {
+            push_unique(search_ru_news_rss(want, abort_req), "ru_news_rss");
+        }
     }
 
     Value arr = Value::make_arr();

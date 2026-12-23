@@ -354,7 +354,22 @@ public:
         }
 
         const size_t s1_start = (peak1_idx >= ns - 1) ? (peak1_idx - (ns - 1)) : 0;
-        const size_t s2_start = s1_start + step;
+        // Locate Sweep 2 independently (handles Android audio clock drift / buffer jitter between sweeps!)
+        size_t s2_start = s1_start + step;
+        const size_t s2_lo = (peak1_idx + step > static_cast<size_t>(0.15 * fs))
+            ? (peak1_idx + step - static_cast<size_t>(0.15 * fs)) : peak1_idx + ns / 2;
+        const size_t s2_hi = std::min(yr.size(), peak1_idx + step + static_cast<size_t>(0.15 * fs));
+        if (s2_lo < s2_hi && s2_hi > ns) {
+            size_t peak2_idx = s2_lo;
+            double peak2_ir = 0.0;
+            for (size_t i = s2_lo; i < s2_hi; ++i) {
+                const double a = std::abs(yr[i]);
+                if (a > peak2_ir) { peak2_ir = a; peak2_idx = i; }
+            }
+            if (peak2_ir > peak1_ir * 0.25 && peak2_idx >= ns - 1) {
+                s2_start = peak2_idx - (ns - 1);
+            }
+        }
         if (s2_start + ns + static_cast<size_t>(std::llround(0.15 * fs)) > rec.size()) {
             // Latency pushed Sweep 2 off the end -> analyze Sweep 1 cleanly
             const size_t pre1 = std::min(s1_start, static_cast<size_t>(std::llround(0.10 * fs)));
@@ -371,11 +386,32 @@ public:
 
         std::vector<double> s1(rec.begin() + static_cast<ptrdiff_t>(s1_start - pre_pad),
                                rec.begin() + static_cast<ptrdiff_t>(s1_start - pre_pad + seg_len));
-        std::vector<double> s2(rec.begin() + static_cast<ptrdiff_t>(s2_start - pre_pad),
-                               rec.begin() + static_cast<ptrdiff_t>(s2_start - pre_pad + seg_len));
+        // Fine ±64-sample lag alignment against s1 so 1 ms clock jitter never cancels high-frequency correlation
+        const size_t cmp_end = std::min(seg_len, pre_pad + ns + std::min(tail, static_cast<size_t>(std::llround(0.35 * fs))));
+        int best_lag = 0;
+        double best_coh = -1.0;
+        for (int lag = -64; lag <= 64; ++lag) {
+            const ptrdiff_t base2 = static_cast<ptrdiff_t>(s2_start) - static_cast<ptrdiff_t>(pre_pad) + lag;
+            if (base2 < 0 || static_cast<size_t>(base2) + seg_len > rec.size()) continue;
+            double d = 0.0, a1 = 0.0, a2 = 0.0;
+            for (size_t i = pre_pad; i < cmp_end; i += 4) {
+                const double x = s1[i];
+                const double y = rec[static_cast<size_t>(base2) + i];
+                d += x * y; a1 += x * x; a2 += y * y;
+            }
+            const double c = (a1 > 1e-12 && a2 > 1e-12) ? (d / std::sqrt(a1 * a2)) : 0.0;
+            if (c > best_coh) { best_coh = c; best_lag = lag; }
+        }
+        const size_t s2_aligned_base = static_cast<size_t>(
+            std::max<ptrdiff_t>(0, static_cast<ptrdiff_t>(s2_start) - static_cast<ptrdiff_t>(pre_pad) + best_lag));
+        const size_t s2_copy_end = std::min(rec.size(), s2_aligned_base + seg_len);
+        std::vector<double> s2(seg_len, 0.0);
+        if (s2_copy_end > s2_aligned_base) {
+            std::copy(rec.begin() + static_cast<ptrdiff_t>(s2_aligned_base),
+                      rec.begin() + static_cast<ptrdiff_t>(s2_copy_end), s2.begin());
+        }
 
         // Compare strictly across the aligned sweep + early decay region [pre_pad .. pre_pad + ns + min(tail, 0.35s))
-        const size_t cmp_end = std::min(seg_len, pre_pad + ns + std::min(tail, static_cast<size_t>(std::llround(0.35 * fs))));
         double dot = 0.0, e1 = 0.0, e2 = 0.0;
         double peak1 = 0.0, peak2 = 0.0, max_diff = 0.0;
         for (size_t i = pre_pad; i < cmp_end; ++i) {
@@ -481,20 +517,29 @@ public:
             return res;
         }
 
-        // Estimate noise floor from quiet region strictly before H3/H2 harmonics
+        // Estimate noise floor from quietest 80 ms window strictly before H3/H2 harmonics
+        // (avoids residual sweep/reflection spikes inflating the noise estimate and dropping SNR below 0 dB).
         const size_t h3_off = static_cast<size_t>(std::llround(sp.L * std::log(3.0) * fs));
         const size_t nf_hi = (peak_idx > h3_off + 1024)
             ? (peak_idx - h3_off - 1024)
-            : std::min(peak_idx / 4, static_cast<size_t>(0.2 * fs));
-        const size_t nf_span = static_cast<size_t>(0.25 * fs);
-        const size_t nf_lo = (nf_hi > nf_span + 64) ? (nf_hi - nf_span) : 64;
-        double nf_sq = 0.0;
-        size_t nf_cnt = 0;
-        for (size_t i = nf_lo; i < nf_hi; ++i) {
-            nf_sq += yr[i] * yr[i];
-            ++nf_cnt;
+            : std::min(peak_idx / 2, static_cast<size_t>(0.35 * fs));
+        const size_t win_len = std::max<size_t>(64, static_cast<size_t>(0.08 * fs));
+        double nf_var = 1e-12;
+        bool have_nf = false;
+        if (nf_hi > 64 + win_len) {
+            for (size_t st = 64; st + win_len <= nf_hi; st += win_len / 2) {
+                double sq = 0.0;
+                for (size_t i = st; i < st + win_len; ++i) sq += yr[i] * yr[i];
+                const double v = sq / static_cast<double>(win_len);
+                if (!have_nf || v < nf_var) { nf_var = v; have_nf = true; }
+            }
         }
-        const double nf_var = (nf_cnt > 32) ? (nf_sq / static_cast<double>(nf_cnt)) : 1e-12;
+        if (!have_nf && nf_hi > 64) {
+            double nf_sq = 0.0;
+            for (size_t i = 64; i < nf_hi; ++i) nf_sq += yr[i] * yr[i];
+            nf_var = nf_sq / static_cast<double>(nf_hi - 64);
+        }
+        nf_var = std::max(nf_var, 1e-12);
 
         // Primary linear IR energy (window around peak)
         const size_t h1_lo = (peak_idx >= 64) ? (peak_idx - 64) : 0;

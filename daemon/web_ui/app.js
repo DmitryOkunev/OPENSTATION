@@ -948,7 +948,8 @@
         color: $("ringColor").value,
         secondaryColor: $("ringSecColor")?.value || "#7c3aed",
         brightness: pctToRaw($("ringBrightness")?.value ?? "63", 63),
-        autoBrightness: $("ringAutoBrightness") ? $("ringAutoBrightness").checked : true
+        autoBrightness: $("ringAutoBrightness") ? $("ringAutoBrightness").checked : true,
+        sleepOff: $("ringSleepOff") ? $("ringSleepOff").checked : false
       };
       if ($("ringMinAuto")) lr.minAutoBrightness = pctToRaw($("ringMinAuto").value, 7);
       if ($("ringMaxAuto")) lr.maxAutoBrightness = pctToRaw($("ringMaxAuto").value, 100);
@@ -1127,7 +1128,8 @@
         enabled: $("wyoEn").checked,
         deviceName: $("wyoName")?.value.trim() || "Station Max",
         vadThreshold: Number.isFinite(vadNum) ? Math.max(0, Math.min(32767, vadNum)) : 450,
-        alwaysStream: $("wyoAlways") ? $("wyoAlways").checked : false
+        alwaysStream: $("wyoAlways") ? $("wyoAlways").checked : false,
+        useLocalKws: $("wyoUseLocalKws") ? $("wyoUseLocalKws").checked : false
       };
     }
 
@@ -2414,6 +2416,7 @@
         if ($("lblBrightness")) $("lblBrightness").textContent = `${pct}%`;
       }
       if ($("ringAutoBrightness")) $("ringAutoBrightness").checked = !!cfg.ledRing.autoBrightness;
+      if ($("ringSleepOff")) $("ringSleepOff").checked = !!cfg.ledRing.sleepOff;
       if ($("ringMinAuto")) {
         const pct = rawToPct(cfg.ledRing.minAutoBrightness, 18);
         $("ringMinAuto").value = String(pct);
@@ -2638,6 +2641,7 @@
       if ($("wyoName")) $("wyoName").value = cfg.wyoming?.deviceName || "Station Max";
       if ($("wyoVad")) $("wyoVad").value = cfg.wyoming?.vadThreshold ?? 450;
       if ($("wyoAlways")) $("wyoAlways").checked = !!cfg.wyoming?.alwaysStream;
+      if ($("wyoUseLocalKws")) $("wyoUseLocalKws").checked = !!cfg.wyoming?.useLocalKws;
 
       if ($("mqttEn")) $("mqttEn").checked = !!cfg.mqtt?.enabled;
       if ($("mqttZbMirror")) $("mqttZbMirror").checked = !!cfg.mqtt?.zigbeeMirror;

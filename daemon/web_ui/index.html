@@ -974,7 +974,7 @@
               <div class="toggle-row" style="margin:0;">
                 <div>
                   <label for="astAgentOrchestrator" style="font-weight:600; color:#f1f5f9;">Оркестратор агентов (7 субагентов)</label>
-                  <div class="hint" style="margin-top:2px;">Gemini 4 Live ведёт диалог и быстрые команды, а специализированные задачи передаёт агентам (yandex_music, news, adb, screen, web, home, media) на исполнителе.</div>
+                  <div class="hint" style="margin-top:2px;">Gemini 4 Live ведёт диалог и быстрые команды, а специализированные задачи передаёт агентам (yandex_music, timers, news, adb, screen, web, home, media) на исполнителе.</div>
                 </div>
                 <input type="checkbox" id="astAgentOrchestrator" checked />
               </div>
@@ -1061,7 +1061,7 @@
                 <div class="form-row">
                   <label for="assistantVolume">Громкость голоса ассистента <span id="lblAssistantVolume">Общая</span></label>
                   <input type="range" id="assistantVolume" min="0" max="100" step="1" value="0" />
-                  <div class="hint">0% — как общая громкость. Если музыка комфортна на 5–10%, поставьте 35–45% для голоса (после ответа громкость вернётся обратно).</div>
+                  <div class="hint">0% — как общая громкость. Усиливает или ослабляет только голос ассистента (без изменения общей громкости музыки).</div>
                 </div>
 
                 <div class="form-row">
@@ -1373,6 +1373,10 @@
               <div class="form-row toggle-row">
                 <label>Автояркость по освещению</label>
                 <input type="checkbox" id="ringAutoBrightness" checked />
+              </div>
+              <div class="form-row toggle-row">
+                <label>Выключать кольцо в режиме сна / не беспокоить</label>
+                <input type="checkbox" id="ringSleepOff" />
               </div>
 
               <details class="adv-details">
@@ -2022,6 +2026,10 @@
                   <div class="form-row toggle-row">
                     <label>Непрерывный поток для Wake Word в HA</label>
                     <input type="checkbox" id="wyoAlways" />
+                  </div>
+                  <div class="form-row toggle-row">
+                    <label>Запускать Wyoming по локальному Wake Word (Sherpa)</label>
+                    <input type="checkbox" id="wyoUseLocalKws" />
                   </div>
 
                   <hr class="adv-divider" />

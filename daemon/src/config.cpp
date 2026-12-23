@@ -584,6 +584,7 @@ json::Value DaemonConfig::to_json() const {
     lr["ringOffset"] = Value::make_int(led_ring.ring_offset);
     lr["clockwise"] = Value::make_bool(led_ring.clockwise);
     lr["bgrOrderOverride"] = Value::make_bool(led_ring.bgr_order_override);
+    lr["sleepOff"] = Value::make_bool(led_ring.sleep_off);
     root["ledRing"] = std::move(lr);
 
     Value ls = Value::make_obj();
@@ -763,6 +764,7 @@ json::Value DaemonConfig::to_json() const {
     wy["port"] = Value::make_int(wyoming.port);
     wy["deviceName"] = Value::make_str(wyoming.device_name);
     wy["alwaysStream"] = Value::make_bool(wyoming.always_stream);
+    wy["useLocalKws"] = Value::make_bool(wyoming.use_local_kws);
     wy["vadThreshold"] = Value::make_int(wyoming.vad_threshold);
     wy["micSampleRate"] = Value::make_int(wyoming.mic_sample_rate);
     root["wyoming"] = std::move(wy);
@@ -849,6 +851,7 @@ void DaemonConfig::from_json(const json::Value& v) {
         if (auto* x = lr->get("ringOffset"); x && x->is_num()) led_ring.ring_offset = x->as_int();
         if (auto* x = lr->get("clockwise"); x && x->is_bool()) led_ring.clockwise = x->as_bool();
         if (auto* x = lr->get("bgrOrderOverride"); x && x->is_bool()) led_ring.bgr_order_override = x->as_bool();
+        if (auto* x = lr->get("sleepOff"); x && x->is_bool()) led_ring.sleep_off = x->as_bool();
     }
 
     if (auto* ls = v.get("ledScreen"); ls && ls->is_obj()) {
@@ -1143,6 +1146,7 @@ void DaemonConfig::from_json(const json::Value& v) {
         if (auto* x = wy->get("port"); x && x->is_num()) wyoming.port = x->as_int();
         if (auto* x = wy->get("deviceName"); x && x->is_str()) wyoming.device_name = x->as_str();
         if (auto* x = wy->get("alwaysStream"); x && x->is_bool()) wyoming.always_stream = x->as_bool();
+        if (auto* x = wy->get("useLocalKws"); x && x->is_bool()) wyoming.use_local_kws = x->as_bool();
         if (auto* x = wy->get("vadThreshold"); x && x->is_num()) wyoming.vad_threshold = x->as_int();
         if (auto* x = wy->get("micSampleRate"); x && x->is_num()) wyoming.mic_sample_rate = x->as_int();
     }

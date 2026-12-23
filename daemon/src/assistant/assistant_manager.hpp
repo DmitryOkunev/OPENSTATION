@@ -94,6 +94,8 @@ struct AssistantCallbacks {
                        const std::atomic<bool>* abort_req)> chatgpt_oauth_turn;
     // Triggered when Gemini closes due to location/region or proxy failure.
     std::function<void()> on_geo_blocked;
+    // Triggered when local Sherpa KWS hears the wake word while mode == "wyoming".
+    std::function<bool()> on_wyoming_wake;
 };
 
 struct DialogEntry {
@@ -119,6 +121,7 @@ public:
     json::Value gemini_key_pool_status_json() const;
     void set_mic_muted(bool muted);
     void set_mic_sensitivity(int sensitivity);
+    void set_wyoming_local_kws(bool enabled);
 
     void feed_audio_16k(const int16_t* samples, size_t count, float rms, float noise_rms, bool vqe_input = false,
                         float raw_rms = -1.0f, float raw_noise = 0.0f, bool echo_aligned = false);
@@ -240,7 +243,7 @@ private:
     std::string build_session_prompt(const AssistantConfig& c, SessionStyle style) const;
     json::Value build_setup_json(const AssistantConfig& c, bool announcement = false, bool manual_activity = false,
                                  SessionStyle style = SessionStyle::Normal) const;
-    static WakeWordSettings to_ww_settings(const AssistantConfig& c, int mic_sensitivity, bool stock_active);
+    static WakeWordSettings to_ww_settings(const AssistantConfig& c, int mic_sensitivity, bool stock_active, bool wyoming_local_kws = false);
     bool is_native_spotter_active(const AssistantConfig& c) const;
     bool is_stock_wake_active(const AssistantConfig& c) const;
     std::atomic<bool> native_spotter_ready_{false};
@@ -322,6 +325,7 @@ private:
     std::atomic<uint64_t> stock_wake_detections_{0};
     std::atomic<bool> stock_ready_{false};
     std::atomic<bool> stock_fallback_to_kws_{false};
+    std::atomic<bool> wyoming_local_kws_{false};
     std::mutex stock_mu_;
     StockSpotterHealth stock_health_;
     std::mutex barge_mu_;

@@ -1288,7 +1288,7 @@ bool ChatGptOAuthManager::mint_realtime_ephemeral_key(const std::string& request
             }
             int status = 0;
             std::string resp_body;
-            if (!perform_post(kCodexRealtimeClientSecretsUrl, "chatgpt.com", proxy_mode,
+            if (!perform_post(kCodexRealtimeClientSecretsUrl, "api.openai.com", proxy_mode,
                               "application/json", payload_attempts[p_idx], tok, acc, false,
                               10000, 32 * 1024, abort_req, status, resp_body, out_err)) {
                 return false;

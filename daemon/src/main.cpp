@@ -56,6 +56,7 @@
 #include "plugins/alerts_plugin.hpp"
 #include "plugins/live_personas_plugin.hpp"
 #include "plugins/volume_curve_plugin.hpp"
+#include "plugins/stereo_pair_plugin.hpp"
 #include "plugins/volume_display_plugin.hpp"
 #include "system/startup_volume_policy.hpp"
 #include "system/alarm_schedule.hpp"
@@ -106,7 +107,7 @@
 
 namespace {
 
-constexpr const char* kFirmwareVersion = "2.0.27";
+constexpr const char* kFirmwareVersion = "2.0.28";
 constexpr const char* kBtExplicitOffPath = "/data/local/openstation/.bt_explicit_off";
 constexpr const char* kPostOtaWizardPath = "/data/local/openstation/post_ota_wizard.ver";
 constexpr const char* kLastBootedFwPath = "/data/local/openstation/.last_booted_fw_ver";
@@ -2041,6 +2042,7 @@ int main(int argc, char** argv) {
         assistant.set_mic_muted(c.audio.mic_muted);
         assistant.set_mic_sensitivity(c.audio.mic_sensitivity);
         wyoming.update_config(c.wyoming);
+        assistant.set_wyoming_local_kws(c.wyoming.enabled && c.wyoming.use_local_kws);
         mdns.update_hostname(c.device_hostname);
         adb_mgr.update_config(c.network, c.device_hostname);
         mqtt.update_config(c.mqtt);
@@ -2380,6 +2382,7 @@ int main(int argc, char** argv) {
             mcmd["action"] = json::Value::make_str(ym_action);
             if (send_udp_json(8086, mcmd.dump(-1))) return;
         }
+        if (!fallback_key || fallback_key[0] == '\0') return;
         uinput.send_android_action(fallback_key);
     };
     auto toggle_mic_mute_state = [&](bool by_assistant, const bool* explicit_state = nullptr) -> bool {
@@ -2687,9 +2690,9 @@ int main(int argc, char** argv) {
                 // suppresses AudioService STREAM_MUSIC changes and VOLUME_CHANGED_ACTION).
                 last_hw_remote_vol_ms.store(steady_ms_now());
                 const bool up = (ev == HwEventType::RemoteVolumeUp);
-                const int steps = std::max(1, std::min(5, c.input.rotary_step));
+                // Default remote volume step = exactly 1 division (matches top dial on 100-step AudioService).
                 const int max_steps = std::max(1, android_vol_max.load());
-                const int delta_pct = std::max(3 * steps, (100 * steps + max_steps / 2) / max_steps);
+                const int delta_pct = std::max(1, (100 + max_steps / 2) / max_steps);
                 const int cur = volume_osd_pct.load();
                 if (cur > 0) pre_mute_volume_pct.store(cur);
                 step_android_volume_pct(up ? delta_pct : -delta_pct, true);
@@ -3882,38 +3885,41 @@ int main(int argc, char** argv) {
     acb.play_error_chime = [&]() {
         audio.play_error_chime();
     };
-    std::atomic<int> assistant_saved_vol_pct{-1};
-    std::atomic<int> assistant_applied_vol_pct{-1};
+    std::atomic<bool> saw_speaking_in_turn{false};
     acb.set_visual_state = [&](VoiceVisualState vst) {
         leds.set_voice_state(vst);
-        bool should_duck = (vst == VoiceVisualState::Listening ||
-                            vst == VoiceVisualState::Thinking ||
-                            vst == VoiceVisualState::Speaking);
+        if (vst == VoiceVisualState::Speaking) {
+            saw_speaking_in_turn.store(true);
+        } else if (vst == VoiceVisualState::Idle) {
+            saw_speaking_in_turn.store(false);
+        }
+        // Release music ducking immediately after the reply finishes speaking (do NOT hold ducking
+        // throughout silent post-reply follow-up listening!).
+        const bool is_post_reply_followup =
+            (vst == VoiceVisualState::Listening && saw_speaking_in_turn.load());
+        const bool should_duck = (vst == VoiceVisualState::Thinking ||
+                                  vst == VoiceVisualState::Speaking ||
+                                  (vst == VoiceVisualState::Listening && !is_post_reply_followup));
         set_music_duck(should_duck);
         if (alarm_vol_override_active.load()) return;
+        // Scale assistant TTS PCM gain directly instead of boosting system hardware volume
+        // (prevents ducked music from screaming louder and stops volume spikes after dialog ends).
         if (vst == VoiceVisualState::Speaking) {
             int target = 0;
             {
                 std::lock_guard<std::mutex> lk(cfg_mu);
                 target = std::clamp(cfg.audio.assistant_volume, 0, 100);
             }
-            if (target > 0 && assistant_saved_vol_pct.load() < 0) {
-                const int prev = volume_osd_pct.load();
-                if (prev != target) {
-                    assistant_saved_vol_pct.store(prev);
-                    set_android_volume_pct(target, false, nullptr, nullptr, nullptr, AndroidVolumeWrite::Internal);
-                    const int applied_actual = volume_osd_pct.load();
-                    assistant_applied_vol_pct.store(applied_actual);
-                    LOGI("Assistant", "Applied dedicated assistant volume: %d%% (req %d%%, saved %d%%)", applied_actual, target, prev);
-                }
+            if (target > 0) {
+                const int sys_pct = std::max(1, volume_osd_pct.load());
+                const double gain = std::clamp(static_cast<double>(target) / static_cast<double>(sys_pct), 0.15, 4.0);
+                audio.set_tts_gain(gain);
+                LOGI("Assistant", "Applied per-TTS gain: %.2fx (target=%d%%, sys=%d%%)", gain, target, sys_pct);
+            } else {
+                audio.set_tts_gain(1.0);
             }
         } else {
-            const int prev = assistant_saved_vol_pct.exchange(-1);
-            const int applied = assistant_applied_vol_pct.exchange(-1);
-            if (prev >= 0 && (applied < 0 || volume_osd_pct.load() == applied)) {
-                set_android_volume_pct(prev, false, nullptr, nullptr, nullptr, AndroidVolumeWrite::Internal);
-                LOGI("Assistant", "Restored station volume after speech: %d%%", prev);
-            }
+            audio.set_tts_gain(1.0);
         }
     };
     acb.show_screen_text = [&](const std::string& txt, uint8_t r, uint8_t g, uint8_t b, int dur) {
@@ -4917,7 +4923,7 @@ int main(int argc, char** argv) {
                 dispatch_tv_hdmi_cec("wake");
             }
             if (play_now) {
-                send_music_action("PAUSE", nullptr);
+                send_music_action("PAUSE", "");
             }
             auto payload = json::Value::make_obj();
             payload["cmd"] = json::Value::make_str("launch_youtube");
@@ -5549,39 +5555,49 @@ int main(int argc, char** argv) {
             int count = args.get("count") ? args.get("count")->as_int(5) : 5;
             leds.trigger_task_icon("search", 70, 210, 255, 5000);
             SearchOptions options;
-            std::string active_mode;
             {
                 std::lock_guard<std::mutex> lk(cfg_mu);
-                active_mode = cfg.assistant.mode;
                 options.openai_key = cfg.assistant.openai_api_key;
                 options.gemini_key = cfg.assistant.gemini_api_key;
             }
-            if (active_mode == "openai") {
-                options.provider = !options.openai_key.empty() ? "openai" : "google";
-            } else {
-                options.provider = !options.gemini_key.empty() ? "google" : "openai";
-            }
-            if (options.provider == "google") {
+            // Prefer OpenAI web_search whenever an OpenAI API key is configured; fall back to Gemini or RSS.
+            options.provider = !options.openai_key.empty() ? "openai" : "google";
+            auto fill_google_host = [&](SearchOptions& opt) -> bool {
                 const auto status = assistant.get_status_json();
                 if (status.get("proxyActive") && status.get("proxyActive")->as_bool()) {
                     const auto host = status.get("proxyHost") ? status.get("proxyHost")->as_str() : "";
-                    options.google_connect_host = cached_proxy_address(host);
-                    if (options.google_connect_host.empty()) {
-                        // Custom hostname fallback mirrors the Live transport. Never resolve
-                        // the smart-auto sentinel as a public hostname or bypass the route.
-                        if (!host.empty() && host != "smart-auto") options.google_connect_host = host;
-                        else {
-                            res["ok"] = Value::make_bool(false);
-                            res["error"] = Value::make_str("Маршрут поиска Gemini сейчас недоступен.");
-                            return res;
-                        }
+                    opt.google_connect_host = cached_proxy_address(host);
+                    if (opt.google_connect_host.empty()) {
+                        if (!host.empty() && host != "smart-auto") opt.google_connect_host = host;
+                        else return false;
                     }
                 }
+                return true;
+            };
+            if (options.provider == "google" && !fill_google_host(options)) {
+                res["ok"] = Value::make_bool(false);
+                res["error"] = Value::make_str("Маршрут поиска Gemini сейчас недоступен.");
+                return res;
             }
-            // The session keeps servicing WebSocket pings while this request runs.
-            options.timeout_ms = 22000;
+            // Keep grounded search snappy (12 s cap) so voice replies never hang for 20+ s.
+            options.timeout_ms = 12000;
             const std::string original = args.get("original_question") ? args.get("original_question")->as_str() : "";
             auto result = grounded_web_search(options, query, original, count, abort);
+            if (!(result.get("ok") && result.get("ok")->as_bool()) && !(abort && abort->load()) &&
+                options.provider == "openai" && !options.gemini_key.empty()) {
+                SearchOptions fb = options;
+                fb.provider = "google";
+                if (fill_google_host(fb)) {
+                    auto g_res = grounded_web_search(fb, query, original, count, abort);
+                    if (g_res.get("ok") && g_res.get("ok")->as_bool()) result = std::move(g_res);
+                }
+            }
+            if (!(result.get("ok") && result.get("ok")->as_bool()) && !(abort && abort->load())) {
+                auto rss_res = tool_web_search(query, count, abort);
+                if (rss_res.get("ok") && rss_res.get("ok")->as_bool()) {
+                    result = std::move(rss_res);
+                }
+            }
             LOGI("WebSearch", "Completed: ok=%d engine=%s elapsed_ms=%lld sources=%lld",
                  result.get("ok") && result.get("ok")->as_bool(),
                  result.get("engine") ? result.get("engine")->as_str().c_str() : "",
@@ -6256,7 +6272,12 @@ int main(int argc, char** argv) {
                 std::lock_guard<std::mutex> lk(cfg_mu);
                 cfg.assistant.name = new_name;
                 if (update_ww) {
-                    cfg.assistant.kws_keywords = new_name;
+                    const std::string low_nm = ascii_and_ru_lower(new_name);
+                    if (low_nm == "алиса" || low_nm == "alisa") {
+                        cfg.assistant.kws_keywords = "\xE2\x96\x81\xD0\xB0 \xD0\xBB\xD0\xB8 \xD1\x81\xD0\xB0 @\xD0\xB0\xD0\xBB\xD0\xB8\xD1\x81\xD0\xB0";
+                    } else {
+                        cfg.assistant.kws_keywords = new_name;
+                    }
                 }
                 cfg.sanitize_and_validate();
                 c = cfg;
@@ -6974,7 +6995,7 @@ int main(int argc, char** argv) {
             }
             if (play_direct) {
                 // Pause background station music so video audio takes over cleanly.
-                send_music_action("PAUSE", nullptr);
+                send_music_action("PAUSE", "");
             }
             Value payload = Value::make_obj();
             payload["cmd"] = Value::make_str("launch_youtube");
@@ -7484,6 +7505,20 @@ int main(int argc, char** argv) {
     plugins.register_native_plugin(live_personas_plugin);
     auto alerts_plugin = std::make_shared<openstation::AlertsPlugin>();
     plugins.register_native_plugin(alerts_plugin);
+    auto stereo_pair_plugin = std::make_shared<openstation::StereoPairPlugin>(
+        openstation::StereoPairHost{
+            [&](const int16_t* s, size_t n, int rate, int ch) {
+                audio.play_pcm(s, n, rate, ch, true);
+            },
+            [&](int freq, int dur) {
+                audio.play_test_tone(freq, dur, false);
+            },
+            [&]() { return volume_osd_pct.load(); }
+        });
+    audio.set_stereo_tap_cb([stereo_pair_plugin](const int16_t* stereo_48k, size_t frames) {
+        stereo_pair_plugin->on_master_pcm_48k_stereo(stereo_48k, frames);
+    });
+    plugins.register_native_plugin(stereo_pair_plugin);
 
     PluginCallbacks pcb;
     pcb.execute_builtin_tool = [&](const std::string& tname, const json::Value& targs) -> json::Value {
@@ -7738,6 +7773,12 @@ int main(int argc, char** argv) {
             std::lock_guard<std::mutex> lk(cfg_mu);
             start_cfg = cfg;
         }
+        assistant.set_wyoming_local_kws(start_cfg.wyoming.enabled && start_cfg.wyoming.use_local_kws);
+        acb.on_wyoming_wake = [&]() -> bool {
+            if (!wyoming.client_connected() || wyoming.is_turn_active()) return false;
+            wyoming.trigger_button_session(6500);
+            return true;
+        };
         assistant.start(start_cfg.assistant, std::move(acb));
     }
 
@@ -7923,7 +7964,7 @@ int main(int argc, char** argv) {
         send_udp_json(8085, evt.dump(-1));
     };
     dcb.set_listening = [&](bool listening) {
-        if (assistant.is_active() || wyoming.is_streaming()) return;
+        if (assistant.is_active() || wyoming.is_turn_active()) return;
         leds.set_voice_state(listening ? VoiceVisualState::Listening : VoiceVisualState::Idle);
         set_music_duck(listening);
     };
@@ -7975,11 +8016,18 @@ int main(int argc, char** argv) {
         },
         [&](const std::string& st) {
             if (!assistant.is_active()) {
-                if (st == "streaming") leds.set_voice_state(VoiceVisualState::Listening);
-                else if (st == "thinking") leds.set_voice_state(VoiceVisualState::Thinking);
-                else if (st == "tts") leds.set_voice_state(VoiceVisualState::Speaking);
-                else leds.set_voice_state(VoiceVisualState::Idle);
-                set_music_duck(st == "streaming" || st == "thinking" || st == "tts");
+                const bool passive_stream = (st == "streaming" && wyoming.always_stream_enabled());
+                if (passive_stream) {
+                    // Never duck music or hold Listening LEDs during continuous HA openWakeWord streaming!
+                    leds.set_voice_state(VoiceVisualState::Idle);
+                    set_music_duck(false);
+                } else {
+                    if (st == "streaming") leds.set_voice_state(VoiceVisualState::Listening);
+                    else if (st == "thinking") leds.set_voice_state(VoiceVisualState::Thinking);
+                    else if (st == "tts") leds.set_voice_state(VoiceVisualState::Speaking);
+                    else leds.set_voice_state(VoiceVisualState::Idle);
+                    set_music_duck(st == "streaming" || st == "thinking" || st == "tts");
+                }
             }
         });
 
@@ -8113,7 +8161,7 @@ fi
             leds.set_spectrum(bands);
         },
         [&]() {
-            return !assistant.is_active() && !wyoming.is_streaming() && !dictation.capturing();
+            return !assistant.is_active() && !wyoming.is_turn_active() && !dictation.capturing();
         },
         recover_android_audio_services);
     audio_start_lk.unlock();
@@ -9162,7 +9210,12 @@ fi
                         LOGI("Config", "Capture mode changed: %s -> %s", cfg.audio.capture_mode.c_str(), c.audio.capture_mode.c_str());
                     c.audio.mic_muted |= inputs.mic_hardware_muted();
                     if (c.assistant.name != prev_name && c.assistant.kws_keywords == prev_kws) {
-                        c.assistant.kws_keywords = c.assistant.name;
+                        const std::string low_nm = ascii_and_ru_lower(c.assistant.name);
+                        if (low_nm == "алиса" || low_nm == "alisa") {
+                            c.assistant.kws_keywords = "\xE2\x96\x81\xD0\xB0 \xD0\xBB\xD0\xB8 \xD1\x81\xD0\xB0 @\xD0\xB0\xD0\xBB\xD0\xB8\xD1\x81\xD0\xB0";
+                        } else {
+                            c.assistant.kws_keywords = c.assistant.name;
+                        }
                         c.sanitize_and_validate();
                     }
                     if (!cfg.commit(c))
@@ -9912,7 +9965,7 @@ fi
                 const int test_pct = volume_osd_pct.load();
                 if (test_pct < 10 || test_pct > 35 || startup_ramp_pending.load())
                     return HttpResponse::json("{\"error\":\"Для замера вручную установите громкость от 10 до 35%. Более высокая громкость для теста не требуется.\"}", 409);
-                if (ota.is_busy() || media_in_use() || assistant.is_active() || wyoming.is_streaming() || dictation.capturing())
+                if (ota.is_busy() || media_in_use() || assistant.is_active() || wyoming.is_turn_active() || dictation.capturing())
                     return HttpResponse::json("{\"error\":\"Остановите воспроизведение и дождитесь завершения активных задач.\"}", 409);
                 // The input can take a moment to open. Recheck LIVE route, mute, HDMI and volume
                 // throughout both sweeps (never trust a stale AudioConfig snapshot!).
@@ -10863,6 +10916,7 @@ fi
                 out["wooferVolume"] = json::Value::make_int(woo);
                 out["tweetersVolume"] = json::Value::make_int(twe);
                 out["headphoneVolume"] = json::Value::make_int(hp);
+                if (stereo_pair_plugin) stereo_pair_plugin->notify_master_volume(applied);
                 return HttpResponse::json(out.dump(-1));
             }
             if (req.method == "POST" && req.path == "/api/audio/volume_state") {

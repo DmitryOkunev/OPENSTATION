@@ -24,7 +24,7 @@ constexpr const char* kDeviceRedirectUri = "https://auth.openai.com/deviceauth/c
 constexpr const char* kDeviceVerificationUrl = "https://auth.openai.com/codex/device";
 constexpr const char* kCodexResponsesUrl = "https://chatgpt.com/backend-api/codex/responses";
 constexpr const char* kCodexModelsUrl = "https://chatgpt.com/backend-api/codex/models?client_version=0.179.0";
-constexpr const char* kCodexRealtimeClientSecretsUrl = "https://chatgpt.com/backend-api/codex/realtime/client_secrets";
+constexpr const char* kCodexRealtimeClientSecretsUrl = "https://api.openai.com/v1/realtime/client_secrets";
 constexpr const char* kTranscribeUrl = "https://chatgpt.com/backend-api/transcribe";
 constexpr const char* kCodexCliUserAgent = "codex-cli/0.179.0";
 constexpr const char* kDefaultRealtimeModel = "gpt-realtime-1.5";

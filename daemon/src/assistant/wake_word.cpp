@@ -568,8 +568,15 @@ void WakeWordEngine::worker_loop() {
                 add_music_kw("пауза", ":1.10 #0.19 @music_pause");
                 add_music_kw("громче", ":0.95 #0.20 @music_louder");
                 add_music_kw("погромче", ":0.95 #0.18 @music_louder");
-                add_music_kw("тише", ":1.15 #0.18 @music_quieter");
-                add_music_kw("потише", ":1.05 #0.17 @music_quieter");
+                // "тише" has weak voiceless onset/fricative tokens (▁т + и + ше); boost & lower threshold
+                // and add split-fricative variant (▁т + и + ш + е) when present in tokens.txt.
+                add_music_kw("тише", ":1.45 #0.11 @music_quieter");
+                add_music_kw("потише", ":1.35 #0.11 @music_quieter");
+                add_music_kw("сделай тише", ":1.25 #0.12 @music_quieter");
+                if (tokenizer.has_token("\xE2\x96\x81\xD1\x82") && tokenizer.has_token("\xD0\xB8") &&
+                    tokenizer.has_token("\xD1\x88") && tokenizer.has_token("\xD0\xB5")) {
+                    music_keywords += "\xE2\x96\x81\xD1\x82 \xD0\xB8 \xD1\x88 \xD0\xB5 :1.45 #0.11 @music_quieter\n";
+                }
             }
             SherpaOnnxKeywordSpotterConfig kws_cfg {};
             memset(&kws_cfg, 0, sizeof(kws_cfg));
@@ -1219,7 +1226,7 @@ void WakeWordEngine::worker_loop() {
                             if (is_next || is_prev || is_pause || is_louder || is_quieter || is_stop) {
                                 const bool is_vol = is_louder || is_quieter;
                                 const int64_t cooldown_ms = is_vol ? 700 : 1500;
-                                const int max_frames = (is_next_s || is_prev) ? 35 : (is_stop ? 18 : 26);
+                                const int max_frames = (is_next_s || is_prev) ? 35 : (is_stop ? 18 : (is_quieter ? 32 : 26));
                                 const std::string action = is_next ? "next"
                                     : (is_prev ? "prev"
                                     : (is_pause ? "pause"

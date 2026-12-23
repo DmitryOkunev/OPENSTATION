@@ -100,6 +100,7 @@ if(ANDROID)
         src/plugins/plugin_manager.cpp
         src/plugins/dsp_plugin.cpp
         src/plugins/volume_curve_plugin.cpp
+        src/plugins/stereo_pair_plugin.cpp
         src/plugins/volume_display_plugin.cpp
         src/hw/stock_volume_animation.cpp
         src/plugins/live_personas_plugin.cpp

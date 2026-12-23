@@ -41,6 +41,14 @@ public:
 
     bool client_connected() const { return client_connected_.load(); }
     bool is_streaming() const { return streaming_active_.load(); }
+    bool always_stream_enabled() const {
+        std::lock_guard<std::mutex> lk(cfg_mu_);
+        return cfg_.always_stream;
+    }
+    // True only during an active voice turn (never during passive always_stream listening).
+    bool is_turn_active() const {
+        return streaming_active_.load() && !always_stream_enabled();
+    }
     json::Value get_status_json() const;
 
 private:

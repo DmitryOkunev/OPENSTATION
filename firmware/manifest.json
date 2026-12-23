@@ -1,46 +1,46 @@
 {
   "name": "OpenStation Max",
   "device": "yandexstation_2",
-  "version": "2.0.27",
+  "version": "2.0.28",
   "autonomous": true,
-  "changelog": "OpenStation Max 2.0.27 — погода переведена на Open-Meteo (фикс таймаутов wttr.in и met.no) и полностью локализована на русский; раздел «Моя музыка» (Плейлисты, Треки, Исполнители, Альбомы с обложками) и поиск списком в веб-панели Яндекс Музыки; единый плеер с полым сердечком и ползунком перемотки; fallback Gemini 3.6 Flash → Gemini 4 Live на всех ключах; инструменты для DeepSeek/облачных LLM и лимит 10 раундов для ChatGPT OAuth; переименование и комнаты Zigbee в веб-панели и голосом (zigbee_rename_device); фикс второго свипа калибровки Dual-Sweep f64 и диагностики SNR; автопроверка OTA каждые 4 часа; визуализатор и повтор названия трека каждые 20 с на HDMI; чувствительность автояркости и отдельная громкость голоса ассистента; улучшен отклик KWS (Джарвис/Пятница/Алиса); обновлён мастер настройки (поддержка Ethernet/LAN).",
-  "buildTimeUtc": "2026-12-22T16:01:03Z",
+  "changelog": "OpenStation Max 2.0.28 — плагин «Стереопара» (LAN UDP L/R, задержка, синхронизация громкости); отдельный агент таймеров и будильников (timers) с мгновенной отменой единственного таймера без уточнений; фикс краша SIGSEGV при «включи на ютубе» в тишине; фикс ChatGPT OAuth Realtime (api.openai.com/v1/realtime/client_secrets) и OpenAI web_search gpt-6-sol с fallback на Gemini и российские RSS (Lenta/РИА/ТАСС); шаг громкости пульта по умолчанию = 1 деление; отдельная громкость голоса ассистента переведена на per-TTS усиление без скачков музыки и мгновенным снятием приглушения; фикс постоянного приглушения при Wyoming alwaysStream + локальный KWS; фикс Cloud STT HTTP 404 (цепочка моделей Gemini); улучшено распознавание «тише» без имени и восстановление имени «Алиса»; улучшено выравнивание второго свипа и оценка шума в калибровке Dual-Sweep f64; исправлена вёрстка плеера на мобильных браузерах и Z Fold 2; опция отключения кольца в режиме сна/не беспокоить.",
+  "buildTimeUtc": "2026-12-23T05:07:53Z",
   "files": {
     "daemon": {
       "fileName": "openstationd",
-      "size": 14578008,
-      "sha256": "db01dc6a576c031a3914d5bf8dfad90351c0c06e30673f3a91f45f09ffb38669",
-      "url": "https://github.com/Olegu621/OPENSTATION/releases/download/v2.0.27/openstationd"
+      "size": 14673432,
+      "sha256": "24fcf898bef32d4eb442ff1b1d949d97b4f1cc19e6f57d4cce7e908f587a152f",
+      "url": "https://github.com/Olegu621/OPENSTATION/releases/download/v2.0.28/openstationd"
     },
     "bootlogod": {
       "fileName": "bootlogod",
       "size": 672128,
       "sha256": "72340c7336b621b9d30aad82488745869b24f0c79fa384ffbf09f16b0970f1e2",
-      "url": "https://github.com/Olegu621/OPENSTATION/releases/download/v2.0.27/bootlogod"
+      "url": "https://github.com/Olegu621/OPENSTATION/releases/download/v2.0.28/bootlogod"
     },
     "launcher": {
       "fileName": "OpenStationLauncher.apk",
-      "size": 30578440,
-      "sha256": "6178d32829d1969dc14f9dba87c6cf4e014f1aab58a003df0a327ca9ebc1c44a",
-      "url": "https://github.com/Olegu621/OPENSTATION/releases/download/v2.0.27/OpenStationLauncher.apk"
+      "size": 30578444,
+      "sha256": "62876e2ab35ade1c77e7b34b68cfd065dd8a2ee688b96333aae9d86c44c0a76a",
+      "url": "https://github.com/Olegu621/OPENSTATION/releases/download/v2.0.28/OpenStationLauncher.apk"
     },
     "ime": {
       "fileName": "OpenStationIME.apk",
       "size": 875975,
       "sha256": "2f4973d10704ebbddce6be8efffa18b14ee9b4b24385290db51af42e491249bd",
-      "url": "https://github.com/Olegu621/OPENSTATION/releases/download/v2.0.27/OpenStationIME.apk"
+      "url": "https://github.com/Olegu621/OPENSTATION/releases/download/v2.0.28/OpenStationIME.apk"
     },
     "bootanimation": {
       "fileName": "bootanimation.zip",
       "size": 6709382,
       "sha256": "8fa9b41c8cefc5597c87f4bec33eb7dfa6889fea0b9a327ae6c8a3b4aa8c0b86",
-      "url": "https://github.com/Olegu621/OPENSTATION/releases/download/v2.0.27/bootanimation.zip"
+      "url": "https://github.com/Olegu621/OPENSTATION/releases/download/v2.0.28/bootanimation.zip"
     },
     "bootlogo": {
       "fileName": "logo.img",
       "size": 2252608,
       "sha256": "349bfd8074c83e7ddc8ef51bc88b9d3d93a3118871e1442866f1e82f17ffc444",
-      "url": "https://github.com/Olegu621/OPENSTATION/releases/download/v2.0.27/logo.img"
+      "url": "https://github.com/Olegu621/OPENSTATION/releases/download/v2.0.28/logo.img"
     }
   }
 }

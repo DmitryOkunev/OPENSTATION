@@ -303,18 +303,20 @@ const char* AssistantManager::state_str(AssistantState st) {
 
 WakeWordSettings AssistantManager::to_ww_settings(const AssistantConfig& c,
                                                   int mic_sensitivity,
-                                                  bool stock_active) {
+                                                  bool stock_active,
+                                                  bool wyoming_local_kws) {
     WakeWordSettings ww;
     const bool voice_enabled = c.enabled && is_voice_mode(c.mode);
+    const bool wyo_kws = (c.mode == "wyoming" && wyoming_local_kws && c.wake_word_enabled);
     const bool command_barge = voice_enabled && c.voice_commands_enabled();
     ww.quick_music_commands = voice_enabled && c.wake_word_enabled && c.quick_music_commands;
     const bool quick_alert_stop = voice_enabled && (c.wake_word_enabled || c.quick_music_commands);
-    ww.kws_enabled = voice_enabled && ((c.wake_word_enabled && !stock_active) || command_barge || ww.quick_music_commands || quick_alert_stop);
+    ww.kws_enabled = wyo_kws || (voice_enabled && ((c.wake_word_enabled && !stock_active) || command_barge || ww.quick_music_commands || quick_alert_stop));
     ww.quick_commands = voice_enabled && c.quick_commands;
     ww.enabled = ww.kws_enabled || ww.quick_commands;
     ww.idle_guard = c.kws_idle_guard;
     ww.keywords = c.wake_word_enabled ? c.kws_keywords : "";
-    if (command_barge || ww.quick_music_commands || quick_alert_stop) ww.stop_keywords = with_voice_stop_keywords("", mic_sensitivity);
+    if (!wyo_kws && (command_barge || ww.quick_music_commands || quick_alert_stop)) ww.stop_keywords = with_voice_stop_keywords("", mic_sensitivity);
     ww.threshold = c.kws_threshold;
     ww.score = c.kws_score;
     ww.num_threads = c.kws_threads;
@@ -343,7 +345,7 @@ void AssistantManager::set_native_spotter_ready(bool ready) {
         sens = mic_sensitivity_;
     }
     if (running_.load()) {
-        wake_word_.update_settings(to_ww_settings(cfg_copy, sens, is_stock_wake_active(cfg_copy)));
+        wake_word_.update_settings(to_ww_settings(cfg_copy, sens, is_stock_wake_active(cfg_copy), wyoming_local_kws_.load()));
     }
 }
 
@@ -371,13 +373,20 @@ bool AssistantManager::start(const AssistantConfig& cfg, AssistantCallbacks cb) 
     running_.store(true);
     set_state(AssistantState::Idle);
 
-    wake_word_.start(to_ww_settings(cfg, sens, is_stock_wake_active(cfg)), [this](const std::string& kw, uint64_t detected_end) {
+    wake_word_.start(to_ww_settings(cfg, sens, is_stock_wake_active(cfg), wyoming_local_kws_.load()), [this](const std::string& kw, uint64_t detected_end) {
         if (!running_.load() || mic_muted_.load()) return;
 
         AssistantConfig c;
         {
             std::lock_guard<std::mutex> lk(cfg_mu_);
             c = cfg_;
+        }
+        if (c.mode == "wyoming" && wyoming_local_kws_.load() && c.wake_word_enabled) {
+            if (steady_now_ms() < wake_suppress_until_ms_.load()) return;
+            if (cb_.on_wyoming_wake && cb_.on_wyoming_wake()) {
+                LOGI("Assistant", "Local KWS triggered Wyoming turn: %s", kw.c_str());
+            }
+            return;
         }
         if (!c.enabled || !is_voice_mode(c.mode)) return;
 
@@ -632,7 +641,7 @@ void AssistantManager::update_config(const AssistantConfig& cfg) {
         stock_ready_.store(false);
         stock_fallback_to_kws_.store(false);
     }
-    const WakeWordSettings ww = to_ww_settings(cfg, sens, is_stock_wake_active(cfg));
+    const WakeWordSettings ww = to_ww_settings(cfg, sens, is_stock_wake_active(cfg), wyoming_local_kws_.load());
     // Always apply asynchronously via update_settings() rather than blocking worker_.join()
     // inside restart(), preventing AB-BA deadlock when update_config() runs on session_thread_.
     wake_word_.update_settings(ww);
@@ -651,7 +660,21 @@ void AssistantManager::set_mic_sensitivity(int sensitivity) {
         mic_sensitivity_ = clamped;
         cfg_copy = cfg_;
     }
-    wake_word_.update_settings(to_ww_settings(cfg_copy, clamped, is_stock_wake_active(cfg_copy)));
+    wake_word_.update_settings(to_ww_settings(cfg_copy, clamped, is_stock_wake_active(cfg_copy), wyoming_local_kws_.load()));
+}
+
+void AssistantManager::set_wyoming_local_kws(bool enabled) {
+    if (wyoming_local_kws_.exchange(enabled) == enabled) return;
+    AssistantConfig cfg_copy;
+    int sens = 85;
+    {
+        std::lock_guard<std::mutex> lk(cfg_mu_);
+        cfg_copy = cfg_;
+        sens = mic_sensitivity_;
+    }
+    if (running_.load()) {
+        wake_word_.update_settings(to_ww_settings(cfg_copy, sens, is_stock_wake_active(cfg_copy), enabled));
+    }
 }
 
 void AssistantManager::set_mic_muted(bool muted) {

@@ -118,6 +118,12 @@ public:
     using WsAudioCallback = std::function<void(const int16_t* samples, size_t count)>;
     using SpectrumCallback = std::function<void(const std::array<float, 24>& bands)>;
     using SpectrumNeededCallback = std::function<bool()>;
+    using StereoTapCallback = std::function<void(const int16_t* stereo_48k, size_t frames)>;
+    void set_tts_gain(double gain) { tts_gain_.store(std::clamp(gain, 0.10, 4.0)); }
+    void set_stereo_tap_cb(StereoTapCallback cb) {
+        std::lock_guard<std::mutex> lk(stereo_tap_mu_);
+        stereo_tap_cb_ = std::move(cb);
+    }
     using InputRetryAllowedCallback = std::function<bool()>;
     using HalRecoverCallback = std::function<void()>;
 
@@ -386,6 +392,9 @@ private:
     mutable std::mutex hold_mu_;
     PlaybackResponseLedger hold_ledger_;
     std::atomic<uint64_t> total_hold_written_48k_{0};
+    std::atomic<double> tts_gain_{1.0};
+    std::mutex stereo_tap_mu_;
+    StereoTapCallback stereo_tap_cb_;
 };
 
 } // namespace openstation

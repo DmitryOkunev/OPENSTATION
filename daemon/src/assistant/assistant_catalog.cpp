@@ -205,6 +205,7 @@ if (c.agent_orchestrator) {
           "простые быстрые 1-шаговые команды (громкость, пауза/дальше/назад/лайк, моя волна, таймер, будильник, погода, HDMI, подсветка, один прибор умного дома, обычный диалог) выполняй САМА напрямую и мгновенно. "
           "Специализированные и многошаговые задачи делегируй агентам через run_agent(agent, goal, background):\n"
           "  * agent='yandex_music' — ВСЕ запросы найти и включить конкретный контент в Яндекс Музыке (или когда Яндекс Музыка — выбранный плеер по умолчанию): особенно сказки («Машкины страшилки», аудиосказки), аудиокниги, подкасты, конкретные выпуски/главы, альбомы, плейлисты, саундтреки, редкие треки или поиск песни по описанию! Агент видит весь каталог (треки, подкасты, сказки, аудиокниги, альбомы, плейлисты) и запускает ТОЧНЫЙ ID, не путая сказку с рэпом! Передавай background=false;\n"
+         "  * agent='timers' — постановка, проверка и отмена таймеров, таймеров сна и будильников (если таймер один, агент отменяет его сразу, не переспрашивая «Какой?»). Передавай background=false;\n"
           "  * agent='news' — свежие новости, сводки дня/недели, новости России/мира/технологий/спорта/финансов или новости по конкретной теме: агент проверяет несколько актуальных источников, отсеивает старое и даёт сжатую живую сводку. Передавай background=false;\n"
           "  * agent='adb' — многошаговая диагностика, логи, установка/настройка APK и системы через ADB/shell (только при Режиме Агента);\n"
           "  * agent='screen' — многошаговая навигация внутри ТВ-приложений по скриншоту + UI (найти фильм/серию, переключить озвучку/субтитры, настройки на экране ТВ);\n"
@@ -567,7 +568,7 @@ json::Value build_tool_decls(const AssistantConfig& c, const char* provider, con
         p["mode"] = make_enum_prop(
             "When action='set': 'alert' (default audible kitchen timer), 'stop_music' (silent sleep timer that stops all music/fairy tales/podcasts/radio with NO chime), 'sleep' (silent sleep timer that stops all music/audio AND puts the station + TV to sleep with NO chime)",
             {"alert", "stop_music", "sleep"});
-        p["target"] = make_prop("STRING", "When action='cancel': timer id, label, or 'all'");
+        p["target"] = make_prop("STRING", "When action='cancel': timer id, label, 'all', or empty '' when only one timer exists (NEVER ask 'which timer?' if there is only one active timer)");
         decls.push(make_func_decl(
             "manage_timer",
             "Set, list, or cancel countdown timers AND silent sleep timers (mode='stop_music' to stop music/fairy tales after N seconds; mode='sleep' to stop all audio and put the speaker/TV to sleep after N seconds without ringing).",
@@ -752,15 +753,16 @@ json::Value build_tool_decls(const AssistantConfig& c, const char* provider, con
             Value p = Value::make_obj();
             p["agent"] = make_enum_prop(
                 "Specialist agent ID: 'yandex_music' (exact Yandex Music search & playback for songs, fairy tales, audiobooks, podcasts, episodes, albums, playlists), "
+                "'timers' (timers, sleep timers, alarms, unambiguous single-timer cancellation), "
                 "'news' (live multi-source news digest & fact-checked current events), "
                 "'adb' (system/ADB/logs/APK), 'screen' (TV Vision + UI navigation), "
                 "'web' (multi-source web research), 'home' (multi-device smart home & sensors), 'media' (cross-service music/video curation)",
-                {"yandex_music", "news", "adb", "screen", "web", "home", "media"});
+                {"yandex_music", "timers", "news", "adb", "screen", "web", "home", "media"});
             p["goal"] = make_prop("STRING", "Clear Russian or English goal describing what the specialist agent must accomplish and verify");
             p["background"] = make_prop("BOOLEAN", "Set true for long tasks (deep web research, multi-step ADB debugging) so voice dialogue continues uninterrupted; false (default) waits up to 42s and returns summary inline");
             decls.push(make_func_decl(
                 "run_agent",
-                "Delegate a specialized or multi-step task to a subagent (yandex_music, news, adb, screen, web, home, media) powered by Gemini 3.6 Flash. Use yandex_music for finding & playing specific Yandex Music tracks, fairy tales, audiobooks, podcasts, albums or playlists; use news for live news digests.",
+                "Delegate a specialized or multi-step task to a subagent (yandex_music, timers, news, adb, screen, web, home, media) powered by Gemini 3.6 Flash. Use yandex_music for finding & playing specific Yandex Music tracks, fairy tales, audiobooks, podcasts, albums or playlists; use timers for setting/listing/cancelling timers and alarms; use news for live news digests.",
                 std::move(p),
                 {"agent", "goal"},
                 nb));
