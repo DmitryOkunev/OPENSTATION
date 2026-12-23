@@ -114,7 +114,8 @@ public:
     // voice does not depend on it, which is what the barge-in gate needs to tell echo from speech.
     // raw_noise: the tracked noise floor of that raw signal.
     using Pcm16kCallback = std::function<void(const int16_t* samples, size_t count, float rms, bool vqe_input,
-                                              float raw_rms, float raw_noise)>;
+                                              float raw_rms, float raw_noise,
+                                              const float* pre_gain)>; // synchronous, PCM16 scale
     using WsAudioCallback = std::function<void(const int16_t* samples, size_t count)>;
     using SpectrumCallback = std::function<void(const std::array<float, 24>& bands)>;
     using SpectrumNeededCallback = std::function<bool()>;

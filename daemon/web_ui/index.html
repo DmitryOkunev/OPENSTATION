@@ -1125,6 +1125,7 @@
                       <option value="wyoming">Home Assistant (Wyoming)</option>
                       <option value="off">Выкл</option>
                     </select>
+                    <button id="goToWyoming" type="button" class="btn btn-sm" data-goto="system" data-target="wyoEn" hidden>Настроить Wyoming и Pulsar</button>
                     <div class="hint" id="astModeHint" hidden>Платный бэкенд OpenAI Realtime по API-ключу (тариф не ниже Build). Для входа по подписке ChatGPT Plus/Pro без API-ключа выберите «Встроенный ассистент» и режим «ChatGPT по подписке (OAuth)».</div>
                     <button type="button" class="btn btn-sm btn-accent" id="btnModeToChatGptOAuth" hidden style="margin-top:6px;">Перейти на ChatGPT по подписке (OAuth)</button>
                   </div>
@@ -2031,26 +2032,56 @@
                 <div class="adv-details-body" style="padding:14px 0 0 0;">
                   <div class="status-banner" id="wyoStatusBanner">Ожидание подключения Home Assistant...</div>
                   <div class="form-row toggle-row">
-                    <label>Включить голосовой сателлит (Wyoming)</label>
+                    <label for="wyoEn">Включить голосовой сателлит (Wyoming)</label>
                     <input type="checkbox" id="wyoEn" checked />
                   </div>
                   <div class="grid-2-tight">
                     <div class="form-row">
-                      <label>Имя сателлита</label>
+                      <label for="wyoName">Имя сателлита</label>
                       <input type="text" id="wyoName" value="Station Max" />
                     </div>
                     <div class="form-row">
-                      <label>Порог речи</label>
+                      <label for="wyoVad">Порог речи</label>
                       <input type="number" id="wyoVad" min="0" max="32767" value="450" />
                     </div>
                   </div>
                   <div class="form-row toggle-row">
-                    <label>Непрерывный поток для Wake Word в HA</label>
+                    <label for="wyoAlways">Непрерывный поток для Wake Word в HA</label>
                     <input type="checkbox" id="wyoAlways" />
                   </div>
                   <div class="form-row toggle-row">
-                    <label>Запускать Wyoming по локальному Wake Word (Sherpa)</label>
+                    <label for="wyoUseLocalKws">Запускать Wyoming по локальному Wake Word (Sherpa)</label>
                     <input type="checkbox" id="wyoUseLocalKws" />
+                  </div>
+                  <div class="form-row toggle-row">
+                    <div>
+                      <label for="wyoPulsarNearest">Ближайшая станция · Pulsar</label>
+                      <div class="hint" id="wyoPulsarHint">Макс распознаёт слово «Алиса» локально. Обычно отвечает станция, которая услышала вас громче. Используйте только в доверенной локальной сети с UDP 6054.</div>
+                    </div>
+                    <input type="checkbox" id="wyoPulsarNearest" aria-controls="wyoPulsarOptions" aria-describedby="wyoPulsarHint" />
+                  </div>
+                  <div id="wyoPulsarOptions" hidden>
+                    <div class="status-banner" role="status" id="wyoPulsarStatus"></div>
+                    <div class="form-row" id="wyoPulsarMode" hidden>
+                      <button type="button" class="btn btn-sm" data-goto="alice" data-target="astMode">Выбрать Home Assistant (Wyoming)</button>
+                    </div>
+                    <div class="form-row" id="wyoPulsarWakeRow" hidden>
+                      <button type="button" class="btn btn-sm btn-accent" id="wyoPulsarWake">Включить отклик на «Алиса»</button>
+                    </div>
+                    <div class="grid-2-tight">
+                      <div class="form-row">
+                        <label for="wyoPulsarName">Уникальное имя в сети</label>
+                        <input type="text" id="wyoPulsarName" value="station-max" maxlength="31" pattern="[a-z0-9_\-]{1,31}" autocapitalize="none" spellcheck="false" autocomplete="off" aria-describedby="wyoPulsarNameHint" />
+                        <div class="hint" id="wyoPulsarNameHint">1–31 символ из a–z, 0–9, «-» и «_».</div>
+                      </div>
+                      <div class="form-row">
+                        <label for="wyoPulsarOffsetDb">Поправка Макс, дБ</label>
+                        <input type="number" id="wyoPulsarOffsetDb" min="-24" max="24" step="1" value="0" aria-describedby="wyoPulsarOffsetHint" />
+                        <div class="hint" id="wyoPulsarOffsetHint">Если Макс выбирается слишком часто, уменьшите значение.</div>
+                      </div>
+                    </div>
+                    <div class="hint">Для Pulsar выберите режим Home Assistant (Wyoming) и слово «Алиса». Непрерывный поток, локальный KWS и порог речи отключаются. Кнопка Home Assistant на колонке запускает Макс без выбора станции.</div>
+                    <div class="hint" id="wyoPulsarStats" style="margin-top:8px; overflow-wrap:anywhere;" hidden></div>
                   </div>
 
                   <hr class="adv-divider" />

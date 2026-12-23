@@ -21,7 +21,11 @@ struct AudioCaptureFixture {
         engine.cap_warmup_frames_ = 8;
         engine.reset_capture_dsp();
         engine.render_reference_.begin(0);
-        engine.pcm_cb_ = [this](const int16_t* p, size_t n, float, bool, float level, float noise) {
+        engine.pcm_cb_ = [this](const int16_t* p, size_t n, float, bool, float level, float noise, const float* pre_gain) {
+            assert(pre_gain);
+            double sum = 0;
+            for (size_t i = 0; i < n; ++i) sum += double(pre_gain[i]) * pre_gain[i];
+            assert(std::abs(std::sqrt(sum / n) - level) < 0.01);
             aligned.push_back(engine.echo_reference_aligned());
             levels.push_back(level);
             floors.push_back(noise);
@@ -88,7 +92,7 @@ struct AudioCaptureFixture {
         assert(sent == 1 && delivered.size() == 320);
         engine.set_mic_muted(false);
         engine.reopen_capture_.store(false); // simulate capture restart
-        engine.pcm_cb_ = [&](const int16_t*,size_t,float,bool,float,float) {
+        engine.pcm_cb_ = [&](const int16_t*,size_t,float,bool,float,float,const float*) {
             engine.set_hardware_mic_muted(true);
         };
         engine.process_frame(frames.data(),960,1,16000,AudioEngine::CaptureFrameSource::AAudioVqe);
@@ -108,7 +112,7 @@ struct AudioCaptureFixture {
         std::vector<int16_t> samples(4*RoomMeasurement::rate);
         const auto tone = RoomMeasurement::signal();
         for (size_t i=0; i<tone.size(); ++i) samples[i]=std::lround(tone[i]*.008f);
-        engine.process_frame(samples.data(),320,1,16000,true);
+        engine.process_frame(samples.data(),320,1,16000,AudioEngine::CaptureFrameSource::AAudioVqe);
         assert(engine.room_status()["progress"].as_int(-1)==0);
         engine.start_room_tone();
         assert(engine.play_q_.size()==1);
@@ -121,11 +125,11 @@ struct AudioCaptureFixture {
             assert(!engine.start_room_measurement([] {return true;}));
         } else {
             for(size_t i=0;i<samples.size();i+=320)
-                engine.process_frame(samples.data()+i,320,1,16000,false,true);
+                engine.process_frame(samples.data()+i,320,1,16000,AudioEngine::CaptureFrameSource::AAudioRaw,true);
             assert(engine.room_status()["state"].as_str()=="ready");
             assert(!engine.room_.may_play(session,now()));
         }
-        engine.process_frame(samples.data(),320,1,16000,false,true);
+        engine.process_frame(samples.data(),320,1,16000,AudioEngine::CaptureFrameSource::AAudioRaw,true);
         assert(delivered.empty() && engine.wav_filled_==0);
         engine.stop();
     }

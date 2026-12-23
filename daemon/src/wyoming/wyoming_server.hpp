@@ -39,6 +39,12 @@ public:
     void trigger_button_session(int duration_ms = 5500);
     void stop_session();
 
+    // Take a token before the UDP election. A winning decision can open
+    // capture only for the same, still-idle HA connection and session.
+    uint64_t election_token() const;
+    bool start_pulsar_session(uint64_t token, const int16_t* buffer, size_t count);
+
+    bool satellite_running() const { return remote_run_pipeline_.load() && client_connected(); }
     bool client_connected() const { return client_connected_.load(); }
     bool is_streaming() const { return streaming_active_.load(); }
     bool always_stream_enabled() const {
@@ -70,6 +76,15 @@ private:
                        const json::Value& data, const uint8_t* payload = nullptr,
                        size_t payload_len = 0);
     void tx_loop();
+    void report_state(const char* state);
+    // The following helpers require client_mu_. Those reading cfg_ also
+    // require cfg_mu_. Never invoke a user callback with either lock held.
+    bool connected_locked() const;
+    uint64_t election_token_locked() const;
+    void invalidate_election_locked();
+    void start_audio_locked(bool continuous);
+    void enqueue_audio_locked(const int16_t* samples, size_t count);
+    void finish_audio_locked(bool send_stop);
 
     WyomingConfig cfg_;
     mutable std::mutex cfg_mu_;
@@ -92,6 +107,8 @@ private:
     std::chrono::steady_clock::time_point stream_until_{};
     std::chrono::steady_clock::time_point last_voice_tp_{};
     bool audio_start_sent_ = false;
+    uint64_t election_epoch_ = 1; // 0 is reserved for "not eligible"
+    bool tts_playing_ = false;
     int tts_rate_ = 22050;
     int tts_channels_ = 1;
     int tts_width_ = 2;
@@ -101,6 +118,7 @@ private:
         std::vector<uint8_t> bytes;
         bool droppable = false;
     };
+    static constexpr size_t kMaxTxQueue = 64;
     std::mutex tx_mu_;
     std::condition_variable tx_cv_;
     std::deque<QueuedFrame> tx_q_;

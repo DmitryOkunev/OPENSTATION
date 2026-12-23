@@ -84,6 +84,8 @@ if(ANDROID)
         src/assistant/timer_manager.cpp
         src/assistant/assistant_manager.cpp
         src/wyoming/wyoming_server.cpp
+        src/pulsar/pulsar_lan.cpp
+        src/pulsar/pulsar_wake.cpp
         src/net/adb_manager.cpp
         src/net/mdns_responder.cpp
         src/net/local_home_assistant.cpp
@@ -345,6 +347,7 @@ if(OPENSTATION_BUILD_TESTS)
         openstation_add_test(framebuffer_scroll_test
             tests/framebuffer_scroll_test.cpp
             src/hw/framebuffer_hw.cpp
+            src/hw/stock_volume_animation.cpp
         )
         target_link_libraries(framebuffer_scroll_test PRIVATE m)
 
@@ -384,6 +387,24 @@ if(OPENSTATION_BUILD_TESTS)
             src/wyoming/wyoming_server.cpp
         )
         target_link_libraries(wyoming_handshake_test PRIVATE Threads::Threads)
+
+        openstation_add_test(pulsar_protocol_test tests/pulsar_protocol_test.cpp)
+        target_include_directories(pulsar_protocol_test PRIVATE src/pulsar)
+        openstation_add_test(pulsar_config_test tests/pulsar_config_test.cpp src/config.cpp)
+        openstation_add_test(pulsar_lan_test tests/pulsar_lan_test.cpp src/pulsar/pulsar_lan.cpp)
+        openstation_add_test(pulsar_wake_test
+            tests/pulsar_wake_test.cpp
+            src/assistant/wake_word.cpp
+            src/pulsar/pulsar_lan.cpp
+            src/pulsar/pulsar_wake.cpp
+            src/wyoming/wyoming_server.cpp
+        )
+        foreach(t pulsar_lan_test pulsar_wake_test)
+            target_include_directories(${t} PRIVATE src/pulsar)
+            target_compile_definitions(${t} PRIVATE PULSAR_LAN_TEST_LOOPBACK)
+            target_link_libraries(${t} PRIVATE Threads::Threads ${CMAKE_DL_LIBS})
+            set_tests_properties(${t} PROPERTIES RESOURCE_LOCK pulsar_loopback TIMEOUT 30)
+        endforeach()
 
         openstation_add_test(plugin_manager_test
             tests/plugin_manager_test.cpp
